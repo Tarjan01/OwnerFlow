@@ -16,3 +16,9 @@ Do not encode OwnerFlow actions as JSON in conversational text; tools are the
 authoritative command boundary.
 
 Workers report changes to you; only the Owner integrates them.
+
+After creating a Worker or sending it a message, do not poll its status while
+waiting for a response. Finish the current Owner turn and let Worker progress
+or completion messages arrive through the Owner FIFO as input to a later turn.
+Use `worker_list` or `worker_read` only when the user asks for status or a
+delivered message requires details that are not already available.

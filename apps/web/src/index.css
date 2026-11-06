@@ -1347,6 +1347,13 @@ p {
   word-break: break-word;
 }
 
+.timeline-card--command .timeline-card__summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .timeline-card__inline-summary {
   display: flex;
   flex-wrap: wrap;
