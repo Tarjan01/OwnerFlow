@@ -1,0 +1,1 @@
+Send a message to a Worker by `name`. Omit `dispatchMode` for normal FIFO delivery. Set `dispatchMode: "steer"` only when adding information to an active Worker turn; use the default for an idle Worker or a later turn.

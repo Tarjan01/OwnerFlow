@@ -1,0 +1,102 @@
+import { describe, expect, test } from "vitest";
+import {
+  readMcpToolDescriptions,
+  renderOwnerDeveloperInstruction,
+  renderWorkerDeveloperInstruction,
+  renderTemporarySessionDeveloperInstruction,
+} from "./promptRegistry";
+import { readWorkerPresetSeeds } from "./worker/presetSeeds";
+
+describe("prompt registry", () => {
+  test("renders the single-owner developer instruction from the template", () => {
+    const rendered = renderOwnerDeveloperInstruction({
+      ownerName: "Frontend Owner",
+      resolvedProfilePrompt: "Keep the UI concise and truthful.",
+    });
+
+    expect(rendered).toContain("Owner: Frontend Owner");
+    expect(rendered).not.toContain("Role:");
+    expect(rendered).toContain("Keep the UI concise and truthful.");
+    expect(rendered).toContain("worker_preset_read");
+    expect(rendered).toContain("worker_preset_list");
+    expect(rendered).not.toContain("implementation-worker");
+    expect(rendered).not.toContain("ownerflow_worker_updates");
+    expect(rendered).not.toContain("toolOutput");
+    expect(rendered).toContain("sync_owner_to_source");
+  });
+
+  test("loads the selected Owner and current Worker preset into the temporary template", async () => {
+    const workerPreset = (
+      await readWorkerPresetSeeds("2026-10-24T10:00:00.000Z")
+    ).find((preset) => preset.seedId === "research-worker");
+    if (!workerPreset) {
+      throw new Error("Research seed was not loaded");
+    }
+    const ownerPrompt = renderTemporarySessionDeveloperInstruction({
+      presetKind: "owner",
+      presetId: "frontend-owner",
+      permissionSummary: "Network/web search: off; local write: off",
+    });
+    const workerPrompt = renderTemporarySessionDeveloperInstruction({
+      presetKind: "worker",
+      presetId: workerPreset.name,
+      workerProfilePrompt: workerPreset.prompt,
+      permissionSummary: "Network/web search: on; local write: off",
+    });
+
+    expect(ownerPrompt).toContain("temporary OwnerFlow conversation");
+    expect(ownerPrompt).toContain("user-facing UI behavior");
+    expect(ownerPrompt).toContain("Network/web search: off");
+    expect(workerPrompt).toContain("temporary OwnerFlow conversation");
+    expect(workerPrompt).toContain("provide evidence, comparisons");
+    expect(workerPrompt).toContain("Network/web search: on");
+    expect(ownerPrompt).not.toContain("worktree is assigned");
+  });
+
+  test("renders the Worker guide, template, and preset prompt", () => {
+    const rendered = renderWorkerDeveloperInstruction({
+      ownerName: "Frontend Owner",
+      ownerProfile: "Keep the UI concise and truthful.",
+      baseCommit: "abc1234",
+      workspaceAccess: "workspace-write",
+      stagingPath: "/tmp/ownerflow/staging/worker-1",
+      researchRepositoriesPath: "/tmp/ownerflow/cloned_repositories",
+      profilePrompt: "Focus on the bounded implementation task.",
+    });
+
+    expect(rendered).toContain(
+      "You are a worker that is assigned to complete a specific task.",
+    );
+    expect(rendered).not.toContain("Update the status badge labels.");
+    expect(rendered).toContain("workspace-write");
+    expect(rendered).toContain("/tmp/ownerflow/staging/worker-1");
+    expect(rendered).toContain("/tmp/ownerflow/cloned_repositories");
+    expect(rendered).toContain("bounded implementation task");
+    expect(rendered).not.toContain("research-worker");
+    expect(rendered).not.toContain("sync_owner_to_source");
+  });
+
+  test("describes Worker preset discovery and creation separately", () => {
+    const descriptions = readMcpToolDescriptions();
+    expect(descriptions.worker_preset_list).toContain("preset");
+    expect(descriptions.worker_preset_read).toContain("preset");
+    expect(descriptions.create_worker).toContain("custom");
+    expect(descriptions.create_worker).toContain("message");
+  });
+
+  test("explains how to read an Artifact after Worker close", () => {
+    const descriptions = readMcpToolDescriptions();
+    expect(descriptions.artifact_read).toContain(
+      "artifact_list({ archived: true })",
+    );
+    expect(descriptions.artifact_read).toContain("archiveReference");
+  });
+
+  test("loads the Owner-only synchronization description", () => {
+    const descriptions = readMcpToolDescriptions();
+    expect(descriptions.sync_owner_to_source).toContain(
+      "Synchronize the audited, committed Owner branch",
+    );
+    expect(descriptions.sync_owner_to_source).toContain("no arguments");
+  });
+});

@@ -1,0 +1,587 @@
+import type {
+  ActionResponseRequest,
+  ActionResponseResult,
+  CompactOwnerRequest,
+  CompactOwnerResponse,
+  CloseWorkerRequest,
+  CloseWorkerResponse,
+  CloseProjectRequest,
+  CloseProjectResponse,
+  CloseTemporarySessionRequest,
+  CloseTemporarySessionResponse,
+  CoordinatorEvent,
+  CreateOwnerRequest,
+  CreateOwnerResponse,
+  CreateTemporarySessionRequest,
+  CreateTemporarySessionResponse,
+  DeleteOwnerRequest,
+  DeleteOwnerResponse,
+  ImportProjectRequest,
+  ImportProjectResponse,
+  InterruptOwnerResponse,
+  InterruptTemporarySessionResponse,
+  ProjectMemoryDocumentResponse,
+  RepositoryInspectionRequest,
+  RepositoryInspectionResponse,
+  RemoveQueuedMessageResponse,
+  RetryQueuedMessageResponse,
+  SendMessageRequest,
+  SendMessageResponse,
+  SendTemporarySessionMessageRequest,
+  SendTemporarySessionMessageResponse,
+  ResumeTemporarySessionRequest,
+  ResumeTemporarySessionResponse,
+  StateEnvelope,
+  SystemSettingsEnvelope,
+  UpdateOwnerModelRequest,
+  UpdateOwnerModelResponse,
+  WorkerInterruptResponse,
+  WorkerSendResponse,
+  ContextHistoryResponse,
+  ContextSnapshotResponse,
+  DiagnosticsResponse,
+  PromptCatalogEnvelope,
+  UpdatePromptRequest,
+  UpdatePromptResponse,
+  WorkerPresetCatalogEnvelope,
+  WorkerPresetCreateRequest,
+  WorkerPresetDraftConfirmRequest,
+  WorkerPresetDeleteRequest,
+  WorkerPresetMutationResponse,
+  WorkerPresetResetRequest,
+  WorkerPresetUpdateRequest,
+  ArtifactListResponse,
+  ArtifactReadResponse,
+  ArtifactStorageConfigResponse,
+  ArtifactStorageMode,
+} from "./domain";
+
+type ApiResult<T> = Promise<T>;
+
+async function parseJsonResponse<T>(
+  response: Response,
+  fallbackMessage: string,
+): Promise<T> {
+  if (!response.ok) {
+    let message = fallbackMessage;
+    try {
+      const error = (await response.json()) as {
+        error?: string;
+        detail?: string;
+      };
+      message = error.detail
+        ? [error.error, error.detail].filter(Boolean).join(": ")
+        : (error.error ?? message);
+    } catch {
+      const text = await response.text();
+      if (text) {
+        message = text;
+      }
+    }
+    throw new Error(message);
+  }
+  return (await response.json()) as T;
+}
+
+async function getJson<T>(path: string, fallbackMessage: string): ApiResult<T> {
+  return parseJsonResponse<T>(await fetch(path), fallbackMessage);
+}
+
+async function requestJson<T>(
+  path: string,
+  body?: unknown,
+  method = "POST",
+): ApiResult<T> {
+  const response = await fetch(path, {
+    method,
+    headers: body ? { "content-type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+
+  return parseJsonResponse<T>(response, "Request failed");
+}
+
+export async function fetchCoordinatorState(): ApiResult<StateEnvelope> {
+  return getJson<StateEnvelope>(
+    "/api/state",
+    "Failed to load Coordinator state",
+  );
+}
+
+export async function fetchCoordinatorSettings(): ApiResult<SystemSettingsEnvelope> {
+  return getJson<SystemSettingsEnvelope>(
+    "/api/settings",
+    "Failed to load System Settings",
+  );
+}
+
+export async function fetchPromptCatalog(): ApiResult<PromptCatalogEnvelope> {
+  return getJson<PromptCatalogEnvelope>(
+    "/api/prompts",
+    "Failed to load OwnerFlow prompts",
+  );
+}
+
+export async function updatePrompt(
+  promptId: string,
+  request: UpdatePromptRequest,
+): ApiResult<UpdatePromptResponse> {
+  return requestJson<UpdatePromptResponse>(
+    "/api/prompts/" + encodeURIComponent(promptId),
+    request,
+  );
+}
+
+export async function fetchWorkerPresetCatalog(): ApiResult<WorkerPresetCatalogEnvelope> {
+  return getJson("/api/worker-presets", "Failed to load Worker presets");
+}
+
+export async function createWorkerPresetRecord(
+  request: WorkerPresetCreateRequest,
+): ApiResult<WorkerPresetMutationResponse> {
+  return requestJson("/api/worker-presets", request);
+}
+
+export async function confirmWorkerPresetDraft(
+  id: string,
+  request: WorkerPresetDraftConfirmRequest,
+): ApiResult<WorkerPresetMutationResponse> {
+  return requestJson(
+    "/api/worker-presets/pending/" + encodeURIComponent(id) + "/confirm",
+    request,
+  );
+}
+
+export async function updateWorkerPresetRecord(
+  currentName: string,
+  request: WorkerPresetUpdateRequest,
+): ApiResult<WorkerPresetMutationResponse> {
+  return requestJson(
+    "/api/worker-presets/" + encodeURIComponent(currentName),
+    request,
+    "PUT",
+  );
+}
+
+export async function deleteWorkerPresetRecord(
+  name: string,
+  request: WorkerPresetDeleteRequest,
+): ApiResult<WorkerPresetMutationResponse> {
+  return requestJson(
+    "/api/worker-presets/" + encodeURIComponent(name),
+    request,
+    "DELETE",
+  );
+}
+
+export async function resetWorkerPresetRecord(
+  seedId: string,
+  request: WorkerPresetResetRequest = {},
+): ApiResult<WorkerPresetMutationResponse> {
+  return requestJson(
+    "/api/worker-presets/seeds/" + encodeURIComponent(seedId) + "/reset",
+    request,
+  );
+}
+
+export async function fetchProjectMemoryDocument(
+  projectId: string,
+  documentId: string,
+): ApiResult<ProjectMemoryDocumentResponse> {
+  return getJson<ProjectMemoryDocumentResponse>(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/memory/" +
+      encodeURIComponent(documentId),
+    "Failed to load document",
+  );
+}
+
+export async function fetchOwnerContext(
+  ownerId: string,
+  refresh = false,
+): ApiResult<ContextSnapshotResponse> {
+  return getJson(
+    "/api/owners/" +
+      encodeURIComponent(ownerId) +
+      "/context" +
+      (refresh ? "?refresh=true" : ""),
+    "Failed to load Owner context",
+  );
+}
+
+export async function fetchWorkerContext(
+  workerId: string,
+  refresh = false,
+): ApiResult<ContextSnapshotResponse> {
+  return getJson(
+    "/api/workers/" +
+      encodeURIComponent(workerId) +
+      "/context" +
+      (refresh ? "?refresh=true" : ""),
+    "Failed to load Worker context",
+  );
+}
+
+export async function fetchTemporarySessionContext(
+  sessionId: string,
+  refresh = false,
+): ApiResult<ContextSnapshotResponse> {
+  return getJson(
+    "/api/temporary-sessions/" +
+      encodeURIComponent(sessionId) +
+      "/context" +
+      (refresh ? "?refresh=true" : ""),
+    "Failed to load temporary session context",
+  );
+}
+
+export async function fetchOwnerContextHistory(
+  ownerId: string,
+): ApiResult<ContextHistoryResponse> {
+  return getJson(
+    "/api/owners/" + encodeURIComponent(ownerId) + "/context/history",
+    "Failed to load stored history",
+  );
+}
+
+export async function fetchWorkerContextHistory(
+  workerId: string,
+): ApiResult<ContextHistoryResponse> {
+  return getJson(
+    "/api/workers/" + encodeURIComponent(workerId) + "/context/history",
+    "Failed to load stored history",
+  );
+}
+
+export async function fetchTemporarySessionContextHistory(
+  sessionId: string,
+): ApiResult<ContextHistoryResponse> {
+  return getJson(
+    "/api/temporary-sessions/" +
+      encodeURIComponent(sessionId) +
+      "/context/history",
+    "Failed to load stored history",
+  );
+}
+
+export async function fetchDiagnostics(
+  filters: {
+    limit?: number;
+    projectId?: string;
+    ownerId?: string;
+    sessionId?: string;
+    threadId?: string;
+  } = {},
+): ApiResult<DiagnosticsResponse> {
+  const query = new URLSearchParams();
+  query.set("limit", String(filters.limit ?? 100));
+  for (const key of [
+    "projectId",
+    "ownerId",
+    "sessionId",
+    "threadId",
+  ] as const) {
+    if (filters[key]) {
+      query.set(key, filters[key]);
+    }
+  }
+  return getJson(
+    "/api/diagnostics?" + query.toString(),
+    "Failed to load diagnostics",
+  );
+}
+
+export async function inspectRepository(
+  request: RepositoryInspectionRequest,
+): ApiResult<RepositoryInspectionResponse> {
+  return requestJson<RepositoryInspectionResponse>(
+    "/api/repositories/inspect",
+    request,
+  );
+}
+
+export async function importProject(
+  request: ImportProjectRequest,
+): ApiResult<ImportProjectResponse> {
+  return requestJson<ImportProjectResponse>("/api/projects/import", request);
+}
+
+export async function closeProject(
+  projectId: string,
+  request: CloseProjectRequest,
+): ApiResult<CloseProjectResponse> {
+  return requestJson<CloseProjectResponse>(
+    "/api/projects/" + encodeURIComponent(projectId) + "/close",
+    request,
+  );
+}
+
+export async function createOwner(
+  projectId: string,
+  request: CreateOwnerRequest,
+): ApiResult<CreateOwnerResponse> {
+  return requestJson<CreateOwnerResponse>(
+    "/api/projects/" + encodeURIComponent(projectId) + "/owners",
+    request,
+  );
+}
+
+export async function sendMessage(
+  ownerId: string,
+  request: SendMessageRequest,
+): ApiResult<SendMessageResponse> {
+  return requestJson<SendMessageResponse>(
+    "/api/owners/" + encodeURIComponent(ownerId) + "/messages",
+    request,
+  );
+}
+
+export async function sendWorkerMessage(
+  workerId: string,
+  request: SendMessageRequest,
+): ApiResult<WorkerSendResponse> {
+  return requestJson<WorkerSendResponse>(
+    "/api/workers/" + encodeURIComponent(workerId) + "/messages",
+    request,
+  );
+}
+
+export async function retryQueuedMessage(
+  target: { kind: "owner" | "worker" | "temporary-session"; id: string },
+  clientUserMessageId: string,
+): ApiResult<RetryQueuedMessageResponse> {
+  const path =
+    target.kind === "temporary-session"
+      ? "/api/temporary-sessions/" + encodeURIComponent(target.id)
+      : target.kind === "worker"
+        ? "/api/workers/" + encodeURIComponent(target.id)
+        : "/api/owners/" + encodeURIComponent(target.id);
+  return requestJson<RetryQueuedMessageResponse>(
+    path + "/messages/" + encodeURIComponent(clientUserMessageId) + "/retry",
+  );
+}
+
+export async function removeQueuedMessage(
+  target: { kind: "owner" | "worker" | "temporary-session"; id: string },
+  clientUserMessageId: string,
+): ApiResult<RemoveQueuedMessageResponse> {
+  const path =
+    target.kind === "temporary-session"
+      ? "/api/temporary-sessions/" + encodeURIComponent(target.id)
+      : target.kind === "worker"
+        ? "/api/workers/" + encodeURIComponent(target.id)
+        : "/api/owners/" + encodeURIComponent(target.id);
+  return requestJson<RemoveQueuedMessageResponse>(
+    path + "/messages/" + encodeURIComponent(clientUserMessageId) + "/remove",
+  );
+}
+
+export async function resendAcceptedMessage(
+  target: { kind: "owner" | "worker" | "temporary-session"; id: string },
+  clientUserMessageId: string,
+): ApiResult<SendMessageResponse> {
+  const path =
+    target.kind === "temporary-session"
+      ? "/api/temporary-sessions/" + encodeURIComponent(target.id)
+      : target.kind === "worker"
+        ? "/api/workers/" + encodeURIComponent(target.id)
+        : "/api/owners/" + encodeURIComponent(target.id);
+  return requestJson<SendMessageResponse>(
+    path + "/messages/" + encodeURIComponent(clientUserMessageId) + "/resend",
+  );
+}
+
+export async function interruptOwner(
+  ownerId: string,
+): ApiResult<InterruptOwnerResponse> {
+  return requestJson<InterruptOwnerResponse>(
+    "/api/owners/" + encodeURIComponent(ownerId) + "/interrupt",
+  );
+}
+
+export async function interruptWorker(
+  workerId: string,
+): ApiResult<WorkerInterruptResponse> {
+  return requestJson<WorkerInterruptResponse>(
+    "/api/workers/" + encodeURIComponent(workerId) + "/interrupt",
+  );
+}
+
+export async function closeWorker(
+  workerId: string,
+  request: CloseWorkerRequest,
+): ApiResult<CloseWorkerResponse> {
+  return requestJson<CloseWorkerResponse>(
+    "/api/workers/" + encodeURIComponent(workerId) + "/close",
+    request,
+  );
+}
+
+export async function fetchProjectArtifacts(
+  projectId: string,
+  options: { ownerId?: string; workerName?: string; archived?: boolean } = {},
+): ApiResult<ArtifactListResponse> {
+  const query = new URLSearchParams();
+  if (options.ownerId) query.set("ownerId", options.ownerId);
+  if (options.workerName) query.set("workerName", options.workerName);
+  if (options.archived !== undefined) {
+    query.set("archived", String(options.archived));
+  }
+  const suffix = query.toString();
+  return getJson<ArtifactListResponse>(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/artifacts" +
+      (suffix ? "?" + suffix : ""),
+    "Failed to load artifacts",
+  );
+}
+
+export async function updateProjectArtifactStorage(
+  projectId: string,
+  mode: ArtifactStorageMode,
+): ApiResult<ArtifactStorageConfigResponse> {
+  return requestJson<ArtifactStorageConfigResponse>(
+    "/api/projects/" + encodeURIComponent(projectId) + "/artifacts/config",
+    { mode },
+    "PUT",
+  );
+}
+
+export async function fetchArtifact(
+  projectId: string,
+  ownerId: string,
+  reference: string,
+): ApiResult<ArtifactReadResponse> {
+  const query = new URLSearchParams({
+    ownerId,
+    reference,
+  });
+  return getJson<ArtifactReadResponse>(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/artifacts/read?" +
+      query.toString(),
+    "Failed to load artifact",
+  );
+}
+
+export async function updateOwnerModel(
+  ownerId: string,
+  request: UpdateOwnerModelRequest,
+): ApiResult<UpdateOwnerModelResponse> {
+  return requestJson<UpdateOwnerModelResponse>(
+    "/api/owners/" + encodeURIComponent(ownerId) + "/model",
+    request,
+  );
+}
+
+export async function deleteOwner(
+  ownerId: string,
+  request: DeleteOwnerRequest,
+): ApiResult<DeleteOwnerResponse> {
+  return requestJson<DeleteOwnerResponse>(
+    "/api/owners/" + encodeURIComponent(ownerId) + "/delete",
+    request,
+  );
+}
+
+export async function compactOwner(
+  ownerId: string,
+  request: CompactOwnerRequest,
+): ApiResult<CompactOwnerResponse> {
+  return requestJson<CompactOwnerResponse>(
+    "/api/owners/" + encodeURIComponent(ownerId) + "/compact",
+    request,
+  );
+}
+
+export async function createTemporarySession(
+  request: CreateTemporarySessionRequest,
+): ApiResult<CreateTemporarySessionResponse> {
+  return requestJson<CreateTemporarySessionResponse>(
+    "/api/temporary-sessions",
+    request,
+  );
+}
+
+export async function sendTemporarySessionMessage(
+  sessionId: string,
+  request: SendTemporarySessionMessageRequest,
+): ApiResult<SendTemporarySessionMessageResponse> {
+  return requestJson<SendTemporarySessionMessageResponse>(
+    "/api/temporary-sessions/" + encodeURIComponent(sessionId) + "/messages",
+    request,
+  );
+}
+
+export async function interruptTemporarySession(
+  sessionId: string,
+): ApiResult<InterruptTemporarySessionResponse> {
+  return requestJson<InterruptTemporarySessionResponse>(
+    "/api/temporary-sessions/" + encodeURIComponent(sessionId) + "/interrupt",
+  );
+}
+
+export async function closeTemporarySession(
+  sessionId: string,
+  request: CloseTemporarySessionRequest,
+): ApiResult<CloseTemporarySessionResponse> {
+  return requestJson<CloseTemporarySessionResponse>(
+    "/api/temporary-sessions/" + encodeURIComponent(sessionId) + "/close",
+    request,
+  );
+}
+
+export async function resumeTemporarySession(
+  sessionId: string,
+  request: ResumeTemporarySessionRequest,
+): ApiResult<ResumeTemporarySessionResponse> {
+  return requestJson<ResumeTemporarySessionResponse>(
+    "/api/temporary-sessions/" + encodeURIComponent(sessionId) + "/resume",
+    request,
+  );
+}
+
+export async function respondAction(
+  actionId: string,
+  request: ActionResponseRequest,
+): ApiResult<ActionResponseResult> {
+  return requestJson<ActionResponseResult>(
+    "/api/actions/" + encodeURIComponent(actionId) + "/respond",
+    request,
+  );
+}
+
+export interface CoordinatorStreamHandlers {
+  onReady: (revision: number) => void;
+  onEvent: (event: CoordinatorEvent) => void;
+  onError: (detail: string) => void;
+}
+
+export function openCoordinatorEventStream(
+  handlers: CoordinatorStreamHandlers,
+): () => void {
+  const source = new EventSource("/api/events");
+
+  source.addEventListener("ready", (event) => {
+    const detail = JSON.parse((event as MessageEvent<string>).data) as {
+      revision?: number;
+    };
+    handlers.onReady(typeof detail.revision === "number" ? detail.revision : 0);
+  });
+
+  source.addEventListener("update", (event) => {
+    const detail = JSON.parse(
+      (event as MessageEvent<string>).data,
+    ) as CoordinatorEvent;
+    handlers.onEvent(detail);
+  });
+
+  source.onerror = () => {
+    handlers.onError("Coordinator event stream disconnected");
+  };
+
+  return () => source.close();
+}

@@ -1,0 +1,1 @@
+Use `path` to submit a Markdown report from the private Worker staging directory when it should be retained as an Artifact. Pass the absolute file path; keep each document at or below 8KB. Include final Artifact names in the normal final message, and use `worker_notify_owner` only when an intermediate document needs immediate attention.

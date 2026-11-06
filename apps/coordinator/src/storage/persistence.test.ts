@@ -1,0 +1,100 @@
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import type { PersistedStateV1 } from "@ownerflow/shared";
+import {
+  createEmptyPersistedState,
+  getStateFilePath,
+  readPersistedState,
+  writePersistedState,
+} from "./persistence";
+
+let tempDataDir = "";
+let previousDataDir: string | undefined;
+
+describe("persistence", () => {
+  beforeEach(async () => {
+    tempDataDir = await mkdtemp(join(tmpdir(), "ownerflow-persistence-"));
+    previousDataDir = process.env.OWNERFLOW_DATA_DIR;
+    process.env.OWNERFLOW_DATA_DIR = tempDataDir;
+  });
+
+  afterEach(async () => {
+    if (previousDataDir === undefined) {
+      delete process.env.OWNERFLOW_DATA_DIR;
+    } else {
+      process.env.OWNERFLOW_DATA_DIR = previousDataDir;
+    }
+
+    if (tempDataDir) {
+      await rm(tempDataDir, { recursive: true, force: true });
+    }
+  });
+
+  test("returns an empty state when no file exists", async () => {
+    await expect(readPersistedState()).resolves.toEqual(
+      createEmptyPersistedState(),
+    );
+  });
+
+  test("writes and reloads the persisted owner mapping without temp-file leftovers", async () => {
+    const state: PersistedStateV1 = {
+      version: 1,
+      projects: [
+        {
+          id: "project-live-1",
+          name: "Live Repo",
+          repoRoot: "/work/repos/live-repo",
+          gitCommonDir: "/work/repos/live-repo/.git",
+          baseCommit: "0123456789abcdef0123456789abcdef01234567",
+          importedAt: "2026-08-18T00:00:00.000Z",
+          trust: "trusted",
+          owners: [
+            {
+              id: "owner-1",
+              clientCreateOwnerId: "owner-1-create",
+              name: "Frontend Owner",
+              prompt: "Keep the UI concise and truthful.",
+              presetId: "frontend-owner",
+              branch: "owner/frontend-owner-1234",
+              worktreePath: "/tmp/ownerflow/worktrees/owner-1",
+              threadId: "thread-1",
+            },
+          ],
+        },
+      ],
+    };
+
+    await writePersistedState(state);
+
+    await expect(readPersistedState()).resolves.toEqual(state);
+    await expect(readdir(tempDataDir)).resolves.toEqual(["state.json"]);
+    expect(getStateFilePath()).toBe(join(tempDataDir, "state.json"));
+  });
+
+  test("rejects invalid persisted Worker context settings", async () => {
+    await writeFile(
+      getStateFilePath(),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          {
+            id: "project-a",
+            workers: [
+              {
+                id: "worker-a",
+                modelContextWindow: 0,
+              },
+            ],
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    await expect(readPersistedState()).rejects.toThrow(
+      "Persisted Worker modelContextWindow must be a positive integer",
+    );
+  });
+});

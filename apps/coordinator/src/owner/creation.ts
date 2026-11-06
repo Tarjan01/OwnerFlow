@@ -1,0 +1,410 @@
+import type {
+  Agent,
+  CreateOwnerRequest,
+  CreateOwnerResponse,
+  PersistedOwnerV1,
+  PersistedProjectV1,
+  Project,
+} from "@ownerflow/shared";
+import { formatAppServerError } from "../app-server/client";
+import type { CoordinatorLogRecord } from "../diagnostics/logger";
+import type { ProjectOperationHandle } from "../project/lifecycle";
+import type { DeferredPromise } from "../support/deferred";
+import {
+  addManagedWorktree,
+  GitError,
+  inspectManagedWorktree,
+  removeManagedWorktree,
+} from "../git/repository";
+import { renderOwnerDeveloperInstruction } from "../promptRegistry";
+import { clipText, type JsonRecord } from "../support/json";
+import type { StartedThreadResponse } from "../app-server/protocol";
+import { sameCreateOwnerRequest, shortId } from "../support/identity";
+import { slugify } from "../support/paths";
+import { projectHasOwner } from "../project/state";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { getOwnerFlowDataDir } from "../storage/persistence";
+
+export interface OwnerCreationAppServerLease {
+  writeWorktreeTrust(worktreePath: string): Promise<void>;
+  readWorktreeTrustLevel(worktreePath: string): Promise<string | undefined>;
+  startThread(input: {
+    cwd: string;
+    developerInstructions: string;
+    model: string;
+    config?: JsonRecord;
+  }): Promise<StartedThreadResponse>;
+  unsubscribeThread(threadId: string): Promise<void>;
+}
+
+interface OwnerCreationMcpBindingLease {
+  config: JsonRecord;
+  register(threadId: string): void;
+  discard(): void;
+}
+
+export interface OwnerCreationControllerHost {
+  getProject(projectId: string): Project | undefined;
+  getPersistedProject(
+    projectId: string,
+  ):
+    | Pick<
+        PersistedProjectV1,
+        "repoRoot" | "gitCommonDir" | "retainedWorktrees"
+      >
+    | undefined;
+  findPersistedOwnerByCreateId(
+    projectId: string,
+    clientCreateOwnerId: string,
+  ):
+    | Pick<
+        PersistedOwnerV1,
+        "id" | "clientCreateOwnerId" | "presetId" | "name" | "prompt"
+      >
+    | undefined;
+
+  resolveCreateOwnerSettings(
+    model: string,
+    effort?: string,
+  ): { model: string; effort: string };
+  resolveOwnerEffort(owner: Agent): string | undefined;
+  assertProjectLifecycleAllowsMutation(projectId: string): void;
+  beginProjectOperation(projectId: string): ProjectOperationHandle;
+  finishProjectOperation(operation: ProjectOperationHandle): void;
+
+  acquireAppServer(): Promise<OwnerCreationAppServerLease>;
+  createOwnerMcpBinding(
+    projectId: string,
+    ownerId: string,
+  ): OwnerCreationMcpBindingLease | undefined;
+
+  persistCreatedOwner(input: {
+    projectId: string;
+    owner: PersistedOwnerV1;
+    adoptedWorktreePath?: string;
+  }): Promise<void>;
+  publishCreatedOwner(input: {
+    projectId: string;
+    baseProject: Project;
+    owner: PersistedOwnerV1;
+    adoptedWorktreePath?: string;
+  }): { project: Project; owner: Agent };
+  applyOwnerThreadSnapshot(
+    projectId: string,
+    ownerId: string,
+    thread: JsonRecord,
+  ): void;
+  refreshProjectGitStatus(projectId: string): Promise<Project | undefined>;
+
+  createDeferredPromise<T>(): DeferredPromise<T>;
+  log(record: CoordinatorLogRecord): Promise<void>;
+}
+
+interface PendingOwnerCreationRecord {
+  projectId: string;
+  request: CreateOwnerRequest;
+  promise: Promise<CreateOwnerResponse>;
+}
+
+function pendingOwnerCreationKey(
+  projectId: string,
+  clientCreateOwnerId: string,
+): string {
+  return projectId + ":" + clientCreateOwnerId;
+}
+
+export class OwnerCreationController {
+  private readonly pendingOwnerCreationsById = new Map<
+    string,
+    PendingOwnerCreationRecord
+  >();
+
+  constructor(private readonly host: OwnerCreationControllerHost) {}
+
+  async createOwner(
+    projectId: string,
+    request: CreateOwnerRequest,
+    context: { requestId?: string } = {},
+  ): Promise<CreateOwnerResponse> {
+    request = {
+      ...request,
+      ...this.host.resolveCreateOwnerSettings(request.model, request.effort),
+    };
+    const pendingKey = pendingOwnerCreationKey(
+      projectId,
+      request.clientCreateOwnerId,
+    );
+    const existingPersisted = this.host.findPersistedOwnerByCreateId(
+      projectId,
+      request.clientCreateOwnerId,
+    );
+    if (existingPersisted) {
+      const existingProject = this.host.getProject(projectId);
+      const existingOwner = existingProject?.agents.find(
+        (agent) => agent.id === existingPersisted.id,
+      );
+      if (!existingProject || !existingOwner) {
+        throw new Error("Existing Owner is not loaded");
+      }
+      const existingRequest: CreateOwnerRequest = {
+        clientCreateOwnerId: existingPersisted.clientCreateOwnerId,
+        model: existingOwner.model ?? "",
+        effort: this.host.resolveOwnerEffort(existingOwner),
+        presetId: existingPersisted.presetId,
+        name: existingPersisted.name,
+        prompt: existingPersisted.prompt,
+      };
+      if (!sameCreateOwnerRequest(existingRequest, request)) {
+        throw new Error("clientCreateOwnerId conflicts with an existing Owner");
+      }
+
+      return {
+        project: existingProject,
+        owner: existingOwner,
+      };
+    }
+
+    const pendingCreation = this.pendingOwnerCreationsById.get(pendingKey);
+    if (pendingCreation) {
+      if (!sameCreateOwnerRequest(pendingCreation.request, request)) {
+        throw new Error("clientCreateOwnerId conflicts with an existing Owner");
+      }
+      return pendingCreation.promise;
+    }
+
+    if (
+      Array.from(this.pendingOwnerCreationsById.values()).some(
+        (entry) => entry.projectId === projectId,
+      )
+    ) {
+      throw new Error("Owner creation is already in progress for this project");
+    }
+
+    const project = this.host.getProject(projectId);
+    if (!project) {
+      throw new Error("Project not found");
+    }
+    this.host.assertProjectLifecycleAllowsMutation(project.id);
+    if (!project.gitCommonDir) {
+      throw new Error("Project is missing Git metadata");
+    }
+    const persistedProject = this.host.getPersistedProject(projectId);
+    if (!persistedProject) {
+      throw new Error("Persisted project missing");
+    }
+    const retainedWorktrees = persistedProject.retainedWorktrees ?? [];
+    if (retainedWorktrees.length > 1) {
+      throw new Error(
+        "Multiple retained Owner worktrees require explicit cleanup before creating a new Owner",
+      );
+    }
+    if (projectHasOwner(project)) {
+      throw new Error("Only one live Owner is supported per project");
+    }
+    const deferred = this.host.createDeferredPromise<CreateOwnerResponse>();
+    this.pendingOwnerCreationsById.set(pendingKey, {
+      projectId,
+      request,
+      promise: deferred.promise,
+    });
+    const projectOperation = this.host.beginProjectOperation(projectId);
+    let appServer: OwnerCreationAppServerLease | undefined;
+    let createdThreadId: string | undefined;
+    let mcpBindingLease: OwnerCreationMcpBindingLease | undefined;
+    let createdWorktree = false;
+    let createdWorktreePath: string | undefined;
+    let ownerPersisted = false;
+
+    void (async (): Promise<void> => {
+      this.host.assertProjectLifecycleAllowsMutation(projectId);
+      appServer = await this.host.acquireAppServer();
+      const ownerId = "owner-" + shortId();
+      let branch = "owner/" + slugify(request.name) + "-" + shortId();
+      let worktreePath = join(
+        getOwnerFlowDataDir(),
+        "projects",
+        projectId,
+        "worktrees",
+        ownerId,
+      );
+      let worktreeOrigin: PersistedOwnerV1["worktreeOrigin"] = "created";
+      const retainedWorktree = retainedWorktrees[0];
+      createdWorktreePath = worktreePath;
+
+      if (retainedWorktree) {
+        if (retainedWorktree.removed) {
+          throw new Error(
+            "The retained Owner worktree was removed; restore it before creating a new Owner",
+          );
+        }
+        try {
+          const inspection = await inspectManagedWorktree(
+            persistedProject.repoRoot,
+            persistedProject.gitCommonDir,
+            retainedWorktree.worktreePath,
+          );
+          if (inspection.currentBranch !== retainedWorktree.branch) {
+            throw new GitError(
+              "The retained Owner worktree branch no longer matches its record",
+            );
+          }
+        } catch (error) {
+          throw new Error(
+            "The retained Owner worktree is missing or unavailable; repair it before creating a new Owner",
+            { cause: error },
+          );
+        }
+        branch = retainedWorktree.branch;
+        worktreePath = retainedWorktree.worktreePath;
+        worktreeOrigin = "adopted";
+      } else {
+        await mkdir(dirname(worktreePath), { recursive: true });
+        await addManagedWorktree(
+          project.repoPath,
+          branch,
+          worktreePath,
+          project.baseCommit,
+        );
+        createdWorktree = true;
+      }
+
+      await appServer.writeWorktreeTrust(worktreePath);
+      if (
+        (await appServer.readWorktreeTrustLevel(worktreePath)) !== "trusted"
+      ) {
+        throw new Error("Worktree trust verification failed");
+      }
+
+      const ownerPrompt = renderOwnerDeveloperInstruction({
+        ownerName: request.name,
+        resolvedProfilePrompt: request.prompt,
+      });
+
+      this.host.assertProjectLifecycleAllowsMutation(projectId);
+      mcpBindingLease = this.host.createOwnerMcpBinding(projectId, ownerId);
+      const threadStart = await appServer.startThread({
+        cwd: worktreePath,
+        developerInstructions: ownerPrompt,
+        model: request.model,
+        ...(mcpBindingLease ? { config: mcpBindingLease.config } : {}),
+      });
+      const threadRecord = threadStart.thread;
+      const threadId = threadStart.threadId;
+      createdThreadId = threadId;
+      mcpBindingLease?.register(threadId);
+
+      const owner: PersistedOwnerV1 = {
+        id: ownerId,
+        clientCreateOwnerId: request.clientCreateOwnerId,
+        name: request.name,
+        prompt: request.prompt,
+        presetId: request.presetId,
+        model: request.model,
+        effort: request.effort,
+        branch,
+        worktreePath,
+        threadId,
+        worktreeOrigin,
+        developerContext: {
+          developerInstructions: ownerPrompt,
+          provenance: "thread-start",
+        },
+      };
+      await this.host.persistCreatedOwner({
+        projectId,
+        owner,
+        ...(retainedWorktree
+          ? { adoptedWorktreePath: retainedWorktree.worktreePath }
+          : {}),
+      });
+      ownerPersisted = true;
+
+      const published = this.host.publishCreatedOwner({
+        projectId,
+        baseProject: project,
+        owner,
+        ...(retainedWorktree
+          ? { adoptedWorktreePath: retainedWorktree.worktreePath }
+          : {}),
+      });
+
+      if (threadRecord) {
+        this.host.applyOwnerThreadSnapshot(projectId, owner.id, threadRecord);
+      }
+
+      const refreshedProject =
+        await this.host.refreshProjectGitStatus(projectId);
+      const refreshedOwner = refreshedProject?.agents.find(
+        (agent) => agent.id === owner.id,
+      );
+      deferred.resolve({
+        project: refreshedProject ?? published.project,
+        owner: refreshedOwner ?? published.owner,
+      });
+    })()
+      .catch(async (error) => {
+        const visibleMessage = formatAppServerError(error);
+        mcpBindingLease?.discard();
+        if (!ownerPersisted && appServer && createdThreadId) {
+          try {
+            await appServer.unsubscribeThread(createdThreadId);
+          } catch (cleanupError) {
+            await this.host.log({
+              severity: "error",
+              component: "runtime",
+              event: "owner.create.thread.cleanup.failed",
+              requestId: context.requestId,
+              projectId,
+              detail: clipText(
+                cleanupError instanceof Error
+                  ? cleanupError.message
+                  : "Failed to unsubscribe unpersisted Owner thread",
+              ),
+            });
+          }
+        }
+        if (!ownerPersisted && createdWorktree) {
+          try {
+            if (!createdWorktreePath) {
+              throw new Error("Created Owner worktree path is unavailable");
+            }
+            await removeManagedWorktree(
+              persistedProject.repoRoot,
+              persistedProject.gitCommonDir,
+              createdWorktreePath,
+              true,
+            );
+          } catch (cleanupError) {
+            await this.host.log({
+              severity: "error",
+              component: "runtime",
+              event: "owner.create.worktree.cleanup.failed",
+              requestId: context.requestId,
+              projectId,
+              detail: clipText(
+                cleanupError instanceof Error
+                  ? cleanupError.message
+                  : "Failed to remove unpersisted Owner worktree",
+              ),
+            });
+          }
+        }
+        await this.host.log({
+          severity: "error",
+          component: "runtime",
+          event: "owner.create.failed",
+          requestId: context.requestId,
+          projectId,
+          detail: visibleMessage,
+        });
+        deferred.reject(new Error(visibleMessage));
+      })
+      .finally(() => {
+        this.pendingOwnerCreationsById.delete(pendingKey);
+        this.host.finishProjectOperation(projectOperation);
+      });
+
+    return deferred.promise;
+  }
+}

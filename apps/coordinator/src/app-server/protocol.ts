@@ -1,0 +1,685 @@
+import { MCP_SERVER_NAME } from "../mcp/constants";
+
+import {
+  isRecord,
+  getString,
+  getBoolean,
+  getArray,
+  getRecord,
+  getNumber,
+  normalizeRequestId,
+  type JsonRecord,
+} from "../support/json";
+
+import { nowIso, shortId } from "../support/identity";
+
+import { getAppServerErrorInfo, redactAppServerErrorText } from "./client";
+
+import {
+  type Agent,
+  type CommandExecutionApprovalDecisionName,
+  type PermissionsApprovalRequest,
+  type TemporarySessionStatus,
+  type TimelineActionItem,
+  type TimelineItem,
+  type ToolRequestUserInputRequest,
+  type McpElicitationSchema,
+} from "@ownerflow/shared";
+
+function normalizeFunctionCallOutput(value: unknown): { body: string } {
+  const body =
+    typeof value === "string"
+      ? value
+      : Array.isArray(value)
+        ? value
+            .filter(isRecord)
+            .filter((entry) => entry.type === "input_text")
+            .map((entry) => getString(entry.text) ?? "")
+            .filter(Boolean)
+            .join("\n")
+        : "";
+  return { body };
+}
+
+function normalizeFileChanges(rawChanges: unknown): {
+  paths: Array<string>;
+  detail?: string;
+} {
+  const changes = getArray(rawChanges) ?? [];
+  const paths: Array<string> = [];
+  const diffs: Array<string> = [];
+
+  for (const change of changes) {
+    if (!isRecord(change)) {
+      continue;
+    }
+
+    const path =
+      getString(change.path) ??
+      getString(change.newPath) ??
+      getString(change.oldPath);
+    if (path) {
+      paths.push(path);
+    }
+
+    const diff = getString(change.diff);
+    if (diff) {
+      diffs.push(diff);
+    }
+  }
+
+  return {
+    paths: Array.from(new Set(paths)),
+    detail: diffs.length > 0 ? diffs.join("\n\n") : undefined,
+  };
+}
+
+export function isUnsupportedAppServerRequestError(error: unknown): boolean {
+  const safe = getAppServerErrorInfo(error, "Unexpected app-server failure");
+  const category = safe.category?.toLowerCase() ?? "";
+  const message = safe.message.toLowerCase();
+  return (
+    category.includes("notfound") ||
+    category.includes("unsupported") ||
+    category.includes("unimplemented") ||
+    category.includes("notimplemented") ||
+    category.includes("unknownmethod") ||
+    message.includes("not found") ||
+    message.includes("unsupported") ||
+    message.includes("not implemented") ||
+    message.includes("unknown method")
+  );
+}
+
+export interface StartedThreadResponse {
+  thread: JsonRecord;
+  threadId: string;
+}
+
+export function parseStartedThreadResponse(
+  response: unknown,
+  operation: "thread/start" | "thread/resume" = "thread/start",
+): StartedThreadResponse {
+  const thread = getRecord(getRecord(response)?.thread);
+  const threadId = getString(thread?.id);
+  if (!thread || !threadId) {
+    throw new Error(
+      operation === "thread/start"
+        ? "thread/start did not return a thread id"
+        : "thread/resume did not return a thread",
+    );
+  }
+  return { thread, threadId };
+}
+
+export function updateFileChangeItem(
+  item: TimelineItem,
+  rawChanges: unknown,
+): TimelineItem {
+  if (item.kind !== "activity" || item.activityType !== "fileChange") {
+    return item;
+  }
+
+  const normalized = normalizeFileChanges(rawChanges);
+  return {
+    ...item,
+    body: normalized.paths.join(", "),
+    paths: normalized.paths,
+    detail: normalized.detail,
+  };
+}
+
+function safeMcpActivityArguments(value: unknown): JsonRecord | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const result: JsonRecord = {};
+  for (const key of ["path", "expectedMarkdown", "markdown"]) {
+    if (key in value) {
+      result[key] = value[key];
+    }
+  }
+  return result;
+}
+
+function safeMcpActivityResult(value: unknown): JsonRecord | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  const result: JsonRecord = {};
+  for (const key of [
+    "status",
+    "operation",
+    "path",
+    "message",
+    "markdown",
+    "currentMarkdown",
+    "documents",
+  ]) {
+    if (key in value) {
+      result[key] = value[key];
+    }
+  }
+  const structured = getRecord(value.structuredContent);
+  if (structured) {
+    for (const key of [
+      "status",
+      "operation",
+      "path",
+      "message",
+      "markdown",
+      "currentMarkdown",
+      "documents",
+    ]) {
+      if (key in structured && !(key in result)) {
+        result[key] = structured[key];
+      }
+    }
+  }
+  const contentText = (getArray(value.content) ?? [])
+    .map((entry) => (isRecord(entry) ? (getString(entry.text) ?? "") : ""))
+    .filter(Boolean)
+    .join("\n");
+  const structuredContentText = structured
+    ? JSON.stringify(structured)
+    : undefined;
+  const duplicatesStructuredResult =
+    contentText === structuredContentText ||
+    contentText === getString(result.markdown) ||
+    contentText === getString(result.currentMarkdown);
+  if (contentText && !duplicatesStructuredResult) {
+    result.contentText = contentText;
+  }
+  if (typeof value.isError === "boolean") {
+    result.isError = value.isError;
+  }
+  return result;
+}
+
+function mcpActivityDetail(
+  rawItem: JsonRecord,
+  phase: "request" | "result",
+): string | undefined {
+  const request = safeMcpActivityArguments(
+    rawItem.arguments ?? rawItem.input ?? rawItem.params,
+  );
+  const result = safeMcpActivityResult(rawItem.result);
+  const error = getString(rawItem.error);
+  const detail: JsonRecord = { phase };
+  if (request && Object.keys(request).length > 0) {
+    detail.request = request;
+  }
+  if (result && Object.keys(result).length > 0) {
+    detail.result = result;
+  }
+  if (error) {
+    detail.error = redactAppServerErrorText(error);
+  }
+  return Object.keys(detail).length > 1
+    ? JSON.stringify(detail, null, 2)
+    : JSON.stringify(detail);
+}
+
+export function normalizeThreadItem(
+  rawItem: unknown,
+  ownerName: string,
+  now: () => Date,
+): TimelineItem | null {
+  if (!isRecord(rawItem) || typeof rawItem.type !== "string") {
+    return null;
+  }
+
+  const id = getString(rawItem.id) ?? rawItem.type + "-" + shortId();
+
+  switch (rawItem.type) {
+    case "userMessage": {
+      const content = getArray(rawItem.content) ?? [];
+      const body = content
+        .map((entry) => {
+          if (isRecord(entry) && typeof entry.text === "string") {
+            return entry.text;
+          }
+          return "";
+        })
+        .join("");
+
+      return {
+        id,
+        kind: "message",
+        authorKind: "user",
+        authorLabel: "User",
+        body,
+        createdAt: nowIso(now),
+        deliveryStatus: "sent",
+        clientUserMessageId: getString(rawItem.clientId) ?? undefined,
+        itemId: id,
+      };
+    }
+    case "agentMessage":
+      return {
+        id,
+        kind: "message",
+        authorKind: "owner",
+        authorLabel: ownerName,
+        body: getString(rawItem.text) ?? "",
+        createdAt: nowIso(now),
+        deliveryStatus: "sent",
+        itemId: id,
+      };
+    case "reasoning": {
+      const summary = getArray(rawItem.summary)
+        ?.map((entry) => (typeof entry === "string" ? entry : ""))
+        .filter(Boolean)
+        .join("\n");
+
+      return {
+        kind: "activity",
+        id,
+        activityType: "reasoning",
+        title: "Reasoning",
+        body: summary || "",
+      };
+    }
+    case "plan":
+      return {
+        kind: "activity",
+        id,
+        activityType: "reasoning",
+        title: "Plan",
+        body: getString(rawItem.text) ?? "",
+      };
+    case "commandExecution": {
+      const command = getString(rawItem.command) ?? "";
+      const cwd = getString(rawItem.cwd) ?? "";
+      const output = getString(rawItem.aggregatedOutput) ?? "";
+
+      return {
+        kind: "activity",
+        id,
+        activityType: "command",
+        title: "Ran command",
+        body: command,
+        detail: output,
+        cwd,
+        exitCode: getNumber(rawItem.exitCode) ?? null,
+        durationMs: getNumber(rawItem.durationMs) ?? null,
+        status: getString(rawItem.status) ?? undefined,
+      };
+    }
+    case "fileChange": {
+      const normalized = normalizeFileChanges(rawItem.changes);
+
+      return {
+        kind: "activity",
+        id,
+        activityType: "fileChange",
+        title: "Edited files",
+        body: normalized.paths.join(", "),
+        detail: normalized.detail,
+        paths: normalized.paths,
+        status: getString(rawItem.status) ?? undefined,
+      };
+    }
+    case "mcpToolCall": {
+      const server = getString(rawItem.server) ?? "";
+      const tool = getString(rawItem.tool) ?? "";
+      const args = safeMcpActivityArguments(
+        rawItem.arguments ?? rawItem.input ?? rawItem.params,
+      );
+      const result = safeMcpActivityResult(rawItem.result);
+      const path = getString(args?.path) ?? getString(result?.path);
+      const providerStatus = getString(rawItem.status);
+      const resultStatus = getString(result?.status);
+      const phase = result ? "result" : "request";
+      return {
+        kind: "activity",
+        id,
+        activityType: "mcpTool",
+        title: "MCP tool",
+        body: server + "/" + tool + (path ? " - " + path : ""),
+        detail: mcpActivityDetail(rawItem, phase),
+        status: resultStatus ?? providerStatus ?? undefined,
+      };
+    }
+    case "functionCallOutput": {
+      const output = normalizeFunctionCallOutput(rawItem.output);
+      const name = getString(rawItem.name) ?? "Application tool output";
+      return {
+        kind: "activity",
+        id,
+        activityType: "other",
+        title: name,
+        body: output.body || undefined,
+        detail: name,
+        status: "completed",
+      };
+    }
+    case "webSearch":
+      return {
+        kind: "activity",
+        id,
+        activityType: "webSearch",
+        title: "Web search",
+        body: getString(rawItem.query) ?? "",
+        status: getString(rawItem.status) ?? undefined,
+      };
+    case "contextCompaction":
+      return {
+        kind: "activity",
+        id,
+        activityType: "compaction",
+        title: "Context Compacted",
+        status: "completed",
+      };
+    case "warning":
+      return {
+        kind: "activity",
+        id,
+        activityType: "warning",
+        title: "Warning",
+        body: getString(rawItem.message) ?? "",
+      };
+    case "error":
+      return {
+        kind: "activity",
+        id,
+        activityType: "error",
+        title: "Error",
+        body: getString(rawItem.message) ?? "",
+      };
+    case "enteredReviewMode":
+      return {
+        kind: "activity",
+        id,
+        activityType: "other",
+        title: "Entered review mode",
+        body: getString(rawItem.review) ?? "",
+      };
+    case "exitedReviewMode":
+      return {
+        kind: "activity",
+        id,
+        activityType: "other",
+        title: "Exited review mode",
+        body: getString(rawItem.review) ?? "",
+      };
+    default:
+      return {
+        kind: "activity",
+        id,
+        activityType: "other",
+        title: rawItem.type,
+        body: "",
+      };
+  }
+}
+
+export function normalizeTurnItems(
+  rawTurnItems: unknown,
+  ownerName: string,
+  now: () => Date,
+): Array<TimelineItem> {
+  const items = getArray(rawTurnItems) ?? [];
+  return items
+    .map((item) => normalizeThreadItem(item, ownerName, now))
+    .filter((item): item is TimelineItem => item !== null);
+}
+
+export function normalizeThreadStatus(
+  rawStatus: unknown,
+  recoveryFailed = false,
+): Agent["status"] {
+  if (!isRecord(rawStatus) || typeof rawStatus.type !== "string") {
+    return recoveryFailed ? "Recovery failed" : "Idle";
+  }
+
+  if (rawStatus.type === "idle") {
+    return "Idle";
+  }
+
+  if (rawStatus.type === "systemError") {
+    return recoveryFailed ? "Recovery failed" : "Error";
+  }
+
+  if (rawStatus.type === "active") {
+    const flags = getArray(rawStatus.activeFlags) ?? [];
+    const hasBlockingFlag = flags.some(
+      (flag) => flag === "waitingOnApproval" || flag === "waitingOnUserInput",
+    );
+
+    return hasBlockingFlag ? "Action required" : "Running";
+  }
+
+  if (rawStatus.type === "notLoaded") {
+    return recoveryFailed ? "Recovery failed" : "Idle";
+  }
+
+  return recoveryFailed ? "Recovery failed" : "Error";
+}
+
+export function normalizeTemporaryThreadStatus(
+  rawStatus: unknown,
+  recoveryFailed = false,
+): TemporarySessionStatus {
+  const status = normalizeThreadStatus(rawStatus, recoveryFailed);
+  if (status === "Active") {
+    return "Running";
+  }
+  if (status === "Waiting for Owner") {
+    return "Idle";
+  }
+  if (status === "Completed") {
+    return "Idle";
+  }
+  if (status === "Needs Owner") {
+    return "Action required";
+  }
+  if (status === "Blocked") {
+    return "Error";
+  }
+  return status as TemporarySessionStatus;
+}
+
+export function normalizeTurnStatus(
+  rawStatus: unknown,
+  recoveryFailed = false,
+): Agent["status"] {
+  const status = getString(rawStatus);
+
+  if (status === "inProgress") {
+    return "Running";
+  }
+
+  if (status === "completed") {
+    return "Idle";
+  }
+
+  if (status === "interrupted") {
+    return "Interrupted";
+  }
+
+  if (status === "failed") {
+    return recoveryFailed ? "Recovery failed" : "Error";
+  }
+
+  return recoveryFailed ? "Recovery failed" : "Idle";
+}
+
+export function isAccountReady(accountResponse: unknown): boolean {
+  const account = getRecord(accountResponse);
+  const requiresOpenaiAuth = getBoolean(account?.requiresOpenaiAuth) ?? true;
+  const currentAccount = getRecord(account?.account);
+  return !requiresOpenaiAuth || Boolean(currentAccount);
+}
+
+const commandApprovalDecisionNames =
+  new Set<CommandExecutionApprovalDecisionName>([
+    "accept",
+    "acceptForSession",
+    "acceptWithExecpolicyAmendment",
+    "applyNetworkPolicyAmendment",
+    "decline",
+    "cancel",
+  ]);
+
+function normalizeCommandApprovalDecisionNames(
+  value: unknown,
+): Array<CommandExecutionApprovalDecisionName> | undefined {
+  const decisions = getArray(value);
+  if (!decisions) {
+    return undefined;
+  }
+
+  return decisions.filter(
+    (decision): decision is CommandExecutionApprovalDecisionName =>
+      typeof decision === "string" &&
+      commandApprovalDecisionNames.has(
+        decision as CommandExecutionApprovalDecisionName,
+      ),
+  );
+}
+
+export function normalizeActionRequest(
+  rawRequest: JsonRecord,
+): TimelineActionItem | null {
+  const id = normalizeRequestId(rawRequest.id) ?? "action-" + shortId();
+  const method = getString(rawRequest.method);
+  const params = getRecord(rawRequest.params) ?? ({} as JsonRecord);
+
+  if (method === "item/commandExecution/requestApproval") {
+    return {
+      kind: "action",
+      actionKind: method,
+      status: "pending",
+      id,
+      title: "Command approval",
+      threadId: getString(params.threadId) ?? "",
+      turnId: getString(params.turnId) ?? "",
+      itemId: getString(params.itemId) ?? "",
+      startedAtMs: getNumber(params.startedAtMs) ?? Date.now(),
+      reason: getString(params.reason) ?? null,
+      command: getString(params.command) ?? null,
+      cwd: getString(params.cwd) ?? null,
+      availableDecisions: normalizeCommandApprovalDecisionNames(
+        params.availableDecisions,
+      ),
+    };
+  }
+
+  if (method === "item/fileChange/requestApproval") {
+    return {
+      kind: "action",
+      actionKind: method,
+      status: "pending",
+      id,
+      title: "File change approval",
+      threadId: getString(params.threadId) ?? "",
+      turnId: getString(params.turnId) ?? "",
+      itemId: getString(params.itemId) ?? "",
+      startedAtMs: getNumber(params.startedAtMs) ?? Date.now(),
+      reason: getString(params.reason) ?? null,
+      grantRoot: getString(params.grantRoot) ?? null,
+    };
+  }
+
+  if (method === "item/permissions/requestApproval") {
+    return {
+      kind: "action",
+      actionKind: method,
+      status: "pending",
+      id,
+      title: "Permission approval",
+      threadId: getString(params.threadId) ?? "",
+      turnId: getString(params.turnId) ?? "",
+      itemId: getString(params.itemId) ?? "",
+      environmentId: getString(params.environmentId) ?? null,
+      startedAtMs: getNumber(params.startedAtMs) ?? Date.now(),
+      cwd: getString(params.cwd) ?? "",
+      reason: getString(params.reason) ?? null,
+      permissions:
+        (params.permissions as PermissionsApprovalRequest["permissions"]) ?? {
+          network: null,
+          fileSystem: null,
+        },
+    };
+  }
+
+  if (method === "item/tool/requestUserInput") {
+    return {
+      kind: "action",
+      actionKind: method,
+      status: "pending",
+      id,
+      title: "User input required",
+      threadId: getString(params.threadId) ?? "",
+      turnId: getString(params.turnId) ?? "",
+      itemId: getString(params.itemId) ?? "",
+      questions: (getArray(params.questions) ??
+        []) as ToolRequestUserInputRequest["questions"],
+      isBlocking: getBoolean(params.isBlocking) ?? true,
+      autoResolutionMs: getNumber(params.autoResolutionMs) ?? null,
+    };
+  }
+
+  if (method === "mcpServer/elicitation/request") {
+    const mode = getString(params.mode);
+
+    if (mode === "form") {
+      const serverName = getString(params.serverName) ?? "";
+      return {
+        kind: "action",
+        actionKind: method,
+        status: "pending",
+        id,
+        title:
+          serverName === MCP_SERVER_NAME
+            ? "Project Memory approval"
+            : "MCP form",
+        threadId: getString(params.threadId) ?? "",
+        turnId: getString(params.turnId) ?? null,
+        serverName,
+        mode,
+        message: getString(params.message) ?? "",
+        requestedSchema: params.requestedSchema as McpElicitationSchema,
+        _meta: params._meta ?? null,
+      };
+    }
+
+    if (mode === "openai/form") {
+      return {
+        kind: "action",
+        actionKind: method,
+        status: "pending",
+        id,
+        title: "MCP form",
+        threadId: getString(params.threadId) ?? "",
+        turnId: getString(params.turnId) ?? null,
+        serverName: getString(params.serverName) ?? "",
+        mode,
+        message: getString(params.message) ?? "",
+        requestedSchema: params.requestedSchema,
+        _meta: params._meta ?? null,
+      };
+    }
+
+    if (mode === "url") {
+      return {
+        kind: "action",
+        actionKind: method,
+        status: "pending",
+        id,
+        title: "MCP URL",
+        threadId: getString(params.threadId) ?? "",
+        turnId: getString(params.turnId) ?? null,
+        serverName: getString(params.serverName) ?? "",
+        mode,
+        message: getString(params.message) ?? "",
+        url: getString(params.url) ?? "",
+        elicitationId: getString(params.elicitationId) ?? "",
+        _meta: params._meta ?? null,
+      };
+    }
+  }
+
+  return null;
+}

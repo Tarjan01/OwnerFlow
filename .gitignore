@@ -1,0 +1,32 @@
+# Dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Generated test output and logs
+.test-tmp/
+test-results/
+playwright-report/
+coverage/
+/reports/
+*.log
+
+# Local runtime data and credentials
+.ownerflow/
+.env
+.env.*
+!.env.example
+*.local
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+
+# Local editor, agent, and machine settings
+.vscode/
+.idea/
+.codex/
+.agents/
+.aws/
+.DS_Store
+Thumbs.db

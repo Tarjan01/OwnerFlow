@@ -1,0 +1,1254 @@
+import { randomUUID } from "node:crypto";
+import type {
+  ArtifactArchiveMetadata,
+  ArtifactDocumentContent,
+  ArtifactDocumentMetadata,
+  CloseWorkerRequest,
+  CloseWorkerResponse,
+  CreateWorkerRequest,
+  CreateWorkerResponse,
+  DiagnosticsRecord,
+  OwnerSyncResult,
+  Project,
+  MessageSource,
+  SendMessageRequest,
+  SendMessageResponse,
+  WorkerInterruptResponse,
+  WorkerPreset,
+  WorkerPresetSummary,
+} from "@ownerflow/shared";
+import { OWNER_MCP_TOOL_NAMES, WORKER_MCP_TOOL_NAMES } from "@ownerflow/shared";
+import {
+  formatAppServerError,
+  redactAppServerErrorText,
+} from "../app-server/client";
+import {
+  ArtifactReferenceAmbiguityError,
+  ArtifactReferenceCollisionError,
+} from "../artifacts/store";
+import { getMcpServerLaunchSpec, MCP_SERVER_NAME } from "../mcpServer";
+import type { MemoryOperationResult } from "../memory/store";
+import type { CoordinatorLogRecord } from "../diagnostics/logger";
+import type { ProjectOperationHandle } from "../project/lifecycle";
+import {
+  clipText,
+  getArray,
+  getNumber,
+  getRecord,
+  getString,
+  isRecord,
+  normalizeRequestId,
+  type JsonRecord,
+} from "../support/json";
+import { isProjectOpen } from "../project/state";
+import { summarizeWorker, workerTurnItemsViewError } from "../worker/state";
+import type {
+  WorkerInterruptContext,
+  WorkerSendContext,
+} from "../worker/controller";
+
+export class McpUnauthorizedError extends Error {
+  constructor() {
+    super("MCP session is not authorized");
+    this.name = "McpUnauthorizedError";
+  }
+}
+
+function memoryOperationPathForLog(path?: string): string | undefined {
+  if (!path) return undefined;
+  const parts = path.split("/");
+  if (
+    (path !== "AGENTS.md" && !path.startsWith("FlowMemory/")) ||
+    parts.some((part) => !part || part === "." || part === "..") ||
+    redactAppServerErrorText(path) !== path
+  ) {
+    return undefined;
+  }
+  return path;
+}
+
+export interface McpBinding {
+  projectId: string;
+  ownerId: string;
+  agentId: string;
+  threadId: string;
+  kind: "owner" | "worker";
+}
+
+interface McpBindingHandle {
+  register(threadId: string): void;
+  discard(): void;
+}
+
+export interface McpBindingLease {
+  config: JsonRecord;
+  handle: McpBindingHandle;
+}
+
+export interface McpBridgeControllerHost {
+  getProject(projectId: string): Project | undefined;
+  sameFilesystemRoot(left: string, right: string): Promise<boolean>;
+  readThread(threadId: string): Promise<unknown>;
+
+  memory: {
+    list(projectId: string): Promise<MemoryOperationResult>;
+    read(projectId: string, path: unknown): Promise<MemoryOperationResult>;
+    create(
+      projectId: string,
+      path: unknown,
+      markdown: unknown,
+    ): Promise<MemoryOperationResult>;
+    update(
+      projectId: string,
+      path: unknown,
+      expectedMarkdown: unknown,
+      markdown: unknown,
+    ): Promise<MemoryOperationResult>;
+    prepareDelete(
+      projectId: string,
+      path: unknown,
+      expectedMarkdown: unknown,
+    ): Promise<MemoryOperationResult>;
+    delete(
+      projectId: string,
+      path: unknown,
+      expectedMarkdown: unknown,
+    ): Promise<MemoryOperationResult>;
+  };
+
+  createWorker(
+    projectId: string,
+    ownerId: string,
+    request: CreateWorkerRequest,
+    context?: WorkerSendContext,
+  ): Promise<CreateWorkerResponse>;
+  getWorkerPreset(name: string): Promise<WorkerPreset | undefined>;
+  listWorkerPresets(): Promise<WorkerPreset[]>;
+  sendWorkerMessage(
+    workerId: string,
+    request: SendMessageRequest,
+    context?: { sender: MessageSource },
+  ): Promise<SendMessageResponse>;
+  interruptWorker(
+    projectId: string,
+    workerId: string,
+    context?: WorkerInterruptContext,
+  ): Promise<WorkerInterruptResponse>;
+  closeWorker(
+    projectId: string,
+    workerId: string,
+    request: CloseWorkerRequest,
+    context?: WorkerSendContext,
+  ): Promise<CloseWorkerResponse>;
+  notifyOwnerFromWorker(
+    projectId: string,
+    workerId: string,
+    message: string,
+  ): Promise<{ accepted: true }>;
+  submitArtifact(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+    workerName: string,
+    path: string,
+  ): Promise<ArtifactDocumentMetadata>;
+  listArtifacts(
+    projectId: string,
+    ownerId: string,
+    workerName: string | undefined,
+    archived: boolean,
+  ): Promise<Array<ArtifactDocumentMetadata | ArtifactArchiveMetadata>>;
+  readArtifact(
+    projectId: string,
+    ownerId: string,
+    reference: string,
+  ): Promise<ArtifactDocumentContent>;
+  syncOwnerToSource(
+    projectId: string,
+    ownerId: string,
+  ): Promise<OwnerSyncResult>;
+
+  assertProjectLifecycleAllowsMcp(
+    projectId: string,
+    activeTurnId: string | undefined,
+  ): void;
+  beginProjectOperation(projectId: string): ProjectOperationHandle;
+  finishProjectOperation(operation: ProjectOperationHandle): void;
+  log(record: CoordinatorLogRecord): Promise<void>;
+}
+
+type McpWorkerOperation =
+  | "create_worker"
+  | "worker_list"
+  | "worker_preset_list"
+  | "worker_read"
+  | "worker_send"
+  | "worker_interrupt"
+  | "worker_close"
+  | "worker_notify_owner"
+  | "worker_preset_read";
+type McpArtifactOperation =
+  "artifact_submit" | "artifact_list" | "artifact_read";
+
+const WORKER_MCP_TEXT_LIMIT = 100;
+
+interface WorkerReadMessage {
+  role: "input" | "worker";
+  text: string;
+}
+
+function clipMcpText(value: string, limit: number): string {
+  const codePoints = Array.from(value);
+  return codePoints.length > limit
+    ? codePoints.slice(0, limit).join("") + "…"
+    : value;
+}
+
+function getJsonObject(value: unknown): JsonRecord | undefined {
+  return Array.isArray(value) ? undefined : getRecord(value);
+}
+
+function workerNotificationTextAcceptance(
+  result: JsonRecord | undefined,
+): boolean | undefined {
+  const content = getArray(result?.content);
+  if (content?.length !== 1) {
+    return undefined;
+  }
+  const textContent = getJsonObject(content[0]);
+  if (textContent?.type !== "text") {
+    return undefined;
+  }
+  const text = getString(textContent.text);
+  if (text === undefined) {
+    return undefined;
+  }
+  try {
+    const parsed = getJsonObject(JSON.parse(text));
+    return typeof parsed?.accepted === "boolean" ? parsed.accepted : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function successfulWorkerNotificationMessage(
+  item: JsonRecord,
+): string | undefined {
+  if (
+    item.server !== MCP_SERVER_NAME ||
+    item.tool !== "worker_notify_owner" ||
+    item.status !== "completed"
+  ) {
+    return undefined;
+  }
+  const result = getJsonObject(item.result);
+  const structuredContent = getJsonObject(result?.structuredContent);
+  if (
+    (item.error !== undefined && item.error !== null) ||
+    result?.isError === true
+  ) {
+    return undefined;
+  }
+  const structuredAcceptance =
+    typeof structuredContent?.accepted === "boolean"
+      ? structuredContent.accepted
+      : undefined;
+  const textAcceptance = workerNotificationTextAcceptance(result);
+  if (
+    structuredAcceptance !== undefined &&
+    textAcceptance !== undefined &&
+    structuredAcceptance !== textAcceptance
+  ) {
+    throw new Error("Worker notification outcome is inconsistent in history");
+  }
+  const accepted = structuredAcceptance ?? textAcceptance;
+  if (accepted === false) {
+    return undefined;
+  }
+  if (accepted !== true) {
+    throw new Error("Worker notification outcome is unavailable in history");
+  }
+  const message = getString(getJsonObject(item.arguments)?.message)?.trim();
+  if (!message) {
+    throw new Error("Worker notification message is missing from history");
+  }
+  return message;
+}
+
+function incompleteWorkerHistory(detail: string): never {
+  throw new Error("Worker history is incomplete: " + detail);
+}
+
+function readWorkerMessages(
+  response: unknown,
+  limit: number,
+): WorkerReadMessage[] {
+  const responseRecord = getJsonObject(response);
+  const thread = getJsonObject(responseRecord?.thread);
+  if (!thread) {
+    return incompleteWorkerHistory("thread/read returned no thread");
+  }
+  const turns = getArray(thread.turns);
+  if (!turns) {
+    return incompleteWorkerHistory("thread/read returned no turn list");
+  }
+  const messages: WorkerReadMessage[] = [];
+  for (const turn of turns.slice(Math.max(0, turns.length - limit))) {
+    const turnRecord = getJsonObject(turn);
+    if (!turnRecord) {
+      return incompleteWorkerHistory("a selected turn is invalid");
+    }
+    const itemsViewError = workerTurnItemsViewError(turnRecord);
+    if (itemsViewError) {
+      return incompleteWorkerHistory("selected turn " + itemsViewError);
+    }
+    const items = getArray(turnRecord.items);
+    if (!items) {
+      return incompleteWorkerHistory("a selected turn has no item list");
+    }
+    for (const rawItem of items) {
+      const item = getJsonObject(rawItem);
+      if (!item) {
+        return incompleteWorkerHistory(
+          "a selected turn contains an invalid item",
+        );
+      }
+      if (item.type === "userMessage") {
+        const content = getArray(item.content);
+        if (!content) {
+          return incompleteWorkerHistory("a user message has invalid content");
+        }
+        const textParts: string[] = [];
+        for (const rawContent of content) {
+          const contentItem = getJsonObject(rawContent);
+          if (!contentItem) {
+            return incompleteWorkerHistory(
+              "a user message contains invalid content",
+            );
+          }
+          if (contentItem.type === "text") {
+            const text = getString(contentItem.text);
+            if (text === undefined) {
+              return incompleteWorkerHistory("a text input has no text");
+            }
+            textParts.push(text);
+          }
+        }
+        if (textParts.length > 0) {
+          messages.push({ role: "input", text: textParts.join("") });
+        }
+      } else if (item.type === "agentMessage") {
+        const text = getString(item.text);
+        if (text === undefined) {
+          return incompleteWorkerHistory("a Worker message has no text");
+        }
+        messages.push({ role: "worker", text });
+      } else if (item.type === "mcpToolCall") {
+        const message = successfulWorkerNotificationMessage(item);
+        if (message !== undefined) {
+          messages.push({ role: "worker", text: message });
+        }
+      }
+    }
+  }
+  return messages;
+}
+
+function summarizeWorkerPreset(preset: WorkerPreset): WorkerPresetSummary {
+  const promptTruncated = preset.prompt.length > 80;
+  return {
+    name: preset.name,
+    model: preset.model,
+    effort: preset.effort,
+    workspaceAccess: preset.workspaceAccess,
+    ...(preset.modelContextWindow === undefined
+      ? {}
+      : { modelContextWindow: preset.modelContextWindow }),
+    ...(preset.modelAutoCompactTokenLimit === undefined
+      ? {}
+      : { modelAutoCompactTokenLimit: preset.modelAutoCompactTokenLimit }),
+    promptPreview: promptTruncated
+      ? preset.prompt.slice(0, 77) + "..."
+      : preset.prompt,
+    promptTruncated,
+  };
+}
+
+function summarizeWorkerForOwner(
+  worker: NonNullable<Project["workers"]>[number],
+  textLimit = 240,
+) {
+  const summary = summarizeWorker(worker, textLimit);
+  return summary;
+}
+
+function latestOwnerMessageFromWorker(
+  project: Project,
+  ownerId: string,
+  workerId: string,
+): string | undefined {
+  const owner = project.agents.find(
+    (agent) => agent.id === ownerId && agent.kind === "owner",
+  );
+  const conversation = owner
+    ? project.conversations.find((entry) => entry.id === owner.conversationId)
+    : undefined;
+  const latestMessage = [
+    ...(conversation?.timelineItems ?? conversation?.messages ?? []),
+  ]
+    .reverse()
+    .find(
+      (item) =>
+        item.kind === "message" &&
+        item.source?.kind === "worker" &&
+        item.source.workerId === workerId,
+    );
+  return latestMessage?.kind === "message" ? latestMessage.body : undefined;
+}
+
+interface AuthorizedMcpBinding {
+  binding: McpBinding;
+  project: Project;
+  agent: Project["agents"][number];
+}
+
+function publicArtifactMetadata(
+  metadata: ArtifactDocumentMetadata | ArtifactArchiveMetadata,
+): {
+  workerName: string;
+  documentName: string;
+  byteSize: number;
+  submittedAt: string;
+  archiveReference?: string;
+  archivedAt?: string;
+} {
+  return {
+    workerName: metadata.workerName,
+    documentName: metadata.documentName,
+    byteSize: metadata.byteSize,
+    submittedAt: metadata.submittedAt,
+    ...("archiveReference" in metadata
+      ? {
+          archiveReference: metadata.archiveReference,
+          archivedAt: metadata.archivedAt,
+        }
+      : {}),
+  };
+}
+
+export class McpBridgeController {
+  private endpoint?: string;
+  private readonly bindingsByToken = new Map<string, McpBinding>();
+
+  constructor(
+    private readonly host: McpBridgeControllerHost,
+    endpoint?: string,
+  ) {
+    this.endpoint = endpoint;
+  }
+
+  setEndpoint(endpoint: string): void {
+    this.endpoint = endpoint;
+  }
+
+  createBindingLease(input: {
+    projectId: string;
+    ownerId: string;
+    agentId: string;
+    kind: "owner" | "worker";
+  }): McpBindingLease | undefined {
+    if (!this.endpoint) {
+      return undefined;
+    }
+    const token = randomUUID();
+    const launch = getMcpServerLaunchSpec();
+    const config: JsonRecord = {
+      mcp_servers: {
+        [MCP_SERVER_NAME]: {
+          command: launch.command,
+          args: launch.args,
+          env: {
+            OWNERFLOW_MCP_ENDPOINT: this.endpoint,
+            OWNERFLOW_MCP_TOKEN: token,
+            OWNERFLOW_MCP_KIND: input.kind,
+          },
+          enabled: true,
+          required: true,
+          enabled_tools:
+            input.kind === "owner"
+              ? [...OWNER_MCP_TOOL_NAMES]
+              : [...WORKER_MCP_TOOL_NAMES],
+          default_tools_approval_mode: "approve",
+        },
+      },
+    };
+    let registered = false;
+    return {
+      config,
+      handle: {
+        register: (threadId) => {
+          if (registered) {
+            return;
+          }
+          this.bindingsByToken.set(token, {
+            ...input,
+            threadId,
+          });
+          registered = true;
+        },
+        discard: () => {
+          this.bindingsByToken.delete(token);
+        },
+      },
+    };
+  }
+
+  discardOwnerBindings(projectId: string, ownerId: string): void {
+    for (const [token, binding] of this.bindingsByToken) {
+      if (binding.projectId === projectId && binding.ownerId === ownerId) {
+        this.bindingsByToken.delete(token);
+      }
+    }
+  }
+
+  discardWorkerBindings(projectId: string, workerId: string): void {
+    for (const [token, binding] of this.bindingsByToken) {
+      if (binding.projectId === projectId && binding.agentId === workerId) {
+        this.bindingsByToken.delete(token);
+      }
+    }
+  }
+
+  discardAllBindings(): void {
+    this.bindingsByToken.clear();
+  }
+
+  async handleBridgeRequest(token: string, body: unknown): Promise<unknown> {
+    const { binding, project, agent } = await this.authorizeBinding(token);
+    if (!isRecord(body)) {
+      return {
+        status: "failed",
+        operation: "list",
+        message: "MCP Memory request must be an object",
+      };
+    }
+    const operation = body.operation;
+    if (operation === "sync_owner_to_source") {
+      if (binding.kind !== "owner" || agent.kind !== "owner") {
+        throw new McpUnauthorizedError();
+      }
+      return this.host.syncOwnerToSource(project.id, agent.id);
+    }
+    const isWorkerMemoryRead = operation === "list" || operation === "read";
+    const isWorkerToOwnerOperation = operation === "worker_notify_owner";
+    const isArtifactOperation =
+      operation === "artifact_submit" ||
+      operation === "artifact_list" ||
+      operation === "artifact_read";
+    if (
+      isWorkerToOwnerOperation &&
+      (binding.kind !== "worker" ||
+        agent.kind !== "worker" ||
+        agent.parentOwnerId !== binding.ownerId)
+    ) {
+      throw new McpUnauthorizedError();
+    }
+    if (
+      binding.kind === "worker" &&
+      !isWorkerMemoryRead &&
+      operation !== "artifact_submit" &&
+      !isWorkerToOwnerOperation
+    ) {
+      throw new McpUnauthorizedError();
+    }
+    if (
+      operation === "worker_preset_read" &&
+      (binding.kind !== "owner" || agent.kind !== "owner")
+    ) {
+      throw new McpUnauthorizedError();
+    }
+    if (
+      isArtifactOperation &&
+      ((operation === "artifact_submit" && binding.kind !== "worker") ||
+        (operation !== "artifact_submit" && binding.kind !== "owner") ||
+        agent.kind !== binding.kind)
+    ) {
+      throw new McpUnauthorizedError();
+    }
+    this.host.assertProjectLifecycleAllowsMcp(project.id, agent.activeTurnId);
+    const projectOperation =
+      operation === "worker_close"
+        ? undefined
+        : this.host.beginProjectOperation(project.id);
+    try {
+      if (this.isWorkerOperation(operation)) {
+        return await this.handleWorkerOperation(
+          operation,
+          binding,
+          project,
+          body,
+        );
+      }
+      if (this.isArtifactOperation(operation)) {
+        return await this.handleArtifactOperation(
+          operation,
+          binding,
+          project,
+          body,
+        );
+      }
+
+      const result = await this.runMemoryOperation(project.id, operation, body);
+      await this.logMemoryOperation(binding, result);
+      return result;
+    } finally {
+      if (projectOperation) {
+        this.host.finishProjectOperation(projectOperation);
+      }
+    }
+  }
+
+  private async authorizeBinding(token: string): Promise<AuthorizedMcpBinding> {
+    const binding = this.bindingsByToken.get(token);
+    if (!binding) {
+      throw new McpUnauthorizedError();
+    }
+    const project = this.host.getProject(binding.projectId);
+    const agent = project?.agents.find((entry) => entry.id === binding.agentId);
+    const agentTargetsSource =
+      project && agent?.worktreePath
+        ? await this.host.sameFilesystemRoot(
+            project.repoPath,
+            agent.worktreePath,
+          )
+        : false;
+    if (
+      !project ||
+      !isProjectOpen(project) ||
+      !agent ||
+      agent.threadId !== binding.threadId ||
+      !agent.worktreePath ||
+      agentTargetsSource
+    ) {
+      throw new McpUnauthorizedError();
+    }
+    return { binding, project, agent };
+  }
+
+  private isWorkerOperation(
+    operation: unknown,
+  ): operation is McpWorkerOperation {
+    return (
+      operation === "create_worker" ||
+      operation === "worker_list" ||
+      operation === "worker_preset_list" ||
+      operation === "worker_read" ||
+      operation === "worker_send" ||
+      operation === "worker_interrupt" ||
+      operation === "worker_close" ||
+      operation === "worker_notify_owner" ||
+      operation === "worker_preset_read"
+    );
+  }
+
+  private isArtifactOperation(
+    operation: unknown,
+  ): operation is McpArtifactOperation {
+    return (
+      operation === "artifact_submit" ||
+      operation === "artifact_list" ||
+      operation === "artifact_read"
+    );
+  }
+
+  private async handleArtifactOperation(
+    operation: McpArtifactOperation,
+    binding: McpBinding,
+    project: Project,
+    body: JsonRecord,
+  ): Promise<unknown> {
+    if (operation === "artifact_submit") {
+      const path = getString(body.path)?.trim();
+      if (!path) {
+        return { accepted: false, error: "artifact_submit requires path" };
+      }
+      const worker = project.workers?.find(
+        (entry) =>
+          entry.id === binding.agentId && entry.ownerId === binding.ownerId,
+      );
+      if (!worker) {
+        return { accepted: false, error: "Worker is not accepting artifacts" };
+      }
+      let metadata: ArtifactDocumentMetadata;
+      try {
+        metadata = await this.host.submitArtifact(
+          project.id,
+          binding.ownerId,
+          worker.id,
+          worker.name,
+          path,
+        );
+      } catch (error) {
+        if (error instanceof ArtifactReferenceCollisionError) {
+          return { accepted: false, error: error.message };
+        }
+        throw error;
+      }
+      return {
+        accepted: true,
+        reference: worker.name + "/" + metadata.documentName,
+        metadata: publicArtifactMetadata(metadata),
+      };
+    }
+    if (operation === "artifact_list") {
+      const rawWorkerName = getString(body.workerName);
+      if (rawWorkerName !== undefined && !rawWorkerName.trim()) {
+        return {
+          accepted: false,
+          error: "workerName must be non-empty when provided",
+        };
+      }
+      const workerName = rawWorkerName?.trim();
+      const archived = body.archived ?? false;
+      if (typeof archived !== "boolean") {
+        return { accepted: false, error: "archived must be a boolean" };
+      }
+      const artifacts = await this.host.listArtifacts(
+        project.id,
+        binding.ownerId,
+        workerName,
+        archived,
+      );
+      return {
+        accepted: true,
+        archived,
+        artifacts: artifacts.map(publicArtifactMetadata),
+      };
+    }
+    const reference = getString(body.reference)?.trim();
+    if (!reference) {
+      return { accepted: false, error: "artifact_read requires reference" };
+    }
+    let content: ArtifactDocumentContent;
+    try {
+      content = await this.host.readArtifact(
+        project.id,
+        binding.ownerId,
+        reference,
+      );
+    } catch (error) {
+      if (error instanceof ArtifactReferenceAmbiguityError) {
+        return { accepted: false, error: error.message };
+      }
+      throw error;
+    }
+    return {
+      accepted: true,
+      ...content,
+      metadata: publicArtifactMetadata(content.metadata),
+    };
+  }
+
+  private async handleWorkerOperation(
+    operation: McpWorkerOperation,
+    binding: McpBinding,
+    project: Project,
+    body: JsonRecord,
+  ): Promise<unknown> {
+    if (operation === "worker_notify_owner") {
+      const message = getString(body.message)?.trim();
+      if (!message) {
+        return {
+          accepted: false,
+          error: "worker_notify_owner requires a non-empty message",
+        };
+      }
+      await this.host.notifyOwnerFromWorker(
+        project.id,
+        binding.agentId,
+        message,
+      );
+      return { accepted: true };
+    }
+    if (operation === "create_worker") {
+      const task = getString(body.task);
+      const message = getString(body.message);
+      if (!task?.trim() || !message?.trim()) {
+        return {
+          accepted: false,
+          error: "create_worker requires task and message",
+        };
+      }
+      const preset = getString(body.preset);
+      const custom = getString(body.custom);
+      if ((preset === undefined) === (custom === undefined)) {
+        return {
+          accepted: false,
+          error: "create_worker requires exactly one of preset or custom",
+        };
+      }
+      const workspaceAccess = getString(body.workspaceAccess);
+      if (
+        workspaceAccess !== undefined &&
+        workspaceAccess !== "read-only" &&
+        workspaceAccess !== "workspace-write"
+      ) {
+        return {
+          accepted: false,
+          error: "workspaceAccess must be read-only or workspace-write",
+        };
+      }
+      const modelContextWindow = getNumber(body.modelContextWindow);
+      const modelAutoCompactTokenLimit = getNumber(
+        body.modelAutoCompactTokenLimit,
+      );
+      if (
+        (body.modelContextWindow !== undefined &&
+          modelContextWindow === undefined) ||
+        (modelContextWindow !== undefined &&
+          (!Number.isInteger(modelContextWindow) || modelContextWindow < 1))
+      ) {
+        return {
+          accepted: false,
+          error: "modelContextWindow must be a positive integer",
+        };
+      }
+      if (
+        (body.modelAutoCompactTokenLimit !== undefined &&
+          modelAutoCompactTokenLimit === undefined) ||
+        (modelAutoCompactTokenLimit !== undefined &&
+          (!Number.isInteger(modelAutoCompactTokenLimit) ||
+            modelAutoCompactTokenLimit < 1))
+      ) {
+        return {
+          accepted: false,
+          error: "modelAutoCompactTokenLimit must be a positive integer",
+        };
+      }
+      const created = await this.host.createWorker(
+        project.id,
+        binding.ownerId,
+        {
+          clientCreateWorkerId:
+            "mcp:create_worker:" +
+            binding.ownerId +
+            ":" +
+            (normalizeRequestId(body.requestId) ?? randomUUID()),
+          task,
+          message,
+          ...(preset === undefined ? {} : { preset }),
+          ...(custom === undefined ? {} : { custom }),
+          ...(getString(body.model) === undefined
+            ? {}
+            : { model: getString(body.model) }),
+          ...(getString(body.effort) === undefined
+            ? {}
+            : { effort: getString(body.effort) }),
+          ...(modelContextWindow === undefined ? {} : { modelContextWindow }),
+          ...(modelAutoCompactTokenLimit === undefined
+            ? {}
+            : { modelAutoCompactTokenLimit }),
+          ...(getString(body.systemPrompt) === undefined
+            ? {}
+            : { systemPrompt: getString(body.systemPrompt) }),
+          ...(workspaceAccess === undefined ? {} : { workspaceAccess }),
+        },
+        { requestId: normalizeRequestId(body.requestId) },
+      );
+      return {
+        accepted: created.accepted,
+        ...(created.accepted
+          ? {
+              worker: {
+                task: created.worker.task,
+                name: created.worker.name,
+                createdAt: created.worker.createdAt,
+              },
+            }
+          : {}),
+        ...(created.error ? { error: created.error } : {}),
+      };
+    }
+    if (operation === "worker_list") {
+      const workers = (project.workers ?? [])
+        .filter((worker) => worker.ownerId === binding.ownerId)
+        .map((worker) => {
+          const latestMessage = latestOwnerMessageFromWorker(
+            project,
+            binding.ownerId,
+            worker.id,
+          );
+          return {
+            name: worker.name,
+            task: worker.task,
+            status: worker.status,
+            presetId: worker.presetId,
+            model: worker.model,
+            ...(worker.effort === undefined ? {} : { effort: worker.effort }),
+            workspaceAccess: worker.workspaceAccess,
+            ...(latestMessage === undefined
+              ? {}
+              : {
+                  latestMessage: clipMcpText(
+                    latestMessage,
+                    WORKER_MCP_TEXT_LIMIT,
+                  ),
+                }),
+          };
+        });
+      return {
+        accepted: true,
+        workers,
+      };
+    }
+    if (operation === "worker_preset_list") {
+      return {
+        accepted: true,
+        presets: (await this.host.listWorkerPresets()).map(
+          summarizeWorkerPreset,
+        ),
+      };
+    }
+    if (operation === "worker_preset_read") {
+      const presetName = getString(body.preset);
+      if (!presetName) {
+        return {
+          accepted: false,
+          error: "worker_preset_read requires preset",
+        };
+      }
+      const preset = await this.host.getWorkerPreset(presetName);
+      if (!preset) {
+        return { accepted: false, error: "Worker preset not found" };
+      }
+      return {
+        accepted: true,
+        preset: {
+          name: preset.name,
+          model: preset.model,
+          effort: preset.effort,
+          prompt: preset.prompt,
+          workspaceAccess: preset.workspaceAccess,
+          ...(preset.modelContextWindow === undefined
+            ? {}
+            : { modelContextWindow: preset.modelContextWindow }),
+          ...(preset.modelAutoCompactTokenLimit === undefined
+            ? {}
+            : {
+                modelAutoCompactTokenLimit: preset.modelAutoCompactTokenLimit,
+              }),
+          origin: preset.origin,
+          ...(preset.seedId ? { seedId: preset.seedId } : {}),
+          createdAt: preset.createdAt,
+          updatedAt: preset.updatedAt,
+        },
+      };
+    }
+    if (operation === "worker_read") {
+      const workerName = getString(body.name)?.trim();
+      if (!workerName) {
+        return {
+          accepted: false,
+          error: "worker_read requires name",
+        };
+      }
+      const worker = (project.workers ?? []).find(
+        (entry) =>
+          entry.name === workerName && entry.ownerId === binding.ownerId,
+      );
+      if (!worker) {
+        return {
+          accepted: false,
+          error: "Worker not found",
+        };
+      }
+      const limitValue = body.limit ?? 5;
+      if (
+        typeof limitValue !== "number" ||
+        !Number.isInteger(limitValue) ||
+        limitValue < 1
+      ) {
+        return { accepted: false, error: "limit must be a positive integer" };
+      }
+      const limit = Math.min(20, limitValue);
+      const truncate = body.truncate ?? WORKER_MCP_TEXT_LIMIT;
+      if (
+        typeof truncate !== "number" ||
+        !Number.isInteger(truncate) ||
+        truncate < 1
+      ) {
+        return {
+          accepted: false,
+          error: "truncate must be a positive integer",
+        };
+      }
+      let messages: WorkerReadMessage[];
+      try {
+        messages = readWorkerMessages(
+          await this.host.readThread(worker.threadId),
+          limit,
+        );
+      } catch (error) {
+        return {
+          accepted: false,
+          error: formatAppServerError(error),
+        };
+      }
+      const finalWorkerMessageIndex =
+        messages.at(-1)?.role === "worker" ? messages.length - 1 : -1;
+      return {
+        accepted: true,
+        messages: messages.map((message, index) =>
+          index === finalWorkerMessageIndex
+            ? message
+            : { ...message, text: clipMcpText(message.text, truncate) },
+        ),
+      };
+    }
+    if (operation === "worker_send") {
+      const workerName = getString(body.name)?.trim();
+      const message = getString(body.message);
+      const dispatchMode = body.dispatchMode;
+      if (!workerName || !message) {
+        return {
+          accepted: false,
+          error: "worker_send requires name and message",
+        };
+      }
+      if (
+        dispatchMode !== undefined &&
+        dispatchMode !== "queue" &&
+        dispatchMode !== "steer"
+      ) {
+        return {
+          accepted: false,
+          error: "dispatchMode must be queue or steer",
+        };
+      }
+      const workerRecord = (project.workers ?? []).find(
+        (entry) =>
+          entry.name === workerName && entry.ownerId === binding.ownerId,
+      );
+      const worker = workerRecord
+        ? project.agents.find((entry) => entry.id === workerRecord.id)
+        : undefined;
+      if (
+        !workerRecord ||
+        !worker ||
+        worker.kind !== "worker" ||
+        worker.parentOwnerId !== binding.ownerId
+      ) {
+        return {
+          accepted: false,
+          error: "Worker not found",
+        };
+      }
+      if (!worker.threadId) {
+        return {
+          accepted: false,
+          error: "Worker thread is not available",
+        };
+      }
+      const owner = project.agents.find(
+        (entry) => entry.id === binding.ownerId && entry.kind === "owner",
+      );
+      if (!owner) {
+        return { accepted: false, error: "Owner not found" };
+      }
+      const send = await this.host.sendWorkerMessage(
+        workerRecord.id,
+        {
+          clientUserMessageId:
+            "worker-send:" + workerRecord.id + ":" + randomUUID(),
+          body: message,
+          ...(dispatchMode === undefined ? {} : { dispatchMode }),
+        },
+        {
+          sender: { kind: "owner", name: owner.name },
+        },
+      );
+      return {
+        accepted: send.accepted,
+        ...(send.queued === undefined ? {} : { queued: send.queued }),
+        ...(send.error ? { error: send.error } : {}),
+      };
+    }
+
+    if (operation === "worker_close") {
+      const workerName = getString(body.name)?.trim();
+      if (!workerName) {
+        return {
+          accepted: false,
+          error: "worker_close requires name",
+        };
+      }
+      const worker = (project.workers ?? []).find(
+        (entry) =>
+          entry.name === workerName && entry.ownerId === binding.ownerId,
+      );
+      if (!worker) {
+        return { accepted: false, error: "Worker not found" };
+      }
+      const request: CloseWorkerRequest = {
+        clientCloseWorkerId:
+          "mcp:worker_close:" +
+          binding.ownerId +
+          ":" +
+          (normalizeRequestId(body.requestId) ?? randomUUID()),
+      };
+      const closed = await this.host.closeWorker(
+        project.id,
+        worker.id,
+        request,
+        { requestId: normalizeRequestId(body.requestId) },
+      );
+      const response = {
+        accepted: closed.accepted,
+        workerName: closed.workerName,
+        archivedArtifacts: closed.archivedArtifacts.map(publicArtifactMetadata),
+        ...(closed.error ? { error: closed.error } : {}),
+      };
+      return response;
+    }
+
+    const workerName = getString(body.name)?.trim();
+    if (!workerName) {
+      return {
+        accepted: false,
+        error: "worker_interrupt requires name",
+      };
+    }
+    const workerRecord = (project.workers ?? []).find(
+      (entry) => entry.name === workerName && entry.ownerId === binding.ownerId,
+    );
+    const worker = workerRecord
+      ? project.agents.find((entry) => entry.id === workerRecord.id)
+      : undefined;
+    if (
+      !worker ||
+      worker.kind !== "worker" ||
+      worker.parentOwnerId !== binding.ownerId
+    ) {
+      return {
+        accepted: false,
+        error: "Worker not found",
+      };
+    }
+    const interrupted = await this.host.interruptWorker(
+      project.id,
+      workerRecord!.id,
+      {
+        requestId: getString(body.requestId) ?? undefined,
+      },
+    );
+    const refreshedProject = this.host.getProject(project.id);
+    const refreshedWorker = refreshedProject?.workers?.find(
+      (entry) => entry.name === workerName && entry.ownerId === binding.ownerId,
+    );
+    if (!refreshedWorker) {
+      return {
+        accepted: false,
+        error: "Worker disappeared after interrupt",
+      };
+    }
+    return {
+      accepted: interrupted.accepted,
+      worker: summarizeWorkerForOwner(refreshedWorker),
+      ...(interrupted.error ? { error: interrupted.error } : {}),
+    };
+  }
+
+  private async runMemoryOperation(
+    projectId: string,
+    operation: unknown,
+    body: JsonRecord,
+  ): Promise<MemoryOperationResult> {
+    const stage = body.stage ?? "execute";
+    const path = body.path;
+    const expectedMarkdown = body.expectedMarkdown;
+    const markdown = body.markdown;
+    if (operation === "list" && stage === "execute") {
+      return this.host.memory.list(projectId);
+    }
+    if (operation === "read" && stage === "execute") {
+      return this.host.memory.read(projectId, path);
+    }
+    if (operation === "create" && stage === "execute") {
+      return this.host.memory.create(projectId, path, markdown);
+    }
+    if (operation === "update" && stage === "execute") {
+      return this.host.memory.update(
+        projectId,
+        path,
+        expectedMarkdown,
+        markdown,
+      );
+    }
+    if (operation === "delete" && stage === "prepare") {
+      return this.host.memory.prepareDelete(projectId, path, expectedMarkdown);
+    }
+    if (operation === "delete" && stage === "rejected") {
+      return {
+        status: "rejected",
+        operation: "delete",
+        ...(memoryOperationPathForLog(
+          typeof path === "string" ? path : undefined,
+        )
+          ? { path: memoryOperationPathForLog(path as string) }
+          : {}),
+        message: "Project Memory delete was declined or cancelled",
+      };
+    }
+    if (operation === "delete" && stage === "execute") {
+      return this.host.memory.delete(projectId, path, expectedMarkdown);
+    }
+    return {
+      status: "failed",
+      operation:
+        operation === "read" ||
+        operation === "create" ||
+        operation === "update" ||
+        operation === "delete"
+          ? operation
+          : "list",
+      ...(typeof path === "string" ? { path } : {}),
+      message: "Unsupported MCP Memory operation",
+    };
+  }
+
+  private async logMemoryOperation(
+    binding: McpBinding,
+    result: MemoryOperationResult,
+  ): Promise<void> {
+    if (result.status === "awaiting_approval") {
+      return;
+    }
+    const relativePath = memoryOperationPathForLog(result.path);
+    const activityRecord: Pick<
+      DiagnosticsRecord,
+      "operation" | "actorKind" | "actorId" | "relativePath" | "outcome"
+    > = {
+      operation: result.operation,
+      actorKind: binding.kind,
+      actorId: binding.agentId,
+      ...(relativePath ? { relativePath } : {}),
+      outcome: result.status,
+    };
+    await this.host.log({
+      severity: result.status === "succeeded" ? "info" : "warn",
+      component: "runtime",
+      event: "mcp.memory.operation",
+      projectId: binding.projectId,
+      ownerId: binding.ownerId,
+      threadId: binding.threadId,
+      ...activityRecord,
+      detail: redactAppServerErrorText(
+        clipText(
+          [result.operation, relativePath, result.status]
+            .filter(Boolean)
+            .join(" "),
+        ),
+      ),
+    });
+  }
+}

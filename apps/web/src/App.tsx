@@ -1,0 +1,2243 @@
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
+import { AddOwnerDialog } from "./components/dialogs/AddOwnerDialog";
+import { CloseWorkerDialog } from "./components/dialogs/CloseWorkerDialog";
+import { CloseProjectDialog } from "./components/dialogs/CloseProjectDialog";
+import { CompactContextDialog } from "./components/dialogs/CompactContextDialog";
+import { DeleteOwnerDialog } from "./components/dialogs/DeleteOwnerDialog";
+import { OpenRepositoryDialog } from "./components/dialogs/OpenRepositoryDialog";
+import {
+  ResumeTemporarySessionDialog,
+  TemporarySessionDialog,
+} from "./components/dialogs/TemporarySessionDialogs";
+import { ContentPane } from "./components/ContentPane";
+import { ArtifactPreview } from "./components/preview/ArtifactPreview";
+import { MemoryPreview } from "./components/preview/MemoryPreview";
+import { ContextInspector } from "./components/ContextInspector";
+import { SystemSettingsPane } from "./components/SystemSettingsPane";
+import { createClientId } from "./clientIds";
+import { ProjectTabs } from "./components/ProjectTabs";
+import { Sidebar } from "./components/Sidebar";
+import { Badge } from "./components/Badge";
+import {
+  createOwner,
+  compactOwner,
+  deleteOwner,
+  closeWorker,
+  closeProject,
+  closeTemporarySession,
+  createTemporarySession,
+  fetchCoordinatorState,
+  fetchCoordinatorSettings,
+  fetchPromptCatalog,
+  fetchWorkerPresetCatalog,
+  fetchProjectMemoryDocument,
+  fetchProjectArtifacts,
+  fetchArtifact,
+  updateProjectArtifactStorage,
+  importProject,
+  inspectRepository,
+  interruptOwner,
+  interruptWorker,
+  interruptTemporarySession,
+  openCoordinatorEventStream,
+  respondAction,
+  removeQueuedMessage,
+  resendAcceptedMessage,
+  retryQueuedMessage,
+  sendMessage,
+  sendWorkerMessage,
+  sendTemporarySessionMessage,
+  resumeTemporarySession,
+  updateOwnerModel,
+  updatePrompt,
+  createWorkerPresetRecord,
+  confirmWorkerPresetDraft,
+  updateWorkerPresetRecord,
+  deleteWorkerPresetRecord,
+  resetWorkerPresetRecord,
+} from "./coordinator";
+import type { BadgeTone } from "./components/Badge";
+import {
+  applyCoordinatorEvent,
+  type CoordinatorEvent,
+  type BrowserState,
+  type DeleteOwnerRequest,
+  type CloseWorkerRequest,
+  type ArtifactArchiveMetadata,
+  type ArtifactDocumentContent,
+  type ArtifactDocumentMetadata,
+  type ArtifactStorageMode,
+  type MemoryDocument,
+  type ModelCatalogState,
+  type PromptCatalogEntry,
+  type PromptCatalogSnapshot,
+  type SystemSettingsSnapshot,
+  type Project,
+  type CreateTemporarySessionRequest,
+  type RuntimeState,
+  type Selection,
+  type UserDispatchMode,
+  type WorkerPresetCatalogSnapshot,
+  type WorkerPresetFields,
+  type WorkerPresetUpdateRequest,
+  type WorkerPresetDeleteRequest,
+  type WorkerPresetResetRequest,
+} from "./domain";
+import {
+  findDocument,
+  getAgentByConversation,
+  getSelectedConversation,
+  getSelectedDocument,
+} from "./selectors";
+import { appReducer, createInitialState } from "./state";
+
+type MobileScreen = "navigation" | "content";
+
+interface AppProps {
+  demoMode?: boolean;
+}
+
+type LiveSendPhase =
+  | {
+      phase: "requesting";
+      clientUserMessageId: string;
+      body: string;
+    }
+  | {
+      phase: "working";
+      clientUserMessageId: string;
+      body: string;
+    };
+
+function mergeProjects(
+  fixtureProjects: Project[],
+  liveProjects: Project[],
+  liveSelectionOverrides: Record<string, Selection>,
+): Project[] {
+  const merged = new Map<string, Project>();
+
+  for (const project of fixtureProjects) {
+    merged.set(project.id, project);
+  }
+
+  for (const project of liveProjects) {
+    const selection = liveSelectionOverrides[project.id];
+    merged.set(project.id, selection ? { ...project, selection } : project);
+  }
+
+  return Array.from(merged.values());
+}
+
+function bannerTone(
+  runtime: RuntimeState,
+  coordinatorError: string | null,
+): BadgeTone {
+  if (coordinatorError) {
+    return "failed";
+  }
+
+  switch (runtime.status) {
+    case "ready":
+      return "sent";
+    case "error":
+    case "auth-required":
+    case "recovery-failed":
+      return "failed";
+    default:
+      return "status";
+  }
+}
+
+function liveBannerLabel(
+  runtime: RuntimeState,
+  coordinatorError: string | null,
+): string {
+  if (coordinatorError) {
+    return coordinatorError;
+  }
+  return runtime.detail
+    ? runtime.message + ": " + runtime.detail
+    : runtime.message;
+}
+
+function App({ demoMode = false }: AppProps) {
+  const [fixtureState, dispatch] = useReducer(appReducer, undefined, () =>
+    createInitialState(demoMode),
+  );
+  const [coordinatorState, setCoordinatorState] = useState<BrowserState | null>(
+    null,
+  );
+  const [coordinatorError, setCoordinatorError] = useState<string | null>(null);
+  const [systemSettingsState, setSystemSettingsState] = useState<{
+    status: "loading" | "ready" | "error";
+    snapshot: SystemSettingsSnapshot | null;
+    error: string | null;
+    lastRefreshedAt: string | null;
+  }>({
+    status: "loading",
+    snapshot: null,
+    error: null,
+    lastRefreshedAt: null,
+  });
+  const [workerPresetCatalogState, setWorkerPresetCatalogState] = useState<{
+    status: "loading" | "ready" | "error";
+    snapshot: WorkerPresetCatalogSnapshot | null;
+    error: string | null;
+  }>({
+    status: "loading",
+    snapshot: null,
+    error: null,
+  });
+  const [promptCatalogState, setPromptCatalogState] = useState<{
+    status: "loading" | "ready" | "error";
+    snapshot: PromptCatalogSnapshot | null;
+    error: string | null;
+  }>({
+    status: "loading",
+    snapshot: null,
+    error: null,
+  });
+  const [memoryDocumentCache, setMemoryDocumentCache] = useState<
+    Record<string, MemoryDocument>
+  >({});
+  const [memoryDocumentLoadingKey, setMemoryDocumentLoadingKey] = useState<
+    string | null
+  >(null);
+  const [memoryPreviewDocumentId, setMemoryPreviewDocumentId] = useState<
+    string | null
+  >(null);
+  const [artifactDataByProjectId, setArtifactDataByProjectId] = useState<
+    Record<
+      string,
+      {
+        active: ArtifactDocumentMetadata[];
+        archived: ArtifactArchiveMetadata[];
+        loading: boolean;
+        error?: string;
+      }
+    >
+  >({});
+  const [selectedArtifact, setSelectedArtifact] = useState<{
+    projectId: string;
+    ownerId: string;
+    reference: string;
+    metadata: ArtifactDocumentMetadata | ArtifactArchiveMetadata;
+  } | null>(null);
+  const [artifactContentCache, setArtifactContentCache] = useState<
+    Record<string, ArtifactDocumentContent>
+  >({});
+  const [artifactContentLoadingKey, setArtifactContentLoadingKey] = useState<
+    string | null
+  >(null);
+  const [artifactContentError, setArtifactContentError] = useState<
+    Record<string, string>
+  >({});
+  const [contextInspectorTarget, setContextInspectorTarget] = useState<{
+    kind: "owner" | "worker" | "temporary-session";
+    id: string;
+    projectId?: string;
+    threadId?: string;
+  } | null>(null);
+  const [liveSelectionOverrides, setLiveSelectionOverrides] = useState<
+    Record<string, Selection>
+  >({});
+  const [isRepositoryDialogOpen, setRepositoryDialogOpen] = useState(false);
+  const [isOwnerDialogOpen, setOwnerDialogOpen] = useState(false);
+  const [isTemporarySessionDialogOpen, setTemporarySessionDialogOpen] =
+    useState(false);
+  const [
+    isResumeTemporarySessionDialogOpen,
+    setResumeTemporarySessionDialogOpen,
+  ] = useState(false);
+  const [deleteOwnerId, setDeleteOwnerId] = useState<string | null>(null);
+  const [closeWorkerId, setCloseWorkerId] = useState<string | null>(null);
+  const [compactConfirmOwnerId, setCompactConfirmOwnerId] = useState<
+    string | null
+  >(null);
+  const [deleteOwnerPending, setDeleteOwnerPending] = useState(false);
+  const [closeWorkerPending, setCloseWorkerPending] = useState(false);
+  const [artifactStoragePending, setArtifactStoragePending] = useState(false);
+  const [artifactStorageError, setArtifactStorageError] = useState<
+    string | null
+  >(null);
+  const [compactPendingByOwnerId, setCompactPendingByOwnerId] = useState<
+    Record<string, boolean>
+  >({});
+  const [closeProjectTargetId, setCloseProjectTargetId] = useState<
+    string | null
+  >(null);
+  const [pendingProjectCloses, setPendingProjectCloses] = useState<
+    Record<string, boolean>
+  >({});
+  const [ownerModelPendingByOwnerId, setOwnerModelPendingByOwnerId] = useState<
+    Record<string, boolean>
+  >({});
+  const [liveSendPhases, setLiveSendPhases] = useState<
+    Record<string, LiveSendPhase>
+  >({});
+  const [mobileScreen, setMobileScreen] = useState<MobileScreen>("navigation");
+  const [selectedProjectId, setSelectedProjectId] = useState(
+    fixtureState.activeProjectId,
+  );
+  const [selectedView, setSelectedView] = useState<
+    "project" | "temporary" | "settings"
+  >("project");
+  const [selectedTemporarySessionId, setSelectedTemporarySessionId] = useState<
+    string | null
+  >(null);
+  const hasUserSelectedProject = useRef(false);
+  const systemSettingsRequestId = useRef(0);
+  const workerPresetCatalogRequestId = useRef(0);
+  const memoryRevisionByProjectId = useRef<Record<string, number>>({});
+  const pendingSendPromises = useRef(
+    new Map<
+      string,
+      {
+        clientUserMessageId: string;
+        body: string;
+        dispatchMode: UserDispatchMode;
+        promise: Promise<void>;
+      }
+    >(),
+  );
+  const temporaryCloseRequestIds = useRef(new Map<string, string>());
+  const temporaryResumeRequestIds = useRef(new Map<string, string>());
+
+  useEffect(() => {
+    let cancelled = false;
+    let snapshotLoaded = false;
+    let snapshotRequestId = 0;
+    const bufferedEvents: CoordinatorEvent[] = [];
+
+    const closeStream = openCoordinatorEventStream({
+      onReady: async () => {
+        if (cancelled) {
+          return;
+        }
+
+        snapshotLoaded = false;
+        const requestId = ++snapshotRequestId;
+
+        try {
+          const envelope = await fetchCoordinatorState();
+          if (cancelled || requestId !== snapshotRequestId) {
+            return;
+          }
+
+          snapshotLoaded = true;
+          let nextState = envelope.state;
+
+          const pendingEvents = bufferedEvents
+            .filter((event) => event.revision > envelope.revision)
+            .sort((left, right) => left.revision - right.revision);
+
+          for (const event of pendingEvents) {
+            nextState = applyCoordinatorEvent(nextState, event);
+          }
+          bufferedEvents.length = 0;
+
+          setCoordinatorState((current) =>
+            current && current.revision >= nextState.revision
+              ? current
+              : nextState,
+          );
+          setMemoryDocumentCache({});
+          setCoordinatorError(null);
+        } catch (error) {
+          if (!cancelled) {
+            setCoordinatorError(
+              error instanceof Error
+                ? error.message
+                : "Coordinator state load failed",
+            );
+          }
+        }
+      },
+      onEvent: (event) => {
+        if (!snapshotLoaded) {
+          bufferedEvents.push(event);
+          return;
+        }
+
+        setCoordinatorState((current) =>
+          current ? applyCoordinatorEvent(current, event) : current,
+        );
+      },
+      onError: (detail) => {
+        if (!cancelled) {
+          setCoordinatorError(detail);
+        }
+      },
+    });
+
+    return () => {
+      cancelled = true;
+      closeStream();
+    };
+  }, []);
+
+  const runtime = coordinatorState?.runtime ?? {
+    status: "starting",
+    message: coordinatorError ?? "Connecting to Coordinator",
+  };
+  const liveModelCatalog: ModelCatalogState | undefined =
+    coordinatorState?.runtime.modelCatalog;
+
+  const allProjects = useMemo(() => {
+    const liveProjects =
+      coordinatorState?.projects.filter(
+        (project) => project.origin === "live",
+      ) ?? [];
+
+    const selectedLiveProjects = liveProjects.map((project) => {
+      const selection = liveSelectionOverrides[project.id];
+      return selection ? { ...project, selection } : project;
+    });
+
+    if (!demoMode) {
+      return selectedLiveProjects;
+    }
+
+    return mergeProjects(
+      fixtureState.projects,
+      selectedLiveProjects,
+      liveSelectionOverrides,
+    );
+  }, [
+    coordinatorState?.projects,
+    demoMode,
+    fixtureState.projects,
+    liveSelectionOverrides,
+  ]);
+
+  const projects = useMemo(
+    () => allProjects.filter((project) => project.open !== false),
+    [allProjects],
+  );
+
+  const temporarySessions = useMemo(
+    () => coordinatorState?.temporarySessions ?? [],
+    [coordinatorState?.temporarySessions],
+  );
+  const openTemporarySessions = useMemo(
+    () => temporarySessions.filter((session) => session.open),
+    [temporarySessions],
+  );
+  const resumableTemporarySessions = useMemo(
+    () => temporarySessions.filter((session) => !session.open),
+    [temporarySessions],
+  );
+
+  useEffect(() => {
+    if (projects.length === 0 && runtime.status === "starting") {
+      return;
+    }
+
+    if (projects.length === 0 && openTemporarySessions.length > 0) {
+      if (selectedView !== "temporary" && !hasUserSelectedProject.current) {
+        setSelectedTemporarySessionId(openTemporarySessions[0]?.id ?? null);
+        setSelectedView("temporary");
+      }
+      if (selectedProjectId) {
+        setSelectedProjectId("");
+      }
+      return;
+    }
+
+    if (projects.length === 0 && openTemporarySessions.length === 0) {
+      if (selectedView !== "settings") {
+        setSelectedView("settings");
+      }
+      if (selectedProjectId) {
+        setSelectedProjectId("");
+      }
+      return;
+    }
+
+    if (
+      selectedView === "temporary" ||
+      selectedView === "settings" ||
+      projects.some((project) => project.id === selectedProjectId)
+    ) {
+      return;
+    }
+
+    if (
+      !hasUserSelectedProject.current &&
+      coordinatorState?.activeProjectId &&
+      projects.some(
+        (project) => project.id === coordinatorState.activeProjectId,
+      )
+    ) {
+      setSelectedProjectId(coordinatorState.activeProjectId);
+      return;
+    }
+
+    if (projects[0]) {
+      setSelectedProjectId(projects[0].id);
+    }
+  }, [
+    coordinatorState?.activeProjectId,
+    openTemporarySessions.length,
+    projects,
+    selectedProjectId,
+    selectedView,
+  ]);
+
+  const activeProject = useMemo(
+    () =>
+      selectedView === "project"
+        ? (projects.find((project) => project.id === selectedProjectId) ??
+          projects[0])
+        : undefined,
+    [projects, selectedProjectId, selectedView],
+  );
+
+  const refreshProjectArtifacts = useCallback(async (projectId: string) => {
+    setArtifactDataByProjectId((current) => ({
+      ...current,
+      [projectId]: {
+        active: current[projectId]?.active ?? [],
+        archived: current[projectId]?.archived ?? [],
+        loading: true,
+      },
+    }));
+    try {
+      const [active, archived] = await Promise.all([
+        fetchProjectArtifacts(projectId, { archived: false }),
+        fetchProjectArtifacts(projectId, { archived: true }),
+      ]);
+      setArtifactDataByProjectId((current) => ({
+        ...current,
+        [projectId]: {
+          active: active.artifacts.filter(
+            (artifact): artifact is ArtifactDocumentMetadata =>
+              "workerId" in artifact,
+          ),
+          archived: archived.artifacts.filter(
+            (artifact): artifact is ArtifactArchiveMetadata =>
+              "archiveReference" in artifact,
+          ),
+          loading: false,
+        },
+      }));
+    } catch (error) {
+      setArtifactDataByProjectId((current) => ({
+        ...current,
+        [projectId]: {
+          active: current[projectId]?.active ?? [],
+          archived: current[projectId]?.archived ?? [],
+          loading: false,
+          error:
+            error instanceof Error ? error.message : "Failed to load artifacts",
+        },
+      }));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeProject || activeProject.origin !== "live") {
+      setSelectedArtifact(null);
+      return;
+    }
+    setSelectedArtifact((current) =>
+      current?.projectId === activeProject.id ? current : null,
+    );
+    void refreshProjectArtifacts(activeProject.id);
+  }, [activeProject?.id, activeProject?.origin, refreshProjectArtifacts]);
+
+  useEffect(() => {
+    if (!selectedArtifact) {
+      setArtifactContentLoadingKey(null);
+      return;
+    }
+    const cacheKey =
+      selectedArtifact.projectId +
+      "\u0000" +
+      selectedArtifact.ownerId +
+      "\u0000" +
+      selectedArtifact.reference;
+    if (artifactContentCache[cacheKey]) {
+      setArtifactContentLoadingKey(null);
+      setArtifactContentError((current) => {
+        if (!(cacheKey in current)) return current;
+        const next = { ...current };
+        delete next[cacheKey];
+        return next;
+      });
+      return;
+    }
+    let cancelled = false;
+    setArtifactContentLoadingKey(cacheKey);
+    void fetchArtifact(
+      selectedArtifact.projectId,
+      selectedArtifact.ownerId,
+      selectedArtifact.reference,
+    )
+      .then((content) => {
+        if (cancelled) return;
+        setArtifactContentCache((current) => ({
+          ...current,
+          [cacheKey]: content,
+        }));
+        setArtifactContentError((current) => {
+          if (!(cacheKey in current)) return current;
+          const next = { ...current };
+          delete next[cacheKey];
+          return next;
+        });
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setArtifactContentError((current) => ({
+          ...current,
+          [cacheKey]:
+            error instanceof Error ? error.message : "Artifact is unavailable",
+        }));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setArtifactContentLoadingKey((current) =>
+            current === cacheKey ? null : current,
+          );
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [artifactContentCache, selectedArtifact]);
+
+  const activeTemporarySession = useMemo(
+    () =>
+      selectedView === "temporary"
+        ? (openTemporarySessions.find(
+            (session) => session.id === selectedTemporarySessionId,
+          ) ?? openTemporarySessions[0])
+        : undefined,
+    [openTemporarySessions, selectedTemporarySessionId, selectedView],
+  );
+
+  const selectedDocumentMetadata = activeProject
+    ? getSelectedDocument(activeProject)
+    : undefined;
+  const selectedDocumentCacheKey =
+    activeProject && selectedDocumentMetadata
+      ? activeProject.id + "\u0000" + selectedDocumentMetadata.id
+      : undefined;
+  const selectedDocument = selectedDocumentMetadata
+    ? selectedDocumentCacheKey && memoryDocumentCache[selectedDocumentCacheKey]
+      ? {
+          ...selectedDocumentMetadata,
+          ...memoryDocumentCache[selectedDocumentCacheKey],
+        }
+      : selectedDocumentMetadata
+    : undefined;
+
+  useEffect(() => {
+    const invalidatedPrefixes = new Set<string>();
+    for (const project of coordinatorState?.projects ?? []) {
+      if (project.origin !== "live" || project.memoryRevision === undefined) {
+        continue;
+      }
+      const previousRevision = memoryRevisionByProjectId.current[project.id];
+      memoryRevisionByProjectId.current[project.id] = project.memoryRevision;
+      if (previousRevision !== project.memoryRevision) {
+        invalidatedPrefixes.add(project.id + "\u0000");
+      }
+    }
+    if (invalidatedPrefixes.size === 0) {
+      return;
+    }
+    const prefixes = Array.from(invalidatedPrefixes);
+    setMemoryDocumentCache((current) => {
+      const keys = Object.keys(current).filter((key) =>
+        prefixes.some((prefix) => key.startsWith(prefix)),
+      );
+      if (keys.length === 0) {
+        return current;
+      }
+      const next = { ...current };
+      keys.forEach((key) => delete next[key]);
+      return next;
+    });
+  }, [coordinatorState?.projects]);
+
+  const previewDocumentMetadata =
+    activeProject?.origin === "live" && memoryPreviewDocumentId
+      ? findDocument(activeProject.memory, memoryPreviewDocumentId)
+      : undefined;
+  const previewDocumentCacheKey =
+    activeProject && previewDocumentMetadata
+      ? activeProject.id + "\u0000" + previewDocumentMetadata.id
+      : undefined;
+  const previewDocument = previewDocumentMetadata
+    ? previewDocumentCacheKey && memoryDocumentCache[previewDocumentCacheKey]
+      ? {
+          ...previewDocumentMetadata,
+          ...memoryDocumentCache[previewDocumentCacheKey],
+        }
+      : previewDocumentMetadata
+    : undefined;
+  const selectedConversation = activeProject
+    ? (getSelectedConversation(activeProject) ??
+      (activeProject.origin === "live"
+        ? activeProject.conversations[0]
+        : undefined))
+    : undefined;
+  const activeConversation =
+    selectedView === "temporary"
+      ? activeTemporarySession?.conversation
+      : selectedConversation;
+  const selectedAgent =
+    activeProject && selectedConversation
+      ? getAgentByConversation(activeProject, selectedConversation.id)
+      : undefined;
+
+  useEffect(() => {
+    if (!activeProject || activeProject.origin !== "live") {
+      setMemoryPreviewDocumentId(null);
+      setContextInspectorTarget(null);
+      return;
+    }
+
+    const selectedDocumentId =
+      activeProject.selection.kind === "document"
+        ? activeProject.selection.documentId
+        : undefined;
+    setMemoryPreviewDocumentId(selectedDocumentId ?? null);
+  }, [activeProject?.id]);
+
+  useEffect(() => {
+    if (!activeProject || activeProject.origin !== "live") {
+      setMemoryDocumentLoadingKey(null);
+      return;
+    }
+
+    const document = previewDocumentMetadata;
+    if (!document || !previewDocumentCacheKey) {
+      setMemoryDocumentLoadingKey(null);
+      return;
+    }
+    if (memoryDocumentCache[previewDocumentCacheKey]) {
+      setMemoryDocumentLoadingKey(null);
+      return;
+    }
+    if (document.loadState === "unavailable") {
+      setMemoryDocumentLoadingKey(null);
+      return;
+    }
+
+    let cancelled = false;
+    setMemoryDocumentLoadingKey(previewDocumentCacheKey);
+    void fetchProjectMemoryDocument(activeProject.id, document.id)
+      .then((response) => {
+        if (cancelled) {
+          return;
+        }
+        setMemoryDocumentCache((current) => ({
+          ...current,
+          [previewDocumentCacheKey]: {
+            ...document,
+            id: response.id,
+            title: response.title,
+            markdown: response.markdown,
+            loadState: "loaded",
+            error: undefined,
+          },
+        }));
+      })
+      .catch(() => {
+        if (cancelled) {
+          return;
+        }
+        setMemoryDocumentCache((current) => ({
+          ...current,
+          [previewDocumentCacheKey]: {
+            ...document,
+            markdown: undefined,
+            loadState: "unavailable",
+            error: "Document is unavailable",
+          },
+        }));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setMemoryDocumentLoadingKey((current) =>
+            current === previewDocumentCacheKey ? null : current,
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeProject?.id,
+    activeProject?.origin,
+    previewDocumentCacheKey,
+    previewDocumentMetadata,
+    memoryDocumentCache,
+  ]);
+
+  useEffect(() => {
+    if (!coordinatorState) {
+      return;
+    }
+
+    setLiveSendPhases((current) => {
+      let changed = false;
+      const next = { ...current };
+
+      for (const [ownerId, phase] of Object.entries(current)) {
+        if (phase.phase !== "working") {
+          continue;
+        }
+
+        const owner = coordinatorState.projects
+          .flatMap((project) => project.agents)
+          .find((agent) => agent.id === ownerId);
+        const session = (coordinatorState.temporarySessions ?? []).find(
+          (entry) => entry.id === ownerId,
+        );
+
+        if (
+          (!owner || owner.status !== "Running") &&
+          (!session || session.status !== "Running")
+        ) {
+          delete next[ownerId];
+          changed = true;
+        }
+      }
+
+      return changed ? next : current;
+    });
+  }, [coordinatorState]);
+
+  const refreshCoordinatorState = async () => {
+    try {
+      const envelope = await fetchCoordinatorState();
+      setCoordinatorState((current) =>
+        current && current.revision >= envelope.state.revision
+          ? current
+          : envelope.state,
+      );
+      setCoordinatorError(null);
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error
+          ? error.message
+          : "Coordinator state load failed",
+      );
+    }
+  };
+
+  const refreshSystemSettings = useCallback(async () => {
+    const requestId = ++systemSettingsRequestId.current;
+    setSystemSettingsState((current) => ({
+      ...current,
+      status: current.snapshot
+        ? "loading"
+        : current.status === "error"
+          ? "error"
+          : "loading",
+      error: null,
+    }));
+
+    try {
+      const envelope = await fetchCoordinatorSettings();
+      if (requestId !== systemSettingsRequestId.current) {
+        return;
+      }
+
+      setSystemSettingsState({
+        status: "ready",
+        snapshot: envelope.settings,
+        error: null,
+        lastRefreshedAt: new Date().toISOString(),
+      });
+    } catch (error) {
+      if (requestId !== systemSettingsRequestId.current) {
+        return;
+      }
+
+      const message =
+        error instanceof Error ? error.message : "System settings load failed";
+      setSystemSettingsState((current) => ({
+        status: current.snapshot ? "ready" : "error",
+        snapshot: current.snapshot,
+        error: message,
+        lastRefreshedAt: current.lastRefreshedAt,
+      }));
+    }
+  }, []);
+
+  const refreshWorkerPresetCatalog = useCallback(async () => {
+    const requestId = ++workerPresetCatalogRequestId.current;
+    setWorkerPresetCatalogState((current) => ({
+      ...current,
+      status: "loading",
+      error: null,
+    }));
+    try {
+      const envelope = await fetchWorkerPresetCatalog();
+      if (requestId !== workerPresetCatalogRequestId.current) {
+        return;
+      }
+      setWorkerPresetCatalogState({
+        status: "ready",
+        snapshot: envelope.catalog,
+        error: null,
+      });
+    } catch (error) {
+      if (requestId !== workerPresetCatalogRequestId.current) {
+        return;
+      }
+      setWorkerPresetCatalogState((current) => ({
+        status: current.snapshot ? "ready" : "error",
+        snapshot: current.snapshot,
+        error:
+          error instanceof Error
+            ? error.message
+            : "Worker preset catalog load failed",
+      }));
+    }
+  }, []);
+
+  const refreshPromptCatalog = useCallback(async () => {
+    setPromptCatalogState((current) => ({
+      ...current,
+      status: current.snapshot ? "ready" : "loading",
+      error: null,
+    }));
+    try {
+      const envelope = await fetchPromptCatalog();
+      setPromptCatalogState({
+        status: "ready",
+        snapshot: envelope.prompts,
+        error: null,
+      });
+    } catch (error) {
+      setPromptCatalogState((current) => ({
+        ...current,
+        status: current.snapshot ? "ready" : "error",
+        error:
+          error instanceof Error
+            ? error.message
+            : "OwnerFlow prompts unavailable",
+      }));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshPromptCatalog();
+  }, [refreshPromptCatalog]);
+
+  useEffect(() => {
+    if (selectedView !== "settings") {
+      return;
+    }
+
+    void refreshSystemSettings();
+    void refreshPromptCatalog();
+    void refreshWorkerPresetCatalog();
+  }, [
+    selectedView,
+    refreshPromptCatalog,
+    refreshSystemSettings,
+    refreshWorkerPresetCatalog,
+  ]);
+
+  const handleSavePrompt = async (
+    promptId: string,
+    expectedText: string,
+    text: string,
+  ): Promise<PromptCatalogEntry> => {
+    const result = await updatePrompt(promptId, { expectedText, text });
+    setPromptCatalogState((current) =>
+      current.snapshot
+        ? {
+            ...current,
+            snapshot: {
+              ...current.snapshot,
+              entries: current.snapshot.entries.map((entry) =>
+                entry.id === result.prompt.id ? result.prompt : entry,
+              ),
+              ownerPresets: current.snapshot.ownerPresets.map((preset) =>
+                "owner-profile:" + preset.id === result.prompt.id
+                  ? { ...preset, prompt: result.prompt.text }
+                  : preset,
+              ),
+            },
+          }
+        : current,
+    );
+    return result.prompt;
+  };
+
+  const acceptWorkerPresetMutation = async (
+    result: Awaited<ReturnType<typeof createWorkerPresetRecord>>,
+  ) => {
+    setWorkerPresetCatalogState({
+      status: "ready",
+      snapshot: result.catalog,
+      error: null,
+    });
+    await refreshPromptCatalog();
+  };
+
+  const handleCreateWorkerPreset = async (request: WorkerPresetFields) => {
+    await acceptWorkerPresetMutation(await createWorkerPresetRecord(request));
+  };
+
+  const handleConfirmWorkerPresetDraft = async (
+    id: string,
+    expectedUpdatedAt: string,
+  ) => {
+    await acceptWorkerPresetMutation(
+      await confirmWorkerPresetDraft(id, { expectedUpdatedAt }),
+    );
+  };
+
+  const handleUpdateWorkerPreset = async (
+    currentName: string,
+    request: WorkerPresetUpdateRequest,
+  ) => {
+    await acceptWorkerPresetMutation(
+      await updateWorkerPresetRecord(currentName, request),
+    );
+  };
+
+  const handleDeleteWorkerPreset = async (
+    name: string,
+    request: WorkerPresetDeleteRequest,
+  ) => {
+    await acceptWorkerPresetMutation(
+      await deleteWorkerPresetRecord(name, request),
+    );
+  };
+
+  const handleResetWorkerPreset = async (
+    seedId: string,
+    request: WorkerPresetResetRequest,
+  ) => {
+    await acceptWorkerPresetMutation(
+      await resetWorkerPresetRecord(seedId, request),
+    );
+  };
+
+  const selectProject = (projectId: string) => {
+    hasUserSelectedProject.current = true;
+    setContextInspectorTarget(null);
+    setSelectedProjectId(projectId);
+    setSelectedView("project");
+    setMobileScreen("content");
+    dispatch({ type: "setActiveProject", projectId });
+  };
+
+  const selectTemporarySession = (sessionId: string) => {
+    hasUserSelectedProject.current = true;
+    setContextInspectorTarget(null);
+    setSelectedTemporarySessionId(sessionId);
+    setSelectedView("temporary");
+    setMobileScreen("content");
+  };
+
+  const selectSettings = () => {
+    setContextInspectorTarget(null);
+    setSelectedTemporarySessionId(null);
+    setSelectedView("settings");
+    setMobileScreen("content");
+  };
+
+  const handleCreateTemporarySession = async (
+    request: CreateTemporarySessionRequest,
+  ) => {
+    const result = await createTemporarySession(request);
+    setCoordinatorState((current) =>
+      current
+        ? {
+            ...current,
+            temporarySessions: [
+              ...(current.temporarySessions ?? []).filter(
+                (session) => session.id !== result.session.id,
+              ),
+              result.session,
+            ],
+          }
+        : current,
+    );
+    setSelectedTemporarySessionId(result.session.id);
+    setContextInspectorTarget(null);
+    setSelectedView("temporary");
+    setMobileScreen("content");
+  };
+
+  const handleCloseTemporarySession = async (sessionId: string) => {
+    const session = temporarySessions.find((entry) => entry.id === sessionId);
+    if (!session) {
+      return;
+    }
+    const clientCloseTemporarySessionId =
+      temporaryCloseRequestIds.current.get(sessionId) ??
+      createClientId("temporary-close");
+    temporaryCloseRequestIds.current.set(
+      sessionId,
+      clientCloseTemporarySessionId,
+    );
+    try {
+      await closeTemporarySession(sessionId, {
+        clientCloseTemporarySessionId,
+      });
+      temporaryCloseRequestIds.current.delete(sessionId);
+      await refreshCoordinatorState();
+      if (selectedTemporarySessionId === sessionId) {
+        setSelectedTemporarySessionId(null);
+        if (projects.length > 0) {
+          selectProject(projects[0].id);
+        } else {
+          selectSettings();
+        }
+      }
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error
+          ? error.message
+          : "Temporary session close failed",
+      );
+      throw error;
+    }
+  };
+
+  const handleResumeTemporarySession = async (sessionId: string) => {
+    const clientResumeTemporarySessionId =
+      temporaryResumeRequestIds.current.get(sessionId) ??
+      createClientId("temporary-resume");
+    temporaryResumeRequestIds.current.set(
+      sessionId,
+      clientResumeTemporarySessionId,
+    );
+    const result = await resumeTemporarySession(sessionId, {
+      clientResumeTemporarySessionId,
+    });
+    temporaryResumeRequestIds.current.delete(sessionId);
+    // The response is the authoritative result of this mutation.  Do not
+    // immediately replace it with a potentially older /api/state snapshot:
+    // the SSE update and persistence write can arrive just after the HTTP
+    // response, especially for an empty draft that never contacts App Server.
+    setCoordinatorState((current) =>
+      current
+        ? {
+            ...current,
+            temporarySessions: [
+              ...(current.temporarySessions ?? []).filter(
+                (session) => session.id !== result.session.id,
+              ),
+              result.session,
+            ],
+          }
+        : current,
+    );
+    setContextInspectorTarget(null);
+    setSelectedTemporarySessionId(result.session.id);
+    setSelectedView("temporary");
+    setMobileScreen("content");
+  };
+
+  const setLocalSelection = (projectId: string, selection: Selection) => {
+    setContextInspectorTarget(null);
+    setMobileScreen("content");
+    dispatch({ type: "setActiveProject", projectId });
+
+    const project = projects.find((entry) => entry.id === projectId);
+    if (!project) {
+      return;
+    }
+
+    if (project.origin === "live") {
+      setLiveSelectionOverrides((current) => ({
+        ...current,
+        [projectId]: selection,
+      }));
+      return;
+    }
+
+    if (selection.kind === "document") {
+      dispatch({
+        type: "selectDocument",
+        projectId,
+        documentId: selection.documentId,
+      });
+    } else if (selection.kind === "conversation") {
+      dispatch({
+        type: "selectConversation",
+        projectId,
+        conversationId: selection.conversationId,
+      });
+    }
+  };
+
+  const selectMemoryDocument = (projectId: string, documentId: string) => {
+    const project = projects.find((entry) => entry.id === projectId);
+    if (project?.origin === "live") {
+      setContextInspectorTarget(null);
+      setSelectedArtifact(null);
+      setMemoryPreviewDocumentId(documentId);
+      return;
+    }
+
+    setLocalSelection(projectId, { kind: "document", documentId });
+  };
+
+  const toggleFolder = (projectId: string, folderId: string) => {
+    const project = projects.find((entry) => entry.id === projectId);
+    if (!project) {
+      return;
+    }
+
+    if (project.origin === "live") {
+      setCoordinatorState((current) =>
+        current
+          ? {
+              ...current,
+              projects: current.projects.map((entry) =>
+                entry.id === projectId
+                  ? {
+                      ...entry,
+                      expandedFolderIds: entry.expandedFolderIds.includes(
+                        folderId,
+                      )
+                        ? entry.expandedFolderIds.filter(
+                            (id) => id !== folderId,
+                          )
+                        : [...entry.expandedFolderIds, folderId],
+                    }
+                  : entry,
+              ),
+            }
+          : current,
+      );
+      return;
+    }
+
+    dispatch({
+      type: "toggleFolder",
+      projectId,
+      folderId,
+    });
+  };
+
+  const selectArtifact = (
+    projectId: string,
+    artifact: ArtifactDocumentMetadata | ArtifactArchiveMetadata,
+  ) => {
+    setMemoryPreviewDocumentId(null);
+    setContextInspectorTarget(null);
+    setSelectedArtifact({
+      projectId,
+      ownerId: artifact.ownerId,
+      reference:
+        "archiveReference" in artifact
+          ? artifact.archiveReference
+          : artifact.workerName + "/" + artifact.documentName,
+      metadata: artifact,
+    });
+  };
+
+  const handleInspectRepository = async (repoPath: string) => {
+    return inspectRepository({ repoPath });
+  };
+
+  const handleImportProject = async (request: {
+    repoPath: string;
+    projectName: string;
+    canonicalRoot: string;
+    expectedHead: string | null;
+  }) => {
+    const result = await importProject(request);
+    hasUserSelectedProject.current = true;
+    setContextInspectorTarget(null);
+    setSelectedProjectId(result.project.id);
+    setSelectedView("project");
+    setMobileScreen("content");
+    await refreshCoordinatorState();
+    return result;
+  };
+
+  const handleCloseProject = async (projectId: string) => {
+    const project = allProjects.find((entry) => entry.id === projectId);
+    if (!project) {
+      return;
+    }
+
+    if (project.origin !== "live") {
+      if (!demoMode) {
+        return;
+      }
+
+      dispatch({ type: "closeProject", projectId });
+      setContextInspectorTarget(null);
+      return;
+    }
+
+    setPendingProjectCloses((current) => ({
+      ...current,
+      [projectId]: true,
+    }));
+    try {
+      const response = await closeProject(projectId, {
+        clientCloseProjectId: createClientId("project-close"),
+      });
+      if (!response.accepted) {
+        await refreshCoordinatorState();
+        return;
+      }
+      setContextInspectorTarget(null);
+      await refreshCoordinatorState();
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Project close failed",
+      );
+      throw error;
+    } finally {
+      setPendingProjectCloses((current) => {
+        const next = { ...current };
+        delete next[projectId];
+        return next;
+      });
+    }
+  };
+
+  const handleRequestCloseProject = (projectId: string) => {
+    const project = allProjects.find((entry) => entry.id === projectId);
+    if (!project) {
+      return;
+    }
+
+    if (project.origin !== "live") {
+      if (demoMode) {
+        dispatch({ type: "closeProject", projectId });
+      }
+      return;
+    }
+
+    if (!pendingProjectCloses[projectId]) {
+      setCloseProjectTargetId(projectId);
+    }
+  };
+
+  const handleAddOwner = async (values: {
+    clientCreateOwnerId: string;
+    model?: string;
+    effort?: string;
+    presetId?: string;
+    name: string;
+    prompt: string;
+  }) => {
+    if (!activeProject) {
+      return;
+    }
+
+    if (activeProject.origin !== "live") {
+      if (!demoMode) {
+        return;
+      }
+
+      dispatch({
+        type: "addOwner",
+        projectId: activeProject.id,
+        presetId: values.presetId,
+        name: values.name,
+        prompt: values.prompt,
+      });
+      return;
+    }
+
+    if (!values.model) {
+      throw new Error("Model selection is required");
+    }
+    if (!values.effort) {
+      throw new Error("Reasoning effort selection is required");
+    }
+
+    const model = values.model;
+    const effort = values.effort;
+    const result = await createOwner(activeProject.id, {
+      ...values,
+      model,
+      effort,
+    });
+    setCoordinatorState((current) =>
+      current
+        ? {
+            ...current,
+            projects: current.projects.map((project) =>
+              project.id === result.project.id ? result.project : project,
+            ),
+          }
+        : current,
+    );
+    hasUserSelectedProject.current = true;
+    setSelectedProjectId(result.project.id);
+    void refreshCoordinatorState();
+  };
+
+  const handleSendMessage = async (request: {
+    body: string;
+    clientUserMessageId: string;
+    dispatchMode: UserDispatchMode;
+  }) => {
+    if (activeTemporarySession && activeConversation) {
+      const sessionId = activeTemporarySession.id;
+      const existingPending = pendingSendPromises.current.get(sessionId);
+      if (existingPending) {
+        if (
+          existingPending.clientUserMessageId === request.clientUserMessageId &&
+          existingPending.body === request.body &&
+          existingPending.dispatchMode === request.dispatchMode
+        ) {
+          return existingPending.promise;
+        }
+        throw new Error(
+          "clientUserMessageId conflicts with another in-flight message",
+        );
+      }
+      setLiveSendPhases((current) => ({
+        ...current,
+        [sessionId]: {
+          phase: "requesting",
+          clientUserMessageId: request.clientUserMessageId,
+          body: request.body,
+        },
+      }));
+      const promise = (async () => {
+        try {
+          await sendTemporarySessionMessage(sessionId, request);
+          setLiveSendPhases((current) => ({
+            ...current,
+            [sessionId]: {
+              phase: "working",
+              clientUserMessageId: request.clientUserMessageId,
+              body: request.body,
+            },
+          }));
+        } catch (error) {
+          setLiveSendPhases((current) => {
+            const next = { ...current };
+            delete next[sessionId];
+            return next;
+          });
+          setCoordinatorError(
+            error instanceof Error ? error.message : "Send message failed",
+          );
+          throw error;
+        } finally {
+          pendingSendPromises.current.delete(sessionId);
+          void refreshCoordinatorState();
+        }
+      })();
+      pendingSendPromises.current.set(sessionId, {
+        clientUserMessageId: request.clientUserMessageId,
+        body: request.body,
+        dispatchMode: request.dispatchMode,
+        promise,
+      });
+      return promise;
+    }
+
+    if (!activeProject || !selectedConversation) {
+      return;
+    }
+
+    if (activeProject.origin !== "live") {
+      if (!demoMode) {
+        return;
+      }
+
+      dispatch({
+        type: "appendMessage",
+        projectId: activeProject.id,
+        conversationId: selectedConversation.id,
+        body: request.body,
+      });
+      return;
+    }
+
+    if (!selectedAgent) {
+      return;
+    }
+
+    const existingPending = pendingSendPromises.current.get(selectedAgent.id);
+    if (existingPending) {
+      if (
+        existingPending.clientUserMessageId === request.clientUserMessageId &&
+        existingPending.body === request.body &&
+        existingPending.dispatchMode === request.dispatchMode
+      ) {
+        return existingPending.promise;
+      }
+
+      throw new Error(
+        "clientUserMessageId conflicts with another in-flight message",
+      );
+    }
+
+    setLiveSendPhases((current) => ({
+      ...current,
+      [selectedAgent.id]: {
+        phase: "requesting",
+        clientUserMessageId: request.clientUserMessageId,
+        body: request.body,
+      },
+    }));
+
+    const agentId = selectedAgent.id;
+    const promise = (async () => {
+      try {
+        if (selectedAgent.kind === "worker") {
+          await sendWorkerMessage(agentId, request);
+        } else {
+          await sendMessage(agentId, request);
+        }
+        setLiveSendPhases((current) => ({
+          ...current,
+          [agentId]: {
+            phase: "working",
+            clientUserMessageId: request.clientUserMessageId,
+            body: request.body,
+          },
+        }));
+      } catch (error) {
+        setLiveSendPhases((current) => {
+          const next = { ...current };
+          delete next[agentId];
+          return next;
+        });
+        setCoordinatorError(
+          error instanceof Error ? error.message : "Send message failed",
+        );
+        throw error;
+      } finally {
+        pendingSendPromises.current.delete(agentId);
+        void refreshCoordinatorState();
+      }
+    })();
+
+    pendingSendPromises.current.set(agentId, {
+      clientUserMessageId: request.clientUserMessageId,
+      body: request.body,
+      dispatchMode: request.dispatchMode,
+      promise,
+    });
+
+    return promise;
+  };
+
+  const selectedQueueTarget = () => {
+    if (activeTemporarySession) {
+      return {
+        kind: "temporary-session" as const,
+        id: activeTemporarySession.id,
+      };
+    }
+    if (selectedAgent?.kind === "worker") {
+      return { kind: "worker" as const, id: selectedAgent.id };
+    }
+    if (selectedAgent?.kind === "owner") {
+      return { kind: "owner" as const, id: selectedAgent.id };
+    }
+    return undefined;
+  };
+
+  const handleRetryQueuedMessage = async (clientUserMessageId: string) => {
+    const target = selectedQueueTarget();
+    if (!target) {
+      return;
+    }
+    try {
+      await retryQueuedMessage(target, clientUserMessageId);
+      await refreshCoordinatorState();
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Retry queued message failed",
+      );
+      throw error;
+    }
+  };
+
+  const handleRemoveQueuedMessage = async (clientUserMessageId: string) => {
+    const target = selectedQueueTarget();
+    if (!target) {
+      return;
+    }
+    try {
+      await removeQueuedMessage(target, clientUserMessageId);
+      await refreshCoordinatorState();
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Remove queued message failed",
+      );
+      throw error;
+    }
+  };
+
+  const handleResendMessage = async (clientUserMessageId: string) => {
+    const target = selectedQueueTarget();
+    if (!target) return;
+    await resendAcceptedMessage(target, clientUserMessageId);
+    await refreshCoordinatorState();
+  };
+
+  const handleInterruptAgent = async () => {
+    if (activeTemporarySession) {
+      try {
+        await interruptTemporarySession(activeTemporarySession.id);
+      } catch (error) {
+        setCoordinatorError(
+          error instanceof Error ? error.message : "Interrupt failed",
+        );
+      } finally {
+        await refreshCoordinatorState();
+      }
+      return;
+    }
+
+    if (!activeProject || !selectedAgent) {
+      return;
+    }
+
+    if (activeProject.origin !== "live") {
+      if (!demoMode) {
+        return;
+      }
+
+      dispatch({
+        type: "interruptAgent",
+        projectId: activeProject.id,
+        agentId: selectedAgent.id,
+      });
+      return;
+    }
+
+    try {
+      if (selectedAgent.kind === "worker") {
+        await interruptWorker(selectedAgent.id);
+      } else {
+        await interruptOwner(selectedAgent.id);
+      }
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Interrupt failed",
+      );
+    } finally {
+      await refreshCoordinatorState();
+    }
+  };
+
+  const handleUpdateOwnerModel = async (
+    ownerId: string,
+    model: string,
+    effort: string,
+  ) => {
+    if (ownerModelPendingByOwnerId[ownerId]) {
+      return;
+    }
+
+    setOwnerModelPendingByOwnerId((current) => ({
+      ...current,
+      [ownerId]: true,
+    }));
+    try {
+      await updateOwnerModel(ownerId, {
+        clientSetOwnerModelId: createClientId("owner-model"),
+        model,
+        effort,
+      });
+      await refreshCoordinatorState();
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Owner model update failed",
+      );
+      throw error;
+    } finally {
+      setOwnerModelPendingByOwnerId((current) => {
+        const next = { ...current };
+        delete next[ownerId];
+        return next;
+      });
+    }
+  };
+
+  const handleRespondAction = async (
+    actionId: string,
+    request: Parameters<typeof respondAction>[1],
+  ) => {
+    try {
+      await respondAction(actionId, request);
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Action response failed",
+      );
+      throw error;
+    } finally {
+      await refreshCoordinatorState();
+    }
+  };
+
+  const handleDeleteOwner = async (request: DeleteOwnerRequest) => {
+    if (!deleteOwnerId) {
+      return;
+    }
+
+    setDeleteOwnerPending(true);
+    try {
+      const result = await deleteOwner(deleteOwnerId, request);
+      setContextInspectorTarget(null);
+      setCoordinatorState((current) =>
+        current
+          ? {
+              ...current,
+              activeProjectId: result.project.id,
+              projects: current.projects.map((project) =>
+                project.id === result.project.id ? result.project : project,
+              ),
+            }
+          : current,
+      );
+      setDeleteOwnerId(null);
+      await refreshCoordinatorState();
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Delete Owner failed",
+      );
+      throw error;
+    } finally {
+      setDeleteOwnerPending(false);
+    }
+  };
+
+  const handleCloseWorker = async (request: CloseWorkerRequest) => {
+    if (!closeWorkerId) {
+      return;
+    }
+    setCloseWorkerPending(true);
+    try {
+      const result = await closeWorker(closeWorkerId, request);
+      setContextInspectorTarget(null);
+      setCoordinatorState((current) =>
+        current
+          ? {
+              ...current,
+              activeProjectId: result.project.id,
+              projects: current.projects.map((project) =>
+                project.id === result.project.id ? result.project : project,
+              ),
+            }
+          : current,
+      );
+      setSelectedArtifact(null);
+      setCloseWorkerId(null);
+      void refreshProjectArtifacts(result.project.id);
+      await refreshCoordinatorState();
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Close Worker failed",
+      );
+      throw error;
+    } finally {
+      setCloseWorkerPending(false);
+    }
+  };
+
+  const handleArtifactStorageModeChange = async (mode: ArtifactStorageMode) => {
+    if (!activeProject || activeProject.origin !== "live") {
+      return;
+    }
+    setArtifactStoragePending(true);
+    setArtifactStorageError(null);
+    try {
+      const config = await updateProjectArtifactStorage(activeProject.id, mode);
+      setCoordinatorState((current) =>
+        current
+          ? {
+              ...current,
+              projects: current.projects.map((project) =>
+                project.id === activeProject.id
+                  ? { ...project, artifactStorage: config }
+                  : project,
+              ),
+            }
+          : current,
+      );
+    } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Artifact storage update failed";
+      setArtifactStorageError(message);
+      throw error;
+    } finally {
+      setArtifactStoragePending(false);
+    }
+  };
+
+  const handleCompactOwner = async (ownerId: string) => {
+    const targetOwner = projects
+      .flatMap((project) => project.agents)
+      .find((agent) => agent.id === ownerId);
+    if (!targetOwner || targetOwner.kind !== "owner") {
+      return;
+    }
+
+    if (compactPendingByOwnerId[ownerId]) {
+      return;
+    }
+
+    setCompactPendingByOwnerId((current) => ({ ...current, [ownerId]: true }));
+    try {
+      await compactOwner(ownerId, {
+        clientCompactionId: createClientId("owner-compact"),
+      });
+      await refreshCoordinatorState();
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Context compaction failed",
+      );
+      throw error;
+    } finally {
+      setCompactPendingByOwnerId((current) => {
+        const next = { ...current };
+        delete next[ownerId];
+        return next;
+      });
+    }
+  };
+
+  const deleteTargetProject = deleteOwnerId
+    ? projects.find((project) =>
+        project.agents.some((agent) => agent.id === deleteOwnerId),
+      )
+    : undefined;
+  const deleteTargetOwner = deleteTargetProject?.agents.find(
+    (agent) => agent.id === deleteOwnerId,
+  );
+  const closeWorkerTargetProject = closeWorkerId
+    ? projects.find((project) =>
+        project.agents.some((agent) => agent.id === closeWorkerId),
+      )
+    : undefined;
+  const closeWorkerTarget = closeWorkerTargetProject?.agents.find(
+    (agent) => agent.id === closeWorkerId && agent.kind === "worker",
+  );
+  const compactTargetProject = compactConfirmOwnerId
+    ? projects.find((project) =>
+        project.agents.some((agent) => agent.id === compactConfirmOwnerId),
+      )
+    : undefined;
+  const compactTargetOwner = compactTargetProject?.agents.find(
+    (agent) => agent.id === compactConfirmOwnerId,
+  );
+  const closeProjectTarget = closeProjectTargetId
+    ? allProjects.find((project) => project.id === closeProjectTargetId)
+    : undefined;
+
+  const runtimeBadgeTone = bannerTone(runtime, coordinatorError);
+  const runtimeLabel = liveBannerLabel(runtime, coordinatorError);
+  const activeTabId =
+    selectedView === "settings"
+      ? "system-settings"
+      : selectedView === "temporary"
+        ? (activeTemporarySession?.id ?? "")
+        : selectedProjectId;
+  const hasSidebar = selectedView === "project" && Boolean(activeProject);
+  const hasMemoryPreview = Boolean(
+    selectedView === "project" && previewDocument,
+  );
+  const artifactTreeData = activeProject
+    ? (artifactDataByProjectId[activeProject.id] ?? {
+        active: [],
+        archived: [],
+        loading: false,
+      })
+    : { active: [], archived: [], loading: false };
+  const selectedArtifactCacheKey = selectedArtifact
+    ? selectedArtifact.projectId +
+      "\u0000" +
+      selectedArtifact.ownerId +
+      "\u0000" +
+      selectedArtifact.reference
+    : undefined;
+  const selectedArtifactContent = selectedArtifactCacheKey
+    ? artifactContentCache[selectedArtifactCacheKey]
+    : undefined;
+  const hasArtifactPreview = Boolean(
+    selectedView === "project" &&
+    selectedArtifact &&
+    selectedArtifact.projectId === activeProject?.id,
+  );
+  const hasContextInspector = Boolean(contextInspectorTarget);
+
+  return (
+    <div className="app-shell">
+      {runtime.status !== "ready" || coordinatorError ? (
+        <div className="demo-banner">
+          <span className="demo-banner__label">Coordinator</span>
+          <Badge label={runtime.status} tone={runtimeBadgeTone} />
+          <span className="demo-banner__text">{runtimeLabel}</span>
+        </div>
+      ) : null}
+
+      <ProjectTabs
+        projects={projects}
+        temporarySessions={openTemporarySessions}
+        activeTabId={activeTabId}
+        onSelectProject={selectProject}
+        onCloseProject={handleRequestCloseProject}
+        pendingProjectIds={pendingProjectCloses}
+        onOpenSettings={selectSettings}
+        onOpenRepository={() => setRepositoryDialogOpen(true)}
+        onSelectTemporarySession={selectTemporarySession}
+        onCloseTemporarySession={(sessionId) => {
+          void handleCloseTemporarySession(sessionId);
+        }}
+        onOpenTemporarySession={() => setTemporarySessionDialogOpen(true)}
+        onOpenResumeTemporarySession={() =>
+          setResumeTemporarySessionDialogOpen(true)
+        }
+      />
+
+      <div
+        className="workspace"
+        data-mobile-screen={mobileScreen}
+        data-has-sidebar={hasSidebar}
+        data-has-memory-preview={hasMemoryPreview}
+        data-has-artifact-preview={hasArtifactPreview}
+        data-has-context-inspector={hasContextInspector}
+      >
+        {selectedView === "project" && activeProject ? (
+          <Sidebar
+            project={activeProject}
+            previewDocumentId={
+              activeProject.origin === "live"
+                ? (memoryPreviewDocumentId ?? undefined)
+                : undefined
+            }
+            onToggleFolder={(folderId) =>
+              toggleFolder(activeProject.id, folderId)
+            }
+            onSelectDocument={(documentId) =>
+              selectMemoryDocument(activeProject.id, documentId)
+            }
+            onSelectConversation={(conversationId) => {
+              setSelectedArtifact(null);
+              setLocalSelection(activeProject.id, {
+                kind: "conversation",
+                conversationId,
+              });
+            }}
+            onOpenAddOwner={() => setOwnerDialogOpen(true)}
+            artifacts={artifactTreeData.active}
+            archivedArtifacts={artifactTreeData.archived}
+            artifactLoading={artifactTreeData.loading}
+            artifactError={artifactTreeData.error}
+            selectedArtifactKey={
+              selectedArtifact
+                ? selectedArtifact.ownerId +
+                  "\u0000" +
+                  selectedArtifact.reference
+                : undefined
+            }
+            onSelectArtifact={(artifact) =>
+              selectArtifact(activeProject.id, artifact)
+            }
+            onStorageModeChange={handleArtifactStorageModeChange}
+            storageModePending={artifactStoragePending}
+            storageModeError={artifactStorageError ?? undefined}
+            projectClosePending={
+              pendingProjectCloses[activeProject.id] === true
+            }
+          />
+        ) : null}
+
+        {selectedView === "settings" ? (
+          <SystemSettingsPane
+            runtimeBadgeTone={runtimeBadgeTone}
+            runtimeLabel={
+              runtime.status === "ready" && !coordinatorError
+                ? undefined
+                : runtimeLabel
+            }
+            status={systemSettingsState.status}
+            snapshot={systemSettingsState.snapshot}
+            error={systemSettingsState.error}
+            lastRefreshedAt={systemSettingsState.lastRefreshedAt}
+            showBackButton={mobileScreen === "content"}
+            onBack={() => setMobileScreen("navigation")}
+            onRefresh={() => {
+              void refreshSystemSettings();
+              void refreshPromptCatalog();
+              void refreshWorkerPresetCatalog();
+            }}
+            promptCatalogState={promptCatalogState}
+            onSavePrompt={handleSavePrompt}
+            workerPresetCatalogState={workerPresetCatalogState}
+            onCreateWorkerPreset={handleCreateWorkerPreset}
+            onConfirmWorkerPresetDraft={handleConfirmWorkerPresetDraft}
+            onUpdateWorkerPreset={handleUpdateWorkerPreset}
+            onDeleteWorkerPreset={handleDeleteWorkerPreset}
+            onResetWorkerPreset={handleResetWorkerPreset}
+          />
+        ) : (
+          <ContentPane
+            project={selectedView === "project" ? activeProject : undefined}
+            temporarySession={
+              selectedView === "temporary" ? activeTemporarySession : undefined
+            }
+            document={
+              selectedView === "project" && activeProject?.origin !== "live"
+                ? selectedDocument
+                : undefined
+            }
+            documentLoading={
+              selectedDocumentCacheKey !== undefined &&
+              memoryDocumentLoadingKey === selectedDocumentCacheKey
+            }
+            conversation={activeConversation}
+            agent={selectedView === "project" ? selectedAgent : undefined}
+            modelCatalog={liveModelCatalog}
+            liveSendPhase={
+              selectedView === "temporary" && activeTemporarySession
+                ? liveSendPhases[activeTemporarySession.id]
+                : selectedAgent
+                  ? liveSendPhases[selectedAgent.id]
+                  : undefined
+            }
+            showBackButton={mobileScreen === "content"}
+            onBack={() => setMobileScreen("navigation")}
+            onOpenRepository={() => setRepositoryDialogOpen(true)}
+            onOpenAddOwner={() => setOwnerDialogOpen(true)}
+            onOpenDeleteOwner={() => {
+              if (
+                selectedAgent?.kind === "owner" &&
+                selectedAgent.origin === "live"
+              ) {
+                setDeleteOwnerId(selectedAgent.id);
+                return;
+              }
+              if (
+                selectedAgent?.kind === "worker" &&
+                selectedAgent.origin === "live"
+              ) {
+                setCloseWorkerId(selectedAgent.id);
+              }
+            }}
+            deleteOwnerPending={deleteOwnerPending || closeWorkerPending}
+            projectClosePending={
+              selectedView === "project" && activeProject
+                ? pendingProjectCloses[activeProject.id] === true
+                : false
+            }
+            onCompactOwner={() => {
+              if (
+                selectedAgent?.kind === "owner" &&
+                selectedAgent.origin === "live"
+              ) {
+                setCompactConfirmOwnerId(selectedAgent.id);
+              }
+            }}
+            compactPending={
+              selectedAgent ? compactPendingByOwnerId[selectedAgent.id] : false
+            }
+            ownerModelPending={
+              selectedAgent
+                ? ownerModelPendingByOwnerId[selectedAgent.id]
+                : false
+            }
+            onChangeOwnerModel={(model, effort) => {
+              if (
+                selectedAgent?.kind === "owner" &&
+                selectedAgent.origin === "live"
+              ) {
+                return handleUpdateOwnerModel(selectedAgent.id, model, effort);
+              }
+            }}
+            onSendMessage={handleSendMessage}
+            onInterruptAgent={() => {
+              void handleInterruptAgent();
+            }}
+            onRespondAction={handleRespondAction}
+            onSelectConversation={(conversationId) => {
+              if (activeProject) {
+                setLocalSelection(activeProject.id, {
+                  kind: "conversation",
+                  conversationId,
+                });
+              }
+            }}
+            onRetryQueuedMessage={handleRetryQueuedMessage}
+            onRemoveQueuedMessage={handleRemoveQueuedMessage}
+            onResendMessage={handleResendMessage}
+            onInspectContext={() => {
+              if (selectedView === "temporary" && activeTemporarySession) {
+                setMemoryPreviewDocumentId(null);
+                setContextInspectorTarget({
+                  kind: "temporary-session",
+                  id: activeTemporarySession.id,
+                  threadId: activeTemporarySession.threadId,
+                });
+              } else if (selectedAgent?.kind === "owner" && activeProject) {
+                setMemoryPreviewDocumentId(null);
+                setContextInspectorTarget({
+                  kind: "owner",
+                  id: selectedAgent.id,
+                  projectId: activeProject.id,
+                  threadId: selectedAgent.threadId ?? "",
+                });
+              } else if (selectedAgent?.kind === "worker" && activeProject) {
+                setMemoryPreviewDocumentId(null);
+                setContextInspectorTarget({
+                  kind: "worker",
+                  id: selectedAgent.id,
+                  projectId: activeProject.id,
+                  threadId: selectedAgent.threadId ?? "",
+                });
+              }
+            }}
+          />
+        )}
+
+        {hasArtifactPreview && selectedArtifact ? (
+          <ArtifactPreview
+            artifact={selectedArtifact.metadata}
+            markdown={selectedArtifactContent?.markdown}
+            loading={
+              selectedArtifactCacheKey !== undefined &&
+              artifactContentLoadingKey === selectedArtifactCacheKey
+            }
+            error={
+              selectedArtifactCacheKey
+                ? artifactContentError[selectedArtifactCacheKey]
+                : undefined
+            }
+            onClose={() => setSelectedArtifact(null)}
+            onRetry={() => {
+              if (!selectedArtifactCacheKey) return;
+              setArtifactContentCache((current) => {
+                const next = { ...current };
+                delete next[selectedArtifactCacheKey];
+                return next;
+              });
+            }}
+          />
+        ) : hasMemoryPreview && previewDocument && previewDocumentCacheKey ? (
+          <MemoryPreview
+            memoryDocument={previewDocument}
+            documentPath={previewDocument.path ?? previewDocument.name}
+            loading={memoryDocumentLoadingKey === previewDocumentCacheKey}
+            onClose={() => setMemoryPreviewDocumentId(null)}
+          />
+        ) : null}
+        {contextInspectorTarget ? (
+          <ContextInspector
+            key={
+              contextInspectorTarget.kind +
+              ":" +
+              contextInspectorTarget.id +
+              ":" +
+              contextInspectorTarget.threadId
+            }
+            target={contextInspectorTarget}
+            onClose={() => setContextInspectorTarget(null)}
+            onPreviewMemory={(documentId) => {
+              if (activeProject) {
+                setContextInspectorTarget(null);
+                setMemoryPreviewDocumentId(documentId);
+              }
+            }}
+          />
+        ) : null}
+      </div>
+
+      <OpenRepositoryDialog
+        open={isRepositoryDialogOpen}
+        existingProjectNames={allProjects.map((project) => project.name)}
+        onClose={() => setRepositoryDialogOpen(false)}
+        onInspectRepository={handleInspectRepository}
+        onImportProject={handleImportProject}
+      />
+
+      <AddOwnerDialog
+        open={isOwnerDialogOpen}
+        liveMode={activeProject?.origin === "live"}
+        modelCatalog={liveModelCatalog}
+        promptCatalog={promptCatalogState.snapshot}
+        onClose={() => setOwnerDialogOpen(false)}
+        onAddOwner={(values) => handleAddOwner(values)}
+      />
+
+      {closeProjectTarget && closeProjectTarget.origin === "live" ? (
+        <CloseProjectDialog
+          open={Boolean(closeProjectTargetId)}
+          project={closeProjectTarget}
+          onClose={() => setCloseProjectTargetId(null)}
+          onConfirm={() => handleCloseProject(closeProjectTarget.id)}
+        />
+      ) : null}
+
+      <TemporarySessionDialog
+        open={isTemporarySessionDialogOpen}
+        modelCatalog={liveModelCatalog}
+        promptCatalog={promptCatalogState.snapshot}
+        onClose={() => setTemporarySessionDialogOpen(false)}
+        onCreate={handleCreateTemporarySession}
+      />
+
+      <ResumeTemporarySessionDialog
+        open={isResumeTemporarySessionDialogOpen}
+        sessions={resumableTemporarySessions}
+        onClose={() => setResumeTemporarySessionDialogOpen(false)}
+        onResume={handleResumeTemporarySession}
+      />
+
+      {compactTargetOwner && compactTargetOwner.kind === "owner" ? (
+        <CompactContextDialog
+          open={Boolean(compactConfirmOwnerId)}
+          owner={compactTargetOwner}
+          onClose={() => setCompactConfirmOwnerId(null)}
+          onConfirm={() =>
+            compactConfirmOwnerId
+              ? handleCompactOwner(compactConfirmOwnerId)
+              : Promise.resolve()
+          }
+        />
+      ) : null}
+
+      {deleteTargetProject && deleteTargetOwner ? (
+        <DeleteOwnerDialog
+          open={Boolean(deleteOwnerId)}
+          project={deleteTargetProject}
+          owner={deleteTargetOwner}
+          onClose={() => setDeleteOwnerId(null)}
+          onDelete={handleDeleteOwner}
+        />
+      ) : null}
+      {closeWorkerTargetProject && closeWorkerTarget ? (
+        <CloseWorkerDialog
+          open={Boolean(closeWorkerId)}
+          project={closeWorkerTargetProject}
+          worker={closeWorkerTarget}
+          onClose={() => setCloseWorkerId(null)}
+          onCloseWorker={handleCloseWorker}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+export default App;

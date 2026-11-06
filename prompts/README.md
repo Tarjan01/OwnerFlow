@@ -1,0 +1,60 @@
+# Prompt Registry
+
+`prompts/` is the source of model-facing text that OwnerFlow ships and loads.
+Only the files listed below are runtime prompt sources. New implementation or
+audit handoffs belong in `/tmp/codex`, not in this directory.
+
+## Runtime files
+
+```text
+prompts/
+├── build/
+│   ├── single-owner-owner-developer-instruction.md
+│   ├── task-agent-template.md
+│   └── temporary-session-developer-instruction.md
+├── profiles/
+│   └── owners/
+│       ├── ai-owner.md
+│       ├── backend-owner.md
+│       └── frontend-owner.md
+├── seeds/
+│   └── workers/
+│       ├── experiment-worker.md
+│       ├── implementation-worker.md
+│       ├── research-worker.md
+│       └── review-worker.md
+├── system/
+│   ├── owner.md
+│   └── worker-prompt.md
+└── tools/
+    ├── memory/       # memory_list/read/create/update/delete
+    ├── owner/        # Owner-only Worker, Artifact, and source-sync tools
+    └── worker/       # artifact_submit and worker_notify_owner
+```
+
+`system/owner.md` and `build/single-owner-owner-developer-instruction.md` are
+combined for live Owner threads. `system/worker-prompt.md`,
+`build/task-agent-template.md`, and the selected seed are combined for live
+Workers. The Temporary Session template is combined with its selected preset.
+Existing threads retain their rendered prompt snapshot; editing a prompt only
+affects new threads.
+
+## MCP visibility
+
+Owner threads receive all five Memory tools, Worker management tools, Artifact
+read tools, and source synchronization. Worker threads receive only
+`memory_list`, `memory_read`, `artifact_submit`, and `worker_notify_owner`.
+Workers cannot see or call Memory write tools. Temporary and unknown MCP kinds
+receive no OwnerFlow tools. The Coordinator also checks the authenticated
+thread binding before executing a tool call.
+
+## Editing
+
+System Settings exposes the same runtime catalog through `/api/prompts`, with
+expected-text conflict checks. Direct edits to the files above are also
+loaded for new threads. Worker preset records are stored in the OwnerFlow
+application data directory; `seeds/workers/` provides their reset sources.
+
+Project Memory is separate from this prompt registry. It lives in the imported
+source repository's `FlowMemory/` and is changed only through the Owner's
+Memory MCP tools.

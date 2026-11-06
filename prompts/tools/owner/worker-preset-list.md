@@ -1,0 +1,1 @@
+List confirmed Worker presets available for reuse. Configured `modelContextWindow` and `modelAutoCompactTokenLimit` values are positive token counts; omitted values inherit Codex configuration. Use `worker_preset_read` for one preset's full configuration and system prompt.

@@ -1,0 +1,541 @@
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import {
+  OWNER_MCP_TOOL_NAMES,
+  MCP_TOOL_SCHEMAS,
+  WORKER_MCP_TOOL_NAMES,
+  type McpToolName,
+} from "@ownerflow/shared";
+import { readMcpToolDescriptions } from "./promptRegistry";
+import { MCP_SERVER_NAME } from "./mcp/constants";
+
+export { MCP_SERVER_NAME } from "./mcp/constants";
+
+export function allowedMcpToolNamesForKind(
+  kind: string | undefined,
+): readonly McpToolName[] {
+  if (kind === "owner") {
+    return OWNER_MCP_TOOL_NAMES;
+  }
+  if (kind === "worker") {
+    return WORKER_MCP_TOOL_NAMES;
+  }
+  return [];
+}
+
+export interface McpServerLaunchSpec {
+  command: string;
+  args: Array<string>;
+}
+
+export function getMcpServerLaunchSpec(): McpServerLaunchSpec {
+  const bundledPath = fileURLToPath(new URL("./mcp.js", import.meta.url));
+  if (existsSync(bundledPath)) {
+    return { command: process.execPath, args: [bundledPath] };
+  }
+
+  const sourcePath = fileURLToPath(new URL("./mcp.ts", import.meta.url));
+  const workspaceRoot = fileURLToPath(new URL("../../../", import.meta.url));
+  return {
+    command: "pnpm",
+    args: [
+      "--dir",
+      workspaceRoot,
+      "--filter",
+      "@ownerflow/coordinator",
+      "exec",
+      "tsx",
+      sourcePath,
+    ],
+  };
+}
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number;
+  method?: string;
+  params?: unknown;
+  result?: unknown;
+  error?: { code?: number; message?: string; data?: unknown };
+}
+
+interface McpServerSessionOptions {
+  endpoint: string;
+  token: string;
+  write: (message: Record<string, unknown>) => void;
+  allowedToolNames?: readonly McpToolName[];
+  fetchImpl?: typeof fetch;
+  requestTimeoutMs?: number;
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (error: Error) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolvePromise!: (value: T) => void;
+  let rejectPromise!: (error: Error) => void;
+  const promise = new Promise<T>((resolve, reject) => {
+    resolvePromise = resolve;
+    rejectPromise = (error) => reject(error);
+  });
+  return { promise, resolve: resolvePromise, reject: rejectPromise };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function getString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function jsonRpcError(
+  id: string | number | undefined,
+  code: number,
+  message: string,
+): Record<string, unknown> {
+  return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
+}
+
+function safeResultText(result: Record<string, unknown>): string {
+  if (result.status === "succeeded" && result.operation === "read") {
+    return getString(result.markdown) ?? getString(result.message) ?? "";
+  }
+  try {
+    return JSON.stringify(result);
+  } catch {
+    return getString(result.message) ?? "Project Memory operation failed";
+  }
+}
+
+function toToolResult(result: unknown): Record<string, unknown> {
+  const record = isRecord(result)
+    ? result
+    : {
+        status: "failed",
+        operation: "unknown",
+        message: "Coordinator returned an invalid Memory result",
+      };
+  const successful = record.status === "succeeded" || record.accepted === true;
+  return {
+    content: [{ type: "text", text: safeResultText(record) }],
+    structuredContent: record,
+    isError: !successful,
+  };
+}
+
+function validateArguments(
+  name: McpToolName,
+  value: unknown,
+): Record<string, unknown> {
+  const args = value === undefined ? {} : value;
+  if (!isRecord(args)) {
+    throw new Error("Tool arguments must be an object");
+  }
+  const schema = MCP_TOOL_SCHEMAS[name];
+  for (const key of Object.keys(args)) {
+    if (!(key in schema.properties)) {
+      throw new Error("Unknown " + name + " argument: " + key);
+    }
+  }
+  for (const key of schema.required ?? []) {
+    if (typeof args[key] !== schema.properties[key]?.type) {
+      throw new Error(
+        name +
+          " requires a " +
+          schema.properties[key]?.type +
+          " " +
+          key +
+          " argument",
+      );
+    }
+  }
+  for (const [key, property] of Object.entries(schema.properties)) {
+    if (args[key] !== undefined && typeof args[key] !== property.type) {
+      throw new Error(
+        name + " argument " + key + " must be a " + property.type,
+      );
+    }
+    if (
+      property.type === "number" &&
+      args[key] !== undefined &&
+      !Number.isFinite(args[key])
+    ) {
+      throw new Error(name + " argument " + key + " must be finite");
+    }
+    if (
+      property.minimum !== undefined &&
+      args[key] !== undefined &&
+      (args[key] as number) < property.minimum
+    ) {
+      throw new Error(
+        name + " argument " + key + " must be at least " + property.minimum,
+      );
+    }
+    if (
+      property.multipleOf !== undefined &&
+      args[key] !== undefined &&
+      (args[key] as number) % property.multipleOf !== 0
+    ) {
+      throw new Error(
+        name +
+          " argument " +
+          key +
+          " must be a multiple of " +
+          property.multipleOf,
+      );
+    }
+    if (
+      args[key] !== undefined &&
+      property.enum &&
+      !property.enum.includes(args[key] as string)
+    ) {
+      throw new Error(
+        name +
+          " argument " +
+          key +
+          " must be one of: " +
+          property.enum.join(", "),
+      );
+    }
+  }
+  return args;
+}
+
+function approvalWasAccepted(value: unknown): boolean {
+  if (!isRecord(value) || value.action !== "accept") {
+    return false;
+  }
+  const content = value.content;
+  return isRecord(content) && content.confirm === true;
+}
+
+export class McpServerSession {
+  private readonly fetchImpl: typeof fetch;
+  private readonly requestTimeoutMs: number;
+  private readonly allowedToolNames: readonly McpToolName[];
+  private readonly pending = new Map<string, Deferred<unknown>>();
+  private nextId = 1;
+
+  constructor(private readonly options: McpServerSessionOptions) {
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
+    this.allowedToolNames = options.allowedToolNames ?? OWNER_MCP_TOOL_NAMES;
+  }
+
+  async handleLine(line: string): Promise<void> {
+    let message: JsonRpcRequest;
+    try {
+      message = JSON.parse(line) as JsonRpcRequest;
+    } catch {
+      this.options.write(jsonRpcError(undefined, -32700, "Parse error"));
+      return;
+    }
+
+    if (
+      message.id !== undefined &&
+      ("result" in message || "error" in message)
+    ) {
+      const pending = this.pending.get(String(message.id));
+      if (!pending) {
+        return;
+      }
+      this.pending.delete(String(message.id));
+      if (message.error) {
+        pending.reject(
+          new Error(message.error.message ?? "MCP request failed"),
+        );
+      } else {
+        pending.resolve(message.result);
+      }
+      return;
+    }
+
+    if (!message.method) {
+      return;
+    }
+    if (
+      message.method === "initialized" ||
+      message.method === "notifications/cancelled"
+    ) {
+      return;
+    }
+
+    try {
+      const result = await this.handleRequest(
+        message.method,
+        message.params,
+        message.id,
+      );
+      if (message.id !== undefined) {
+        this.options.write({ jsonrpc: "2.0", id: message.id, result });
+      }
+    } catch (error) {
+      if (message.id !== undefined) {
+        this.options.write(
+          jsonRpcError(
+            message.id,
+            -32600,
+            error instanceof Error ? error.message : "MCP request failed",
+          ),
+        );
+      }
+    }
+  }
+
+  close(): void {
+    for (const entry of this.pending.values()) {
+      entry.reject(new Error("MCP server closed"));
+    }
+    this.pending.clear();
+  }
+
+  private async handleRequest(
+    method: string,
+    params: unknown,
+    requestId?: string | number,
+  ): Promise<unknown> {
+    if (method === "initialize") {
+      const protocolVersion =
+        getString(isRecord(params) ? params.protocolVersion : undefined) ??
+        "2025-06-18";
+      return {
+        protocolVersion,
+        capabilities: { tools: {} },
+        serverInfo: { name: MCP_SERVER_NAME, version: "0.0.0" },
+      };
+    }
+    if (method === "ping") {
+      return {};
+    }
+    if (method === "tools/list") {
+      const descriptions = readMcpToolDescriptions();
+      return {
+        tools: this.allowedToolNames.map((name) => ({
+          name,
+          description: descriptions[name],
+          inputSchema: MCP_TOOL_SCHEMAS[name],
+          annotations: {
+            readOnlyHint:
+              name === "memory_list" ||
+              name === "memory_read" ||
+              name === "worker_list" ||
+              name === "worker_preset_list" ||
+              name === "worker_read" ||
+              name === "worker_preset_read" ||
+              name === "artifact_list" ||
+              name === "artifact_read",
+            destructiveHint:
+              name === "memory_delete" ||
+              name === "worker_interrupt" ||
+              name === "worker_close",
+            idempotentHint:
+              name !== "memory_create" &&
+              name !== "create_worker" &&
+              name !== "worker_notify_owner",
+          },
+        })),
+      };
+    }
+    if (method === "tools/call") {
+      return this.handleToolCall(params, requestId);
+    }
+    throw new Error("Unsupported MCP method: " + method);
+  }
+
+  private async handleToolCall(
+    params: unknown,
+    requestId?: string | number,
+  ): Promise<unknown> {
+    if (!isRecord(params)) {
+      throw new Error("tools/call params must be an object");
+    }
+    const name = params.name;
+    if (
+      typeof name !== "string" ||
+      !this.allowedToolNames.includes(name as McpToolName)
+    ) {
+      throw new Error("Unknown OwnerFlow tool");
+    }
+    const toolName = name as McpToolName;
+    const args = validateArguments(toolName, params.arguments);
+    const operation = toolName.replace("memory_", "");
+    const path = typeof args.path === "string" ? args.path : undefined;
+    const baseRequest: Record<string, unknown> = {
+      operation,
+      stage: "execute",
+      ...(path ? { path } : {}),
+      ...(typeof args.markdown === "string" ? { markdown: args.markdown } : {}),
+      ...(typeof args.expectedMarkdown === "string"
+        ? { expectedMarkdown: args.expectedMarkdown }
+        : {}),
+      ...(typeof args.preset === "string" ? { preset: args.preset } : {}),
+      ...(typeof args.custom === "string" ? { custom: args.custom } : {}),
+      ...(typeof args.name === "string" ? { name: args.name } : {}),
+      ...(typeof args.workerName === "string"
+        ? { workerName: args.workerName }
+        : {}),
+      ...(typeof args.model === "string" ? { model: args.model } : {}),
+      ...(typeof args.effort === "string" ? { effort: args.effort } : {}),
+      ...(typeof args.modelContextWindow === "number"
+        ? { modelContextWindow: args.modelContextWindow }
+        : {}),
+      ...(typeof args.modelAutoCompactTokenLimit === "number"
+        ? { modelAutoCompactTokenLimit: args.modelAutoCompactTokenLimit }
+        : {}),
+      ...(typeof args.system_prompt === "string"
+        ? { systemPrompt: args.system_prompt }
+        : {}),
+      ...(typeof args.workspaceAccess === "string"
+        ? { workspaceAccess: args.workspaceAccess }
+        : {}),
+      ...(typeof args.task === "string" ? { task: args.task } : {}),
+      ...(typeof args.message === "string" ? { message: args.message } : {}),
+      ...(toolName === "worker_send" &&
+      (args.dispatchMode === "queue" || args.dispatchMode === "steer")
+        ? { dispatchMode: args.dispatchMode }
+        : {}),
+      ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+      ...(typeof args.truncate === "number" ? { truncate: args.truncate } : {}),
+      ...(typeof args.path === "string" && toolName === "artifact_submit"
+        ? { path: args.path }
+        : {}),
+      ...(typeof args.reference === "string"
+        ? { reference: args.reference }
+        : {}),
+      ...(typeof args.archived === "boolean"
+        ? { archived: args.archived }
+        : {}),
+      ...(requestId !== undefined &&
+      (toolName === "create_worker" || toolName === "worker_close")
+        ? { requestId: String(requestId) }
+        : {}),
+      ...(requestId !== undefined && toolName === "sync_owner_to_source"
+        ? { requestId: String(requestId) }
+        : {}),
+    };
+
+    if (toolName !== "memory_delete") {
+      return toToolResult(await this.callCoordinator(baseRequest));
+    }
+
+    const prepared = await this.callCoordinator({
+      ...baseRequest,
+      stage: "prepare",
+    });
+    if (!isRecord(prepared) || prepared.status !== "awaiting_approval") {
+      return toToolResult(prepared);
+    }
+
+    const decision = await this.sendRequest("elicitation/create", {
+      mode: "form",
+      message:
+        getString(prepared.message) ??
+        "Approve deleting this Project Memory document?",
+      requestedSchema: {
+        type: "object",
+        properties: {
+          confirm: {
+            type: "boolean",
+            title: "Delete this exact FlowMemory file",
+            description: "Approve only the relative path shown above.",
+          },
+        },
+        required: ["confirm"],
+      },
+    });
+    if (!approvalWasAccepted(decision)) {
+      return toToolResult(
+        await this.callCoordinator({
+          ...baseRequest,
+          stage: "rejected",
+        }),
+      );
+    }
+
+    return toToolResult(await this.callCoordinator(baseRequest));
+  }
+
+  private async callCoordinator(
+    body: Record<string, unknown>,
+  ): Promise<unknown> {
+    try {
+      const response = await this.fetchImpl(this.options.endpoint, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + this.options.token,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      });
+      const result = (await response.json()) as unknown;
+      if (!response.ok) {
+        return {
+          status: "failed",
+          operation: body.operation,
+          ...(typeof body.path === "string" ? { path: body.path } : {}),
+          message:
+            isRecord(result) && typeof result.error === "string"
+              ? result.error
+              : "Coordinator Memory bridge failed",
+        };
+      }
+      return result;
+    } catch (error) {
+      return {
+        status: "failed",
+        operation: body.operation,
+        ...(typeof body.path === "string" ? { path: body.path } : {}),
+        message:
+          "Coordinator Memory bridge unavailable: " +
+          (error instanceof Error ? error.message : "request failed"),
+      };
+    }
+  }
+
+  private sendRequest(method: string, params: unknown): Promise<unknown> {
+    const id = this.nextId++;
+    const pending = deferred<unknown>();
+    this.pending.set(String(id), pending);
+    this.options.write({ jsonrpc: "2.0", id, method, params });
+    const timeout = setTimeout(() => {
+      const active = this.pending.get(String(id));
+      if (active === pending) {
+        this.pending.delete(String(id));
+        pending.reject(new Error("MCP elicitation timed out"));
+      }
+    }, this.requestTimeoutMs);
+    return pending.promise.finally(() => clearTimeout(timeout));
+  }
+}
+
+export async function runMcpServerProcess(): Promise<void> {
+  const endpoint = process.env.OWNERFLOW_MCP_ENDPOINT;
+  const token = process.env.OWNERFLOW_MCP_TOKEN;
+  if (!endpoint || !token) {
+    process.stderr.write(
+      "OwnerFlow Memory MCP requires Coordinator credentials\n",
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  const session = new McpServerSession({
+    endpoint,
+    token,
+    allowedToolNames: allowedMcpToolNamesForKind(
+      process.env.OWNERFLOW_MCP_KIND,
+    ),
+    write: (message) => process.stdout.write(JSON.stringify(message) + "\n"),
+  });
+  const input = createInterface({ input: process.stdin });
+  input.on("line", (line) => {
+    void session.handleLine(line);
+  });
+  await new Promise<void>((resolve) => input.once("close", resolve));
+  session.close();
+}

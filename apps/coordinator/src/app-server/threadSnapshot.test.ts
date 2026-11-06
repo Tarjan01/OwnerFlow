@@ -1,0 +1,183 @@
+import { describe, expect, test } from "vitest";
+import type { Agent, Project } from "@ownerflow/shared";
+import { createWorkerConversation } from "../project/state";
+import {
+  projectThreadSnapshot,
+  type ThreadSnapshotInput,
+} from "./threadSnapshot";
+import { projectTurnSnapshot } from "./turnSnapshot";
+
+function snapshotInput(): ThreadSnapshotInput {
+  const agent: Agent = {
+    id: "owner",
+    kind: "owner",
+    name: "Owner",
+    prompt: "",
+    status: "Idle",
+    origin: "live",
+    conversationId: "conversation",
+    threadId: "thread",
+  };
+  const project: Project = {
+    id: "project",
+    name: "Project",
+    repoPath: "/project",
+    origin: "live",
+    badge: "Live",
+    selection: { kind: "empty" },
+    memory: [],
+    expandedFolderIds: [],
+    conversations: [],
+    agents: [agent],
+    ownerRequests: [],
+  };
+  return {
+    project,
+    agent,
+    thread: { status: { type: "idle" }, turns: [] },
+    recoveryFailed: false,
+    now: () => new Date("2026-01-01T00:00:00Z"),
+    compactionMarkers: [],
+    pendingCompaction: false,
+    isRejectedCompactionItem: () => false,
+    attributeMessage: (item) => item,
+  };
+}
+
+describe("projectThreadSnapshot", () => {
+  test("keeps an error for the current active turn", () => {
+    const input = snapshotInput();
+    input.thread = {
+      status: { type: "active" },
+      turns: [{ id: "turn", status: "inProgress", items: [] }],
+    };
+    input.terminalError = {
+      turnId: "turn",
+      phase: "pending",
+      message: "failed",
+    };
+
+    const result = projectThreadSnapshot(input);
+
+    expect(result.terminalError).toEqual(input.terminalError);
+    expect(result.project.agents[0]).toMatchObject({
+      status: "Error",
+      activeTurnId: "turn",
+      runtimeError: "failed",
+    });
+    expect(input.project.agents[0].status).toBe("Idle");
+  });
+
+  test("restores attributed messages and compaction markers without duplicates", () => {
+    const input = snapshotInput();
+    input.thread = {
+      status: { type: "idle" },
+      turns: [
+        {
+          id: "turn",
+          status: "completed",
+          items: [
+            {
+              id: "message",
+              type: "userMessage",
+              content: [{ text: "hello" }],
+            },
+            { id: "provider-compaction", type: "contextCompaction" },
+          ],
+        },
+      ],
+    };
+    input.compactionMarkers = [
+      {
+        clientCompactionId: "compact",
+        itemId: "marker",
+        providerItemId: "provider-compaction",
+        ownerId: "owner",
+        threadId: "thread",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+    ];
+    input.attributeMessage = (item) =>
+      item.kind === "message"
+        ? { ...item, authorKind: "worker", authorLabel: "Worker Alice" }
+        : item;
+
+    const result = projectThreadSnapshot(input);
+    const conversation = result.project.conversations[0];
+
+    expect(conversation.messages).toMatchObject([
+      { id: "message", turnId: "turn", authorKind: "worker", body: "hello" },
+    ]);
+    expect(conversation.timelineItems?.map((item) => item.id)).toEqual([
+      "message",
+      "marker",
+    ]);
+    expect(result.project.selection).toEqual({
+      kind: "conversation",
+      conversationId: "conversation",
+    });
+  });
+});
+
+test("a Worker failure is retained for its old turn and cleared by new output", () => {
+  const input = snapshotInput();
+  const agent: Agent = {
+    ...input.agent,
+    kind: "worker",
+    activeTurnId: "new-turn",
+    runtimeError: "report failed",
+  };
+  const conversation = createWorkerConversation(
+    "conversation",
+    "Worker",
+    agent.id,
+  );
+  const project = {
+    ...input.project,
+    agents: [agent],
+    conversations: [conversation],
+  };
+  const turn = {
+    id: "old-turn",
+    status: "inProgress",
+    items: [{ id: "message", type: "agentMessage", text: "output" }],
+  };
+  const options = {
+    project,
+    agent,
+    conversation,
+    turn,
+    recoveryFailed: false,
+    now: input.now,
+    terminalPersistenceFailure: {
+      projectId: project.id,
+      turnId: "old-turn",
+      message: "report failed",
+      noticeId: "notice",
+    },
+    canClearWorkerRuntimeError: true,
+    compactionMarkers: [],
+    pendingCompaction: false,
+    isRejectedCompactionItem: () => false,
+    attributeMessage: input.attributeMessage,
+  };
+
+  const oldTurn = projectTurnSnapshot(options);
+  expect(oldTurn.project.agents[0]).toMatchObject({
+    status: "Error",
+    runtimeError: "report failed",
+    runtimeErrorNoticeId: "notice",
+  });
+  expect(oldTurn.clearSupersededWorkerFailure).toBe(false);
+
+  const newTurn = projectTurnSnapshot({
+    ...options,
+    turn: { ...turn, id: "new-turn" },
+  });
+  expect(newTurn.project.agents[0]).toMatchObject({
+    status: "Running",
+    activeTurnId: "new-turn",
+    runtimeError: undefined,
+  });
+  expect(newTurn.clearSupersededWorkerFailure).toBe(true);
+});

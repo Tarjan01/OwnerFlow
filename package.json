@@ -1,0 +1,20 @@
+{
+  "name": "ownerflow",
+  "private": true,
+  "version": "0.0.0",
+  "scripts": {
+    "dev": "pnpm -r --parallel dev",
+    "dev:web": "pnpm --filter @ownerflow/web dev",
+    "dev:coordinator": "pnpm --filter @ownerflow/coordinator dev",
+    "build": "pnpm -r build",
+    "check": "pnpm -r check",
+    "test": "pnpm -r test",
+    "format": "pnpm -r format",
+    "dead-code": "knip --include files,exports,types,duplicates --reporter compact --no-config-hints",
+    "dead-code:all": "knip --reporter compact --no-config-hints",
+    "lint": "pnpm check && pnpm format && pnpm dead-code"
+  },
+  "devDependencies": {
+    "knip": "^6.44.1"
+  }
+}

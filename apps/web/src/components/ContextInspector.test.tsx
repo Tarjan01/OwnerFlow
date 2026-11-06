@@ -1,0 +1,444 @@
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import * as coordinator from "../coordinator";
+import type { ContextSnapshotResponse, DiagnosticsResponse } from "../domain";
+import { ContextInspector, DiagnosticsPanel } from "./ContextInspector";
+
+vi.mock("../coordinator", () => ({
+  fetchDiagnostics: vi.fn(),
+  fetchOwnerContext: vi.fn(),
+  fetchOwnerContextHistory: vi.fn(),
+  fetchTemporarySessionContext: vi.fn(),
+  fetchTemporarySessionContextHistory: vi.fn(),
+  fetchWorkerContext: vi.fn(),
+  fetchWorkerContextHistory: vi.fn(),
+}));
+
+const fetchOwnerContextMock = vi.mocked(coordinator.fetchOwnerContext);
+const fetchOwnerHistoryMock = vi.mocked(coordinator.fetchOwnerContextHistory);
+const fetchDiagnosticsMock = vi.mocked(coordinator.fetchDiagnostics);
+const fetchWorkerContextMock = vi.mocked(coordinator.fetchWorkerContext);
+const fetchWorkerHistoryMock = vi.mocked(coordinator.fetchWorkerContextHistory);
+
+function context(name: string): ContextSnapshotResponse {
+  const record = {
+    label: "Instruction",
+    source: "ownerflow-persisted" as const,
+    role: "developer-instruction" as const,
+    temporalScope: "historical-exact" as const,
+    value: name,
+  };
+  const section = { status: "available" as const, records: [record] };
+  return {
+    target: {
+      kind: "owner",
+      id: name,
+      displayName: name,
+      threadId: "thread-" + name,
+    },
+    developerInstructions: section,
+    profilePrompt: { status: "empty", records: [] },
+    runtimeInputs: { status: "empty", records: [] },
+    projectMemory: { status: "empty", records: [] },
+    skills: { status: "empty", records: [] },
+    mcpServers: { status: "empty", records: [] },
+    effectiveConfig: { status: "empty", records: [] },
+    providerManagedInstructions: { status: "unavailable", records: [] },
+  };
+}
+
+function diagnostics(event: string): DiagnosticsResponse {
+  return {
+    records: [
+      {
+        timestamp: "2026-08-28T00:00:00.000Z",
+        severity: "info",
+        component: "runtime",
+        event,
+      },
+    ],
+    skippedRecordCount: 0,
+    omittedRawTraceCount: 0,
+    scannedByteCount: 10,
+    tailWindowBytes: 256,
+  };
+}
+
+describe("ContextInspector", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  test("ignores a late context response from a previous target", async () => {
+    let resolveA!: (value: ContextSnapshotResponse) => void;
+    let resolveB!: (value: ContextSnapshotResponse) => void;
+    fetchOwnerContextMock
+      .mockReturnValueOnce(new Promise((resolve) => (resolveA = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveB = resolve)));
+    const { rerender } = render(
+      <ContextInspector
+        target={{ kind: "owner", id: "A", threadId: "thread-A" }}
+        onClose={() => undefined}
+      />,
+    );
+    await act(async () => {
+      rerender(
+        <ContextInspector
+          target={{ kind: "owner", id: "B", threadId: "thread-B" }}
+          onClose={() => undefined}
+        />,
+      );
+      await Promise.resolve();
+    });
+    await act(async () => {
+      resolveA(context("A"));
+      resolveB(context("B"));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getAllByText("B").length).toBeGreaterThan(0),
+    );
+    expect(screen.queryAllByText("A")).toHaveLength(0);
+  });
+
+  test("does not request history until clicked and clears it on target change", async () => {
+    fetchOwnerContextMock.mockResolvedValue(context("A"));
+    fetchOwnerHistoryMock.mockResolvedValue({
+      threadId: "thread-A",
+      status: "available",
+      data: { turns: ["A"] },
+    });
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ContextInspector
+        target={{ kind: "owner", id: "A", threadId: "thread-A" }}
+        onClose={() => undefined}
+      />,
+    );
+    await waitFor(() => expect(fetchOwnerContextMock).toHaveBeenCalled());
+    expect(fetchOwnerHistoryMock).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("tab", { name: "Stored history" }));
+    await user.click(
+      screen.getByRole("button", { name: "Load stored history" }),
+    );
+    await waitFor(() =>
+      expect(screen.getAllByText(/thread-A/).length).toBeGreaterThan(0),
+    );
+    await act(async () => {
+      rerender(
+        <ContextInspector
+          target={{ kind: "owner", id: "B", threadId: "thread-B" }}
+          onClose={() => undefined}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(screen.queryAllByText(/thread-A/)).toHaveLength(0);
+    expect(screen.queryAllByText(/turns/)).toHaveLength(0);
+  });
+
+  test("renders exact values with source, role, and temporal labels", async () => {
+    const response = context("Owner A");
+    response.profilePrompt = {
+      status: "available",
+      records: [
+        {
+          label: "Resolved profile prompt",
+          source: "ownerflow-persisted",
+          role: "profile-prompt",
+          temporalScope: "historical-exact",
+          value: "Exact profile text",
+        },
+      ],
+    };
+    response.runtimeInputs = {
+      status: "available",
+      records: [
+        {
+          label: "Artifact staging path",
+          source: "ownerflow-runtime",
+          role: "runtime-setting",
+          temporalScope: "current-effective",
+          value: "/data/staging/worker-1",
+        },
+      ],
+    };
+    fetchOwnerContextMock.mockResolvedValue(response);
+    const user = userEvent.setup();
+
+    render(
+      <ContextInspector
+        target={{ kind: "owner", id: "owner-a", threadId: "thread-a" }}
+        onClose={() => undefined}
+      />,
+    );
+    expect(
+      await screen.findByText(
+        /OwnerFlow persisted · developer-instruction · Historical exact/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /OwnerFlow persisted · profile-prompt · Historical exact/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /OwnerFlow runtime · runtime-setting · Current\/effective/,
+      ),
+    ).toBeInTheDocument();
+    await user.click(screen.getAllByText("Show value")[0]);
+    expect(screen.getAllByText("Owner A").length).toBeGreaterThan(0);
+    await user.click(screen.getAllByText("Show value")[1]);
+    expect(screen.getByText("Exact profile text")).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", {
+        name: "Provider-managed instructions",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText("Unavailable").length).toBeGreaterThan(0);
+  });
+
+  test("refreshes context explicitly and replaces the snapshot", async () => {
+    fetchOwnerContextMock
+      .mockResolvedValueOnce(context("Initial"))
+      .mockResolvedValueOnce(context("Refreshed"));
+    const user = userEvent.setup();
+    render(
+      <ContextInspector
+        target={{ kind: "owner", id: "owner-a", threadId: "thread-a" }}
+        onClose={() => undefined}
+      />,
+    );
+    await waitFor(() => expect(fetchOwnerContextMock).toHaveBeenCalledTimes(1));
+    await user.click(
+      screen.getByRole("button", { name: "Refresh agent context" }),
+    );
+    await waitFor(() => expect(fetchOwnerContextMock).toHaveBeenCalledTimes(2));
+    expect(fetchOwnerContextMock).toHaveBeenLastCalledWith("owner-a", true);
+    expect(screen.getAllByText("Refreshed").length).toBeGreaterThan(0);
+  });
+
+  test("retries a failed history load without changing the timeline", async () => {
+    fetchOwnerContextMock.mockResolvedValue(context("A"));
+    fetchOwnerHistoryMock
+      .mockRejectedValueOnce(new Error("history unavailable"))
+      .mockResolvedValueOnce({
+        threadId: "thread-A",
+        status: "available",
+        data: { turns: ["exact"] },
+      });
+    const user = userEvent.setup();
+    render(
+      <ContextInspector
+        target={{ kind: "owner", id: "A", threadId: "thread-A" }}
+        onClose={() => undefined}
+      />,
+    );
+    await user.click(screen.getByRole("tab", { name: "Stored history" }));
+    await user.click(
+      screen.getByRole("button", { name: "Load stored history" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "history unavailable",
+    );
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(fetchOwnerHistoryMock).toHaveBeenCalledTimes(2));
+    expect(screen.getByText(/Stored history JSON/)).toBeInTheDocument();
+    expect(screen.queryByText("exact")).not.toBeInTheDocument();
+  });
+
+  test("loads Worker context and history through the Worker endpoints", async () => {
+    fetchWorkerContextMock.mockResolvedValue(
+      context("Worker A") as ContextSnapshotResponse,
+    );
+    fetchWorkerHistoryMock.mockResolvedValue({
+      threadId: "thread-worker-a",
+      status: "available",
+      data: { turns: ["worker"] },
+    });
+    const user = userEvent.setup();
+    render(
+      <ContextInspector
+        target={{ kind: "worker", id: "worker-a", threadId: "thread-worker-a" }}
+        onClose={() => undefined}
+      />,
+    );
+
+    await waitFor(() => expect(fetchWorkerContextMock).toHaveBeenCalled());
+    await user.click(screen.getByRole("tab", { name: "Stored history" }));
+    await user.click(
+      screen.getByRole("button", { name: "Load stored history" }),
+    );
+
+    await waitFor(() => expect(fetchWorkerHistoryMock).toHaveBeenCalled());
+    expect(fetchOwnerContextMock).not.toHaveBeenCalled();
+    expect(fetchOwnerHistoryMock).not.toHaveBeenCalled();
+  });
+
+  test("links Project Memory records to the existing preview callback", async () => {
+    const response = context("A");
+    response.projectMemory = {
+      status: "available",
+      records: [
+        {
+          label: "AGENTS.md",
+          source: "source-repository",
+          role: "project-instruction",
+          temporalScope: "current-effective",
+          value: { id: "memory-agents", path: "AGENTS.md" },
+        },
+      ],
+    };
+    fetchOwnerContextMock.mockResolvedValue(response);
+    const onPreviewMemory = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <ContextInspector
+        target={{ kind: "owner", id: "A", threadId: "thread-A" }}
+        onClose={() => undefined}
+        onPreviewMemory={onPreviewMemory}
+      />,
+    );
+    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    expect(onPreviewMemory).toHaveBeenCalledWith("memory-agents");
+  });
+});
+
+describe("DiagnosticsPanel", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  test("ignores late data after target filters change", async () => {
+    let resolveA!: (value: DiagnosticsResponse) => void;
+    let resolveB!: (value: DiagnosticsResponse) => void;
+    fetchDiagnosticsMock
+      .mockReturnValueOnce(new Promise((resolve) => (resolveA = resolve)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveB = resolve)));
+    const { rerender } = render(
+      <DiagnosticsPanel filters={{ ownerId: "A" }} />,
+    );
+    rerender(<DiagnosticsPanel filters={{ ownerId: "B" }} />);
+    await waitFor(() =>
+      expect(fetchDiagnosticsMock).toHaveBeenCalledWith({ ownerId: "B" }),
+    );
+    await act(async () => {
+      resolveA(diagnostics("A-event"));
+      resolveB(diagnostics("B-event"));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getAllByText(/B-event/).length).toBeGreaterThan(0),
+    );
+    expect(screen.queryAllByText(/A-event/)).toHaveLength(0);
+  });
+
+  test("shows loading, error, and bounded omission states", async () => {
+    let resolve!: (value: DiagnosticsResponse) => void;
+    fetchDiagnosticsMock.mockReturnValueOnce(
+      new Promise((promiseResolve) => (resolve = promiseResolve)),
+    );
+    const { rerender } = render(
+      <DiagnosticsPanel filters={{ ownerId: "A" }} />,
+    );
+    expect(screen.getByText("Loading diagnostics...")).toBeInTheDocument();
+    await act(async () => {
+      resolve({
+        records: [],
+        skippedRecordCount: 2,
+        omittedRawTraceCount: 1,
+        scannedByteCount: 64,
+        tailWindowBytes: 256,
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getByText("No diagnostic records.")).toBeInTheDocument(),
+    );
+    expect(
+      screen.getByText(/Skipped malformed records: 2/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Raw trace records omitted: 1/),
+    ).toBeInTheDocument();
+
+    fetchDiagnosticsMock.mockRejectedValueOnce(new Error("diagnostics failed"));
+    rerender(<DiagnosticsPanel filters={{ ownerId: "B" }} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "diagnostics failed",
+    );
+  });
+
+  test("applies and clears user filters in the Coordinator request", async () => {
+    fetchDiagnosticsMock.mockResolvedValue(diagnostics("filtered-event"));
+    const user = userEvent.setup();
+    render(<DiagnosticsPanel />);
+
+    const form = await screen.findByRole("form", {
+      name: "Diagnostics filters",
+    });
+    await user.type(within(form).getByLabelText("Owner ID"), "owner-42");
+    await user.click(
+      within(form).getByRole("button", { name: "Apply filters" }),
+    );
+    await waitFor(() =>
+      expect(fetchDiagnosticsMock).toHaveBeenLastCalledWith({
+        ownerId: "owner-42",
+      }),
+    );
+    expect(
+      within(form).getByText("Active filters: ownerId=owner-42"),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(form).getByRole("button", { name: "Clear filters" }),
+    );
+    await waitFor(() =>
+      expect(fetchDiagnosticsMock).toHaveBeenLastCalledWith({}),
+    );
+    expect(within(form).getByText("Active filters: None")).toBeInTheDocument();
+  });
+
+  test("does not let a stale applied-filter response replace newer data", async () => {
+    let resolveOld!: (value: DiagnosticsResponse) => void;
+    let resolveNew!: (value: DiagnosticsResponse) => void;
+    fetchDiagnosticsMock
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveOld = resolve;
+        }),
+      )
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          resolveNew = resolve;
+        }),
+      );
+    const user = userEvent.setup();
+    render(<DiagnosticsPanel />);
+    const form = await screen.findByRole("form", {
+      name: "Diagnostics filters",
+    });
+    await user.type(within(form).getByLabelText("Owner ID"), "owner-new");
+    await user.click(
+      within(form).getByRole("button", { name: "Apply filters" }),
+    );
+    await waitFor(() =>
+      expect(fetchDiagnosticsMock).toHaveBeenLastCalledWith({
+        ownerId: "owner-new",
+      }),
+    );
+
+    await act(async () => {
+      resolveNew(diagnostics("new-filter-event"));
+      await Promise.resolve();
+      resolveOld(diagnostics("old-filter-event"));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(screen.getAllByText(/new-filter-event/).length).toBeGreaterThan(0),
+    );
+    expect(screen.queryByText(/old-filter-event/)).not.toBeInTheDocument();
+  });
+});

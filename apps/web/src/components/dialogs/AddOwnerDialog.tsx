@@ -1,0 +1,390 @@
+import { useEffect, useId, useMemo, useState } from "react";
+import {
+  getPromptPresetCatalog,
+  ownerPresetCatalog,
+  resolveAgentDraft,
+} from "../../agentCatalog";
+import { createClientId } from "../../clientIds";
+import {
+  findModelByValue,
+  getDefaultEffort,
+  getDefaultModel,
+  getEffortSelectOptions,
+  getModelSelectOptions,
+  resolveEffortSelection,
+} from "../../modelCatalog";
+import type { ModelCatalogState, PromptCatalogSnapshot } from "../../domain";
+import { DialogFrame } from "./DialogFrame";
+
+interface AddOwnerDialogProps {
+  open: boolean;
+  liveMode?: boolean;
+  modelCatalog?: ModelCatalogState;
+  promptCatalog?: PromptCatalogSnapshot | null;
+  onClose: () => void;
+  onAddOwner: (values: {
+    clientCreateOwnerId: string;
+    model?: string;
+    effort?: string;
+    presetId?: string;
+    name: string;
+    prompt: string;
+  }) => Promise<void> | void;
+}
+
+export function AddOwnerDialog({
+  open,
+  liveMode = false,
+  modelCatalog,
+  promptCatalog,
+  onClose,
+  onAddOwner,
+}: AddOwnerDialogProps) {
+  const modelId = useId();
+  const presetIdId = useId();
+  const nameId = useId();
+  const promptId = useId();
+  const effortId = useId();
+  const customPresetId = "custom";
+  const [selectedModel, setSelectedModel] = useState("");
+  const [selectedEffort, setSelectedEffort] = useState("");
+  const [name, setName] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [selectedPresetId, setSelectedPresetId] = useState(
+    ownerPresetCatalog[0]?.id ?? customPresetId,
+  );
+  const [attemptId, setAttemptId] = useState("");
+  const [errors, setErrors] = useState<{
+    model?: string;
+    effort?: string;
+    name?: string;
+    prompt?: string;
+    submit?: string;
+  }>({});
+  const [submitting, setSubmitting] = useState(false);
+
+  const ownerPresets = useMemo(
+    () =>
+      liveMode
+        ? getPromptPresetCatalog("owner", promptCatalog)
+        : ownerPresetCatalog,
+    [liveMode, promptCatalog],
+  );
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+
+    setSelectedModel("");
+    setSelectedEffort("");
+    const preset = ownerPresets[0];
+    setSelectedPresetId(preset?.id ?? customPresetId);
+    setName(preset?.name ?? "");
+    setPrompt(preset?.prompt ?? "");
+    setAttemptId(createClientId("owner-create"));
+    setErrors({});
+    setSubmitting(false);
+  }, [liveMode, open, ownerPresets]);
+
+  useEffect(() => {
+    if (!open || !liveMode || modelCatalog?.status !== "ready") {
+      return;
+    }
+
+    const currentModel = findModelByValue(modelCatalog, selectedModel);
+    const nextModel =
+      currentModel?.model ?? getDefaultModel(modelCatalog)?.model ?? "";
+    if (nextModel !== selectedModel) {
+      setSelectedModel(nextModel);
+    }
+    const nextEffort = resolveEffortSelection(
+      modelCatalog,
+      nextModel,
+      selectedEffort,
+    );
+    if (nextEffort.available && nextEffort.value !== selectedEffort) {
+      setSelectedEffort(nextEffort.value);
+    }
+  }, [liveMode, modelCatalog, open, selectedEffort, selectedModel]);
+
+  if (!open) {
+    return null;
+  }
+
+  const activePreset =
+    selectedPresetId === customPresetId
+      ? undefined
+      : ownerPresets.find((preset) => preset.id === selectedPresetId);
+  const modelOptions = getModelSelectOptions(modelCatalog, selectedModel);
+  const effortOptions = getEffortSelectOptions(
+    modelCatalog,
+    selectedModel,
+    selectedEffort,
+  );
+  const selectedEffortSelection = resolveEffortSelection(
+    modelCatalog,
+    selectedModel,
+    selectedEffort,
+  );
+  const liveModelStatus = modelCatalog?.status ?? "loading";
+  const liveModelError =
+    liveModelStatus === "error"
+      ? (modelCatalog?.error ?? "Model catalog is not available.")
+      : undefined;
+  const canSubmitLiveModel =
+    liveModelStatus === "ready" &&
+    Boolean(selectedModel) &&
+    selectedEffortSelection.available;
+
+  const handlePresetChange = (value: string) => {
+    setSelectedPresetId(value);
+    setAttemptId(createClientId("owner-create"));
+
+    if (value === customPresetId) {
+      setName("");
+      setPrompt("");
+      return;
+    }
+
+    const preset = ownerPresets.find((entry) => entry.id === value);
+
+    if (preset) {
+      setName(preset.name);
+      setPrompt(preset.prompt);
+    }
+  };
+
+  const submit = async () => {
+    const nextName = name.trim();
+    const nextPrompt = prompt.trim();
+    const nextErrors: {
+      model?: string;
+      effort?: string;
+      name?: string;
+      prompt?: string;
+    } = {};
+
+    if (liveMode && !canSubmitLiveModel) {
+      nextErrors.model =
+        liveModelStatus === "loading"
+          ? "Model catalog is still loading."
+          : (liveModelError ?? "No models are available.");
+    }
+    if (liveMode && !selectedEffortSelection.available) {
+      nextErrors.effort = selectedEffortSelection.value
+        ? "Selected reasoning effort is unavailable."
+        : "Reasoning effort is required.";
+    }
+    if (!nextName) {
+      nextErrors.name = "Name is required.";
+    }
+
+    if (!nextPrompt) {
+      nextErrors.prompt = "Prompt is required.";
+    }
+
+    if (Object.keys(nextErrors).length > 0) {
+      setErrors(nextErrors);
+      return;
+    }
+
+    setErrors({});
+    setSubmitting(true);
+
+    try {
+      const resolved = resolveAgentDraft({
+        kind: "owner",
+        presetId: activePreset?.id,
+        catalog: promptCatalog,
+        name: nextName,
+        prompt: nextPrompt,
+      });
+      await Promise.resolve(
+        onAddOwner({
+          clientCreateOwnerId: attemptId || createClientId("owner-create"),
+          ...(liveMode
+            ? { model: selectedModel, effort: selectedEffortSelection.value }
+            : {}),
+          ...resolved,
+        }),
+      );
+      onClose();
+    } catch (error) {
+      setErrors({
+        submit: error instanceof Error ? error.message : "Add Owner failed",
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <DialogFrame
+      title="Add Owner"
+      onClose={() => {
+        if (!submitting) {
+          onClose();
+        }
+      }}
+    >
+      <div className="dialog__body">
+        {liveMode ? (
+          <label className="dialog__field" htmlFor={modelId}>
+            <span>Model</span>
+            {liveModelStatus === "ready" ? (
+              <select
+                id={modelId}
+                className="text-field"
+                value={selectedModel}
+                onChange={(event) => {
+                  const nextModel = event.target.value;
+                  setSelectedModel(nextModel);
+                  setSelectedEffort(
+                    getDefaultEffort(modelCatalog, nextModel) ?? "",
+                  );
+                  setAttemptId(createClientId("owner-create"));
+                }}
+                disabled={submitting}
+              >
+                {modelOptions.map((option) => (
+                  <option
+                    key={option.value}
+                    value={option.value}
+                    disabled={option.disabled}
+                  >
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            ) : liveModelStatus === "loading" ? (
+              <small className="dialog__hint">Loading models...</small>
+            ) : liveModelStatus === "empty" ? (
+              <small className="dialog__hint">No models available.</small>
+            ) : (
+              <small className="dialog__error">{liveModelError}</small>
+            )}
+            {errors.model ? (
+              <small className="dialog__error">{errors.model}</small>
+            ) : null}
+          </label>
+        ) : null}
+
+        {liveMode ? (
+          <label className="dialog__field" htmlFor={effortId}>
+            <span>Reasoning effort</span>
+            {liveModelStatus === "ready" ? (
+              <>
+                <select
+                  id={effortId}
+                  className="text-field"
+                  value={selectedEffortSelection.value}
+                  onChange={(event) => {
+                    setSelectedEffort(event.target.value);
+                    setAttemptId(createClientId("owner-create"));
+                  }}
+                  disabled={submitting || effortOptions.length === 0}
+                >
+                  {effortOptions.map((option) => (
+                    <option
+                      key={option.value}
+                      value={option.value}
+                      disabled={option.disabled}
+                    >
+                      {option.label}
+                    </option>
+                  ))}
+                </select>
+                {selectedEffortSelection.description ? (
+                  <small className="dialog__hint">
+                    {selectedEffortSelection.description}
+                  </small>
+                ) : null}
+              </>
+            ) : (
+              <small className="dialog__hint">Select a model first.</small>
+            )}
+            {errors.effort ? (
+              <small className="dialog__error">{errors.effort}</small>
+            ) : null}
+          </label>
+        ) : null}
+
+        <label className="dialog__field" htmlFor={presetIdId}>
+          <span>Owner preset</span>
+          <select
+            id={presetIdId}
+            className="text-field"
+            value={selectedPresetId}
+            required
+            onChange={(event) => handlePresetChange(event.target.value)}
+          >
+            {ownerPresets.map((preset) => (
+              <option key={preset.id} value={preset.id}>
+                {preset.name}
+              </option>
+            ))}
+            <option value={customPresetId}>Custom</option>
+          </select>
+        </label>
+
+        <label className="dialog__field" htmlFor={nameId}>
+          <span>Name</span>
+          <input
+            id={nameId}
+            className="text-field"
+            value={name}
+            onChange={(event) => {
+              setName(event.target.value);
+              setAttemptId(createClientId("owner-create"));
+            }}
+          />
+          {errors.name ? (
+            <small className="dialog__error">{errors.name}</small>
+          ) : null}
+        </label>
+
+        <label className="dialog__field" htmlFor={promptId}>
+          <span>Prompt</span>
+          <textarea
+            id={promptId}
+            className="text-field text-field--multiline"
+            value={prompt}
+            rows={6}
+            readOnly={Boolean(activePreset)}
+            onChange={(event) => {
+              setPrompt(event.target.value);
+              setAttemptId(createClientId("owner-create"));
+            }}
+          />
+          {errors.prompt ? (
+            <small className="dialog__error">{errors.prompt}</small>
+          ) : null}
+        </label>
+
+        {errors.submit ? (
+          <small className="dialog__error">{errors.submit}</small>
+        ) : null}
+      </div>
+
+      <footer className="dialog__footer">
+        <button
+          type="button"
+          className="command-button"
+          onClick={onClose}
+          disabled={submitting}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="command-button command-button--primary"
+          onClick={() => void submit()}
+          disabled={submitting || (liveMode && !canSubmitLiveModel)}
+        >
+          Add Owner
+        </button>
+      </footer>
+    </DialogFrame>
+  );
+}

@@ -1,0 +1,1598 @@
+import { describe, expect, test, vi } from "vitest";
+import type {
+  ArtifactDocumentMetadata,
+  Project,
+  SendMessageResponse,
+} from "@ownerflow/shared";
+import { WORKER_MCP_TOOL_NAMES } from "@ownerflow/shared";
+import {
+  McpBridgeController,
+  McpUnauthorizedError,
+  type McpBridgeControllerHost,
+} from "./bridge";
+import { MCP_SERVER_NAME, McpServerSession } from "../mcpServer";
+import { getRecord, getString } from "../support/json";
+import {
+  ArtifactReferenceAmbiguityError,
+  ArtifactReferenceCollisionError,
+} from "../artifacts/store";
+
+function createWorkerProject(): Project {
+  return {
+    id: "project-a",
+    name: "Project A",
+    repoPath: "/repo/project-a",
+    origin: "live",
+    badge: "Live",
+    selection: { kind: "empty" },
+    memory: [],
+    expandedFolderIds: [],
+    conversations: [
+      {
+        id: "owner-a-conversation",
+        kind: "owner",
+        title: "Owner A",
+        origin: "live",
+        agentId: "owner-a",
+        messages: [],
+        timelineItems: [],
+      },
+    ],
+    ownerRequests: [],
+    open: true,
+    agents: [
+      {
+        id: "owner-a",
+        kind: "owner",
+        name: "Owner A",
+        prompt: "Owner prompt",
+        status: "Idle",
+        origin: "live",
+        conversationId: "owner-a-conversation",
+        worktreePath: "/repo/owner-a",
+        threadId: "thread-owner-a",
+      },
+      {
+        id: "worker-a",
+        kind: "worker",
+        name: "Worker A",
+        prompt: "Worker prompt",
+        status: "Active",
+        origin: "live",
+        conversationId: "worker-a-conversation",
+        parentOwnerId: "owner-a",
+        worktreePath: "/repo/worker-a",
+        threadId: "thread-worker-a",
+      },
+    ],
+    workers: [
+      {
+        id: "worker-a",
+        ownerId: "owner-a",
+        clientCreateWorkerId: "worker-a-create",
+        name: "Worker A",
+        task: "Do the work",
+        prompt: "Worker prompt",
+        presetId: "worker",
+        model: "gpt-5",
+        threadId: "thread-worker-a",
+        workspaceAccess: "workspace-write",
+        status: "Running",
+        createdAt: "2026-10-27T00:00:00.000Z",
+      },
+    ],
+  };
+}
+
+function createHost(project?: Project): McpBridgeControllerHost {
+  const unused = async (): Promise<never> => {
+    throw new Error("Unexpected Host call");
+  };
+  return {
+    getProject: vi.fn(() => project),
+    sameFilesystemRoot: async () => false,
+    readThread: vi.fn(async (): Promise<unknown> => {
+      throw new Error("Unexpected Host call");
+    }),
+    memory: {
+      list: unused,
+      read: unused,
+      create: unused,
+      update: unused,
+      prepareDelete: unused,
+      delete: unused,
+    },
+    createWorker: unused,
+    getWorkerPreset: async () => undefined,
+    listWorkerPresets: async () => [],
+    sendWorkerMessage: vi.fn(async (): Promise<SendMessageResponse> => {
+      throw new Error("Unexpected Host call");
+    }),
+    interruptWorker: unused,
+    closeWorker: unused,
+    notifyOwnerFromWorker: vi.fn(unused),
+    submitArtifact: vi.fn(unused),
+    listArtifacts: vi.fn(unused),
+    readArtifact: vi.fn(unused),
+    syncOwnerToSource: unused,
+    assertProjectLifecycleAllowsMcp: () => {},
+    beginProjectOperation: (projectId) => ({
+      projectId,
+      promise: Promise.resolve(),
+    }),
+    finishProjectOperation: () => {},
+    log: async () => {},
+  };
+}
+
+function registerOwnerToken(
+  controller: McpBridgeController,
+  ownerId = "owner-a",
+): string {
+  const lease = controller.createBindingLease({
+    projectId: "project-a",
+    ownerId,
+    agentId: ownerId,
+    kind: "owner",
+  });
+  const server = getRecord(
+    getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
+  );
+  const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
+  if (!lease || !token) {
+    throw new Error("Owner binding lease was not created");
+  }
+  lease.handle.register("thread-" + ownerId);
+  return token;
+}
+
+function registerWorkerToken(
+  controller: McpBridgeController,
+  ownerId = "owner-a",
+): string {
+  const lease = controller.createBindingLease({
+    projectId: "project-a",
+    ownerId,
+    agentId: "worker-a",
+    kind: "worker",
+  });
+  const server = getRecord(
+    getRecord(lease?.config.mcp_servers)?.[MCP_SERVER_NAME],
+  );
+  const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
+  if (!lease || !token) {
+    throw new Error("Worker binding lease was not created");
+  }
+  lease.handle.register("thread-worker-a");
+  return token;
+}
+
+describe("McpBridgeController", () => {
+  test("returns compact Owner-scoped Worker snapshots through MCP", async () => {
+    const project = createWorkerProject();
+    const baseWorker = project.workers?.[0];
+    if (!baseWorker) {
+      throw new Error("Worker fixture is missing");
+    }
+    project.agents.push({
+      id: "owner-b",
+      kind: "owner",
+      name: "Owner B",
+      prompt: "Owner prompt",
+      status: "Idle",
+      origin: "live",
+      conversationId: "owner-b-conversation",
+      worktreePath: "/repo/owner-b",
+      threadId: "thread-owner-b",
+    });
+    const exactBoundaryMessage = "界".repeat(100);
+    const longUnicodeMessage = "🙂".repeat(101);
+    const longTask = "task-index-one-" + "x".repeat(250);
+    project.workers = [
+      {
+        ...baseWorker,
+        id: "worker-alice",
+        name: "Alice",
+        task: "first task",
+        status: "Running",
+        effort: undefined,
+      },
+      {
+        ...baseWorker,
+        id: "worker-bob",
+        name: "Bob",
+        task: longTask,
+        status: "Completed",
+        effort: "xhigh",
+      },
+      {
+        ...baseWorker,
+        id: "worker-carol",
+        name: "Carol",
+        task: "third task",
+        status: "Error",
+      },
+      {
+        ...baseWorker,
+        id: "worker-private",
+        ownerId: "owner-b",
+        name: "Private Worker",
+        task: "another Owner's task",
+      },
+    ];
+    const ownerConversation = project.conversations[0];
+    if (!ownerConversation) {
+      throw new Error("Owner conversation fixture is missing");
+    }
+    const latestMessages = [
+      {
+        kind: "message" as const,
+        id: "message-bob",
+        authorKind: "worker" as const,
+        authorLabel: "Bob",
+        source: {
+          kind: "worker" as const,
+          name: "Bob",
+          workerId: "worker-bob",
+        },
+        body: exactBoundaryMessage,
+        createdAt: "2026-10-27T00:00:00.000Z",
+        deliveryStatus: "sent" as const,
+      },
+      {
+        kind: "message" as const,
+        id: "message-carol",
+        authorKind: "worker" as const,
+        authorLabel: "Carol",
+        source: {
+          kind: "worker" as const,
+          name: "Carol",
+          workerId: "worker-carol",
+        },
+        body: longUnicodeMessage,
+        createdAt: "2026-10-27T00:01:00.000Z",
+        deliveryStatus: "sent" as const,
+      },
+    ];
+    ownerConversation.messages = latestMessages;
+    ownerConversation.timelineItems = latestMessages;
+    const host = createHost(project);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const lease = controller.createBindingLease({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      agentId: "owner-a",
+      kind: "owner",
+    });
+    const server = getRecord(
+      getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
+    );
+    const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
+    if (!lease || !token) {
+      throw new Error("Owner binding lease was not created");
+    }
+    lease.handle.register("thread-owner-a");
+
+    const expected = {
+      accepted: true,
+      workers: [
+        {
+          name: "Alice",
+          task: "first task",
+          status: "Running",
+          presetId: baseWorker.presetId,
+          model: baseWorker.model,
+          workspaceAccess: baseWorker.workspaceAccess,
+        },
+        {
+          name: "Bob",
+          task: longTask,
+          status: "Completed",
+          presetId: baseWorker.presetId,
+          model: baseWorker.model,
+          effort: "xhigh",
+          workspaceAccess: baseWorker.workspaceAccess,
+          latestMessage: exactBoundaryMessage,
+        },
+        {
+          name: "Carol",
+          task: "third task",
+          status: "Error",
+          presetId: baseWorker.presetId,
+          model: baseWorker.model,
+          ...(baseWorker.effort === undefined
+            ? {}
+            : { effort: baseWorker.effort }),
+          workspaceAccess: baseWorker.workspaceAccess,
+          latestMessage: "🙂".repeat(100) + "…",
+        },
+      ],
+    };
+    const response = await controller.handleBridgeRequest(token, {
+      operation: "worker_list",
+    });
+    expect(response).toStrictEqual(expected);
+    expect(JSON.stringify(response)).not.toContain("writeLeaseStatus");
+
+    const writes: Array<Record<string, unknown>> = [];
+    const session = new McpServerSession({
+      endpoint: "http://127.0.0.1:9999/api/internal/mcp",
+      token,
+      write: (message) => writes.push(message),
+      fetchImpl: async (_input, init) => {
+        const request = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        const result = await controller.handleBridgeRequest(token, request);
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await session.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "worker_list", arguments: {} },
+      }),
+    );
+    const result = getRecord(writes[0]?.result);
+    expect(result).toEqual({
+      content: [{ type: "text", text: JSON.stringify(expected) }],
+      structuredContent: expected,
+      isError: false,
+    });
+
+    project.workers = [];
+    await expect(
+      controller.handleBridgeRequest(token, { operation: "worker_list" }),
+    ).resolves.toStrictEqual({ accepted: true, workers: [] });
+  });
+
+  test("reads ordered messages from the latest Worker turns", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    project.workers = [
+      worker,
+      {
+        ...worker,
+        id: "worker-private",
+        ownerId: "owner-b",
+        threadId: "thread-private",
+      },
+    ];
+    const turns = Array.from({ length: 22 }, (_, index) => ({
+      id: "turn-" + index,
+      status: "completed",
+      itemsView: "full",
+      items: [
+        {
+          type: "userMessage",
+          id: "input-" + index,
+          content: [{ type: "text", text: "input-" + index }],
+        },
+        {
+          type: "agentMessage",
+          id: "worker-message-" + index,
+          text: "worker-" + index,
+        },
+      ],
+    }));
+    const host = createHost(project);
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        id: worker.threadId,
+        status: { type: "idle" },
+        turns,
+      },
+    });
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    const defaultResult = await controller.handleBridgeRequest(token, {
+      operation: "worker_read",
+      name: worker.name,
+    });
+    expect(defaultResult).toStrictEqual({
+      accepted: true,
+      messages: Array.from({ length: 5 }, (_, offset) => {
+        const index = offset + 17;
+        return [
+          { role: "input", text: "input-" + index },
+          { role: "worker", text: "worker-" + index },
+        ];
+      }).flat(),
+    });
+    expect(host.readThread).toHaveBeenCalledWith(worker.threadId);
+
+    const mcpWrites: Array<Record<string, unknown>> = [];
+    const session = new McpServerSession({
+      endpoint: "http://127.0.0.1:9999/api/internal/mcp",
+      token,
+      write: (message) => mcpWrites.push(message),
+      fetchImpl: async (_input, init) => {
+        const request = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        const result = await controller.handleBridgeRequest(token, request);
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await session.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "worker_read",
+          arguments: { name: worker.name, limit: 2 },
+        },
+      }),
+    );
+    const mcpResult = getRecord(mcpWrites[0]?.result);
+    const mcpExpected = {
+      accepted: true,
+      messages: [
+        { role: "input", text: "input-20" },
+        { role: "worker", text: "worker-20" },
+        { role: "input", text: "input-21" },
+        { role: "worker", text: "worker-21" },
+      ],
+    };
+    expect(getRecord(mcpResult?.structuredContent)).toStrictEqual(mcpExpected);
+    expect(mcpResult?.content).toStrictEqual([
+      { type: "text", text: JSON.stringify(mcpExpected) },
+    ]);
+    expect(mcpResult?.isError).toBe(false);
+
+    const limitedResult = await controller.handleBridgeRequest(token, {
+      operation: "worker_read",
+      name: worker.name,
+      limit: 2,
+    });
+    expect(limitedResult).toStrictEqual({
+      accepted: true,
+      messages: [
+        { role: "input", text: "input-20" },
+        { role: "worker", text: "worker-20" },
+        { role: "input", text: "input-21" },
+        { role: "worker", text: "worker-21" },
+      ],
+    });
+
+    const cappedResult = await controller.handleBridgeRequest(token, {
+      operation: "worker_read",
+      name: worker.name,
+      limit: 25,
+    });
+    expect(cappedResult).toMatchObject({
+      accepted: true,
+      messages: expect.arrayContaining([
+        { role: "input", text: "input-2" },
+        { role: "worker", text: "worker-21" },
+      ]),
+    });
+    expect((cappedResult as { messages: unknown[] }).messages).toHaveLength(40);
+    expect(host.readThread).toHaveBeenCalledTimes(4);
+  });
+
+  test("clips non-final Worker read messages by Unicode code point", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    const exactBoundaryMessage = "界".repeat(100);
+    const longWorkerMessage = "猫".repeat(101);
+    const finalInputMessage = "🙂".repeat(102);
+    const host = createHost(project);
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        turns: [
+          {
+            items: [
+              {
+                type: "userMessage",
+                content: [{ type: "text", text: exactBoundaryMessage }],
+              },
+              { type: "agentMessage", text: longWorkerMessage },
+            ],
+          },
+          {
+            items: [
+              {
+                type: "userMessage",
+                content: [{ type: "text", text: finalInputMessage }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: worker.name,
+      }),
+    ).resolves.toStrictEqual({
+      accepted: true,
+      messages: [
+        { role: "input", text: exactBoundaryMessage },
+        { role: "worker", text: "猫".repeat(100) + "…" },
+        { role: "input", text: "🙂".repeat(100) + "…" },
+      ],
+    });
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: worker.name,
+        truncate: 3,
+      }),
+    ).resolves.toStrictEqual({
+      accepted: true,
+      messages: [
+        { role: "input", text: "界界界…" },
+        { role: "worker", text: "猫猫猫…" },
+        { role: "input", text: "🙂🙂🙂…" },
+      ],
+    });
+
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        turns: [
+          {
+            items: [{ type: "agentMessage", text: longWorkerMessage }],
+          },
+        ],
+      },
+    });
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: worker.name,
+      }),
+    ).resolves.toStrictEqual({
+      accepted: true,
+      messages: [{ role: "worker", text: longWorkerMessage }],
+    });
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: worker.name,
+        truncate: 3,
+      }),
+    ).resolves.toStrictEqual({
+      accepted: true,
+      messages: [{ role: "worker", text: longWorkerMessage }],
+    });
+  });
+
+  test("includes only successful Worker notifications in their history position", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    const notificationMessage = "Please prioritize compatibility tests.";
+    const host = createHost(project);
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        turns: [
+          {
+            items: [
+              {
+                type: "userMessage",
+                content: [{ type: "text", text: "Start the investigation." }],
+              },
+              {
+                type: "mcpToolCall",
+                id: "mcp-notify-success",
+                server: MCP_SERVER_NAME,
+                tool: "worker_notify_owner",
+                arguments: { message: "  " + notificationMessage + "  " },
+                status: "completed",
+                result: {
+                  content: [{ type: "text", text: '{"accepted":true}' }],
+                  structuredContent: { accepted: true },
+                },
+              },
+              {
+                type: "mcpToolCall",
+                id: "mcp-notify-text-only",
+                server: MCP_SERVER_NAME,
+                tool: "worker_notify_owner",
+                arguments: { message: "  Text-only notification.  " },
+                status: "completed",
+                result: {
+                  content: [{ type: "text", text: '{"accepted":true}' }],
+                },
+              },
+              {
+                type: "agentMessage",
+                text: "I will check compatibility next.",
+              },
+              {
+                type: "mcpToolCall",
+                id: "mcp-notify-failed",
+                server: MCP_SERVER_NAME,
+                tool: "worker_notify_owner",
+                arguments: { message: "This message did not reach the Owner." },
+                status: "failed",
+                error: { message: "Owner notification failed" },
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: '{"accepted":false,"error":"failed"}',
+                    },
+                  ],
+                  structuredContent: {
+                    accepted: false,
+                    error: "failed",
+                  },
+                },
+              },
+              {
+                type: "mcpToolCall",
+                id: "mcp-notify-rejected",
+                server: MCP_SERVER_NAME,
+                tool: "worker_notify_owner",
+                arguments: { message: "This message was rejected." },
+                status: "completed",
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: '{"accepted":false,"error":"rejected"}',
+                    },
+                  ],
+                  structuredContent: {
+                    accepted: false,
+                    error: "rejected",
+                  },
+                },
+              },
+              { type: "agentMessage", text: "The task is complete." },
+            ],
+          },
+        ],
+      },
+    });
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    const result = await controller.handleBridgeRequest(token, {
+      operation: "worker_read",
+      name: worker.name,
+    });
+    expect(result).toStrictEqual({
+      accepted: true,
+      messages: [
+        { role: "input", text: "Start the investigation." },
+        { role: "worker", text: notificationMessage },
+        { role: "worker", text: "Text-only notification." },
+        { role: "worker", text: "I will check compatibility next." },
+        { role: "worker", text: "The task is complete." },
+      ],
+    });
+    expect(
+      (result as { messages: Array<{ text: string }> }).messages.filter(
+        ({ text }) => text === notificationMessage,
+      ),
+    ).toHaveLength(1);
+    expect(
+      (result as { messages: Array<{ text: string }> }).messages.filter(
+        ({ text }) => text === "Text-only notification.",
+      ),
+    ).toHaveLength(1);
+
+    const mcpWrites: Array<Record<string, unknown>> = [];
+    const session = new McpServerSession({
+      endpoint: "http://127.0.0.1:9999/api/internal/mcp",
+      token,
+      write: (message) => mcpWrites.push(message),
+      fetchImpl: async (_input, init) => {
+        const request = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        const bridgeResult = await controller.handleBridgeRequest(
+          token,
+          request,
+        );
+        return new Response(JSON.stringify(bridgeResult), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await session.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "worker_read",
+          arguments: { name: worker.name },
+        },
+      }),
+    );
+    const mcpNotificationResult = getRecord(mcpWrites[0]?.result);
+    expect(getRecord(mcpNotificationResult?.structuredContent)).toStrictEqual(
+      result,
+    );
+    expect(mcpNotificationResult?.content).toStrictEqual([
+      { type: "text", text: JSON.stringify(result) },
+    ]);
+    expect(mcpNotificationResult?.isError).toBe(false);
+
+    for (const result of [
+      { structuredContent: { accepted: "true" } },
+      { content: [{ type: "text", text: "not a JSON result" }] },
+    ]) {
+      vi.mocked(host.readThread).mockResolvedValue({
+        thread: {
+          turns: [
+            {
+              items: [
+                {
+                  type: "mcpToolCall",
+                  server: MCP_SERVER_NAME,
+                  tool: "worker_notify_owner",
+                  arguments: { message: "Unknown notification outcome." },
+                  status: "completed",
+                  result,
+                },
+              ],
+            },
+          ],
+        },
+      });
+      await expect(
+        controller.handleBridgeRequest(token, {
+          operation: "worker_read",
+          name: worker.name,
+        }),
+      ).resolves.toStrictEqual({
+        accepted: false,
+        error: "Worker notification outcome is unavailable in history",
+      });
+    }
+  });
+
+  test("returns concise Artifact reference failures through MCP tools", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    vi.mocked(host.submitArtifact).mockRejectedValue(
+      new ArtifactReferenceCollisionError(),
+    );
+    vi.mocked(host.readArtifact).mockRejectedValue(
+      new ArtifactReferenceAmbiguityError(),
+    );
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const workerToken = registerWorkerToken(controller);
+    const workerWrites: Array<Record<string, unknown>> = [];
+    const workerSession = new McpServerSession({
+      endpoint: "http://127.0.0.1:9999/api/internal/mcp",
+      token: workerToken,
+      allowedToolNames: WORKER_MCP_TOOL_NAMES,
+      write: (message) => workerWrites.push(message),
+      fetchImpl: async (_input, init) => {
+        const request = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        const result = await controller.handleBridgeRequest(
+          workerToken,
+          request,
+        );
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await workerSession.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "artifact_submit",
+          arguments: { path: "/private/staging/report_261027100001.md" },
+        },
+      }),
+    );
+    const submitResult = getRecord(workerWrites[0]?.result);
+    expect(getRecord(submitResult?.structuredContent)).toStrictEqual({
+      accepted: false,
+      error: "Artifact reference collides with an archived document",
+    });
+    expect(submitResult?.isError).toBe(true);
+    expect(JSON.stringify(submitResult)).not.toContain("/private/staging");
+    expect(JSON.stringify(submitResult)).not.toContain("worker-a");
+
+    const ownerToken = registerOwnerToken(controller);
+    const ownerWrites: Array<Record<string, unknown>> = [];
+    const ownerSession = new McpServerSession({
+      endpoint: "http://127.0.0.1:9999/api/internal/mcp",
+      token: ownerToken,
+      write: (message) => ownerWrites.push(message),
+      fetchImpl: async (_input, init) => {
+        const request = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        const result = await controller.handleBridgeRequest(
+          ownerToken,
+          request,
+        );
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await ownerSession.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: {
+          name: "artifact_read",
+          arguments: { reference: "Alice/report_261027100001" },
+        },
+      }),
+    );
+    const readResult = getRecord(ownerWrites[0]?.result);
+    expect(getRecord(readResult?.structuredContent)).toStrictEqual({
+      accepted: false,
+      error: "Artifact reference is ambiguous",
+    });
+    expect(readResult?.isError).toBe(true);
+  });
+
+  test("returns empty history and useful inaccessible-thread errors", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    const host = createHost(project);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+    vi.mocked(host.readThread).mockResolvedValue({ thread: { turns: [] } });
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: worker.name,
+      }),
+    ).resolves.toStrictEqual({ accepted: true, messages: [] });
+
+    vi.mocked(host.readThread).mockRejectedValue(
+      new Error("Worker thread is not accessible"),
+    );
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: worker.name,
+      }),
+    ).resolves.toMatchObject({
+      accepted: false,
+      error: "Worker thread is not accessible",
+    });
+
+    vi.mocked(host.readThread).mockRejectedValue(
+      new Error("list_turns is not supported yet"),
+    );
+    const mcpWrites: Array<Record<string, unknown>> = [];
+    const session = new McpServerSession({
+      endpoint: "http://127.0.0.1:9999/api/internal/mcp",
+      token,
+      write: (message) => mcpWrites.push(message),
+      fetchImpl: async (_input, init) => {
+        const request = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        const result = await controller.handleBridgeRequest(token, request);
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await session.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "worker_read",
+          arguments: { name: worker.name },
+        },
+      }),
+    );
+    const mcpResult = getRecord(mcpWrites[0]?.result);
+    const expectedFailure = {
+      accepted: false,
+      error: "list_turns is not supported yet",
+    };
+    expect(mcpResult?.structuredContent).toStrictEqual(expectedFailure);
+    expect(mcpResult?.content).toStrictEqual([
+      { type: "text", text: JSON.stringify(expectedFailure) },
+    ]);
+    expect(mcpResult?.isError).toBe(true);
+    expect(getRecord(mcpResult?.structuredContent)?.messages).toBeUndefined();
+
+    vi.mocked(host.readThread).mockClear();
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: "Unknown Worker",
+      }),
+    ).resolves.toStrictEqual({ accepted: false, error: "Worker not found" });
+    expect(host.readThread).not.toHaveBeenCalled();
+  });
+
+  test("rejects incomplete selected history but ignores incomplete older turns", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    const host = createHost(project);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+    const invalidResponses: Array<{ response: unknown; error: string }> = [
+      {
+        response: null,
+        error: "Worker history is incomplete: thread/read returned no thread",
+      },
+      {
+        response: {},
+        error: "Worker history is incomplete: thread/read returned no thread",
+      },
+      {
+        response: { thread: [] },
+        error: "Worker history is incomplete: thread/read returned no thread",
+      },
+      {
+        response: { thread: {} },
+        error:
+          "Worker history is incomplete: thread/read returned no turn list",
+      },
+      {
+        response: { thread: { turns: {} } },
+        error:
+          "Worker history is incomplete: thread/read returned no turn list",
+      },
+      {
+        response: { thread: { turns: [null] } },
+        error: "Worker history is incomplete: a selected turn is invalid",
+      },
+      {
+        response: { thread: { turns: [{}] } },
+        error: "Worker history is incomplete: a selected turn has no item list",
+      },
+      {
+        response: { thread: { turns: [{ items: null }] } },
+        error: "Worker history is incomplete: a selected turn has no item list",
+      },
+      {
+        response: {
+          thread: { turns: [{ itemsView: "notLoaded", items: [] }] },
+        },
+        error:
+          "Worker history is incomplete: selected turn items were not loaded",
+      },
+      {
+        response: { thread: { turns: [{ itemsView: "summary", items: [] }] } },
+        error:
+          "Worker history is incomplete: selected turn items contain only a summary",
+      },
+      {
+        response: { thread: { turns: [{ itemsView: "partial", items: [] }] } },
+        error:
+          "Worker history is incomplete: selected turn items have an unsupported view",
+      },
+      {
+        response: { thread: { turns: [{ items: [null] }] } },
+        error:
+          "Worker history is incomplete: a selected turn contains an invalid item",
+      },
+      {
+        response: {
+          thread: {
+            turns: [{ items: [{ type: "userMessage", content: null }] }],
+          },
+        },
+        error:
+          "Worker history is incomplete: a user message has invalid content",
+      },
+      {
+        response: {
+          thread: {
+            turns: [
+              {
+                items: [{ type: "userMessage", content: [{ type: "text" }] }],
+              },
+            ],
+          },
+        },
+        error: "Worker history is incomplete: a text input has no text",
+      },
+      {
+        response: {
+          thread: { turns: [{ items: [{ type: "agentMessage" }] }] },
+        },
+        error: "Worker history is incomplete: a Worker message has no text",
+      },
+    ];
+
+    for (const { response, error } of invalidResponses) {
+      vi.mocked(host.readThread).mockResolvedValue(response);
+      await expect(
+        controller.handleBridgeRequest(token, {
+          operation: "worker_read",
+          name: worker.name,
+        }),
+      ).resolves.toStrictEqual({ accepted: false, error });
+    }
+
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        turns: [
+          { itemsView: "summary" },
+          {
+            itemsView: "full",
+            items: [{ type: "agentMessage", text: "latest selected turn" }],
+          },
+        ],
+      },
+    });
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: worker.name,
+        limit: 1,
+      }),
+    ).resolves.toStrictEqual({
+      accepted: true,
+      messages: [{ role: "worker", text: "latest selected turn" }],
+    });
+
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        turns: [
+          {
+            items: [
+              {
+                type: "userMessage",
+                content: [{ type: "image", url: "file:///tmp/input.png" }],
+              },
+              { type: "reasoning", id: "reasoning-1" },
+              { type: "agentMessage", text: "Visible Worker response" },
+            ],
+          },
+        ],
+      },
+    });
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: worker.name,
+      }),
+    ).resolves.toStrictEqual({
+      accepted: true,
+      messages: [{ role: "worker", text: "Visible Worker response" }],
+    });
+  });
+
+  test("returns only the Worker dispatch outcome and preserves accepted sends", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    const host = createHost(project);
+    vi.mocked(host.sendWorkerMessage)
+      .mockResolvedValueOnce({
+        accepted: true,
+        clientUserMessageId: "queued-message",
+        outcome: "queued",
+        queued: true,
+      })
+      .mockResolvedValueOnce({
+        accepted: true,
+        clientUserMessageId: "accepted-message",
+        outcome: "accepted",
+        queued: false,
+        turnId: "turn-accepted",
+      });
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_send",
+        name: worker.name,
+        message: "Queue this follow-up.",
+      }),
+    ).resolves.toStrictEqual({ accepted: true, queued: true });
+    expect(host.sendWorkerMessage).toHaveBeenNthCalledWith(
+      1,
+      worker.id,
+      expect.objectContaining({ body: "Queue this follow-up." }),
+      { sender: { kind: "owner", name: "Owner A" } },
+    );
+
+    const writes: Array<Record<string, unknown>> = [];
+    const session = new McpServerSession({
+      endpoint: "http://127.0.0.1:9999/api/internal/mcp",
+      token,
+      write: (message) => writes.push(message),
+      fetchImpl: async (_input, init) => {
+        const request = JSON.parse(String(init?.body)) as Record<
+          string,
+          unknown
+        >;
+        const result = await controller.handleBridgeRequest(token, request);
+        return new Response(JSON.stringify(result), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await session.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "worker_send",
+          arguments: {
+            name: worker.name,
+            message: "Start this now.",
+            dispatchMode: "steer",
+          },
+        },
+      }),
+    );
+    const mcpResult = getRecord(writes[0]?.result);
+    expect(mcpResult).toEqual({
+      content: [
+        {
+          type: "text",
+          text: JSON.stringify({ accepted: true, queued: false }),
+        },
+      ],
+      structuredContent: { accepted: true, queued: false },
+      isError: false,
+    });
+    expect(host.sendWorkerMessage).toHaveBeenNthCalledWith(
+      2,
+      worker.id,
+      expect.objectContaining({
+        body: "Start this now.",
+        dispatchMode: "steer",
+      }),
+      { sender: { kind: "owner", name: "Owner A" } },
+    );
+    expect(host.sendWorkerMessage).toHaveBeenCalledTimes(2);
+  });
+
+  test("returns dispatch failures, preserves thrown errors, and skips missing Workers", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    const host = createHost(project);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+    vi.mocked(host.sendWorkerMessage).mockResolvedValueOnce({
+      accepted: false,
+      clientUserMessageId: "failed-message",
+      error: "Worker dispatch failed",
+    });
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_send",
+        name: worker.name,
+        message: "This dispatch should fail.",
+      }),
+    ).resolves.toStrictEqual({
+      accepted: false,
+      error: "Worker dispatch failed",
+    });
+
+    const dispatchError = new Error("App Server dispatch failed");
+    vi.mocked(host.sendWorkerMessage).mockRejectedValueOnce(dispatchError);
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_send",
+        name: worker.name,
+        message: "Preserve this dispatch error.",
+      }),
+    ).rejects.toBe(dispatchError);
+
+    project.workers = [];
+    vi.mocked(host.sendWorkerMessage).mockClear();
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_send",
+        name: worker.name,
+        message: "Worker no longer exists.",
+      }),
+    ).resolves.toStrictEqual({ accepted: false, error: "Worker not found" });
+    expect(host.sendWorkerMessage).not.toHaveBeenCalled();
+  });
+
+  test("does not turn an accepted Worker send into failure after state changes", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    const host = createHost(project);
+    vi.mocked(host.sendWorkerMessage).mockImplementationOnce(async () => {
+      project.workers = [];
+      return {
+        accepted: true,
+        clientUserMessageId: "accepted-before-close",
+        outcome: "accepted",
+        queued: false,
+      };
+    });
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_send",
+        name: worker.name,
+        message: "Accepted before the snapshot changed.",
+      }),
+    ).resolves.toStrictEqual({ accepted: true, queued: false });
+    expect(host.getProject).toHaveBeenCalledTimes(1);
+    expect(host.sendWorkerMessage).toHaveBeenCalledTimes(1);
+  });
+
+  test("keeps Artifact listing scoped to the Owner binding", async () => {
+    const project = createWorkerProject();
+    project.agents.push({
+      id: "owner-b",
+      kind: "owner",
+      name: "Owner B",
+      prompt: "Owner prompt",
+      status: "Idle",
+      origin: "live",
+      conversationId: "owner-b-conversation",
+      worktreePath: "/repo/owner-b",
+      threadId: "thread-owner-b",
+    });
+    const host = createHost(project);
+    vi.mocked(host.listArtifacts).mockImplementation(
+      async (_projectId, ownerId) => [
+        {
+          ownerId,
+          workerId: ownerId + "-worker",
+          workerName: "Alice",
+          documentName: "private-notes",
+          sourceFileName: "private-notes.md",
+          byteSize: 12,
+          submittedAt: "2026-10-27T00:00:00.000Z",
+        } satisfies ArtifactDocumentMetadata,
+      ],
+    );
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const createOwnerToken = (ownerId: string, threadId: string): string => {
+      const lease = controller.createBindingLease({
+        projectId: "project-a",
+        ownerId,
+        agentId: ownerId,
+        kind: "owner",
+      });
+      const server = getRecord(
+        getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
+      );
+      const ownerToken = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
+      if (!lease || !ownerToken) {
+        throw new Error("Owner binding lease was not created");
+      }
+      lease.handle.register(threadId);
+      return ownerToken;
+    };
+
+    const ownerAToken = createOwnerToken("owner-a", "thread-owner-a");
+    const ownerBToken = createOwnerToken("owner-b", "thread-owner-b");
+    await expect(
+      controller.handleBridgeRequest(ownerAToken, {
+        operation: "artifact_list",
+        ownerId: "owner-b",
+      }),
+    ).resolves.toMatchObject({
+      accepted: true,
+      artifacts: [{ workerName: "Alice", documentName: "private-notes" }],
+    });
+    await expect(
+      controller.handleBridgeRequest(ownerBToken, {
+        operation: "artifact_list",
+        ownerId: "owner-a",
+      }),
+    ).resolves.toMatchObject({
+      accepted: true,
+      artifacts: [{ workerName: "Alice", documentName: "private-notes" }],
+    });
+    expect(host.listArtifacts).toHaveBeenNthCalledWith(
+      1,
+      "project-a",
+      "owner-a",
+      undefined,
+      false,
+    );
+    expect(host.listArtifacts).toHaveBeenNthCalledWith(
+      2,
+      "project-a",
+      "owner-b",
+      undefined,
+      false,
+    );
+  });
+
+  test("authorizes a lease token only after registration and removes it on discard", async () => {
+    const host = createHost();
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const lease = controller.createBindingLease({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      agentId: "worker-a",
+      kind: "worker",
+    });
+    expect(lease).toBeDefined();
+    const server = getRecord(
+      getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
+    );
+    const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
+    expect(token).toBeTruthy();
+    if (!lease || !token) {
+      throw new Error("Worker binding lease was not created");
+    }
+
+    await expect(
+      controller.handleBridgeRequest(token, { operation: "list" }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+    expect(host.getProject).not.toHaveBeenCalled();
+
+    lease.handle.register("thread-worker-a");
+    await expect(
+      controller.handleBridgeRequest(token, { operation: "list" }),
+    ).rejects.toMatchObject({ name: "McpUnauthorizedError" });
+    expect(host.getProject).toHaveBeenCalledTimes(1);
+
+    lease.handle.discard();
+    await expect(
+      controller.handleBridgeRequest(token, { operation: "list" }),
+    ).rejects.toMatchObject({ name: "McpUnauthorizedError" });
+    expect(host.getProject).toHaveBeenCalledTimes(1);
+  });
+
+  test("allows only a Worker binding to queue a message for its parent Owner", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    vi.mocked(host.notifyOwnerFromWorker).mockResolvedValue({ accepted: true });
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const lease = controller.createBindingLease({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      agentId: "worker-a",
+      kind: "worker",
+    });
+    if (!lease) {
+      throw new Error("Worker binding lease was not created");
+    }
+    const server = getRecord(
+      getRecord(lease.config.mcp_servers)?.ownerflow_memory,
+    );
+    const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
+    if (!token) {
+      throw new Error("Worker binding token was not created");
+    }
+    expect(
+      (server?.enabled_tools as Array<string>).includes("worker_notify_owner"),
+    ).toBe(true);
+    lease.handle.register("thread-worker-a");
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_notify_owner",
+        message: "  finding  ",
+        projectId: "other-project",
+        ownerId: "other-owner",
+        workerId: "other-worker",
+      }),
+    ).resolves.toEqual({ accepted: true });
+    expect(host.notifyOwnerFromWorker).toHaveBeenCalledWith(
+      "project-a",
+      "worker-a",
+      "finding",
+    );
+
+    const ownerLease = controller.createBindingLease({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      agentId: "owner-a",
+      kind: "owner",
+    });
+    if (!ownerLease) {
+      throw new Error("Owner binding lease was not created");
+    }
+    const ownerServer = getRecord(
+      getRecord(ownerLease.config.mcp_servers)?.ownerflow_memory,
+    );
+    const ownerToken = getString(
+      getRecord(ownerServer?.env)?.OWNERFLOW_MCP_TOKEN,
+    );
+    if (!ownerToken) {
+      throw new Error("Owner binding token was not created");
+    }
+    ownerLease.handle.register("thread-owner-a");
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "worker_notify_owner",
+        message: "Owner must not call this",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+  });
+
+  test("rejects empty Worker notifications and propagates persistence failure", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const lease = controller.createBindingLease({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      agentId: "worker-a",
+      kind: "worker",
+    });
+    if (!lease) {
+      throw new Error("Worker binding lease was not created");
+    }
+    const server = getRecord(
+      getRecord(lease.config.mcp_servers)?.ownerflow_memory,
+    );
+    const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
+    if (!token) {
+      throw new Error("Worker binding token was not created");
+    }
+    lease.handle.register("thread-worker-a");
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_notify_owner",
+        message: "   ",
+      }),
+    ).resolves.toEqual({
+      accepted: false,
+      error: "worker_notify_owner requires a non-empty message",
+    });
+    expect(host.notifyOwnerFromWorker).not.toHaveBeenCalled();
+
+    vi.mocked(host.notifyOwnerFromWorker).mockRejectedValue(
+      new Error("persist failed"),
+    );
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_notify_owner",
+        message: "will not be accepted",
+      }),
+    ).rejects.toThrow("persist failed");
+  });
+
+  test("rejects a Worker binding whose thread is stale", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const lease = controller.createBindingLease({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      agentId: "worker-a",
+      kind: "worker",
+    });
+    if (!lease) {
+      throw new Error("Worker binding lease was not created");
+    }
+    const server = getRecord(
+      getRecord(lease.config.mcp_servers)?.ownerflow_memory,
+    );
+    const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
+    if (!token) {
+      throw new Error("Worker binding token was not created");
+    }
+    lease.handle.register("old-thread");
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_notify_owner",
+        message: "stale",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+  });
+
+  test("does not expose or authorize Worker Project Memory writes", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerWorkerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "create",
+        path: "FlowMemory/worker-note.md",
+        markdown: "# Should be Owner-only\n",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+  });
+});

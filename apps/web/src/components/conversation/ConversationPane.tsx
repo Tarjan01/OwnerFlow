@@ -1,0 +1,712 @@
+import { Ban, Minimize2, ScanSearch, Send, Trash2 } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { createClientId } from "../../clientIds";
+import { getPresetLabel } from "../../agentCatalog";
+import {
+  getDefaultEffort,
+  getEffortSelectOptions,
+  getModelSelectOptions,
+  resolveEffortSelection,
+  resolveModelSelection,
+} from "../../modelCatalog";
+import type {
+  Agent,
+  Conversation,
+  ModelCatalogState,
+  Project,
+  TemporarySession,
+  UserDispatchMode,
+  Worker,
+} from "../../domain";
+import { getOwnerRequestsForOwner, getWorkerAttention } from "../../selectors";
+import { Badge, type BadgeTone } from "../Badge";
+import { ContentHeader } from "../ContentHeader";
+import type { ContentPaneProps } from "../contentPaneTypes";
+import { AuxiliarySection } from "./panels/AuxiliarySection";
+import { GitStatusPanel } from "./panels/GitStatusPanel";
+import { OwnerQueue } from "./panels/OwnerQueue";
+import { ProjectActivityPanel } from "./panels/ProjectActivityPanel";
+import { timelineItemsForConversation } from "./timeline/selector";
+import { TimelineList } from "./timeline/TimelineList";
+
+function isWorkingOwner(agent: Agent | undefined): boolean {
+  return Boolean(
+    agent &&
+    agent.kind === "owner" &&
+    agent.origin === "live" &&
+    (agent.status === "Active" || agent.status === "Running"),
+  );
+}
+
+function conversationLiveStatus(
+  agent: Agent | undefined,
+  temporarySession: TemporarySession | undefined,
+  liveSendPhase: ContentPaneProps["liveSendPhase"],
+  compactPending = false,
+): { label: string; tone: BadgeTone } | null {
+  if (compactPending) {
+    return { label: "Compacting", tone: "status" };
+  }
+
+  if (liveSendPhase?.phase === "requesting") {
+    return { label: "Requesting", tone: "status" };
+  }
+
+  if (isWorkingOwner(agent)) {
+    return { label: "Working", tone: "working" };
+  }
+
+  if (agent?.status === "Active" || agent?.status === "Running") {
+    return { label: "Working", tone: "working" };
+  }
+
+  switch (agent?.status) {
+    case "Action required":
+      return { label: "Action required", tone: "queued" };
+    case "Interrupting":
+      return { label: "Interrupting", tone: "status" };
+    case "Interrupted":
+      return { label: "Interrupted", tone: "status" };
+    case "Recovery failed":
+      return { label: "Recovery failed", tone: "failed" };
+    case "Error":
+      return { label: "Error", tone: "failed" };
+    case "Idle":
+      return { label: "Idle", tone: "status" };
+    case "Waiting for Owner":
+      return { label: "Waiting for Owner", tone: "queued" };
+    default:
+      break;
+  }
+
+  if (temporarySession?.status === "Running") {
+    return { label: "Working", tone: "working" };
+  }
+
+  switch (temporarySession?.status) {
+    case "Action required":
+      return { label: "Action required", tone: "queued" };
+    case "Interrupting":
+      return { label: "Interrupting", tone: "status" };
+    case "Interrupted":
+      return { label: "Interrupted", tone: "status" };
+    case "Recovery failed":
+      return { label: "Recovery failed", tone: "failed" };
+    case "Error":
+      return { label: "Error", tone: "failed" };
+    case "Closed":
+      return { label: "Closed", tone: "status" };
+    case "Idle":
+      return { label: "Idle", tone: "status" };
+    case "Not started":
+      return { label: "Not started", tone: "status" };
+    default:
+      break;
+  }
+
+  switch (agent?.status) {
+    case "Completed":
+      return { label: "Completed", tone: "sent" };
+    case "Needs Owner":
+      return { label: "Needs Owner", tone: "queued" };
+    case "Blocked":
+      return { label: "Blocked", tone: "failed" };
+    default:
+      return null;
+  }
+}
+
+export function ConversationPane({
+  project,
+  temporarySession,
+  conversation,
+  agent,
+  modelCatalog,
+  liveSendPhase,
+  showBackButton,
+  onBack,
+  onSendMessage,
+  onOpenDeleteOwner,
+  deleteOwnerPending,
+  projectClosePending,
+  onCompactOwner,
+  compactPending,
+  ownerModelPending,
+  onChangeOwnerModel,
+  onInterruptAgent,
+  onRespondAction,
+  onInspectContext,
+  onSelectConversation,
+  onRetryQueuedMessage,
+  onRemoveQueuedMessage,
+  onResendMessage,
+}: {
+  project?: Project;
+  temporarySession?: TemporarySession;
+  conversation: Conversation;
+  agent?: Agent;
+  modelCatalog?: ModelCatalogState;
+  liveSendPhase?: ContentPaneProps["liveSendPhase"];
+  showBackButton: boolean;
+  onBack: () => void;
+  onSendMessage: ContentPaneProps["onSendMessage"];
+  onOpenDeleteOwner: () => void;
+  deleteOwnerPending?: boolean;
+  projectClosePending?: boolean;
+  onCompactOwner: () => void;
+  compactPending?: boolean;
+  ownerModelPending?: boolean;
+  onChangeOwnerModel: ContentPaneProps["onChangeOwnerModel"];
+  onInterruptAgent: () => void;
+  onRespondAction: ContentPaneProps["onRespondAction"];
+  onInspectContext?: () => void;
+  onSelectConversation?: (conversationId: string) => void;
+  onRetryQueuedMessage?: ContentPaneProps["onRetryQueuedMessage"];
+  onRemoveQueuedMessage?: ContentPaneProps["onRemoveQueuedMessage"];
+  onResendMessage?: ContentPaneProps["onResendMessage"];
+}) {
+  const [draft, setDraft] = useState("");
+  const [clientUserMessageId, setClientUserMessageId] = useState(() =>
+    createClientId("user-message"),
+  );
+  const [dispatchMode, setDispatchMode] = useState<UserDispatchMode>("queue");
+  const draftRef = useRef(draft);
+  const clientUserMessageIdRef = useRef(clientUserMessageId);
+
+  const clearDraft = () => {
+    const nextClientUserMessageId = createClientId("user-message");
+    draftRef.current = "";
+    clientUserMessageIdRef.current = nextClientUserMessageId;
+    setDraft("");
+    setClientUserMessageId(nextClientUserMessageId);
+    setDispatchMode("queue");
+  };
+
+  useEffect(() => {
+    clearDraft();
+    setDispatchMode("queue");
+  }, [conversation.id]);
+
+  const timelineItems = timelineItemsForConversation(conversation);
+  const blockingAction = timelineItems.find(
+    (item) =>
+      item.kind === "action" &&
+      (item.status === "pending" || item.status === "responding"),
+  );
+
+  const canInterrupt = temporarySession
+    ? Boolean(
+        temporarySession.activeTurnId &&
+        (temporarySession.status === "Running" ||
+          temporarySession.status === "Action required" ||
+          temporarySession.status === "Interrupting"),
+      )
+    : conversation.kind !== "group" &&
+      Boolean(
+        agent &&
+        (agent.status === "Active" ||
+          agent.status === "Running" ||
+          agent.status === "Action required" ||
+          agent.status === "Interrupting" ||
+          (agent.kind === "worker" && agent.status === "Waiting for Owner")),
+      );
+  const isLiveOwner =
+    project?.origin === "live" &&
+    agent?.kind === "owner" &&
+    agent.origin === "live";
+  const isLiveWorker =
+    project?.origin === "live" &&
+    agent?.kind === "worker" &&
+    agent.origin === "live";
+  const isLiveAgent = isLiveOwner || isLiveWorker;
+  const ownerModelControlId = useId();
+  const ownerEffortControlId = useId();
+  const ownerModelSelection =
+    agent?.kind === "owner"
+      ? resolveModelSelection(modelCatalog, agent.model)
+      : undefined;
+  const ownerModelOptions =
+    agent?.kind === "owner"
+      ? getModelSelectOptions(modelCatalog, agent.model)
+      : [];
+  const ownerEffortSelection =
+    agent?.kind === "owner"
+      ? resolveEffortSelection(modelCatalog, agent.model, agent.effort)
+      : undefined;
+  const ownerEffortOptions =
+    agent?.kind === "owner"
+      ? getEffortSelectOptions(modelCatalog, agent.model, agent.effort)
+      : [];
+  const canChangeModel =
+    isLiveOwner &&
+    agent.status === "Idle" &&
+    !agent.activeTurnId &&
+    !blockingAction &&
+    !compactPending &&
+    !ownerModelPending &&
+    !projectClosePending &&
+    modelCatalog?.status === "ready";
+  const canDelete =
+    isLiveAgent &&
+    !deleteOwnerPending &&
+    !compactPending &&
+    !projectClosePending &&
+    !blockingAction &&
+    (agent?.kind === "worker" ||
+      (!agent?.activeTurnId &&
+        agent.status !== "Active" &&
+        agent.status !== "Running" &&
+        agent.status !== "Action required" &&
+        agent.status !== "Interrupting"));
+  const canCompact =
+    isLiveOwner &&
+    agent.status === "Idle" &&
+    !agent.activeTurnId &&
+    !blockingAction &&
+    !compactPending &&
+    !projectClosePending;
+  const temporaryPolicySummary = temporarySession?.permissions.localRead
+    ? temporarySession.effectivePolicy?.summary
+    : undefined;
+  const workerRecord: Worker | undefined =
+    project && agent && agent.kind === "worker"
+      ? project.workers?.find((worker) => worker.id === agent.id)
+      : undefined;
+  const subtitle = temporarySession
+    ? "Permissions: " +
+      (temporaryPolicySummary ??
+        "Network/web search: " +
+          (temporarySession.permissions.network ? "on" : "off") +
+          "; local read: provider default (restriction unavailable)" +
+          "; local write: " +
+          (temporarySession.permissions.localWrite ? "on" : "off"))
+    : conversation.kind === "group"
+      ? "Participants: " +
+        (conversation.participantLabels?.join(", ") ?? "User")
+      : agent
+        ? agent.kind === "worker"
+          ? "Workspace: " + (workerRecord?.workspaceAccess ?? "workspace-write")
+          : undefined
+        : undefined;
+  const contextLabel =
+    agent && agent.kind === "owner"
+      ? getPresetLabel("owner", agent.presetId)
+      : agent && agent.kind === "worker"
+        ? getPresetLabel("worker", agent.presetId)
+        : undefined;
+  const ownerRequests =
+    agent && agent.kind === "owner"
+      ? getOwnerRequestsForOwner(project as Project, agent.id)
+      : [];
+  const workerAttention =
+    project && agent?.kind === "owner"
+      ? project.agents.flatMap((worker) => {
+          const attention = getWorkerAttention(project, worker);
+          return attention
+            ? [
+                {
+                  worker,
+                  attention,
+                  conversation: project.conversations.find(
+                    (entry) => entry.id === worker.conversationId,
+                  ),
+                },
+              ]
+            : [];
+        })
+      : [];
+  const liveStatus = conversationLiveStatus(
+    agent,
+    temporarySession,
+    liveSendPhase,
+    compactPending,
+  );
+  const showWorkingIndicator =
+    liveSendPhase?.phase === "requesting" ||
+    isWorkingOwner(agent) ||
+    (agent?.kind === "worker" && agent.status === "Running") ||
+    temporarySession?.status === "Running";
+  const sendDisabled =
+    !draft.trim() ||
+    projectClosePending ||
+    liveSendPhase?.phase === "requesting" ||
+    compactPending ||
+    Boolean(blockingAction) ||
+    agent?.status === "Interrupting" ||
+    agent?.status === "Recovery failed" ||
+    (agent?.status === "Error" && agent.activeTurnId !== undefined) ||
+    temporarySession?.open === false ||
+    temporarySession?.status === "Interrupting" ||
+    (temporarySession?.status === "Error" &&
+      temporarySession.activeTurnId !== undefined) ||
+    temporarySession?.status === "Recovery failed";
+
+  return (
+    <>
+      <ContentHeader
+        title={conversation.title}
+        project={project}
+        temporarySession={temporarySession}
+        showBackButton={showBackButton}
+        onBack={onBack}
+        sampleOrigin={conversation.origin === "fixture" ? "fixture" : undefined}
+        contextLabel={
+          temporarySession
+            ? getPresetLabel(
+                temporarySession.presetKind,
+                temporarySession.presetId,
+              )
+            : contextLabel
+        }
+        subtitle={subtitle}
+        status={liveStatus ?? undefined}
+        runtimeError={temporarySession?.runtimeError ?? agent?.runtimeError}
+        actions={
+          <>
+            {temporarySession ? (
+              <div className="content-header__model-control">
+                <span className="content-header__model-text">
+                  Model: {temporarySession.model}
+                </span>
+                <span className="content-header__model-text">
+                  Effort: {temporarySession.effort ?? "Default"}
+                </span>
+              </div>
+            ) : isLiveOwner && ownerModelSelection && ownerEffortSelection ? (
+              <div className="content-header__model-control">
+                <div className="content-header__model-fields">
+                  <div className="content-header__model-field">
+                    <label
+                      className="content-header__model-label"
+                      htmlFor={ownerModelControlId}
+                    >
+                      Model
+                    </label>
+                    {ownerModelOptions.length > 0 ? (
+                      <select
+                        id={ownerModelControlId}
+                        className="text-field content-header__model-select"
+                        value={ownerModelSelection.value}
+                        disabled={!canChangeModel}
+                        onChange={(event) => {
+                          if (
+                            event.target.value === ownerModelSelection.value
+                          ) {
+                            return;
+                          }
+                          void onChangeOwnerModel(
+                            event.target.value,
+                            getDefaultEffort(
+                              modelCatalog,
+                              event.target.value,
+                            ) ?? "",
+                          );
+                        }}
+                      >
+                        {ownerModelOptions.map((option) => (
+                          <option
+                            key={option.value}
+                            value={option.value}
+                            disabled={option.disabled}
+                          >
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span
+                        className="content-header__model-text"
+                        data-status={modelCatalog?.status ?? "loading"}
+                      >
+                        {modelCatalog?.status === "loading"
+                          ? "Loading models..."
+                          : modelCatalog?.status === "error"
+                            ? (modelCatalog.error ??
+                              "Model catalog unavailable")
+                            : "No models available"}
+                      </span>
+                    )}
+                  </div>
+                  <div className="content-header__model-field">
+                    <label
+                      className="content-header__model-label"
+                      htmlFor={ownerEffortControlId}
+                    >
+                      Effort
+                    </label>
+                    {ownerEffortOptions.length > 0 ? (
+                      <select
+                        id={ownerEffortControlId}
+                        className="text-field content-header__model-select"
+                        value={ownerEffortSelection.value}
+                        disabled={!canChangeModel}
+                        onChange={(event) => {
+                          if (
+                            event.target.value === ownerEffortSelection.value
+                          ) {
+                            return;
+                          }
+                          void onChangeOwnerModel(
+                            ownerModelSelection.value,
+                            event.target.value,
+                          );
+                        }}
+                      >
+                        {ownerEffortOptions.map((option) => (
+                          <option
+                            key={option.value}
+                            value={option.value}
+                            disabled={option.disabled}
+                          >
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
+                  </div>
+                </div>
+                {ownerModelPending ? (
+                  <span className="content-header__model-badge">
+                    <Badge label="Saving" tone="queued" />
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+            {isLiveOwner ? (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Compact context"
+                title="Compact context"
+                disabled={!canCompact}
+                onClick={onCompactOwner}
+              >
+                <Minimize2 size={18} />
+              </button>
+            ) : null}
+            {onInspectContext ? (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Inspect Agent context"
+                title="Inspect Agent context"
+                onClick={onInspectContext}
+              >
+                <ScanSearch size={18} />
+              </button>
+            ) : null}
+            {isLiveAgent ? (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label={
+                  agent?.kind === "worker" ? "Close Worker" : "Delete Owner"
+                }
+                title={
+                  agent?.kind === "worker"
+                    ? "Close Worker"
+                    : "Delete Owner; retain worktree by default"
+                }
+                disabled={!canDelete}
+                onClick={onOpenDeleteOwner}
+              >
+                <Trash2 size={18} />
+              </button>
+            ) : null}
+            {canInterrupt ? (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Interrupt agent"
+                title="Interrupt agent"
+                onClick={onInterruptAgent}
+              >
+                <Ban size={18} />
+              </button>
+            ) : null}
+          </>
+        }
+      />
+
+      <div className="content-body content-body--conversation">
+        <div className="conversation-auxiliary">
+          {project && agent && agent.kind === "owner" ? (
+            <GitStatusPanel project={project} agent={agent} />
+          ) : null}
+          {project && agent && agent.kind === "owner" ? (
+            <OwnerQueue
+              project={project}
+              requests={ownerRequests}
+              onSelectConversation={onSelectConversation}
+            />
+          ) : null}
+          {project ? (
+            <ProjectActivityPanel
+              projectId={project.id}
+              memoryRevision={project.memoryRevision}
+              project={project}
+            />
+          ) : null}
+          {project && workerAttention.length > 0 ? (
+            <AuxiliarySection
+              title="Worker attention"
+              ariaLabel="Worker attention"
+              count={workerAttention.length}
+              className="worker-attention-panel"
+            >
+              <ul className="worker-attention-list">
+                {workerAttention.map(({ worker, conversation, attention }) => (
+                  <li key={worker.id} className="worker-attention-item">
+                    <div className="worker-attention-item__summary">
+                      <strong>{worker.name}</strong>
+                      <Badge
+                        label={attention.label}
+                        tone={attention.level === "error" ? "failed" : "queued"}
+                      />
+                    </div>
+                    {worker.runtimeError ? (
+                      <p className="worker-attention-item__detail">
+                        {worker.runtimeError}
+                      </p>
+                    ) : null}
+                    {conversation && onSelectConversation ? (
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => onSelectConversation(conversation.id)}
+                      >
+                        Open Worker conversation
+                      </button>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </AuxiliarySection>
+          ) : null}
+        </div>
+        <TimelineList
+          items={timelineItems}
+          onRespondAction={onRespondAction}
+          showWorkingIndicator={showWorkingIndicator}
+          onRetryQueuedMessage={onRetryQueuedMessage}
+          onRemoveQueuedMessage={onRemoveQueuedMessage}
+          onResendMessage={onResendMessage}
+        />
+        {projectClosePending ? (
+          <p className="composer__notice" role="status">
+            Project is closing; reopen it before continuing.
+          </p>
+        ) : null}
+        <form
+          className="composer"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            const submittedDraft = draftRef.current;
+            const submittedClientUserMessageId = clientUserMessageIdRef.current;
+            const nextMessage = submittedDraft.trim();
+
+            if (
+              !nextMessage ||
+              projectClosePending ||
+              liveSendPhase?.phase === "requesting" ||
+              compactPending ||
+              blockingAction ||
+              agent?.status === "Interrupting" ||
+              agent?.status === "Recovery failed" ||
+              (agent?.status === "Error" && agent.activeTurnId !== undefined) ||
+              temporarySession?.status === "Interrupting" ||
+              (temporarySession?.status === "Error" &&
+                temporarySession.activeTurnId !== undefined) ||
+              temporarySession?.status === "Recovery failed"
+            ) {
+              return;
+            }
+
+            try {
+              await Promise.resolve(
+                onSendMessage({
+                  body: nextMessage,
+                  clientUserMessageId: submittedClientUserMessageId,
+                  dispatchMode,
+                }),
+              );
+              if (
+                draftRef.current === submittedDraft &&
+                clientUserMessageIdRef.current === submittedClientUserMessageId
+              ) {
+                clearDraft();
+              }
+            } catch {
+              // Keep the draft and client id so the same delivery can be retried.
+            }
+          }}
+        >
+          <label className="composer__label" htmlFor="message-draft">
+            Message
+          </label>
+          <textarea
+            id="message-draft"
+            className="composer__input"
+            value={draft}
+            rows={4}
+            onChange={(event) => {
+              const nextDraft = event.target.value;
+              const nextClientUserMessageId =
+                nextDraft.trim() !== draftRef.current.trim()
+                  ? createClientId("user-message")
+                  : clientUserMessageIdRef.current;
+              draftRef.current = nextDraft;
+              clientUserMessageIdRef.current = nextClientUserMessageId;
+              setDraft(nextDraft);
+              setClientUserMessageId(nextClientUserMessageId);
+            }}
+          />
+          <div className="composer__actions">
+            {showWorkingIndicator ? (
+              <div
+                className="dispatch-mode"
+                role="group"
+                aria-label="Message dispatch mode"
+              >
+                <button
+                  type="button"
+                  className={
+                    dispatchMode === "queue"
+                      ? "dispatch-mode__button dispatch-mode__button--selected"
+                      : "dispatch-mode__button"
+                  }
+                  aria-pressed={dispatchMode === "queue"}
+                  onClick={() => setDispatchMode("queue")}
+                  disabled={liveSendPhase?.phase === "requesting"}
+                >
+                  Queue
+                </button>
+                <button
+                  type="button"
+                  className={
+                    dispatchMode === "steer"
+                      ? "dispatch-mode__button dispatch-mode__button--selected"
+                      : "dispatch-mode__button"
+                  }
+                  aria-pressed={dispatchMode === "steer"}
+                  onClick={() => setDispatchMode("steer")}
+                  disabled={liveSendPhase?.phase === "requesting"}
+                >
+                  Steer
+                </button>
+              </div>
+            ) : null}
+            <button
+              type="submit"
+              className="command-button command-button--primary"
+              disabled={sendDisabled}
+            >
+              <Send size={16} />
+              <span>Send</span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </>
+  );
+}

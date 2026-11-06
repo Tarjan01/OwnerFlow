@@ -1,0 +1,115 @@
+# Workers
+
+This document records the current Worker behavior in OwnerFlow.
+
+## Creation
+
+- A live Owner creates a Worker through the Coordinator-backed `create_worker`
+  MCP tool. The Owner identity and project come from the bound MCP credential.
+- Worker presets come from the editable Coordinator application-data catalog.
+  The shipped profiles are seed records. A confirmed preset may be selected
+  with field overrides; a custom configuration creates a pending preset draft
+  and starts a Worker.
+- `task` is the Owner's private Worker label. `message` is the first task
+  instruction sent to the Worker.
+- The Coordinator assigns the display name from its fixed common-name pool.
+  Worker threads are separate from the Owner conversation history.
+- The Worker record and initial task message are persisted together before the
+  Worker is published and the first message is dispatched.
+
+## Prompt and permissions
+
+- A Worker developer instruction combines the shared Worker guide, task
+  metadata, and the selected preset prompt. The current prompt sources are
+  `prompts/system/worker-prompt.md`, the Worker task template, and the selected
+  preset.
+- Workspace access comes from the selected preset or confirmed custom setup.
+  `read-only` Workers receive the read-only sandbox; `workspace-write` Workers
+  can modify the parent Owner worktree.
+- Workspace-write Workers share the Owner worktree and may run concurrently.
+  Owners give parallel Workers clear task scopes and inspect their resulting
+  changes before integration.
+- Each Worker has a private Artifact staging directory. Submitted Artifacts are
+  managed by the Artifact Store and remain separate from the Worker worktree.
+
+## Message delivery
+
+- Each Owner, Worker, and Temporary Session thread has one persisted Coordinator
+  FIFO. User messages, Owner-to-Worker messages, Worker progress messages, and
+  Worker terminal reports use the same target queue and delivery state.
+- Owner and Worker messages are ordinary App Server `userMessage` input. The
+  Coordinator labels messages with the source name in conversation history.
+- `worker_notify_owner` queues a concise progress message for the parent Owner.
+  A terminal Worker turn queues the final public `agentMessage.text` and all
+  submitted Artifact references. If Artifact lookup fails, it appends a short
+  instruction to check with `artifact_list`. OwnerFlow does not parse a result
+  schema or make an extra model call to summarize the report.
+- Queue mode is the default. `worker_send` may explicitly use `steer` to send
+  input to an active Worker turn without consuming earlier queued messages. If
+  the Worker is idle while messages are queued, new input stays behind them.
+- A matching `turn/completed: completed` event marks the end of a turn and
+  allows the next FIFO message to dispatch when the target is not paused. A
+  completed turn does not itself mean the Worker task is complete.
+- Provider rejection and uncertain delivery pause the target FIFO. If a
+  request was written but no response arrived, the queued message remains
+  marked uncertain across restart. The user can explicitly send it again or
+  remove it; a resend may duplicate a message that already reached Codex.
+- Coordinator cold start pauses Owner, Worker, and Temporary Session queues.
+  A valid message to that target or an explicit retry resumes only that target.
+  Project reopen, browser refresh, unrelated Agent completion, and message
+  deletion do not resume a paused queue. New Worker initial messages follow the
+  same rule.
+
+## Status and attention
+
+- Worker execution status comes from App Server thread and turn events. The
+  persisted Worker record stores configuration and thread identity; it does
+  not store a duplicate lifecycle status or latest result.
+- The final Worker report is a source-labelled message in the Owner
+  conversation. The Owner's persisted message queue and outcome records are the
+  delivery source of truth.
+- A Worker error notice is yellow after the Owner message has been accepted.
+  The color remains yellow after a normal Owner turn completion, turns red if
+  the Owner also fails, and clears when the Worker returns actual content in a
+  new turn. An undelivered error notice remains red. Ordinary progress messages
+  do not create error attention.
+- A terminal-report persistence failure is correlated with its own error
+  notice, so an older delivered Worker error notice does not turn a new failure
+  yellow.
+- If both writes of a terminal Worker report fail, OwnerFlow keeps the Worker
+  error visible and queues a short error notice through the Owner FIFO. If the
+  Coordinator exits before that notice is queued, after restart the user
+  inspects the resumed Worker conversation with `worker_read` and checks
+  submitted Artifacts manually.
+- Worker MCP tools include `worker_list`, `worker_preset_list`,
+  `worker_preset_read`, `worker_read`, `worker_send`, `worker_interrupt`, and
+  `worker_close`. Owner-facing Worker tools identify Workers by display name;
+  internal project, Owner, Worker, thread, and turn ids remain Coordinator
+  details.
+- `worker_list` returns every unarchived Worker for the bound Owner regardless
+  of lifecycle status. `worker_preset_list` returns confirmed reusable presets.
+
+## Close and Artifacts
+
+- A Worker with an active turn or queued messages cannot be closed. The user
+  explicitly interrupts a working Worker, waits for its terminal state, and
+  then closes it.
+- Close archives submitted Artifacts, deletes the App Server thread, revokes
+  the Worker MCP binding, removes the staging directory, and removes the
+  Worker from active project collections. Submitted documents remain visible
+  under the archived Worker name.
+- If a delivered report's active Artifact reference no longer resolves after
+  close, use `artifact_list({ archived: true })` and read the returned
+  `archiveReference` with `artifact_read`.
+- The project tree renders `Owner -> Worker -> Artifact`. Artifact bodies load
+  lazily in the existing document preview. Project Artifact storage can use
+  `app-data` or `project-local` mode.
+
+## Current limits
+
+- Workers share one Owner worktree. OwnerFlow does not isolate overlapping
+  writes or automatically integrate Worker changes into Git.
+- Worker reports are processed by the Owner thread FIFO. There is no
+  cross-Owner coordination or configurable priority scheduling.
+- A provider that omits the terminal turn event leaves completion unknown;
+  OwnerFlow does not infer it from idle status or ordinary message text.

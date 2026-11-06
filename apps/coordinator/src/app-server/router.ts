@@ -1,0 +1,968 @@
+import type {
+  Agent,
+  PersistedCompactionMarkerV1,
+  TimelineActionItem,
+  TimelineItem,
+} from "@ownerflow/shared";
+import {
+  formatAppServerError,
+  formatAppServerErrorInfo,
+  getAppServerErrorInfo,
+  redactAppServerErrorText,
+  type AppServerErrorInfo,
+  type AppServerHandlers,
+} from "./client";
+import type { CoordinatorLogRecord } from "../diagnostics/logger";
+import { appServerErrorActivityId, nowIso } from "../support/identity";
+import {
+  clipText,
+  getArray,
+  getBoolean,
+  getRecord,
+  getRequestIdValue,
+  getString,
+  normalizeRequestId,
+  type JsonRecord,
+} from "../support/json";
+import { createCompactionActivity } from "../project/state";
+import {
+  normalizeActionRequest,
+  normalizeThreadItem,
+  normalizeThreadStatus,
+} from "./protocol";
+import type { ProjectOperationHandle } from "../project/lifecycle";
+import type {
+  TemporaryAppServerNotice,
+  TemporaryThreadContext,
+} from "../temporary/controller";
+import type { WorkerTerminalErrorSnapshot } from "../worker/controller";
+
+export interface AppServerOwnerContext {
+  projectId: string;
+  ownerId: string;
+  ownerKind: Agent["kind"];
+  ownerName: string;
+  conversationId: string;
+  threadId?: string;
+  activeTurnId?: string;
+  parentOwnerId?: string;
+  status: Agent["status"];
+}
+
+interface AppServerRequestRejector {
+  reject(
+    id: string | number,
+    error: { code: number; message: string; data?: unknown },
+  ): Promise<void>;
+}
+
+interface AppServerTransportFailure {
+  failureMessage: string;
+  runtimeMessage: string;
+  runtimeDetail: string;
+  stopCapturedTransport(): void;
+}
+
+export interface AppServerRouterHost {
+  isAcceptingAppServerEvents(): boolean;
+  now: () => Date;
+  captureIncomingRequestRejector(): AppServerRequestRejector | undefined;
+  beginTransportFailure(
+    message: string,
+    detail: string,
+  ): AppServerTransportFailure | undefined;
+  reportHandlerFailure(
+    kind: "request" | "notification",
+    visibleMessage: string,
+  ): void;
+  setAppServerFailureRuntime(message: string, detail: string): void;
+  log(record: CoordinatorLogRecord): Promise<void>;
+
+  findOwnerContextByThreadId(
+    threadId: string,
+  ): AppServerOwnerContext | undefined;
+  findOwnerContextByActiveTurnId(
+    turnId: string,
+  ): AppServerOwnerContext | undefined;
+  findOwnerContextByTimelineItemId(
+    itemId: string,
+  ): AppServerOwnerContext | undefined;
+  findSoleOwnerContext(): AppServerOwnerContext | undefined;
+  findTemporaryContextFromParams(
+    params: JsonRecord,
+  ): TemporaryThreadContext | undefined;
+  findTemporaryContextByThreadId(
+    threadId: string,
+  ): TemporaryThreadContext | undefined;
+  pendingCompactionThreadIdForTurn(turnId: string): string | undefined;
+  pendingCompactionThreadIdForItem(itemId: string): string | undefined;
+
+  actions: {
+    recordOwnerAction(
+      context: AppServerOwnerContext,
+      action: TimelineActionItem,
+      requestId: string | number,
+    ): void;
+    resolveOwnerAction(requestId: string): void;
+    recordTemporaryAction(
+      context: TemporaryThreadContext,
+      action: TimelineActionItem,
+      requestId: string | number,
+    ): void;
+    resolveTemporaryAction(sessionId: string, requestId: string | number): void;
+  };
+  owner: {
+    applyThreadSnapshot(
+      context: AppServerOwnerContext,
+      thread: JsonRecord,
+    ): void;
+    applyTurnSnapshot(context: AppServerOwnerContext, turn: JsonRecord): void;
+    updateStatus(ownerId: string, status: Agent["status"]): void;
+    getTerminalError(ownerId: string): WorkerTerminalErrorSnapshot | undefined;
+    setTerminalError(ownerId: string, value: WorkerTerminalErrorSnapshot): void;
+    clearTerminalError(ownerId: string): void;
+    setError(
+      ownerId: string,
+      message: string,
+      options?: { clearActiveTurnId?: boolean },
+    ): void;
+    upsertItem(
+      projectId: string,
+      conversationId: string,
+      item: TimelineItem,
+    ): void;
+    appendItemText(
+      projectId: string,
+      conversationId: string,
+      itemId: string,
+      delta: string,
+      turnId?: string,
+    ): void;
+    updateFileChange(
+      projectId: string,
+      conversationId: string,
+      itemId: string,
+      changes: unknown[],
+    ): void;
+    refreshGitStatus(projectId: string): Promise<void>;
+    resolveTurnWaiter(ownerId: string, turnId: string): void;
+  };
+  worker: {
+    applyThreadSnapshot(
+      context: AppServerOwnerContext,
+      thread: JsonRecord,
+    ): void;
+    applyTurnSnapshot(context: AppServerOwnerContext, turn: JsonRecord): void;
+    handleTurnCompleted(
+      projectId: string,
+      workerId: string,
+      turn: JsonRecord,
+      turnId: string | undefined,
+    ): Promise<void>;
+    clearErrorOnNewTurnContent(
+      projectId: string,
+      workerId: string,
+      turnId: string,
+    ): void;
+    enqueueTurnOperation(
+      workerId: string,
+      operation: () => Promise<void>,
+    ): Promise<void>;
+    handleAppServerFailure(message: string): void;
+  };
+  temporary: {
+    applyThreadSnapshot(sessionId: string, thread: JsonRecord): void;
+    applyTurnSnapshot(sessionId: string, turn: JsonRecord): void;
+    completeTurn(
+      sessionId: string,
+      turn: JsonRecord,
+      turnId: string,
+      matchesActiveTurn: boolean,
+    ): Promise<void>;
+    applyThreadStatusChanged(sessionId: string, params: JsonRecord): void;
+    upsertItem(sessionId: string, item: TimelineItem): void;
+    appendItemText(
+      sessionId: string,
+      itemId: string,
+      delta: string,
+    ): TimelineItem | undefined;
+    updateFileChange(
+      sessionId: string,
+      itemId: string,
+      changes: unknown[],
+    ): void;
+    recordNotice(
+      sessionId: string,
+      notice: TemporaryAppServerNotice,
+    ): Promise<void>;
+    failActiveSessions(message: string): void;
+  };
+  compaction: {
+    bindTurn(
+      ownerId: string,
+      threadId: string,
+      turnId: string | undefined,
+    ): void;
+    observeTurn(
+      ownerId: string,
+      threadId: string,
+      turnId: string | undefined,
+      status: string | undefined,
+      error?: string,
+    ): Promise<void>;
+    observeItem(
+      ownerId: string,
+      threadId: string,
+      turnId: string | undefined,
+      itemId: string,
+      completed: boolean,
+    ): Promise<boolean>;
+    resolveProviderMarker(
+      projectId: string,
+      ownerId: string,
+      threadId: string,
+      itemId: string,
+    ): Promise<PersistedCompactionMarkerV1 | undefined>;
+    rejectAllPending(message: string): Promise<void>;
+  };
+  queue: {
+    finalizeAcceptedAgentMessages(
+      projectId: string,
+      agentId: string,
+    ): Promise<void>;
+    pauseAgentTarget(projectId: string, agentId: string): void;
+    dispatchProjectMessages(projectId: string): void;
+  };
+  beginProjectOperation(projectId: string): ProjectOperationHandle;
+  finishProjectOperation(operation: ProjectOperationHandle): void;
+  rejectPendingProjectCloses(message: string): void;
+  rejectPendingOwnerTurns(message: string): void;
+}
+
+export class AppServerRouter {
+  constructor(private readonly host: AppServerRouterHost) {}
+
+  createHandlers(): AppServerHandlers {
+    return {
+      onRequest: (message) => {
+        void this.handleRequest(message).catch((error: unknown) =>
+          this.host.reportHandlerFailure(
+            "request",
+            formatAppServerError(error),
+          ),
+        );
+      },
+      onNotification: (message) => {
+        void this.handleNotification(message).catch((error: unknown) =>
+          this.host.reportHandlerFailure(
+            "notification",
+            formatAppServerError(error),
+          ),
+        );
+      },
+      onProtocolError: (detail) => {
+        const visibleDetail = formatAppServerError(
+          detail,
+          "App Server protocol failed",
+        );
+        void this.host.log({
+          severity: "error",
+          component: "app-server",
+          event: "protocol.error",
+          detail: visibleDetail,
+        });
+        this.handleTransportFailure("Protocol error", visibleDetail, true);
+      },
+      onStderr: (chunk) => {
+        void this.host.log({
+          severity: "warn",
+          component: "app-server",
+          event: "stderr",
+          detail:
+            "received " +
+            String(Buffer.byteLength(chunk, "utf8")) +
+            " stderr bytes: " +
+            summarizeAppServerStderr(chunk),
+        });
+      },
+      onTrace: (entry) => {
+        void this.host.log({
+          severity: "warn",
+          component: "app-server",
+          event: "protocol.trace",
+          direction: entry.direction,
+          detail: redactAppServerErrorText(entry.payload),
+        });
+      },
+      onExit: (info) => {
+        void this.host.log({
+          severity: "error",
+          component: "app-server",
+          event: "child.exit",
+          detail:
+            "code=" + String(info.code) + " signal=" + String(info.signal),
+        });
+        this.handleTransportFailure(
+          "App Server exited",
+          "code=" + String(info.code) + " signal=" + String(info.signal),
+          false,
+        );
+      },
+    };
+  }
+
+  private handleTransportFailure(
+    message: string,
+    detail: string,
+    stopTransport: boolean,
+  ): void {
+    const failure = this.host.beginTransportFailure(message, detail);
+    if (!failure) {
+      return;
+    }
+
+    void this.host.compaction
+      .rejectAllPending(failure.failureMessage)
+      .catch((error: unknown) => {
+        void this.host.log({
+          severity: "error",
+          component: "runtime",
+          event: "owner.compaction.cleanup.failed",
+          detail: clipText(
+            error instanceof Error
+              ? error.message
+              : "Pending compaction cleanup failed",
+          ),
+        });
+      });
+    this.host.rejectPendingProjectCloses(failure.failureMessage);
+    this.host.rejectPendingOwnerTurns(failure.failureMessage);
+    this.host.worker.handleAppServerFailure(failure.failureMessage);
+    this.host.temporary.failActiveSessions(failure.failureMessage);
+    this.host.setAppServerFailureRuntime(
+      failure.runtimeMessage,
+      failure.runtimeDetail,
+    );
+    if (stopTransport) {
+      failure.stopCapturedTransport();
+    }
+  }
+
+  private async handleRequest(message: JsonRecord): Promise<void> {
+    if (!this.host.isAcceptingAppServerEvents()) {
+      return;
+    }
+    const rejector = this.host.captureIncomingRequestRejector();
+    const requestId = getRequestIdValue(message.id);
+    const params = getRecord(message.params) ?? {};
+    const action = normalizeActionRequest(message);
+    if (!action) {
+      this.host.reportHandlerFailure(
+        "request",
+        typeof message.method === "string"
+          ? "Unsupported app-server request: " + message.method
+          : "Unsupported app-server request: Unknown method",
+      );
+      if (rejector && requestId !== undefined) {
+        await rejector.reject(requestId, {
+          code: -32601,
+          message: "Unsupported app-server request",
+        });
+      }
+      return;
+    }
+
+    const context = this.host.findOwnerContextByThreadId(action.threadId);
+    const temporaryContext = this.host.findTemporaryContextByThreadId(
+      action.threadId,
+    );
+    if (!context && !temporaryContext) {
+      this.host.reportHandlerFailure(
+        "request",
+        "Unmatched app-server request: " +
+          (action.threadId
+            ? "Unknown thread: " + action.threadId
+            : "Missing thread id"),
+      );
+      if (rejector && requestId !== undefined) {
+        await rejector.reject(requestId, {
+          code: -32000,
+          message: "Unknown thread for app-server request",
+          data: { threadId: action.threadId || null },
+        });
+      }
+      return;
+    }
+
+    if (requestId === undefined) {
+      this.host.reportHandlerFailure("request", "Request id is missing");
+      return;
+    }
+
+    void this.host.log({
+      severity: "info",
+      component: "app-server",
+      event: "server.request",
+      appServerRequestId: String(requestId),
+      direction: "incoming",
+      method: action.actionKind,
+      projectId: context?.projectId,
+      ownerId: context?.ownerId,
+      sessionId: temporaryContext?.session.id,
+      threadId: action.threadId,
+      turnId: action.turnId ?? undefined,
+      itemId: getString(params.itemId),
+    });
+
+    if (temporaryContext) {
+      this.host.actions.recordTemporaryAction(
+        temporaryContext,
+        action,
+        requestId,
+      );
+    } else if (context) {
+      this.host.actions.recordOwnerAction(context, action, requestId);
+    }
+  }
+
+  private async handleNotification(message: JsonRecord): Promise<void> {
+    if (!this.host.isAcceptingAppServerEvents()) {
+      return;
+    }
+    const method = getString(message.method);
+    const params = getRecord(message.params) ?? {};
+
+    if (method === "serverRequest/resolved") {
+      const requestId = normalizeRequestId(params.requestId);
+      if (requestId) {
+        const temporaryContext =
+          this.host.findTemporaryContextFromParams(params);
+        if (temporaryContext) {
+          this.host.actions.resolveTemporaryAction(
+            temporaryContext.session.id,
+            requestId,
+          );
+          return;
+        }
+        this.host.actions.resolveOwnerAction(requestId);
+      }
+      return;
+    }
+
+    if (
+      method === "thread/started" ||
+      method === "turn/started" ||
+      method === "turn/completed"
+    ) {
+      const thread = getRecord(params.thread ?? params.turn);
+      const temporaryContext = this.host.findTemporaryContextFromParams(params);
+      if (thread && temporaryContext) {
+        const sessionId = temporaryContext.session.id;
+        const turnId =
+          getString(thread.id) ??
+          getString(params.turnId) ??
+          temporaryContext.session.activeTurnId;
+        if (
+          method === "turn/completed" &&
+          temporaryContext.session.activeTurnId !== undefined &&
+          turnId !== temporaryContext.session.activeTurnId
+        ) {
+          return;
+        }
+        const matchesActiveTurn =
+          turnId !== undefined &&
+          temporaryContext.session.activeTurnId === turnId;
+        if (method === "thread/started") {
+          this.host.temporary.applyThreadSnapshot(sessionId, thread);
+        } else {
+          this.host.temporary.applyTurnSnapshot(sessionId, thread);
+          if (turnId && method === "turn/completed") {
+            await this.host.temporary.completeTurn(
+              sessionId,
+              thread,
+              turnId,
+              matchesActiveTurn,
+            );
+          }
+        }
+        return;
+      }
+
+      const context = this.findOwnerContextFromParams(params);
+      if (thread && context) {
+        if (method === "thread/started") {
+          this.applyAgentThreadSnapshot(context, thread);
+        } else {
+          const turnId =
+            getString(thread.id) ??
+            getString(params.turnId) ??
+            context.activeTurnId;
+          if (
+            method === "turn/completed" &&
+            context.activeTurnId !== undefined &&
+            turnId !== context.activeTurnId
+          ) {
+            return;
+          }
+          const matchesActiveTurn =
+            turnId !== undefined && context.activeTurnId === turnId;
+          this.host.compaction.bindTurn(
+            context.ownerId,
+            context.threadId ?? "",
+            turnId,
+          );
+          if (method === "turn/completed" && context.ownerKind === "worker") {
+            if (!this.host.isAcceptingAppServerEvents()) {
+              return;
+            }
+            if (matchesActiveTurn && getString(thread.status) !== "completed") {
+              this.host.queue.pauseAgentTarget(
+                context.projectId,
+                context.ownerId,
+              );
+            }
+            const projectOperation = this.host.beginProjectOperation(
+              context.projectId,
+            );
+            try {
+              await this.host.worker.enqueueTurnOperation(context.ownerId, () =>
+                this.host.worker.handleTurnCompleted(
+                  context.projectId,
+                  context.ownerId,
+                  thread,
+                  turnId,
+                ),
+              );
+            } finally {
+              this.host.finishProjectOperation(projectOperation);
+            }
+            await this.host.queue.finalizeAcceptedAgentMessages(
+              context.projectId,
+              context.ownerId,
+            );
+            if (matchesActiveTurn) {
+              this.host.queue.dispatchProjectMessages(context.projectId);
+            }
+            return;
+          }
+
+          this.applyAgentTurnSnapshot(context, thread);
+          if (method === "turn/completed") {
+            const turnStatus = getString(thread.status);
+            if (matchesActiveTurn && turnStatus !== "completed") {
+              this.host.queue.pauseAgentTarget(
+                context.projectId,
+                context.ownerId,
+              );
+            }
+            let terminalMessage: string | undefined;
+            if (turnStatus === "failed") {
+              const turnError = getRecord(thread.error);
+              const pendingTerminalError = this.host.owner.getTerminalError(
+                context.ownerId,
+              );
+              const safeError = turnError
+                ? getAppServerErrorInfo(turnError, "Turn failed")
+                : pendingTerminalError?.turnId === turnId
+                  ? { message: pendingTerminalError?.message ?? "Turn failed" }
+                  : { message: "Turn failed" };
+              terminalMessage = formatAppServerErrorInfo(safeError);
+              this.host.owner.setError(context.ownerId, terminalMessage, {
+                clearActiveTurnId: true,
+              });
+              if (turnId) {
+                this.host.owner.setTerminalError(context.ownerId, {
+                  turnId,
+                  message: terminalMessage,
+                  phase: "final",
+                });
+              }
+            } else {
+              const terminalError = this.host.owner.getTerminalError(
+                context.ownerId,
+              );
+              if (!terminalError || terminalError.turnId === turnId) {
+                this.host.owner.clearTerminalError(context.ownerId);
+              }
+            }
+            await this.host.queue.finalizeAcceptedAgentMessages(
+              context.projectId,
+              context.ownerId,
+            );
+            await this.host.compaction.observeTurn(
+              context.ownerId,
+              context.threadId ?? "",
+              turnId,
+              turnStatus,
+              terminalMessage,
+            );
+            if (turnId) {
+              this.host.owner.resolveTurnWaiter(context.ownerId, turnId);
+            }
+            await this.host.owner.refreshGitStatus(context.projectId);
+            if (context.ownerKind === "owner" && matchesActiveTurn) {
+              this.host.queue.dispatchProjectMessages(context.projectId);
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    if (method === "thread/status/changed") {
+      const temporaryContext = this.host.findTemporaryContextFromParams(params);
+      if (temporaryContext) {
+        this.host.temporary.applyThreadStatusChanged(
+          temporaryContext.session.id,
+          params,
+        );
+        return;
+      }
+      const context = this.findOwnerContextFromParams(params);
+      if (context) {
+        const normalizedStatus = normalizeThreadStatus(params.status);
+        if (
+          normalizedStatus === "Error" ||
+          normalizedStatus === "Interrupted"
+        ) {
+          this.host.queue.pauseAgentTarget(context.projectId, context.ownerId);
+        }
+        if (
+          context.ownerKind === "worker" &&
+          context.status === "Running" &&
+          normalizedStatus === "Idle"
+        ) {
+          this.host.owner.updateStatus(context.ownerId, context.status);
+          return;
+        }
+        this.host.owner.updateStatus(context.ownerId, normalizedStatus);
+      }
+      return;
+    }
+
+    if (
+      method === "item/started" ||
+      method === "item/completed" ||
+      method === "rawResponseItem/completed"
+    ) {
+      const temporaryContext = this.host.findTemporaryContextFromParams(params);
+      const temporaryItem = normalizeThreadItem(
+        params.item,
+        temporaryContext?.session.title ?? "Temporary session",
+        this.host.now,
+      );
+      if (temporaryContext) {
+        if (temporaryItem) {
+          this.host.temporary.upsertItem(
+            temporaryContext.session.id,
+            temporaryItem,
+          );
+        }
+        return;
+      }
+      const context = this.findOwnerContextFromParams(params);
+      const item = normalizeThreadItem(
+        params.item,
+        context?.ownerName ?? "Owner",
+        this.host.now,
+      );
+      if (item && context) {
+        const isCompactionItem =
+          item.kind === "activity" && item.activityType === "compaction";
+        const rawItem = getRecord(params.item);
+        const compactionTurnId =
+          getString(params.turnId) ?? getString(rawItem?.turnId) ?? undefined;
+        const consumedByPendingCompaction = isCompactionItem
+          ? await this.host.compaction.observeItem(
+              context.ownerId,
+              context.threadId ?? "",
+              compactionTurnId,
+              item.id,
+              method !== "item/started",
+            )
+          : false;
+        if (consumedByPendingCompaction) {
+          return;
+        }
+        const turnId = getString(params.turnId) ?? getString(rawItem?.turnId);
+        let nextItem =
+          item.kind === "message" && turnId ? { ...item, turnId } : item;
+        if (isCompactionItem) {
+          const marker = await this.host.compaction.resolveProviderMarker(
+            context.projectId,
+            context.ownerId,
+            context.threadId ?? "",
+            item.id,
+          );
+          if (marker) {
+            nextItem = createCompactionActivity(marker);
+          }
+        }
+        this.host.owner.upsertItem(
+          context.projectId,
+          context.conversationId,
+          nextItem,
+        );
+        if (
+          method === "item/completed" &&
+          context.ownerKind === "worker" &&
+          rawItem?.type === "agentMessage" &&
+          item.kind === "message" &&
+          item.body.trim() &&
+          turnId
+        ) {
+          this.host.worker.clearErrorOnNewTurnContent(
+            context.projectId,
+            context.ownerId,
+            turnId,
+          );
+        }
+      }
+      return;
+    }
+
+    if (
+      method === "item/agentMessage/delta" ||
+      method === "item/plan/delta" ||
+      method === "item/reasoning/summaryTextDelta" ||
+      method === "command/exec/outputDelta" ||
+      method === "process/outputDelta" ||
+      method === "item/commandExecution/outputDelta" ||
+      method === "item/fileChange/outputDelta" ||
+      method === "item/mcpToolCall/progress"
+    ) {
+      const itemId = getString(params.itemId);
+      const delta = getString(params.delta) ?? getString(params.message) ?? "";
+      const temporaryContext = this.host.findTemporaryContextFromParams(params);
+      if (temporaryContext && itemId) {
+        const updated = this.host.temporary.appendItemText(
+          temporaryContext.session.id,
+          itemId,
+          delta,
+        );
+        if (!updated && method === "item/agentMessage/delta") {
+          this.host.temporary.upsertItem(temporaryContext.session.id, {
+            id: itemId,
+            kind: "message",
+            authorKind: "owner",
+            authorLabel: temporaryContext.session.title,
+            body: delta,
+            createdAt: nowIso(this.host.now),
+            deliveryStatus: "sent",
+            itemId,
+          });
+        }
+        return;
+      }
+      const context = this.findOwnerContextFromParams(params);
+      if (context && itemId) {
+        const turnId = getString(params.turnId);
+        if (
+          method === "item/agentMessage/delta" &&
+          delta.trim() &&
+          context.ownerKind === "worker" &&
+          turnId
+        ) {
+          this.host.worker.clearErrorOnNewTurnContent(
+            context.projectId,
+            context.ownerId,
+            turnId,
+          );
+        }
+        this.host.owner.appendItemText(
+          context.projectId,
+          context.conversationId,
+          itemId,
+          delta,
+          turnId,
+        );
+      }
+      return;
+    }
+
+    if (method === "item/fileChange/patchUpdated") {
+      const itemId = getString(params.itemId);
+      const temporaryContext = this.host.findTemporaryContextFromParams(params);
+      const changes = getArray(params.changes);
+      if (temporaryContext && itemId && changes) {
+        this.host.temporary.updateFileChange(
+          temporaryContext.session.id,
+          itemId,
+          changes,
+        );
+        return;
+      }
+      const context = this.findOwnerContextFromParams(params);
+      if (context && itemId && changes) {
+        this.host.owner.updateFileChange(
+          context.projectId,
+          context.conversationId,
+          itemId,
+          changes,
+        );
+      }
+      return;
+    }
+
+    if (
+      method === "warning" ||
+      method === "guardianWarning" ||
+      method === "deprecationNotice" ||
+      method === "configWarning" ||
+      method === "error"
+    ) {
+      const context = this.findOwnerContextFromParams(params);
+      const willRetry =
+        method === "error" && (getBoolean(params.willRetry) ?? false);
+      const safeError: AppServerErrorInfo =
+        method === "error"
+          ? getAppServerErrorInfo(
+              params.error ?? params,
+              "App Server reported an error",
+            )
+          : { message: clipText(getString(params.message) ?? method) };
+      const messageText = formatAppServerErrorInfo(safeError);
+      const temporaryContext = this.host.findTemporaryContextFromParams(params);
+      if (temporaryContext) {
+        const notice: TemporaryAppServerNotice = {
+          method,
+          params,
+          willRetry,
+          messageText,
+          category: safeError.category,
+          upstreamStatus: safeError.upstreamStatus,
+        };
+        await this.host.temporary.recordNotice(
+          temporaryContext.session.id,
+          notice,
+        );
+        return;
+      }
+      if (context) {
+        if (method === "error" && !willRetry) {
+          this.host.queue.pauseAgentTarget(context.projectId, context.ownerId);
+        }
+        const item: TimelineItem = {
+          kind: "activity",
+          id: appServerErrorActivityId(method, params),
+          activityType: method === "error" && !willRetry ? "error" : "warning",
+          title: willRetry ? "App Server retrying" : method,
+          body: messageText,
+        };
+        this.host.owner.upsertItem(
+          context.projectId,
+          context.conversationId,
+          item,
+        );
+        if (method === "error" && !willRetry) {
+          const turnId = getString(params.turnId) ?? context.activeTurnId;
+          if (turnId) {
+            this.host.owner.setTerminalError(context.ownerId, {
+              turnId,
+              message: messageText,
+              phase: "pending",
+            });
+          }
+          this.host.owner.setError(context.ownerId, messageText, {
+            clearActiveTurnId: false,
+          });
+        }
+      }
+      await this.host.log({
+        severity: method === "error" && !willRetry ? "error" : "warn",
+        component: "app-server",
+        event: method,
+        projectId: context?.projectId,
+        ownerId: context?.ownerId,
+        threadId: context?.threadId,
+        turnId: getString(params.turnId),
+        itemId: getString(params.itemId),
+        category: safeError.category,
+        upstreamStatus: safeError.upstreamStatus,
+        detail: (willRetry ? "will retry: " : "") + messageText,
+      });
+    }
+  }
+
+  private findOwnerContextFromParams(
+    params: JsonRecord,
+  ): AppServerOwnerContext | undefined {
+    const directThreadId =
+      getString(params.threadId) ??
+      getString(getRecord(params.thread)?.id) ??
+      getString(getRecord(params.turn)?.threadId) ??
+      getString(getRecord(params.item)?.threadId);
+    if (directThreadId) {
+      return this.host.findOwnerContextByThreadId(directThreadId);
+    }
+
+    const turnId =
+      getString(params.turnId) ?? getString(getRecord(params.turn)?.id);
+    if (turnId) {
+      const pendingThreadId =
+        this.host.pendingCompactionThreadIdForTurn(turnId);
+      if (pendingThreadId) {
+        const pendingContext =
+          this.host.findOwnerContextByThreadId(pendingThreadId);
+        if (pendingContext) {
+          return pendingContext;
+        }
+      }
+      return this.host.findOwnerContextByActiveTurnId(turnId);
+    }
+
+    const itemId = getString(params.itemId);
+    if (itemId) {
+      const pendingThreadId =
+        this.host.pendingCompactionThreadIdForItem(itemId);
+      if (pendingThreadId) {
+        const pendingContext =
+          this.host.findOwnerContextByThreadId(pendingThreadId);
+        if (pendingContext) {
+          return pendingContext;
+        }
+      }
+      return this.host.findOwnerContextByTimelineItemId(itemId);
+    }
+
+    return this.host.findSoleOwnerContext();
+  }
+
+  private applyAgentThreadSnapshot(
+    context: AppServerOwnerContext,
+    thread: JsonRecord,
+  ): void {
+    if (context.ownerKind === "worker") {
+      this.host.worker.applyThreadSnapshot(context, thread);
+    } else {
+      this.host.owner.applyThreadSnapshot(context, thread);
+    }
+  }
+
+  private applyAgentTurnSnapshot(
+    context: AppServerOwnerContext,
+    turn: JsonRecord,
+  ): void {
+    if (context.ownerKind === "worker") {
+      this.host.worker.applyTurnSnapshot(context, turn);
+    } else {
+      this.host.owner.applyTurnSnapshot(context, turn);
+    }
+  }
+}
+
+function summarizeAppServerStderr(chunk: string): string {
+  const diagnosticLines = chunk
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) =>
+      /\b(error|warn(?:ing)?|fail(?:ed|ure)?|panic|fatal|disconnect(?:ed)?|timeout|refused|denied|unavailable)\b/i.test(
+        line,
+      ),
+    )
+    .slice(0, 3);
+  return clipText(
+    redactAppServerErrorText(diagnosticLines.join(" ")) ||
+      "no diagnostic stderr summary",
+  );
+}

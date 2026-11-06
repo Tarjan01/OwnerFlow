@@ -1,0 +1,1 @@
+Read recent messages from a Worker by `name`. Omit `limit` for the latest five turns; increase it up to 20 when more turns are needed. Omit `truncate` for the default 100 Unicode-code-point limit; increase it only when earlier messages need more detail.

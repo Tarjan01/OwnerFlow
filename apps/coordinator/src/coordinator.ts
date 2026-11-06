@@ -1,0 +1,7058 @@
+import { randomUUID } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { resolve } from "node:path";
+import type {
+  ActionResponseRequest,
+  ActionResponseResult,
+  Agent,
+  ArtifactArchiveMetadata,
+  ArtifactDocumentContent,
+  ArtifactDocumentMetadata,
+  ArtifactStorageConfig,
+  ArtifactStorageMode,
+  CloseWorkerRequest,
+  CloseWorkerResponse,
+  BrowserState,
+  Conversation,
+  CompactOwnerRequest,
+  CompactOwnerResponse,
+  CloseProjectRequest,
+  CloseProjectResponse,
+  CreateOwnerRequest,
+  CreateOwnerResponse,
+  CreateWorkerRequest,
+  DeleteOwnerRequest,
+  DeleteOwnerResponse,
+  GitCheckoutStatus,
+  ImportProjectRequest,
+  ImportProjectResponse,
+  InterruptOwnerResponse,
+  Message,
+  ModelCatalogState,
+  OwnerSyncResult,
+  SystemSettingsSnapshot,
+  ProjectMemoryDocumentResponse,
+  PromptCatalogEntry,
+  PromptCatalogSnapshot,
+  PersistedOwnerV1,
+  PersistedProjectV1,
+  PersistedStateV1,
+  PersistedWorkerV1,
+  Project,
+  RepositoryInspectionRequest,
+  RepositoryInspectionResponse,
+  RemoveQueuedMessageResponse,
+  RetryQueuedMessageResponse,
+  RuntimeState,
+  SendMessageRequest,
+  SendMessageResponse,
+  SendTemporarySessionMessageRequest,
+  SendTemporarySessionMessageResponse,
+  CreateTemporarySessionRequest,
+  CreateTemporarySessionResponse,
+  InterruptTemporarySessionResponse,
+  CloseTemporarySessionRequest,
+  CloseTemporarySessionResponse,
+  ResumeTemporarySessionRequest,
+  ResumeTemporarySessionResponse,
+  TemporarySession,
+  UpdateOwnerModelRequest,
+  UpdateOwnerModelResponse,
+  TimelineActionItem,
+  TimelineItem,
+  Worker,
+  WorkerPreset,
+  WorkerPresetCatalogSnapshot,
+  WorkerPresetFields,
+  WorkerPresetUsage,
+  WorkerInterruptResponse,
+  WorkerSendResponse,
+  CoordinatorEvent,
+  ContextHistoryResponse,
+  ContextSnapshotResponse,
+  DiagnosticsResponse,
+  UserDispatchMode,
+} from "@ownerflow/shared";
+import { workerNameKey } from "@ownerflow/shared";
+import type {
+  PersistedCompactionMarkerV1,
+  PersistedOwnerDeletionV1,
+  PersistedRetainedWorktreeV1,
+  PersistedTemporarySessionV1,
+  PersistedQueuedMessageV1,
+  PersistedMessageSenderV1,
+} from "@ownerflow/shared";
+import {
+  AppServerClient,
+  AppServerRequestError,
+  formatAppServerError,
+  formatAppServerErrorInfo,
+  getAppServerErrorInfo,
+  type AppServerHandlers,
+} from "./app-server/client";
+import { getConfigProjects } from "./app-server/config";
+import {
+  inspectManagedWorktree,
+  ensureOwnerFlowLocalExclude,
+  readGitCheckoutStatus,
+  removeManagedWorktree,
+} from "./git/repository";
+import {
+  CoordinatorLogger,
+  readCoordinatorDiagnostics,
+  type CoordinatorLogRecord,
+  type DiagnosticsQuery,
+} from "./diagnostics/logger";
+import {
+  createEmptyPersistedState,
+  readPersistedState,
+  writePersistedState,
+} from "./storage/persistence";
+import { getPromptCatalog, writePrompt } from "./promptCatalog";
+import { resolveTemporarySessionPrompt } from "./promptRegistry";
+import { WorkerPresetCatalog } from "./worker/presetCatalog";
+import { MCP_SERVER_NAME } from "./mcp/constants";
+import {
+  ContextService,
+  ContextTargetNotFoundError,
+  type ContextTargetSnapshot,
+} from "./settings/context";
+import { SettingsService } from "./settings/service";
+import {
+  assertWorkerPresetSettings,
+  resolveCreateOwnerSettings,
+  resolveOwnerEffort,
+  resolveUpdatedOwnerSettings,
+  resolveWorkerCreationSettings,
+  sameModelCatalog,
+} from "./settings/modelSelection";
+import {
+  getString,
+  getRecord,
+  sameJsonValue,
+  clipText,
+  normalizeRequestId,
+  type JsonRecord,
+} from "./support/json";
+import { nowIso, shortId, sameSendIdentity } from "./support/identity";
+import { sameCanonicalRoot, projectNameKey } from "./support/paths";
+import {
+  createDeferredPromise,
+  type DeferredPromise,
+} from "./support/deferred";
+import {
+  isProjectOpen,
+  setProjectOpen,
+  restoreProjectOpen,
+  createRetainedWorktree,
+  createOwnerConversation,
+  createCompactionActivity,
+  createLiveProjectSkeleton,
+  createOwnerAgent,
+  applyInitialLiveSelection,
+  findAgentById,
+  findProjectById,
+  findProjectByOwnerId,
+  findProjectByAgentId,
+  findConversation,
+  updateProject,
+  upsertConversation,
+} from "./project/state";
+import { restorePersistedProjectClose } from "./project/closeState";
+import {
+  appendText,
+  createMessageDraft,
+  rebuildConversationMessages,
+  updateTimelineItem,
+  upsertTimelineItem,
+} from "./messaging/conversation";
+import {
+  artifactStorageConfigForProject,
+  lockArtifactStorage,
+} from "./artifacts/config";
+import {
+  ArtifactProjectNotFoundError,
+  ArtifactService,
+} from "./artifacts/service";
+import { ArtifactStorageLock } from "./artifacts/storageLock";
+import { chooseWorkerName } from "./worker/namePool";
+import { WorkerTerminalAttention } from "./worker/terminalAttention";
+import {
+  applyWorkerRuntimeRecord,
+  applyPersistedWorkerRuntimeRecord,
+  applyWorkerRuntimeAgent,
+  createWorkerAgent,
+} from "./worker/state";
+import { isOwnerTurnBusy, ownerTurnSandboxPolicy } from "./owner/state";
+import {
+  updateFileChangeItem,
+  parseStartedThreadResponse,
+  isAccountReady,
+} from "./app-server/protocol";
+import {
+  projectThreadSnapshot,
+  type TerminalErrorState,
+} from "./app-server/threadSnapshot";
+import { projectTurnSnapshot } from "./app-server/turnSnapshot";
+import {
+  findSoleThreadContext,
+  findThreadContextByItemId,
+  findThreadContextByThreadId,
+  findThreadContextByTurnId,
+  getActiveTurnId,
+  type ThreadContext,
+} from "./app-server/threadContext";
+import {
+  TemporarySessionController,
+  type TemporarySessionControllerHost,
+  type TemporarySessionQueueAdapter,
+} from "./temporary/controller";
+import {
+  ProjectLifecycleController,
+  type ProjectCloseCommit,
+  type ProjectLifecycleAppServerLease,
+  type ProjectLifecycleControllerHost,
+  type ProjectOperationHandle,
+} from "./project/lifecycle";
+import {
+  ProjectGitMemoryController,
+  type OwnerSyncReadiness,
+  type OwnerSyncSnapshot,
+  type ProjectGitMemoryControllerHost,
+} from "./project/gitMemory";
+import {
+  MessageDispatchController,
+  type MessageDispatchControllerHost,
+  type MessageDispatchMessageTarget,
+  type MessageDispatchProjectOperation,
+  type MessageDispatchTarget,
+  type QueueReadiness,
+  type QueueRetryReadiness,
+  type QueueTargetSnapshot,
+  type QueueTerminalErrorSnapshot,
+} from "./messaging/dispatch";
+import {
+  CompactionController,
+  type CompactionControllerHost,
+} from "./owner/compaction";
+import {
+  WorkerController,
+  type WorkerControllerHost,
+  type WorkerRuntimeUpdate,
+} from "./worker/controller";
+import {
+  createWorkerCreationTransport,
+  createWorkerRecoveryTransport,
+  type WorkerTransportHost,
+} from "./worker/transport";
+import type { WorkerCloseTransportLease } from "./worker/close";
+import {
+  projectAfterWorkerClose,
+  removePersistedWorker,
+  type WorkerCloseStateInput,
+} from "./worker/closeState";
+import {
+  workerPermissionForPreset,
+  type WorkerPermissionPolicy,
+} from "./worker/permissions";
+import {
+  AppServerRouter,
+  type AppServerOwnerContext,
+  type AppServerRouterHost,
+} from "./app-server/router";
+import {
+  createTransportFailureActivity,
+  projectTransportFailure,
+} from "./app-server/transportFailure";
+import {
+  AgentInterruptController,
+  type AgentInterruptAppServerLease,
+  type AgentInterruptControllerHost,
+} from "./messaging/interrupt";
+import {
+  McpBridgeController,
+  type McpBridgeControllerHost,
+} from "./mcp/bridge";
+import {
+  OwnerModelController,
+  type OwnerModelControllerHost,
+} from "./owner/model";
+import {
+  OwnerCreationController,
+  type OwnerCreationAppServerLease,
+  type OwnerCreationControllerHost,
+} from "./owner/creation";
+import {
+  OwnerDeletionController,
+  type OwnerDeletionAppServerLease,
+  type OwnerDeletionControllerHost,
+} from "./owner/deletion";
+import {
+  persistedStateAfterOwnerDetach,
+  projectAfterOwnerDetach,
+  projectWithoutOwnerWorkers,
+  projectWithRetainedWorktreeStatus,
+} from "./owner/deletionState";
+import {
+  OwnerRecoveryController,
+  type OwnerRecoveryAppServerLease,
+  type OwnerRecoveryControllerHost,
+} from "./owner/recovery";
+
+export { ContextTargetNotFoundError } from "./settings/context";
+export { McpUnauthorizedError } from "./mcp/bridge";
+export {
+  ArtifactNotFoundError,
+  ArtifactProjectNotFoundError,
+} from "./artifacts/service";
+
+export interface AppServerTransport {
+  initialize(params: unknown): Promise<unknown>;
+  request<T = unknown>(method: string, params: unknown): Promise<T>;
+  notify(method: string, params?: unknown): Promise<void>;
+  respond(id: string | number, result: unknown): Promise<void>;
+  reject(
+    id: string | number,
+    error: { code: number; message: string; data?: unknown },
+  ): Promise<void>;
+  stop(): void;
+  waitForExit?: () => Promise<void>;
+}
+
+export interface CoordinatorOptions {
+  createAppServer?: (handlers: AppServerHandlers) => AppServerTransport;
+  appServerEnv?: NodeJS.ProcessEnv;
+  logger?: CoordinatorLogger;
+  now?: () => Date;
+  mcpEndpoint?: string;
+  persistedStateReader?: () => Promise<PersistedStateV1>;
+  persistedStateWriter?: (state: PersistedStateV1) => Promise<void>;
+}
+
+type WorkerRuntimeValues = WorkerRuntimeUpdate;
+
+interface PendingActionRecord {
+  actionId: string;
+  projectId: string;
+  conversationId: string;
+  requestId: string | number;
+  requestKind: TimelineActionItem["actionKind"];
+}
+
+interface PendingMessageRecord {
+  clientUserMessageId: string;
+  projectId: string;
+  conversationId: string;
+  ownerId: string;
+  body: string;
+  dispatchMode: UserDispatchMode;
+  sender?: PersistedMessageSenderV1;
+  expectedTurnId?: string;
+}
+
+interface PendingSendOperationRecord {
+  ownerId: string;
+  clientUserMessageId: string;
+  body: string;
+  dispatchMode: UserDispatchMode;
+  promise: Promise<SendMessageResponse>;
+}
+
+type ProjectOperationWaiter = ProjectOperationHandle;
+
+interface OwnerTurnWaiter {
+  projectId: string;
+  ownerId: string;
+  turnId: string;
+  deferred: DeferredPromise<void>;
+}
+
+interface RequestContext {
+  requestId?: string;
+  dispatchQueued?: boolean;
+  sender?: PersistedMessageSenderV1;
+  artifactReferences?: string[];
+}
+
+async function sameFilesystemRoot(
+  left: string,
+  right: string,
+): Promise<boolean> {
+  try {
+    const [leftRoot, rightRoot] = await Promise.all([
+      realpath(resolve(left)),
+      realpath(resolve(right)),
+    ]);
+    return leftRoot === rightRoot;
+  } catch {
+    return sameCanonicalRoot(left, right);
+  }
+}
+
+function pickActiveProjectId(
+  projects: Array<{ id: string; open?: boolean }>,
+  preferredProjectId?: string,
+): string {
+  const preferred = preferredProjectId
+    ? projects.find(
+        (project) =>
+          project.id === preferredProjectId && isProjectOpen(project),
+      )
+    : undefined;
+
+  if (preferred) {
+    return preferred.id;
+  }
+
+  return projects.find(isProjectOpen)?.id ?? "";
+}
+
+function createRuntimeError(
+  message: string,
+  detail?: string,
+  modelCatalog?: ModelCatalogState,
+): RuntimeState {
+  return {
+    status: "error",
+    message,
+    detail,
+    ...(modelCatalog ? { modelCatalog } : {}),
+  };
+}
+
+function createRecoveryFailed(message: string, detail?: string): RuntimeState {
+  return {
+    status: "recovery-failed",
+    message,
+    detail,
+  };
+}
+
+function createReadyRuntime(
+  message = "Coordinator ready",
+  modelCatalog?: ModelCatalogState,
+): RuntimeState {
+  return {
+    status: "ready",
+    message,
+    ...(modelCatalog ? { modelCatalog } : {}),
+  };
+}
+
+export class Coordinator {
+  private readonly createAppServer: NonNullable<
+    CoordinatorOptions["createAppServer"]
+  >;
+  private readonly now: () => Date;
+  private readonly logger: CoordinatorLogger;
+  private readonly workerPresetCatalog: WorkerPresetCatalog;
+  private readonly artifactService: ArtifactService;
+  private readonly settingsService: SettingsService;
+  private readonly contextService: ContextService;
+  private readonly temporarySessionController: TemporarySessionController;
+  private readonly projectLifecycleController: ProjectLifecycleController;
+  private readonly projectGitMemoryController: ProjectGitMemoryController;
+  private readonly workerController: WorkerController;
+  private readonly agentInterruptController: AgentInterruptController;
+  private readonly mcpBridgeController: McpBridgeController;
+  private readonly ownerModelController: OwnerModelController;
+  private readonly ownerCreationController: OwnerCreationController;
+  private readonly ownerDeletionController: OwnerDeletionController;
+  private readonly ownerRecoveryController: OwnerRecoveryController;
+  private readonly appServerRouter: AppServerRouter;
+  private readonly persistedStateReader: NonNullable<
+    CoordinatorOptions["persistedStateReader"]
+  >;
+  private readonly persistedStateWriter: NonNullable<
+    CoordinatorOptions["persistedStateWriter"]
+  >;
+  private appServer: AppServerTransport | null = null;
+  private appServerFailed = false;
+  private appServerFailureReason: string | undefined;
+  private shuttingDown = false;
+  private shutdownPromise: Promise<void> | null = null;
+  private persistedMutationChain: Promise<void> = Promise.resolve();
+  private persistedWriteChain: Promise<void> = Promise.resolve();
+  private readonly artifactStorageLock = new ArtifactStorageLock();
+  private readonly workerNameReservations = new Set<string>();
+  private bootPromise: Promise<void> | null = null;
+  private readonly listeners = new Set<(event: CoordinatorEvent) => void>();
+  private persistedState: PersistedStateV1 = createEmptyPersistedState();
+  private state: BrowserState = {
+    revision: 0,
+    runtime: {
+      status: "starting",
+      message: "Starting Coordinator",
+    },
+    projects: [],
+    activeProjectId: "",
+    temporarySessions: [],
+  };
+  private readonly compactionController: CompactionController;
+  private readonly pendingActionsByRequestId = new Map<
+    string,
+    PendingActionRecord
+  >();
+  private readonly pendingActionsByActionId = new Map<
+    string,
+    PendingActionRecord
+  >();
+  private readonly pendingMessagesByClientId = new Map<
+    string,
+    PendingMessageRecord
+  >();
+  private readonly messageDispatchController: MessageDispatchController;
+  private readonly pendingSendOperationsById = new Map<
+    string,
+    PendingSendOperationRecord
+  >();
+  private readonly ownerTurnWaiters = new Map<string, OwnerTurnWaiter>();
+  private readonly terminalErrorByOwnerId = new Map<
+    string,
+    TerminalErrorState
+  >();
+  private readonly workerTerminalAttention: WorkerTerminalAttention;
+  private readonly projectCloseCommitIdentitiesById = new Map<
+    string,
+    {
+      projectId: string;
+      persistedProject: PersistedProjectV1;
+      browserProject: Project;
+    }
+  >();
+
+  constructor(options: CoordinatorOptions = {}) {
+    this.now = options.now ?? (() => new Date());
+    this.logger =
+      options.logger ??
+      new CoordinatorLogger({
+        now: this.now,
+        onWriteError: (error) => {
+          console.error("OwnerFlow Coordinator logger failed:", error.message);
+        },
+      });
+    this.persistedStateReader =
+      options.persistedStateReader ?? readPersistedState;
+    this.persistedStateWriter =
+      options.persistedStateWriter ?? writePersistedState;
+    this.workerPresetCatalog = new WorkerPresetCatalog(this.now);
+    this.workerTerminalAttention = new WorkerTerminalAttention({
+      getProject: (projectId) =>
+        findProjectById(this.state.projects, projectId),
+      updateAgentError: (projectId, workerId, patch) => {
+        this.state = {
+          ...this.state,
+          projects: updateProject(
+            this.state.projects,
+            projectId,
+            (project) => ({
+              ...project,
+              agents: project.agents.map((agent) =>
+                agent.id === workerId ? { ...agent, ...patch } : agent,
+              ),
+            }),
+          ),
+          revision: this.nextRevision(),
+        };
+        this.emitProject(projectId);
+      },
+    });
+    this.artifactService = new ArtifactService({
+      getProject: (projectId) =>
+        findProjectById(this.state.projects, projectId),
+      getArchives: (projectId) =>
+        this.persistedState.projects.find((project) => project.id === projectId)
+          ?.artifactArchives ?? [],
+      persistSubmittedArtifact: (projectId, workerId, metadata) =>
+        this.persistSubmittedArtifact(projectId, workerId, metadata),
+    });
+    this.createAppServer =
+      options.createAppServer ??
+      ((handlers: AppServerHandlers) =>
+        new AppServerClient(handlers, {
+          env: options.appServerEnv,
+          traceRawProtocol:
+            (options.appServerEnv ?? process.env)
+              .OWNERFLOW_APP_SERVER_RAW_TRACE === "1",
+        }));
+    this.settingsService = new SettingsService({
+      isAppServerAvailable: () => this.appServer !== null,
+      appServerUnavailableMessage: (fallback) =>
+        this.appServerUnavailableMessage(fallback),
+      requestAppServer: (method, params) => {
+        const appServer = this.appServer;
+        if (!appServer) {
+          return Promise.reject(new Error(this.appServerUnavailableMessage()));
+        }
+        return appServer.request(method, params);
+      },
+    });
+    this.contextService = new ContextService({
+      isAppServerAvailable: () => this.appServer !== null,
+      appServerUnavailableMessage: (fallback) =>
+        this.appServerUnavailableMessage(fallback),
+      readThread: (threadId) => {
+        const appServer = this.appServer;
+        if (!appServer) {
+          return Promise.reject(
+            new Error(
+              this.appServerUnavailableMessage("App Server is not available."),
+            ),
+          );
+        }
+        return appServer.request("thread/read", {
+          threadId,
+          includeTurns: true,
+        });
+      },
+      getWorkerArtifactStagingPath: (projectId, workerId) => {
+        const project = findProjectById(this.state.projects, projectId);
+        const worker = project?.workers?.find((entry) => entry.id === workerId);
+        return project && worker
+          ? this.workerArtifactStagingPath(project, worker)
+          : undefined;
+      },
+      loadContextSections: (options) =>
+        this.settingsService.loadContextSections(options),
+    });
+    this.projectGitMemoryController = new ProjectGitMemoryController(
+      this.createProjectGitMemoryControllerHost(),
+    );
+    this.compactionController = new CompactionController(
+      this.createCompactionControllerHost(),
+    );
+    this.messageDispatchController = new MessageDispatchController(
+      this.createMessageDispatchControllerHost(),
+    );
+    this.projectLifecycleController = new ProjectLifecycleController(
+      this.createProjectLifecycleControllerHost(),
+    );
+    this.temporarySessionController = new TemporarySessionController(
+      this.createTemporarySessionControllerHost(),
+    );
+    this.workerController = new WorkerController(
+      this.createWorkerControllerHost(),
+    );
+    this.agentInterruptController = new AgentInterruptController(
+      this.createAgentInterruptControllerHost(),
+    );
+    this.mcpBridgeController = new McpBridgeController(
+      this.createMcpBridgeControllerHost(),
+      options.mcpEndpoint,
+    );
+    this.ownerModelController = new OwnerModelController(
+      this.createOwnerModelControllerHost(),
+    );
+    this.ownerCreationController = new OwnerCreationController(
+      this.createOwnerCreationControllerHost(),
+    );
+    this.ownerDeletionController = new OwnerDeletionController(
+      this.createOwnerDeletionControllerHost(),
+    );
+    this.ownerRecoveryController = new OwnerRecoveryController(
+      this.createOwnerRecoveryControllerHost(),
+    );
+    this.appServerRouter = new AppServerRouter(
+      this.createAppServerRouterHost(),
+    );
+  }
+
+  private createOwnerCreationControllerHost(): OwnerCreationControllerHost {
+    return {
+      getProject: (projectId) =>
+        findProjectById(this.state.projects, projectId),
+      getPersistedProject: (projectId) => {
+        const project = this.persistedState.projects.find(
+          (entry) => entry.id === projectId,
+        );
+        return project
+          ? {
+              repoRoot: project.repoRoot,
+              gitCommonDir: project.gitCommonDir,
+              retainedWorktrees: project.retainedWorktrees,
+            }
+          : undefined;
+      },
+      findPersistedOwnerByCreateId: (projectId, clientCreateOwnerId) => {
+        const project = this.persistedState.projects.find(
+          (entry) => entry.id === projectId,
+        );
+        const owner = project?.owners.find(
+          (entry) => entry.clientCreateOwnerId === clientCreateOwnerId,
+        );
+        return owner
+          ? {
+              id: owner.id,
+              clientCreateOwnerId: owner.clientCreateOwnerId,
+              presetId: owner.presetId,
+              name: owner.name,
+              prompt: owner.prompt,
+            }
+          : undefined;
+      },
+      resolveCreateOwnerSettings: (model, effort) =>
+        resolveCreateOwnerSettings(
+          this.state.runtime.modelCatalog,
+          model,
+          effort,
+        ),
+      resolveOwnerEffort: (owner) =>
+        resolveOwnerEffort(this.state.runtime.modelCatalog, owner),
+      assertProjectLifecycleAllowsMutation: (projectId) =>
+        this.assertProjectLifecycleAllowsMutation(projectId),
+      beginProjectOperation: (projectId) =>
+        this.beginProjectOperation(projectId),
+      finishProjectOperation: (operation) =>
+        this.finishProjectOperation(operation),
+      acquireAppServer: async (): Promise<OwnerCreationAppServerLease> => {
+        const appServer = await this.ensureAppServer();
+        return {
+          writeWorktreeTrust: async (worktreePath) => {
+            await appServer.request("config/value/write", {
+              keyPath: 'projects."' + worktreePath + '".trust_level',
+              value: "trusted",
+              mergeStrategy: "upsert",
+            });
+          },
+          readWorktreeTrustLevel: async (worktreePath) => {
+            const trustRead = await appServer.request("config/read", {
+              includeLayers: true,
+              cwd: worktreePath,
+            });
+            const trustProjects = getConfigProjects(trustRead);
+            const trustEntry = getRecord(trustProjects?.[worktreePath]);
+            return getString(trustEntry?.trust_level);
+          },
+          startThread: async (input) =>
+            parseStartedThreadResponse(
+              await appServer.request("thread/start", input),
+            ),
+          unsubscribeThread: async (threadId) => {
+            await appServer.request("thread/unsubscribe", { threadId });
+          },
+        };
+      },
+      createOwnerMcpBinding: (projectId, ownerId) => {
+        const lease = this.mcpBridgeController.createBindingLease({
+          projectId,
+          ownerId,
+          agentId: ownerId,
+          kind: "owner",
+        });
+        return lease
+          ? {
+              config: lease.config,
+              register: (threadId) => lease.handle.register(threadId),
+              discard: () => lease.handle.discard(),
+            }
+          : undefined;
+      },
+      persistCreatedOwner: ({ projectId, owner, adoptedWorktreePath }) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          activeProjectId: projectId,
+          projects: state.projects.map((entry) =>
+            entry.id === projectId
+              ? {
+                  ...entry,
+                  owners: [...entry.owners, owner],
+                  retainedWorktrees: adoptedWorktreePath
+                    ? (entry.retainedWorktrees ?? []).filter(
+                        (worktree) =>
+                          worktree.worktreePath !== adoptedWorktreePath,
+                      )
+                    : entry.retainedWorktrees,
+                }
+              : entry,
+          ),
+        })),
+      publishCreatedOwner: ({
+        projectId,
+        baseProject,
+        owner,
+        adoptedWorktreePath,
+      }) => {
+        const conversationId = owner.id + "-conversation";
+        const { runtimeError: _runtimeError, ...ownerAgent } = createOwnerAgent(
+          owner,
+          conversationId,
+        );
+        const conversation = createOwnerConversation(
+          conversationId,
+          owner.name,
+          owner.id,
+        );
+        const nextProject = upsertConversation(
+          {
+            ...baseProject,
+            agents: [...baseProject.agents, ownerAgent],
+            conversations: [...baseProject.conversations, conversation],
+            retainedWorktrees: adoptedWorktreePath
+              ? (baseProject.retainedWorktrees ?? []).filter(
+                  (worktree) => worktree.worktreePath !== adoptedWorktreePath,
+                )
+              : baseProject.retainedWorktrees,
+          },
+          conversation,
+        );
+
+        this.state = {
+          ...this.state,
+          projects: updateProject(
+            this.state.projects,
+            projectId,
+            () => nextProject,
+          ),
+          activeProjectId: projectId,
+          revision: this.nextRevision(),
+        };
+        this.emit({
+          revision: this.state.revision,
+          type: "project.upserted",
+          project: nextProject,
+        });
+        return { project: nextProject, owner: ownerAgent };
+      },
+      applyOwnerThreadSnapshot: (projectId, ownerId, thread) =>
+        this.applyThreadSnapshot(projectId, ownerId, thread, false),
+      refreshProjectGitStatus: (projectId) =>
+        this.refreshProjectGitStatus(projectId),
+      createDeferredPromise: <T>() => createDeferredPromise<T>(),
+      log: (record) => this.log(record),
+    };
+  }
+
+  private createOwnerDeletionControllerHost(): OwnerDeletionControllerHost {
+    return {
+      getOwnerSnapshot: (ownerId) => {
+        const project = findProjectByOwnerId(this.state.projects, ownerId);
+        const owner = project?.agents.find((agent) => agent.id === ownerId);
+        return project && owner ? { project, owner } : undefined;
+      },
+      getOwnerDeletionSnapshot: (ownerId) => {
+        const project = findProjectByOwnerId(this.state.projects, ownerId);
+        const owner = project?.agents.find((agent) => agent.id === ownerId);
+        const persistedProject = this.persistedState.projects.find(
+          (entry) => entry.id === project?.id,
+        );
+        const persistedOwner = persistedProject?.owners.find(
+          (entry) => entry.id === ownerId,
+        );
+        if (!project || !owner || !persistedProject || !persistedOwner) {
+          return undefined;
+        }
+
+        return {
+          projectId: project.id,
+          persistedOwner: {
+            threadId: persistedOwner.threadId,
+            worktreePath: persistedOwner.worktreePath,
+          },
+          repoRoot: persistedProject.repoRoot,
+          gitCommonDir: persistedProject.gitCommonDir,
+          childWorkers: (persistedProject.workers ?? [])
+            .filter((worker) => worker.ownerId === ownerId)
+            .map((worker) => ({
+              id: worker.id,
+              ownerId: worker.ownerId,
+              threadId: worker.threadId,
+            })),
+          retainedWorktree: createRetainedWorktree(
+            persistedOwner,
+            persistedProject,
+          ),
+        };
+      },
+      getProject: (projectId) =>
+        findProjectById(this.state.projects, projectId),
+      getOwnerDeletion: (clientDeleteOwnerId) =>
+        this.persistedState.ownerDeletions?.find(
+          (entry) => entry.clientDeleteOwnerId === clientDeleteOwnerId,
+        ),
+      getProjectGitRoots: (projectId) => {
+        const project = this.persistedState.projects.find(
+          (entry) => entry.id === projectId,
+        );
+        return project
+          ? { repoRoot: project.repoRoot, gitCommonDir: project.gitCommonDir }
+          : undefined;
+      },
+      assertProjectLifecycleAllowsMutation: (projectId) =>
+        this.assertProjectLifecycleAllowsMutation(projectId),
+      hasPendingActionForOwner: (ownerId) =>
+        Boolean(this.findPendingActionForOwner(ownerId)),
+      hasPendingCompactionForOwner: (ownerId) =>
+        this.compactionController.hasPendingForOwner(ownerId),
+      assertOwnerMutationAvailable: (ownerId) =>
+        this.assertOwnerMutationAvailable(ownerId),
+      beginProjectOperation: (projectId) =>
+        this.beginProjectOperation(projectId),
+      finishProjectOperation: (operation) =>
+        this.finishProjectOperation(operation),
+      createDeferredPromise: <T>() => createDeferredPromise<T>(),
+      acquireAppServer: async (): Promise<OwnerDeletionAppServerLease> => {
+        const appServer = await this.ensureAppServer();
+        return {
+          deleteThread: async (threadId) => {
+            await appServer.request("thread/delete", { threadId });
+          },
+        };
+      },
+      discardOwnerBindings: (projectId, ownerId) =>
+        this.mcpBridgeController.discardOwnerBindings(projectId, ownerId),
+      discardWorkerBindings: (projectId, workerId) =>
+        this.mcpBridgeController.discardWorkerBindings(projectId, workerId),
+      readGitCheckoutStatus: (path) => readGitCheckoutStatus(path),
+      inspectManagedWorktree: (input) =>
+        inspectManagedWorktree(
+          input.repoRoot,
+          input.gitCommonDir,
+          input.worktreePath,
+        ),
+      removeManagedWorktree: (input) =>
+        removeManagedWorktree(
+          input.repoRoot,
+          input.gitCommonDir,
+          input.worktreePath,
+          input.force,
+        ),
+      persistOwnerDetach: ({
+        projectId,
+        ownerId,
+        ownerWorktreePath,
+        retainedWorktree,
+        deletion,
+      }) =>
+        this.persistDetachedOwner(
+          projectId,
+          ownerId,
+          ownerWorktreePath,
+          retainedWorktree,
+          deletion,
+        ),
+      publishOwnerDetach: ({ projectId, ownerId, retainedWorktree }) =>
+        this.updateStateAfterOwnerDetach(projectId, ownerId, retainedWorktree),
+      removeWorkerRecordsForOwner: (projectId, ownerId) =>
+        this.removeWorkerRecordsForOwner(projectId, ownerId),
+      persistOwnerWorktreeRemoved: ({
+        projectId,
+        clientDeleteOwnerId,
+        worktreePath,
+      }) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          projects: state.projects.map((entry) =>
+            entry.id === projectId
+              ? {
+                  ...entry,
+                  retainedWorktrees: (entry.retainedWorktrees ?? []).map(
+                    (worktree) =>
+                      worktree.worktreePath === worktreePath
+                        ? { ...worktree, removed: true }
+                        : worktree,
+                  ),
+                }
+              : entry,
+          ),
+          ownerDeletions: (state.ownerDeletions ?? []).map((entry) =>
+            entry.clientDeleteOwnerId === clientDeleteOwnerId
+              ? {
+                  ...entry,
+                  worktree: { ...entry.worktree, removed: true },
+                  worktreeRemoved: true,
+                  status: "completed" as const,
+                  error: undefined,
+                }
+              : entry,
+          ),
+        })),
+      publishOwnerWorktreeRemoved: (projectId, worktreePath) =>
+        this.updateRetainedWorktreeState(projectId, worktreePath, true),
+      persistOwnerDeletionCleanupFailure: ({ clientDeleteOwnerId, message }) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          ownerDeletions: (state.ownerDeletions ?? []).map((entry) =>
+            entry.clientDeleteOwnerId === clientDeleteOwnerId
+              ? { ...entry, status: "cleanup-failed" as const, error: message }
+              : entry,
+          ),
+        })),
+      refreshProjectGitStatus: async (projectId) => {
+        await this.refreshProjectGitStatus(projectId);
+      },
+      log: (record) => this.log(record),
+    };
+  }
+
+  private createOwnerRecoveryControllerHost(): OwnerRecoveryControllerHost {
+    return {
+      isProjectLoaded: (projectId) =>
+        Boolean(findProjectById(this.state.projects, projectId)),
+      isShuttingDown: () => this.shuttingDown,
+      isAppServerFailed: () => this.appServerFailed,
+      acquireAppServer: async (): Promise<OwnerRecoveryAppServerLease> => {
+        const transport = await this.ensureAppServer();
+        return {
+          resumeThread: (input) => transport.request("thread/resume", input),
+          isCurrent: () => this.appServer === transport,
+        };
+      },
+      createOwnerMcpBinding: (projectId, ownerId) => {
+        const lease = this.mcpBridgeController.createBindingLease({
+          projectId,
+          ownerId,
+          agentId: ownerId,
+          kind: "owner",
+        });
+        return lease
+          ? {
+              config: lease.config,
+              register: (threadId) => lease.handle.register(threadId),
+            }
+          : undefined;
+      },
+      discardOwnerBindings: (projectId, ownerId) =>
+        this.mcpBridgeController.discardOwnerBindings(projectId, ownerId),
+      applyOwnerThreadSnapshot: (projectId, ownerId, thread) =>
+        this.applyThreadSnapshot(projectId, ownerId, thread, false),
+      hasPersistedOwnerRecoveryError: (projectId, ownerId) =>
+        this.persistedState.projects
+          .find((project) => project.id === projectId)
+          ?.owners.some(
+            (owner) =>
+              owner.id === ownerId && owner.recoveryError !== undefined,
+          ) ?? false,
+      persistRecoveredOwner: ({ projectId, ownerId, developerContext }) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          projects: state.projects.map((project) =>
+            project.id === projectId
+              ? {
+                  ...project,
+                  owners: project.owners.map((owner) =>
+                    owner.id === ownerId
+                      ? {
+                          ...owner,
+                          ...(developerContext === undefined
+                            ? {}
+                            : { developerContext }),
+                          recoveryError: undefined,
+                        }
+                      : owner,
+                  ),
+                }
+              : project,
+          ),
+        })),
+      publishRecoveredOwner: ({
+        projectId,
+        ownerId,
+        branch,
+        worktreePath,
+        threadId,
+      }) => {
+        const nextProjects = updateProject(
+          this.state.projects,
+          projectId,
+          (project) => ({
+            ...project,
+            agents: project.agents.map((agent) =>
+              agent.id === ownerId
+                ? { ...agent, branch, worktreePath, threadId }
+                : agent,
+            ),
+          }),
+        );
+        this.state = {
+          ...this.state,
+          projects: nextProjects,
+          revision: this.nextRevision(),
+        };
+        this.emitProject(projectId);
+      },
+      persistOwnerRecoveryFailure: (projectId, ownerId, message) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          projects: state.projects.map((project) =>
+            project.id !== projectId
+              ? project
+              : {
+                  ...project,
+                  owners: project.owners.map((owner) =>
+                    owner.id === ownerId
+                      ? { ...owner, recoveryError: message }
+                      : owner,
+                  ),
+                },
+          ),
+        })),
+      publishOwnerRecoveryFailure: (projectId, ownerId, message) => {
+        const nextProjects = updateProject(
+          this.state.projects,
+          projectId,
+          (project) => ({
+            ...project,
+            agents: project.agents.map((agent) =>
+              agent.id === ownerId
+                ? {
+                    ...agent,
+                    status: "Recovery failed",
+                    runtimeError: message,
+                    activeTurnId: undefined,
+                  }
+                : agent,
+            ),
+          }),
+        );
+        this.state = {
+          ...this.state,
+          projects: nextProjects,
+          revision: this.nextRevision(),
+        };
+        this.emitProject(projectId);
+      },
+      dispatchNextQueuedMessage: (projectId, ownerId) => {
+        void this.messageDispatchController.maybeDispatchNextQueuedMessage({
+          kind: "agent",
+          projectId,
+          agentId: ownerId,
+        });
+      },
+      clearRuntimeRecoveryIfFailed: () => {
+        if (this.state.runtime.status === "recovery-failed") {
+          this.setRuntime(
+            createReadyRuntime(
+              "Coordinator ready",
+              this.state.runtime.modelCatalog,
+            ),
+          );
+        }
+      },
+      formatAppServerError,
+    };
+  }
+
+  private createAgentInterruptControllerHost(): AgentInterruptControllerHost {
+    return {
+      acquireAppServer: async (): Promise<AgentInterruptAppServerLease> => {
+        const transport = await this.ensureAppServer();
+        return {
+          interruptTurn: async ({ threadId, turnId }) => {
+            await transport.request("turn/interrupt", { threadId, turnId });
+          },
+        };
+      },
+      getTarget: (agentId) => {
+        const project = findProjectByOwnerId(this.state.projects, agentId);
+        const agent = project?.agents.find((entry) => entry.id === agentId);
+        return project && agent
+          ? {
+              projectId: project.id,
+              threadId: agent.threadId,
+              activeTurnId: agent.activeTurnId,
+              status: agent.status,
+            }
+          : undefined;
+      },
+      markInterrupting: (agentId) =>
+        this.updateOwnerStatus(agentId, "Interrupting"),
+      refreshProjectGitStatus: async (projectId) => {
+        await this.refreshProjectGitStatus(projectId);
+      },
+      restoreInterruptedStatus: (agentId, previousStatus) =>
+        this.restoreInterruptedAgentStatus(agentId, previousStatus),
+      projectInterruptFailure: (agentId, visibleMessage) => {
+        this.setOwnerError(agentId, visibleMessage, {
+          clearActiveTurnId: false,
+        });
+        this.setRuntime(
+          createRuntimeError("Owner interrupt failed", visibleMessage),
+        );
+      },
+      log: (record) => this.log(record),
+    };
+  }
+
+  private createOwnerModelControllerHost(): OwnerModelControllerHost {
+    return {
+      getOwnerSnapshot: (ownerId) => {
+        const project = findProjectByOwnerId(this.state.projects, ownerId);
+        const owner = project?.agents.find((agent) => agent.id === ownerId);
+        return project && owner ? { project, owner } : undefined;
+      },
+      getPersistedOwner: (ownerId) => {
+        const persisted = this.findPersistedOwnerById(ownerId);
+        return persisted
+          ? {
+              projectId: persisted.project.id,
+              owner: {
+                model: persisted.owner.model,
+                effort: persisted.owner.effort,
+                modelChangeId: persisted.owner.modelChangeId,
+              },
+            }
+          : undefined;
+      },
+      resolveOwnerEffort: (owner) =>
+        resolveOwnerEffort(this.state.runtime.modelCatalog, owner),
+      resolveUpdatedOwnerSettings: (owner, model, effort) =>
+        resolveUpdatedOwnerSettings(
+          this.state.runtime.modelCatalog,
+          owner,
+          model,
+          effort,
+        ),
+      assertProjectLifecycleAllowsMutation: (projectId) =>
+        this.assertProjectLifecycleAllowsMutation(projectId),
+      hasPendingCompaction: (ownerId) =>
+        this.compactionController.hasPendingForOwner(ownerId),
+      hasPendingAction: (ownerId) =>
+        Boolean(this.findPendingActionForOwner(ownerId)),
+      assertOwnerMutationAvailable: (ownerId) =>
+        this.assertOwnerMutationAvailable(ownerId),
+      createDeferredPromise: <T>() => createDeferredPromise<T>(),
+      beginProjectOperation: (projectId) =>
+        this.beginProjectOperation(projectId),
+      finishProjectOperation: (operation) =>
+        this.finishProjectOperation(operation),
+      persistOwnerModelUpdate: ({
+        projectId,
+        ownerId,
+        model,
+        effort,
+        modelChangeId,
+      }) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          projects: state.projects.map((entry) =>
+            entry.id === projectId
+              ? {
+                  ...entry,
+                  owners: entry.owners.map((persistedOwner) =>
+                    persistedOwner.id === ownerId
+                      ? { ...persistedOwner, model, effort, modelChangeId }
+                      : persistedOwner,
+                  ),
+                }
+              : entry,
+          ),
+        })),
+      publishOwnerModelUpdate: ({ projectId, ownerId, model, effort }) => {
+        const nextProjects = updateProject(
+          this.state.projects,
+          projectId,
+          (entry) => ({
+            ...entry,
+            agents: entry.agents.map((agent) =>
+              agent.id === ownerId ? { ...agent, model, effort } : agent,
+            ),
+          }),
+        );
+        const project = findProjectById(nextProjects, projectId);
+        const owner = project?.agents.find((agent) => agent.id === ownerId);
+        if (!project || !owner) {
+          throw new Error("Owner model could not be updated");
+        }
+
+        this.state = {
+          ...this.state,
+          projects: nextProjects,
+          revision: this.nextRevision(),
+        };
+        this.emit({
+          revision: this.state.revision,
+          type: "project.upserted",
+          project,
+        });
+        return { project, owner };
+      },
+      log: (record) => this.log(record),
+    };
+  }
+
+  private createMcpBridgeControllerHost(): McpBridgeControllerHost {
+    const memoryOperations = (projectId: string) =>
+      this.projectGitMemoryController.getMemoryOperations(projectId);
+    return {
+      getProject: (projectId) =>
+        findProjectById(this.state.projects, projectId),
+      sameFilesystemRoot,
+      readThread: async (threadId) => {
+        const appServer = await this.ensureAppServer();
+        return appServer.request("thread/read", {
+          threadId,
+          includeTurns: true,
+        });
+      },
+      memory: {
+        list: (projectId) => memoryOperations(projectId).list(),
+        read: (projectId, path) => memoryOperations(projectId).read(path),
+        create: (projectId, path, markdown) =>
+          memoryOperations(projectId).create(path, markdown),
+        update: (projectId, path, expectedMarkdown, markdown) =>
+          memoryOperations(projectId).update(path, expectedMarkdown, markdown),
+        prepareDelete: (projectId, path, expectedMarkdown) =>
+          memoryOperations(projectId).prepareDelete(path, expectedMarkdown),
+        delete: (projectId, path, expectedMarkdown) =>
+          memoryOperations(projectId).delete(path, expectedMarkdown),
+      },
+      createWorker: (projectId, ownerId, request, context) =>
+        this.createWorker(projectId, ownerId, request, context),
+      getWorkerPreset: (name) => this.workerPresetCatalog.get(name),
+      listWorkerPresets: () => this.workerPresetCatalog.list(),
+      sendWorkerMessage: (workerId, request, context) =>
+        this.sendMessage(workerId, request, context),
+      interruptWorker: (projectId, workerId, context) =>
+        this.workerController.interruptWorker(projectId, workerId, context),
+      closeWorker: (projectId, workerId, request, context) =>
+        this.workerController.closeWorker(
+          projectId,
+          workerId,
+          request,
+          context,
+        ),
+      notifyOwnerFromWorker: (projectId, workerId, message) =>
+        this.workerController.notifyOwnerFromWorker(
+          projectId,
+          workerId,
+          message,
+        ),
+      submitArtifact: (projectId, ownerId, workerId, workerName, path) =>
+        this.workerController.enqueueWorkerOperation(workerId, () => {
+          if (this.workerController.hasPendingClose(workerId)) {
+            throw new Error("Worker is closing");
+          }
+          return this.submitArtifact(
+            projectId,
+            ownerId,
+            workerId,
+            workerName,
+            path,
+          );
+        }),
+      listArtifacts: (projectId, ownerId, workerName, archived) =>
+        this.listArtifacts(projectId, ownerId, workerName, archived),
+      readArtifact: (projectId, ownerId, reference) =>
+        this.readArtifact(projectId, ownerId, reference),
+      syncOwnerToSource: (projectId, ownerId) =>
+        this.projectGitMemoryController.syncOwnerToSource(projectId, ownerId),
+      assertProjectLifecycleAllowsMcp: (projectId, activeTurnId) =>
+        this.assertProjectLifecycleAllowsMcp(projectId, activeTurnId),
+      beginProjectOperation: (projectId) =>
+        this.beginProjectOperation(projectId),
+      finishProjectOperation: (operation) =>
+        this.finishProjectOperation(operation),
+      log: (record) => this.log(record),
+    };
+  }
+
+  private createAppServerRouterHost(): AppServerRouterHost {
+    const ownerContext = (context: ThreadContext): AppServerOwnerContext => {
+      return {
+        projectId: context.project.id,
+        ownerId: context.owner.id,
+        ownerKind: context.owner.kind,
+        ownerName: context.owner.name,
+        conversationId: context.conversation.id,
+        threadId: context.owner.threadId,
+        activeTurnId: context.owner.activeTurnId,
+        parentOwnerId: context.owner.parentOwnerId,
+        status: context.owner.status,
+      };
+    };
+
+    const reportRequestError = (
+      kind: "request" | "notification",
+      visibleMessage: string,
+    ): void => {
+      if (
+        kind === "request" &&
+        visibleMessage.startsWith("Unsupported app-server request: ")
+      ) {
+        this.setRuntime(
+          createRuntimeError(
+            "Unsupported app-server request",
+            visibleMessage.slice("Unsupported app-server request: ".length),
+          ),
+        );
+        return;
+      }
+      if (
+        kind === "request" &&
+        visibleMessage.startsWith("Unmatched app-server request: ")
+      ) {
+        this.setRuntime(
+          createRuntimeError(
+            "Unmatched app-server request",
+            visibleMessage.slice("Unmatched app-server request: ".length),
+          ),
+        );
+        return;
+      }
+      if (kind === "request" && visibleMessage === "Request id is missing") {
+        this.setRuntime(
+          createRuntimeError(
+            "Malformed app-server request",
+            "Request id is missing",
+          ),
+        );
+        return;
+      }
+      this.setRuntime(
+        createRuntimeError(
+          kind === "request"
+            ? "App Server request handling failed"
+            : "App Server notification handling failed",
+          visibleMessage,
+        ),
+      );
+    };
+
+    return {
+      now: this.now,
+      isAcceptingAppServerEvents: () =>
+        !this.shuttingDown && !this.appServerFailed,
+      captureIncomingRequestRejector: () => {
+        const appServer = this.appServer;
+        return appServer
+          ? { reject: (id, error) => appServer.reject(id, error) }
+          : undefined;
+      },
+      beginTransportFailure: (message, detail) => {
+        if (this.shuttingDown || this.appServerFailed) {
+          return undefined;
+        }
+        this.appServerFailed = true;
+        const appServer = this.appServer;
+        this.appServer = null;
+        const safeMessage = formatAppServerError(message, "App Server failure");
+        const safeDetail = formatAppServerError(detail, "App Server failure");
+        const failureMessage = clipText(safeMessage + ": " + safeDetail);
+        this.appServerFailureReason = failureMessage;
+        return {
+          failureMessage,
+          runtimeMessage: safeMessage,
+          runtimeDetail: safeDetail,
+          stopCapturedTransport: () => appServer?.stop(),
+        };
+      },
+      reportHandlerFailure: reportRequestError,
+      setAppServerFailureRuntime: (message, detail) =>
+        this.setRuntime(createRuntimeError(message, detail)),
+      log: (record) => this.log(record),
+      findOwnerContextByThreadId: (threadId) => {
+        const context = findThreadContextByThreadId(
+          this.state.projects,
+          threadId,
+        );
+        return context ? ownerContext(context) : undefined;
+      },
+      findOwnerContextByActiveTurnId: (turnId) => {
+        const context = findThreadContextByTurnId(this.state.projects, turnId);
+        return context ? ownerContext(context) : undefined;
+      },
+      findOwnerContextByTimelineItemId: (itemId) => {
+        const context = findThreadContextByItemId(this.state.projects, itemId);
+        return context ? ownerContext(context) : undefined;
+      },
+      findSoleOwnerContext: () => {
+        const context = findSoleThreadContext(this.state.projects);
+        return context ? ownerContext(context) : undefined;
+      },
+      findTemporaryContextFromParams: (params) =>
+        this.temporarySessionController.findContextFromParams(params),
+      findTemporaryContextByThreadId: (threadId) =>
+        this.temporarySessionController.findContextByThreadId(threadId),
+      pendingCompactionThreadIdForTurn: (turnId) =>
+        this.compactionController.pendingThreadIdForTurn(turnId),
+      pendingCompactionThreadIdForItem: (itemId) =>
+        this.compactionController.pendingThreadIdForItem(itemId),
+      actions: {
+        recordOwnerAction: (context, action, requestId) => {
+          this.pendingActionsByRequestId.set(String(requestId), {
+            actionId: action.id,
+            projectId: context.projectId,
+            conversationId: context.conversationId,
+            requestId,
+            requestKind: action.actionKind,
+          });
+          this.pendingActionsByActionId.set(action.id, {
+            actionId: action.id,
+            projectId: context.projectId,
+            conversationId: context.conversationId,
+            requestId,
+            requestKind: action.actionKind,
+          });
+          this.upsertConversationItem(
+            context.projectId,
+            context.conversationId,
+            action,
+          );
+        },
+        resolveOwnerAction: (requestId) => {
+          const pending = this.pendingActionsByRequestId.get(requestId);
+          if (!pending) {
+            return;
+          }
+          this.updateActionStatus(pending.actionId, "resolved");
+          this.emit({
+            revision: this.state.revision,
+            type: "action.resolved",
+            projectId: pending.projectId,
+            conversationId: pending.conversationId,
+            actionId: pending.actionId,
+          });
+        },
+        recordTemporaryAction: (context, action, requestId) =>
+          this.temporarySessionController.recordActionRequired(
+            context,
+            action,
+            requestId,
+          ),
+        resolveTemporaryAction: (sessionId, requestId) =>
+          this.temporarySessionController.resolveActionForRequest(
+            sessionId,
+            requestId,
+          ),
+      },
+      owner: {
+        applyThreadSnapshot: (context, thread) =>
+          this.applyThreadSnapshot(
+            context.projectId,
+            context.ownerId,
+            thread,
+            false,
+          ),
+        applyTurnSnapshot: (context, turn) =>
+          this.applyTurnSnapshot(
+            context.projectId,
+            context.ownerId,
+            turn,
+            false,
+          ),
+        updateStatus: (ownerId, status) =>
+          this.updateOwnerStatus(ownerId, status),
+        getTerminalError: (ownerId) => this.terminalErrorByOwnerId.get(ownerId),
+        setTerminalError: (ownerId, value) =>
+          this.terminalErrorByOwnerId.set(ownerId, value),
+        clearTerminalError: (ownerId) => {
+          this.terminalErrorByOwnerId.delete(ownerId);
+        },
+        setError: (ownerId, message, options) =>
+          this.setOwnerError(ownerId, message, options),
+        upsertItem: (projectId, conversationId, item) =>
+          this.upsertConversationItem(projectId, conversationId, item),
+        appendItemText: (projectId, conversationId, itemId, delta, turnId) => {
+          this.updateConversationItem(
+            projectId,
+            conversationId,
+            itemId,
+            (item) => {
+              const appended = appendText(item, delta);
+              return appended.kind === "message" && turnId
+                ? { ...appended, turnId }
+                : appended;
+            },
+          );
+        },
+        updateFileChange: (projectId, conversationId, itemId, changes) => {
+          this.updateConversationItem(
+            projectId,
+            conversationId,
+            itemId,
+            (item) => updateFileChangeItem(item, changes),
+          );
+        },
+        refreshGitStatus: async (projectId) => {
+          await this.refreshProjectGitStatus(projectId);
+        },
+        resolveTurnWaiter: (ownerId, turnId) =>
+          this.resolveOwnerTurnWaiter(ownerId, turnId),
+      },
+      worker: {
+        applyThreadSnapshot: (context, thread) =>
+          this.applyThreadSnapshot(
+            context.projectId,
+            context.ownerId,
+            thread,
+            false,
+          ),
+        applyTurnSnapshot: (context, turn) =>
+          this.applyTurnSnapshot(
+            context.projectId,
+            context.ownerId,
+            turn,
+            false,
+          ),
+        handleTurnCompleted: (projectId, workerId, turn, turnId) =>
+          this.workerController.handleWorkerTurnCompleted(
+            projectId,
+            workerId,
+            turn,
+            turnId,
+          ),
+        clearErrorOnNewTurnContent: (projectId, workerId, turnId) =>
+          this.workerTerminalAttention.clearOnNewTurnContent(
+            projectId,
+            workerId,
+            turnId,
+          ),
+        enqueueTurnOperation: (workerId, operation) =>
+          this.workerController.enqueueWorkerOperation(workerId, operation),
+        handleAppServerFailure: (message) =>
+          this.workerController.handleAppServerFailure(message),
+      },
+      temporary: {
+        applyThreadSnapshot: (sessionId, thread) =>
+          this.temporarySessionController.applyThreadSnapshot(
+            sessionId,
+            thread,
+            false,
+          ),
+        applyTurnSnapshot: (sessionId, turn) =>
+          this.temporarySessionController.applyTurnSnapshot(
+            sessionId,
+            turn,
+            false,
+          ),
+        completeTurn: (sessionId, turn, turnId, matchesActiveTurn) =>
+          this.temporarySessionController.completeTurn(
+            sessionId,
+            turn,
+            turnId,
+            matchesActiveTurn,
+          ),
+        applyThreadStatusChanged: (sessionId, params) =>
+          this.temporarySessionController.applyThreadStatusChanged(
+            sessionId,
+            params,
+          ),
+        upsertItem: (sessionId, item) =>
+          this.temporarySessionController.upsertTimelineItem(sessionId, item),
+        appendItemText: (sessionId, itemId, delta) =>
+          this.temporarySessionController.updateTimelineItem(
+            sessionId,
+            itemId,
+            (item) => appendText(item, delta),
+          ),
+        updateFileChange: (sessionId, itemId, changes) =>
+          this.temporarySessionController.updateFileChange(sessionId, {
+            itemId,
+            changes,
+          }),
+        recordNotice: (sessionId, notice) =>
+          this.temporarySessionController.recordNotice(sessionId, notice),
+        failActiveSessions: (message) =>
+          this.temporarySessionController.failActiveSessionsForAppServerFailure(
+            message,
+          ),
+      },
+      compaction: {
+        bindTurn: (ownerId, threadId, turnId) =>
+          this.compactionController.bindTurn(ownerId, threadId, turnId),
+        observeTurn: (ownerId, threadId, turnId, status, error) =>
+          this.compactionController.observeTurn(
+            ownerId,
+            threadId,
+            turnId,
+            status,
+            error,
+          ),
+        observeItem: (ownerId, threadId, turnId, itemId, completed) =>
+          this.compactionController.observeItem(
+            ownerId,
+            threadId,
+            turnId,
+            itemId,
+            completed,
+          ),
+        resolveProviderMarker: (projectId, ownerId, threadId, itemId) =>
+          this.compactionController.resolveProviderMarker(
+            projectId,
+            ownerId,
+            threadId,
+            itemId,
+          ),
+        rejectAllPending: (message) =>
+          this.compactionController.rejectAllPending(message, "error"),
+      },
+      queue: {
+        finalizeAcceptedAgentMessages: (projectId, agentId) =>
+          this.messageDispatchController.finalizePendingAcceptedMessagesForTarget(
+            { kind: "agent", projectId, agentId },
+          ),
+        pauseAgentTarget: (projectId, agentId) =>
+          this.messageDispatchController.pauseTarget({
+            kind: "agent",
+            projectId,
+            agentId,
+          }),
+        dispatchProjectMessages: (projectId) =>
+          this.messageDispatchController.maybeDispatchQueuedMessagesForProject(
+            projectId,
+            this.messageDispatchTargetsForProject(projectId),
+          ),
+      },
+      beginProjectOperation: (projectId) =>
+        this.beginProjectOperation(projectId),
+      finishProjectOperation: (operation) =>
+        this.finishProjectOperation(operation),
+      rejectPendingProjectCloses: (message) => {
+        this.rejectPendingProjectCloses(message);
+      },
+      rejectPendingOwnerTurns: (message) => {
+        this.rejectPendingOwnerTurns(message);
+      },
+    };
+  }
+
+  private createCompactionControllerHost(): CompactionControllerHost {
+    const visibleCompactionError = (error: unknown): string =>
+      formatAppServerErrorInfo(
+        getAppServerErrorInfo(error, "Unexpected app-server failure"),
+      );
+
+    return {
+      getOwnerSnapshot: (ownerId) => {
+        const project = findProjectByOwnerId(this.state.projects, ownerId);
+        const owner = project?.agents.find((agent) => agent.id === ownerId);
+        if (!project || !owner) {
+          return undefined;
+        }
+        return {
+          projectId: project.id,
+          ownerId,
+          threadId: owner.threadId,
+          status: owner.status,
+          activeTurnId: owner.activeTurnId,
+        };
+      },
+      getTimelineTarget: (threadId) => {
+        const context = findThreadContextByThreadId(
+          this.state.projects,
+          threadId,
+        );
+        return context
+          ? {
+              projectId: context.project.id,
+              conversationId: context.conversation.id,
+            }
+          : undefined;
+      },
+      hasPendingActionForOwner: (ownerId) =>
+        Boolean(this.findPendingActionForOwner(ownerId)),
+      assertProjectLifecycleAllowsMutation: (projectId) =>
+        this.assertProjectLifecycleAllowsMutation(projectId),
+      assertOwnerMutationAvailable: (ownerId) =>
+        this.assertOwnerMutationAvailable(ownerId),
+      beginProjectOperation: (projectId) =>
+        this.beginProjectOperation(projectId),
+      finishProjectOperation: (handle) => this.finishProjectOperation(handle),
+      startOwnerCompaction: async (projectId, threadId) => {
+        try {
+          this.assertProjectLifecycleAllowsMutation(projectId);
+          const appServer = await this.ensureAppServer();
+          this.assertProjectLifecycleAllowsMutation(projectId);
+          await appServer.request("thread/compact/start", { threadId });
+        } catch (error) {
+          throw new Error(visibleCompactionError(error));
+        }
+      },
+      findPersistedCompaction: (clientCompactionId) =>
+        this.findPersistedCompaction(clientCompactionId),
+      listPersistedCompactionMarkers: (projectId) => {
+        const project = this.persistedState.projects.find(
+          (entry) => entry.id === projectId,
+        );
+        return project?.compactionMarkers ?? (project ? [] : undefined);
+      },
+      persistCompactionMarker: async (projectId, marker) => {
+        try {
+          await this.persistCompactionMarker(projectId, marker);
+        } catch (error) {
+          throw new Error(visibleCompactionError(error));
+        }
+      },
+      restoreOwnerStatusAfterCompaction: (ownerId, turnId, previousStatus) =>
+        this.restoreCompactionOwnerStatus(ownerId, turnId, previousStatus),
+      setOwnerError: (ownerId, message) =>
+        this.setOwnerError(ownerId, message, { clearActiveTurnId: true }),
+      upsertCompactionActivity: (projectId, conversationId, marker) => {
+        try {
+          this.upsertConversationItem(
+            projectId,
+            conversationId,
+            createCompactionActivity(marker),
+          );
+        } catch (error) {
+          throw new Error(visibleCompactionError(error));
+        }
+      },
+      createDeferredPromise: <T>() => createDeferredPromise<T>(),
+      now: () => this.now(),
+      log: (record) => this.log(record),
+    };
+  }
+
+  private createWorkerControllerHost(): WorkerControllerHost {
+    return {
+      getProject: (projectId) =>
+        findProjectById(this.state.projects, projectId),
+      getWorkerSnapshot: (projectId, workerId) => {
+        const project = findProjectById(this.state.projects, projectId);
+        const owner = project?.agents.find((agent) => agent.id === workerId);
+        const worker = project?.workers?.find((entry) => entry.id === workerId);
+        if (!project || !owner || owner.kind !== "worker" || !worker) {
+          return undefined;
+        }
+        return { project, owner, worker };
+      },
+      getPersistedWorkerByCreateId: (projectId, clientCreateWorkerId) =>
+        this.persistedState.projects
+          .find((project) => project.id === projectId)
+          ?.workers?.find(
+            (worker) => worker.clientCreateWorkerId === clientCreateWorkerId,
+          ),
+      getOwner: (projectId, ownerId) => {
+        const project = findProjectById(this.state.projects, projectId);
+        const owner = project?.agents.find((agent) => agent.id === ownerId);
+        return owner?.kind === "owner" ? owner : undefined;
+      },
+      getWorkerPreset: (name) => this.workerPresetCatalog.get(name),
+      createPendingWorkerPresetDraft: (input) =>
+        this.workerPresetCatalog.createPendingDraft({
+          id: input.id,
+          fields: {
+            name: input.name,
+            model: input.model,
+            effort: input.effort,
+            prompt: input.systemPrompt,
+            workspaceAccess: input.workspaceAccess,
+            ...(input.modelContextWindow === undefined
+              ? {}
+              : { modelContextWindow: input.modelContextWindow }),
+            ...(input.modelAutoCompactTokenLimit === undefined
+              ? {}
+              : {
+                  modelAutoCompactTokenLimit: input.modelAutoCompactTokenLimit,
+                }),
+          },
+          request: {
+            task: input.task,
+            message: input.message,
+            modelChoice: input.modelChoice,
+            effortChoice: input.effortChoice,
+            systemPrompt: input.systemPrompt,
+            workspaceAccess: input.workspaceAccess,
+            ...(input.modelContextWindow === undefined
+              ? {}
+              : { modelContextWindow: input.modelContextWindow }),
+            ...(input.modelAutoCompactTokenLimit === undefined
+              ? {}
+              : {
+                  modelAutoCompactTokenLimit: input.modelAutoCompactTokenLimit,
+                }),
+          },
+        }),
+      resolveWorkerSettings: (owner, modelChoice, effortChoice) =>
+        resolveWorkerCreationSettings(
+          this.state.runtime.modelCatalog,
+          owner,
+          modelChoice,
+          effortChoice,
+        ),
+      acquireWorkerCreationLock: (projectId) =>
+        this.artifactStorageLock.acquireWorkerCreation(projectId),
+      allocateWorkerName: (projectId, ownerId) => {
+        const project = findProjectById(this.state.projects, projectId);
+        if (!project) {
+          throw new Error("Project not found");
+        }
+        const isTaken = (value: string): boolean => {
+          const key = projectId + ":" + ownerId + ":" + workerNameKey(value);
+          return (
+            this.workerNameReservations.has(key) ||
+            Boolean(
+              project.workers?.some(
+                (worker) =>
+                  worker.ownerId === ownerId &&
+                  workerNameKey(worker.name) === workerNameKey(value),
+              ),
+            )
+          );
+        };
+        const name = chooseWorkerName(isTaken);
+        const reservationKey =
+          projectId + ":" + ownerId + ":" + workerNameKey(name);
+        this.workerNameReservations.add(reservationKey);
+        let released = false;
+        return {
+          name,
+          release: () => {
+            if (released) {
+              return;
+            }
+            released = true;
+            this.workerNameReservations.delete(reservationKey);
+          },
+        };
+      },
+      prepareWorkerArtifactStaging: (
+        projectId,
+        ownerId,
+        workerId,
+        workerName,
+      ) =>
+        this.prepareWorkerArtifactStaging(
+          projectId,
+          ownerId,
+          workerId,
+          workerName,
+        ),
+      removeWorkerArtifactStaging: (projectId, ownerId, workerId, workerName) =>
+        this.removeWorkerArtifactStaging(
+          projectId,
+          ownerId,
+          workerId,
+          workerName,
+        ),
+      assertAcceptingRequests: () => this.assertRuntimeAcceptingRequests(),
+      assertProjectLifecycleAllowsMutation: (projectId) =>
+        this.assertProjectLifecycleAllowsMutation(projectId),
+      isShuttingDown: () => this.shuttingDown,
+      beginProjectOperation: (projectId) =>
+        this.beginProjectOperation(projectId),
+      finishProjectOperation: (operation) =>
+        this.finishProjectOperation(operation),
+      acquireWorkerCreationTransport: (projectId, ownerId, workerId) =>
+        createWorkerCreationTransport(
+          this.createWorkerTransportHost(),
+          projectId,
+          ownerId,
+          workerId,
+        ),
+      acquireWorkerRecoveryTransport: (projectId, ownerId, workerId) =>
+        createWorkerRecoveryTransport(
+          this.createWorkerTransportHost(),
+          projectId,
+          ownerId,
+          workerId,
+        ),
+      dispatchWorkerUserMessage: (workerId, request, context) =>
+        this.sendMessage(workerId, request, context),
+      enqueueWorkerMessageToOwner: (input) =>
+        this.enqueueWorkerMessageToOwner(input),
+      interruptWorkerOperation: (workerId, context) =>
+        this.agentInterruptController.interruptAgent(workerId, context),
+      hasPendingActionForWorker: (workerId) =>
+        Boolean(this.findPendingActionForOwner(workerId)),
+      hasPendingCompactionForWorker: (workerId) =>
+        this.compactionController.hasPendingForOwner(workerId),
+      hasQueuedMessagesForWorker: (projectId, workerId) =>
+        this.messageDispatchController.hasQueuedMessageForTarget({
+          kind: "agent",
+          projectId,
+          agentId: workerId,
+        }),
+      waitForWorkerTurnTerminal: (projectId, workerId, turnId) =>
+        this.waitForOwnerTurnTerminalForProject(
+          projectId,
+          workerId,
+          turnId,
+          new Promise<void>(() => undefined),
+        ),
+      acquireWorkerCloseTransport: (projectId, ownerId, workerId) =>
+        this.acquireWorkerCloseTransport(projectId, ownerId, workerId),
+      discardWorkerBindings: (projectId, workerId) =>
+        this.mcpBridgeController.discardWorkerBindings(projectId, workerId),
+      archiveWorkerArtifacts: (input) => this.archiveWorkerArtifacts(input),
+      persistWorkerArchive: (projectId, archivedArtifacts) =>
+        this.persistWorkerArchive(projectId, archivedArtifacts),
+      commitWorkerClosed: (input) => this.commitWorkerClosed(input),
+      persistCreatedWorker: (projectId, worker, initialMessage) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          activeProjectId: projectId,
+          projects: state.projects.map((entry) =>
+            entry.id === projectId
+              ? {
+                  ...entry,
+                  artifactStorage: lockArtifactStorage(entry, worker.createdAt),
+                  workers: [...(entry.workers ?? []), worker],
+                }
+              : entry,
+          ),
+          queuedMessages: [...(state.queuedMessages ?? []), initialMessage],
+        })),
+      dispatchCreatedWorkerMessage: async (projectId, workerId, record) => {
+        const target: MessageDispatchTarget = {
+          kind: "agent",
+          projectId,
+          agentId: workerId,
+        };
+        this.messageDispatchController.recordQueuedMessageTimeline(record);
+        this.messageDispatchController.resumeTarget(target);
+        await this.messageDispatchController.maybeDispatchNextQueuedMessage(
+          target,
+        );
+      },
+      publishCreatedWorker: ({ projectId, ownerId, worker, conversation }) => {
+        const currentProject = findProjectById(this.state.projects, projectId);
+        if (!currentProject) {
+          return undefined;
+        }
+        const currentOwner = findAgentById(currentProject, ownerId);
+        const persistedProject = this.persistedState.projects.find(
+          (entry) => entry.id === projectId,
+        );
+        const nextProject = upsertConversation(
+          {
+            ...currentProject,
+            artifactStorage:
+              persistedProject?.artifactStorage ??
+              currentProject.artifactStorage,
+            workers: [...(currentProject.workers ?? []), worker],
+            agents: [
+              ...currentProject.agents,
+              createWorkerAgent(worker, currentOwner),
+            ],
+            conversations: [...currentProject.conversations, conversation],
+          },
+          conversation,
+        );
+        this.state = {
+          ...this.state,
+          projects: updateProject(
+            this.state.projects,
+            projectId,
+            () => nextProject,
+          ),
+          activeProjectId: projectId,
+          revision: this.nextRevision(),
+        };
+        this.emit({
+          revision: this.state.revision,
+          type: "project.upserted",
+          project: nextProject,
+        });
+        return nextProject;
+      },
+      updateWorkerRuntime: (projectId, workerId, values, shouldApply) =>
+        this.updateWorkerRuntime(projectId, workerId, values, shouldApply),
+      clearWorkerTerminalPersistenceFailure: (projectId, workerId, turnId) =>
+        this.workerTerminalAttention.clear(projectId, workerId, turnId),
+      getWorkerTurnMessage: (projectId, workerId, turnId) => {
+        const project = findProjectById(this.state.projects, projectId);
+        const worker = project?.workers?.find((entry) => entry.id === workerId);
+        const conversation =
+          project && worker
+            ? findConversation(project, worker.id + "-conversation")
+            : undefined;
+        const message = [
+          ...(conversation?.timelineItems ?? conversation?.messages ?? []),
+        ]
+          .reverse()
+          .find(
+            (item) =>
+              item.kind === "message" &&
+              item.authorKind === "owner" &&
+              item.turnId === turnId &&
+              item.body.trim(),
+          );
+        return message?.kind === "message" ? message.body : undefined;
+      },
+      applyWorkerTerminalPersistenceFailure: (
+        projectId,
+        workerId,
+        turnId,
+        message,
+        noticeId,
+      ) =>
+        this.workerTerminalAttention.apply(
+          projectId,
+          workerId,
+          turnId,
+          message,
+          noticeId,
+        ),
+      applyActiveWorkerTransportFailure: (message) =>
+        this.applyActiveWorkerTransportFailure(message),
+      applyWorkerThreadSnapshot: (
+        projectId,
+        workerId,
+        thread,
+        recoveryFailed,
+      ) =>
+        this.applyThreadSnapshot(projectId, workerId, thread, recoveryFailed),
+      applyWorkerTurnSnapshot: (projectId, workerId, turn, recoveryFailed) =>
+        this.applyTurnSnapshot(projectId, workerId, turn, recoveryFailed),
+      refreshProjectGitStatus: (projectId) =>
+        this.refreshProjectGitStatus(projectId),
+      getTerminalError: (workerId) => this.terminalErrorByOwnerId.get(workerId),
+      clearTerminalError: (workerId) => {
+        this.terminalErrorByOwnerId.delete(workerId);
+      },
+      resolveTurnWaiter: (workerId, turnId) =>
+        this.resolveOwnerTurnWaiter(workerId, turnId),
+      createDeferredPromise: <T>() => createDeferredPromise<T>(),
+      now: () => this.now(),
+      listWorkerArtifactNames: (projectId, ownerId, workerId) =>
+        this.artifactService.listWorkerNames(projectId, ownerId, workerId),
+      log: (record) => this.log(record),
+    };
+  }
+
+  private createMessageDispatchControllerHost(): MessageDispatchControllerHost {
+    const targetFromRecord = (record: {
+      targetKind: "agent" | "temporary-session";
+      targetId: string;
+      projectId?: string;
+    }): MessageDispatchTarget | undefined =>
+      record.targetKind === "agent"
+        ? record.projectId
+          ? {
+              kind: "agent",
+              projectId: record.projectId,
+              agentId: record.targetId,
+            }
+          : undefined
+        : { kind: "temporary-session", sessionId: record.targetId };
+
+    const messageTargetMatches = (
+      record: {
+        targetKind: "agent" | "temporary-session";
+        targetId: string;
+        projectId?: string;
+        body: string;
+        sender?: PersistedMessageSenderV1;
+        dispatchMode: UserDispatchMode;
+        requestedDispatchMode?: UserDispatchMode;
+        artifactReferences?: string[];
+      },
+      other: {
+        targetKind: "agent" | "temporary-session";
+        targetId: string;
+        projectId?: string;
+        body: string;
+        sender?: PersistedMessageSenderV1;
+        dispatchMode?: UserDispatchMode;
+        requestedDispatchMode?: UserDispatchMode;
+        artifactReferences?: string[];
+      },
+    ): boolean => {
+      const recordTarget = targetFromRecord(record);
+      const otherTarget = targetFromRecord(other);
+      return Boolean(
+        recordTarget &&
+        otherTarget &&
+        recordTarget.kind === otherTarget.kind &&
+        (recordTarget.kind === "agent"
+          ? otherTarget.kind === "agent" &&
+            recordTarget.projectId === otherTarget.projectId &&
+            recordTarget.agentId === otherTarget.agentId
+          : otherTarget.kind === "temporary-session" &&
+            recordTarget.sessionId === otherTarget.sessionId) &&
+        record.body === other.body &&
+        record.sender?.kind === other.sender?.kind &&
+        record.sender?.name === other.sender?.name &&
+        record.sender?.workerId === other.sender?.workerId &&
+        record.sender?.workerError === other.sender?.workerError &&
+        (record.requestedDispatchMode ?? record.dispatchMode) ===
+          (other.requestedDispatchMode ?? other.dispatchMode ?? "queue") &&
+        (record.artifactReferences?.length ?? 0) ===
+          (other.artifactReferences?.length ?? 0) &&
+        (record.artifactReferences ?? []).every(
+          (reference, index) => reference === other.artifactReferences?.[index],
+        ),
+      );
+    };
+
+    return {
+      assertAcceptingRequests: () => this.assertRuntimeAcceptingRequests(),
+      assertAppServerAvailable: () => {
+        if (!this.appServer) {
+          throw new Error(this.appServerUnavailableMessage());
+        }
+      },
+      isShuttingDown: () => this.shuttingDown,
+      getTargetSnapshot: (target) =>
+        this.getMessageDispatchTargetSnapshot(target),
+      getDispatchReadiness: (target) =>
+        this.getMessageDispatchReadiness(target),
+      getRetryReadiness: (target, record) =>
+        this.getMessageDispatchRetryReadiness(target, record),
+      clearTerminalErrorIfUnchanged: (record, expected) =>
+        this.clearMessageDispatchTerminalError(record, expected),
+      beginProjectQueueOperation: (
+        projectId,
+      ): MessageDispatchProjectOperation => {
+        const operation = this.beginProjectOperation(projectId);
+        return operation;
+      },
+      finishProjectQueueOperation: (operation) =>
+        this.finishProjectOperation(operation),
+      findQueuedMessage: (clientUserMessageId) =>
+        this.persistedState.queuedMessages?.find(
+          (entry) => entry.clientUserMessageId === clientUserMessageId,
+        ),
+      findUserMessageOutcome: (clientUserMessageId) =>
+        this.persistedState.userMessageOutcomes?.find(
+          (entry) => entry.clientUserMessageId === clientUserMessageId,
+        ),
+      listQueuedMessages: (target) =>
+        (this.persistedState.queuedMessages ?? []).filter((entry) => {
+          const entryTarget = targetFromRecord(entry);
+          return Boolean(
+            entryTarget &&
+            entryTarget.kind === target.kind &&
+            (target.kind === "agent"
+              ? entryTarget.kind === "agent" &&
+                entryTarget.projectId === target.projectId &&
+                entryTarget.agentId === target.agentId
+              : entryTarget.kind === "temporary-session" &&
+                entryTarget.sessionId === target.sessionId),
+          );
+        }),
+      persistQueuedMessage: (record) =>
+        this.persistStateUpdate((state) => {
+          const existing = state.queuedMessages?.find(
+            (entry) => entry.clientUserMessageId === record.clientUserMessageId,
+          );
+          if (existing) {
+            if (!messageTargetMatches(existing, record)) {
+              throw new Error(
+                "clientUserMessageId conflicts with an existing queued message",
+              );
+            }
+            return state;
+          }
+          const outcome = state.userMessageOutcomes?.find(
+            (entry) => entry.clientUserMessageId === record.clientUserMessageId,
+          );
+          if (outcome && !messageTargetMatches(outcome, record)) {
+            throw new Error(
+              "clientUserMessageId conflicts with an existing message outcome",
+            );
+          }
+          if (outcome) {
+            return state;
+          }
+          return {
+            ...state,
+            queuedMessages: [...(state.queuedMessages ?? []), record],
+          };
+        }),
+      persistAcceptedUserMessageOutcome: (record) =>
+        this.persistStateUpdate((state) => {
+          const existing = state.userMessageOutcomes?.find(
+            (entry) => entry.clientUserMessageId === record.clientUserMessageId,
+          );
+          if (existing) {
+            if (!messageTargetMatches(existing, record)) {
+              throw new Error(
+                "clientUserMessageId conflicts with an existing message outcome",
+              );
+            }
+            return state;
+          }
+          const queuedMessages = (state.queuedMessages ?? []).filter(
+            (entry) => entry.clientUserMessageId !== record.clientUserMessageId,
+          );
+          return {
+            ...state,
+            ...(queuedMessages.length > 0
+              ? { queuedMessages }
+              : { queuedMessages: undefined }),
+            userMessageOutcomes: [...(state.userMessageOutcomes ?? []), record],
+          };
+        }),
+      persistAcceptedQueuedMessageMarker: (record) => {
+        if (record.dispatchMode !== "queue" || !record.turnId) {
+          return Promise.resolve();
+        }
+        const queued = this.persistedState.queuedMessages?.find(
+          (entry) => entry.clientUserMessageId === record.clientUserMessageId,
+        );
+        if (!queued || !messageTargetMatches(queued, record)) {
+          return Promise.resolve();
+        }
+        return this.persistStateUpdate((state) => ({
+          ...state,
+          queuedMessages: (state.queuedMessages ?? []).map((entry) =>
+            entry.clientUserMessageId === record.clientUserMessageId &&
+            messageTargetMatches(entry, record)
+              ? {
+                  ...entry,
+                  acceptedTurnId: record.turnId,
+                  requiresRetry: undefined,
+                  error: undefined,
+                  outcomeUnknown: undefined,
+                }
+              : entry,
+          ),
+        }));
+      },
+      updateQueuedMessageRetryState: (record, patch) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          queuedMessages: (state.queuedMessages ?? []).map((entry) =>
+            entry.clientUserMessageId === record.clientUserMessageId &&
+            messageTargetMatches(entry, record)
+              ? {
+                  ...entry,
+                  requiresRetry: patch.requiresRetry ? true : undefined,
+                  error: patch.error,
+                  outcomeUnknown: patch.outcomeUnknown ? true : undefined,
+                }
+              : entry,
+          ),
+        })),
+      removeQueuedMessage: (record) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          queuedMessages: (state.queuedMessages ?? []).filter(
+            (entry) =>
+              !(
+                entry.clientUserMessageId === record.clientUserMessageId &&
+                messageTargetMatches(entry, record)
+              ),
+          ),
+        })),
+      restoreQueuedAgentMessage: (record, error) => {
+        if (record.targetKind !== "agent" || !record.projectId) {
+          return;
+        }
+        const project = findProjectById(this.state.projects, record.projectId);
+        const owner = project?.agents.find(
+          (entry) => entry.id === record.targetId,
+        );
+        if (!project || !owner) {
+          return;
+        }
+        this.upsertConversationItem(
+          project.id,
+          owner.conversationId,
+          createMessageDraft(
+            record.clientUserMessageId,
+            record.body,
+            record.acceptedTurnId
+              ? "sent"
+              : record.outcomeUnknown
+                ? "uncertain"
+                : record.requiresRetry
+                  ? "failed"
+                  : "queued",
+            "queue",
+            record.createdAt,
+            !record.acceptedTurnId && record.requiresRetry === true,
+            record.sender,
+          ),
+        );
+        if (error && !record.acceptedTurnId) {
+          this.updateConversationItem(
+            project.id,
+            owner.conversationId,
+            record.clientUserMessageId,
+            (item) =>
+              item.kind === "message"
+                ? {
+                    ...item,
+                    deliveryStatus: record.outcomeUnknown
+                      ? "uncertain"
+                      : record.requiresRetry
+                        ? "failed"
+                        : "queued",
+                    deliveryError: error,
+                    ...(record.requiresRetry ? { requiresRetry: true } : {}),
+                  }
+                : item,
+          );
+        }
+      },
+      restoreQueuedTemporaryMessage: (record, error) => {
+        if (
+          record.targetKind !== "temporary-session" ||
+          !this.temporarySessionController.getTemporarySessionById(
+            record.targetId,
+          )
+        ) {
+          return;
+        }
+        this.upsertTemporaryConversationItem(
+          record.targetId,
+          createMessageDraft(
+            record.clientUserMessageId,
+            record.body,
+            record.acceptedTurnId
+              ? "sent"
+              : record.outcomeUnknown
+                ? "uncertain"
+                : record.requiresRetry
+                  ? "failed"
+                  : "queued",
+            "queue",
+            record.createdAt,
+            !record.acceptedTurnId && record.requiresRetry === true,
+            record.sender,
+          ),
+        );
+        if (error && !record.acceptedTurnId) {
+          this.updateTemporaryConversationItem(
+            record.targetId,
+            record.clientUserMessageId,
+            (item) =>
+              item.kind === "message"
+                ? {
+                    ...item,
+                    deliveryStatus: record.outcomeUnknown
+                      ? "uncertain"
+                      : record.requiresRetry
+                        ? "failed"
+                        : "queued",
+                    deliveryError: error,
+                    ...(record.requiresRetry ? { requiresRetry: true } : {}),
+                  }
+                : item,
+          );
+        }
+      },
+      updateQueuedAgentMessageTimeline: (
+        record,
+        requiresRetry,
+        error,
+        outcomeUnknown,
+      ) => {
+        if (record.targetKind !== "agent" || !record.projectId) {
+          return;
+        }
+        const project = findProjectById(this.state.projects, record.projectId);
+        const owner = project?.agents.find(
+          (entry) => entry.id === record.targetId,
+        );
+        if (!project || !owner) {
+          return;
+        }
+        this.updateConversationItem(
+          project.id,
+          owner.conversationId,
+          record.clientUserMessageId,
+          (item) =>
+            item.kind === "message"
+              ? {
+                  ...item,
+                  deliveryStatus: outcomeUnknown
+                    ? "uncertain"
+                    : requiresRetry
+                      ? "failed"
+                      : "queued",
+                  deliveryError: error,
+                  requiresRetry: requiresRetry ? true : undefined,
+                }
+              : item,
+        );
+      },
+      updateQueuedTemporaryMessageTimeline: (
+        record,
+        requiresRetry,
+        error,
+        outcomeUnknown,
+      ) => {
+        if (record.targetKind !== "temporary-session") {
+          return;
+        }
+        this.updateTemporaryConversationItem(
+          record.targetId,
+          record.clientUserMessageId,
+          (item) =>
+            item.kind === "message"
+              ? {
+                  ...item,
+                  deliveryStatus: outcomeUnknown
+                    ? "uncertain"
+                    : requiresRetry
+                      ? "failed"
+                      : "queued",
+                  deliveryError: error,
+                  requiresRetry: requiresRetry ? true : undefined,
+                }
+              : item,
+        );
+      },
+      recordQueuedAgentMessageTimeline: (record) => {
+        if (record.targetKind !== "agent" || !record.projectId) {
+          return;
+        }
+        const project = findProjectById(this.state.projects, record.projectId);
+        const owner = project?.agents.find(
+          (entry) => entry.id === record.targetId,
+        );
+        if (!project || !owner) {
+          return;
+        }
+        this.upsertConversationItem(
+          project.id,
+          owner.conversationId,
+          createMessageDraft(
+            record.clientUserMessageId,
+            record.body,
+            "queued",
+            "queue",
+            record.createdAt,
+            false,
+            record.sender,
+          ),
+        );
+      },
+      recordQueuedTemporaryMessageTimeline: (record) => {
+        if (record.targetKind !== "temporary-session") {
+          return;
+        }
+        this.upsertTemporaryConversationItem(
+          record.targetId,
+          createMessageDraft(
+            record.clientUserMessageId,
+            record.body,
+            "queued",
+            "queue",
+            record.createdAt,
+            false,
+            record.sender,
+          ),
+        );
+      },
+      removeQueuedAgentMessageTimeline: (record) => {
+        if (record.targetKind !== "agent" || !record.projectId) {
+          return;
+        }
+        const project = findProjectById(this.state.projects, record.projectId);
+        const owner = project?.agents.find(
+          (entry) => entry.id === record.targetId,
+        );
+        if (!project || !owner) {
+          return;
+        }
+        this.updateConversation(
+          project.id,
+          owner.conversationId,
+          (conversation) =>
+            rebuildConversationMessages({
+              ...conversation,
+              timelineItems: (conversation.timelineItems ?? []).filter(
+                (item) =>
+                  !(
+                    item.kind === "message" &&
+                    (item.id === record.clientUserMessageId ||
+                      item.clientUserMessageId === record.clientUserMessageId)
+                  ),
+              ),
+            }),
+        );
+        this.emitProject(project.id);
+      },
+      removeQueuedTemporaryMessageTimeline: (record) => {
+        if (record.targetKind === "temporary-session") {
+          this.temporarySessionController.removeMessageFromConversation(
+            record.targetId,
+            record.clientUserMessageId,
+          );
+        }
+      },
+      dispatchQueuedMessage: async (record) => {
+        if (record.targetKind === "agent") {
+          await this.sendMessage(
+            record.targetId,
+            {
+              clientUserMessageId: record.clientUserMessageId,
+              body: record.body,
+              dispatchMode: "queue",
+            },
+            {
+              dispatchQueued: true,
+              sender: record.sender,
+              artifactReferences: record.artifactReferences,
+            },
+          );
+          return;
+        }
+        await this.sendTemporarySessionMessage(
+          record.targetId,
+          {
+            clientUserMessageId: record.clientUserMessageId,
+            body: record.body,
+            dispatchMode: "queue",
+          },
+          {
+            dispatchQueued: true,
+            sender: record.sender,
+            artifactReferences: record.artifactReferences,
+          },
+        );
+      },
+      now: this.now,
+      log: (record) => this.log(record),
+    };
+  }
+
+  private getMessageDispatchTargetSnapshot(
+    target: MessageDispatchTarget,
+  ): QueueTargetSnapshot | undefined {
+    if (target.kind === "agent") {
+      const project = findProjectById(this.state.projects, target.projectId);
+      const agent = project?.agents.find(
+        (entry) => entry.id === target.agentId,
+      );
+      if (!project || !agent) {
+        return undefined;
+      }
+      return {
+        target,
+        exists: true,
+        open: isProjectOpen(project),
+        status: agent.status,
+        activeTurnId: agent.activeTurnId,
+        runtimeError: agent.runtimeError,
+        closePending:
+          this.hasPendingProjectClose(project.id) ||
+          (agent.kind === "worker" &&
+            this.workerController.hasPendingClose(agent.id)),
+        workerClosePending:
+          agent.kind === "worker" &&
+          this.workerController.hasPendingClose(agent.id),
+        pendingAction: Boolean(this.findPendingActionForOwner(agent.id)),
+        pendingCompaction: this.compactionController.hasPendingForOwner(
+          agent.id,
+        ),
+        ownerMutationBusy:
+          agent.kind === "owner" && this.isOwnerMutationBusy(agent.id),
+      };
+    }
+
+    const session = this.temporarySessionController.getTemporarySessionById(
+      target.sessionId,
+    );
+    if (!session) {
+      return undefined;
+    }
+    return {
+      target,
+      exists: true,
+      open: session.open,
+      status: session.status,
+      activeTurnId: session.activeTurnId,
+      runtimeError: session.runtimeError,
+      closePending: this.temporarySessionController.isClosePending(
+        target.sessionId,
+      ),
+      pendingAction: this.temporarySessionController.hasPendingAction(
+        target.sessionId,
+      ),
+      pendingCompaction: false,
+      ownerMutationBusy: false,
+    };
+  }
+
+  private getMessageDispatchReadiness(
+    target: MessageDispatchTarget,
+  ): QueueReadiness {
+    const snapshot = this.getMessageDispatchTargetSnapshot(target);
+    if (!snapshot) {
+      return {
+        ready: false,
+        message:
+          target.kind === "agent"
+            ? "Agent not found"
+            : "Temporary session not found",
+      };
+    }
+    if (!snapshot.open) {
+      return {
+        ready: false,
+        message:
+          target.kind === "agent"
+            ? "Project is closed"
+            : "Temporary session is closed",
+      };
+    }
+    if (snapshot.closePending) {
+      return {
+        ready: false,
+        message:
+          target.kind === "agent"
+            ? snapshot.workerClosePending
+              ? "Worker is closing"
+              : "Project is closing"
+            : "Temporary session is closing",
+      };
+    }
+    if (snapshot.activeTurnId !== undefined) {
+      return { ready: false, message: "Target turn is still active" };
+    }
+    if (
+      snapshot.status === "Active" ||
+      snapshot.status === "Running" ||
+      snapshot.status === "Recovery failed" ||
+      snapshot.status === "Action required" ||
+      snapshot.status === "Interrupting"
+    ) {
+      return {
+        ready: false,
+        message: "Target is not ready for queued dispatch",
+      };
+    }
+    if (snapshot.status === "Error") {
+      const terminalError =
+        target.kind === "agent"
+          ? this.terminalErrorByOwnerId.get(target.agentId)
+          : this.temporarySessionController.getTerminalError(target.sessionId);
+      if (terminalError?.phase !== "final") {
+        return {
+          ready: false,
+          message: "Target is not ready for queued dispatch",
+        };
+      }
+    }
+    if (snapshot.pendingAction) {
+      return {
+        ready: false,
+        message: "Resolve the pending action before sending a message",
+      };
+    }
+    if (snapshot.pendingCompaction) {
+      return {
+        ready: false,
+        message:
+          "Wait for context compaction to finish before sending a message",
+      };
+    }
+    if (snapshot.ownerMutationBusy) {
+      return {
+        ready: false,
+        message: "Owner operation is already in progress",
+      };
+    }
+    return { ready: true };
+  }
+
+  private getMessageDispatchRetryReadiness(
+    target: MessageDispatchTarget,
+    record: PersistedQueuedMessageV1,
+  ): QueueRetryReadiness {
+    const snapshot = this.getMessageDispatchTargetSnapshot(target);
+    if (!snapshot) {
+      return {
+        ready: false,
+        message:
+          target.kind === "agent"
+            ? "Agent not found"
+            : "Temporary session not found",
+      };
+    }
+    if (target.kind === "agent") {
+      try {
+        this.assertProjectLifecycleAllowsMutation(target.projectId);
+      } catch (error) {
+        return {
+          ready: false,
+          message: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+    if (!snapshot.open) {
+      return {
+        ready: false,
+        message:
+          target.kind === "agent"
+            ? "Agent project is not open"
+            : "Temporary session is closed",
+      };
+    }
+    if (target.kind === "agent" && snapshot.workerClosePending) {
+      return { ready: false, message: "Worker is closing" };
+    }
+    if (target.kind === "temporary-session" && snapshot.closePending) {
+      return { ready: false, message: "Temporary session is closing" };
+    }
+    if (snapshot.status === "Error") {
+      const terminalError = this.getMessageDispatchTerminalErrorSnapshot(
+        target,
+        record,
+      );
+      if (!terminalError) {
+        return {
+          ready: false,
+          message:
+            target.kind === "agent"
+              ? "Agent error does not match the queued message failure"
+              : "Temporary session error does not match the queued message failure",
+        };
+      }
+      return { ready: true, terminalError };
+    }
+    if (snapshot.status === "Recovery failed") {
+      return {
+        ready: false,
+        message:
+          target.kind === "agent"
+            ? "Resolve the agent error before retrying the message"
+            : "Resolve the temporary session error before retrying the message",
+      };
+    }
+    if (snapshot.status === "Interrupting") {
+      return {
+        ready: false,
+        message: "Wait for the interruption to finish before retrying",
+      };
+    }
+    if (snapshot.pendingAction) {
+      return {
+        ready: false,
+        message: "Resolve the pending action before retrying the message",
+      };
+    }
+    if (snapshot.pendingCompaction) {
+      return {
+        ready: false,
+        message:
+          "Wait for context compaction to finish before retrying the message",
+      };
+    }
+    return { ready: true };
+  }
+
+  private getMessageDispatchTerminalErrorSnapshot(
+    target: MessageDispatchTarget,
+    record: PersistedQueuedMessageV1,
+  ): QueueTerminalErrorSnapshot | undefined {
+    if (!record.requiresRetry || !record.error) {
+      return undefined;
+    }
+    const snapshot = this.getMessageDispatchTargetSnapshot(target);
+    if (
+      !snapshot ||
+      snapshot.status !== "Error" ||
+      snapshot.activeTurnId !== undefined ||
+      snapshot.runtimeError !== record.error
+    ) {
+      return undefined;
+    }
+    const terminalError =
+      target.kind === "agent"
+        ? this.terminalErrorByOwnerId.get(target.agentId)
+        : this.temporarySessionController.getTerminalError(target.sessionId);
+    if (terminalError && terminalError.message !== record.error) {
+      return undefined;
+    }
+    return {
+      runtimeError: snapshot.runtimeError,
+      terminalError: terminalError ? { ...terminalError } : null,
+    };
+  }
+
+  private async clearMessageDispatchTerminalError(
+    record: PersistedQueuedMessageV1,
+    expected: QueueTerminalErrorSnapshot,
+  ): Promise<boolean> {
+    const target: MessageDispatchTarget | undefined =
+      record.targetKind === "agent"
+        ? record.projectId
+          ? {
+              kind: "agent",
+              projectId: record.projectId,
+              agentId: record.targetId,
+            }
+          : undefined
+        : { kind: "temporary-session", sessionId: record.targetId };
+    if (!target) {
+      return false;
+    }
+    const canClear = (): boolean => {
+      const current = this.getMessageDispatchTerminalErrorSnapshot(
+        target,
+        record,
+      );
+      if (
+        !current ||
+        !sameJsonValue(current.terminalError, expected.terminalError) ||
+        current.runtimeError !== expected.runtimeError
+      ) {
+        return false;
+      }
+      const snapshot = this.getMessageDispatchTargetSnapshot(target);
+      return Boolean(
+        snapshot?.open &&
+        !snapshot.closePending &&
+        !snapshot.pendingAction &&
+        !snapshot.pendingCompaction,
+      );
+    };
+    if (!canClear()) {
+      return false;
+    }
+    if (target.kind === "agent") {
+      const project = findProjectById(this.state.projects, target.projectId);
+      const agent = project?.agents.find(
+        (entry) => entry.id === target.agentId,
+      );
+      if (!project || !agent || !canClear()) {
+        return false;
+      }
+      if (agent.kind === "worker") {
+        const updated = await this.workerController.updateWorkerRuntime(
+          project.id,
+          agent.id,
+          {
+            status: "Idle",
+            runtimeError: null,
+          },
+          canClear,
+        );
+        if (!updated) {
+          return false;
+        }
+      } else {
+        if (!canClear()) {
+          return false;
+        }
+        this.terminalErrorByOwnerId.delete(target.agentId);
+        this.updateOwnerStatus(target.agentId, "Idle");
+      }
+      if (agent.kind === "worker") {
+        this.terminalErrorByOwnerId.delete(target.agentId);
+      }
+      return true;
+    }
+    if (!canClear()) {
+      return false;
+    }
+    this.temporarySessionController.clearTerminalError(target.sessionId);
+    this.temporarySessionController.setTemporaryStatus(
+      target.sessionId,
+      "Idle",
+      undefined,
+      undefined,
+      true,
+    );
+    return true;
+  }
+
+  private messageDispatchTargetsForProject(
+    projectId: string,
+  ): MessageDispatchTarget[] {
+    const project = findProjectById(this.state.projects, projectId);
+    return (
+      project?.agents.map((agent): MessageDispatchTarget => ({
+        kind: "agent",
+        projectId,
+        agentId: agent.id,
+      })) ?? []
+    );
+  }
+
+  private messageDispatchTargetsForCurrentState(): MessageDispatchTarget[] {
+    return [
+      ...this.state.projects.flatMap((project) =>
+        project.agents.map((agent): MessageDispatchTarget => ({
+          kind: "agent",
+          projectId: project.id,
+          agentId: agent.id,
+        })),
+      ),
+      ...(this.state.temporarySessions ?? []).map(
+        (session): MessageDispatchTarget => ({
+          kind: "temporary-session",
+          sessionId: session.id,
+        }),
+      ),
+    ];
+  }
+
+  private createProjectLifecycleControllerHost(): ProjectLifecycleControllerHost {
+    return {
+      getProject: (projectId) =>
+        findProjectById(this.state.projects, projectId),
+      getPersistedProject: (projectId) =>
+        this.persistedState.projects.find(
+          (project) => project.id === projectId,
+        ),
+      hasPersistedProjectName: (nameKey) =>
+        this.persistedState.projects.some(
+          (project) => projectNameKey(project.name) === nameKey,
+        ),
+      findPersistedProjectByCanonicalRoot: (canonicalRoot) =>
+        this.findPersistedProjectByCanonicalRoot(canonicalRoot),
+      commitImportedProject: (input) => this.commitImportedProject(input),
+      commitReopenedProject: (input) => this.commitReopenedProject(input),
+      commitProjectClosed: (projectId) => this.commitProjectClosed(projectId),
+      rollbackProjectClose: (commit) => this.rollbackProjectClose(commit),
+      releaseProjectCloseCommit: (commitId) => {
+        if (commitId) this.projectCloseCommitIdentitiesById.delete(commitId);
+      },
+      getProjectAgent: (projectId, agentId) =>
+        findProjectById(this.state.projects, projectId)?.agents.find(
+          (agent) => agent.id === agentId,
+        ),
+      waitForAgentTurnTerminal: (projectId, agentId, turnId, cancellation) =>
+        this.waitForOwnerTurnTerminalForProject(
+          projectId,
+          agentId,
+          turnId,
+          cancellation,
+        ),
+      resumeOwnerThread: (projectId, owner, options) =>
+        this.ownerRecoveryController.resumeOwner(
+          projectId,
+          {
+            id: owner.id,
+            recoveryError: owner.recoveryError,
+            developerContext: owner.developerContext,
+            name: owner.name,
+            prompt: owner.prompt,
+            branch: owner.branch,
+            worktreePath: owner.worktreePath,
+            threadId: owner.threadId,
+            model: owner.model,
+          },
+          options,
+        ),
+      resumeWorkerThread: (projectId, worker, options) =>
+        this.workerController.resumeWorker(projectId, worker, options),
+      refreshImportedProject: async (projectId) => {
+        await this.projectGitMemoryController.refreshProjectMemory(projectId);
+        return this.projectGitMemoryController.refreshProjectGitStatus(
+          projectId,
+        );
+      },
+      pauseQueuedMessagesForProject: (projectId) =>
+        this.messageDispatchController.pausePendingTargets(
+          this.messageDispatchTargetsForProject(projectId),
+        ),
+      acquireAppServer: async (): Promise<ProjectLifecycleAppServerLease> => {
+        const transport = await this.ensureAppServer();
+        return {
+          request: (method, params) => transport.request(method, params),
+        };
+      },
+      isShuttingDown: () => this.shuttingDown,
+      now: () => this.now(),
+      log: (record) => this.log(record),
+    };
+  }
+
+  private createProjectGitMemoryControllerHost(): ProjectGitMemoryControllerHost {
+    return {
+      listProjects: () => this.state.projects,
+      getProject: (projectId) =>
+        findProjectById(this.state.projects, projectId),
+      applyProjectMemorySnapshot: (projectId, nodes, forceEmit) =>
+        this.applyProjectMemorySnapshot(projectId, nodes, forceEmit),
+      applyProjectGitSnapshot: (
+        projectId,
+        gitStatus,
+        agentWorktreeStatuses,
+        retainedWorktreeStatuses,
+      ) =>
+        this.applyProjectGitSnapshot(
+          projectId,
+          gitStatus,
+          agentWorktreeStatuses,
+          retainedWorktreeStatuses,
+        ),
+      getOwnerSyncReadiness: (projectId, ownerId) =>
+        this.getOwnerSyncReadiness(projectId, ownerId),
+      getOwnerSyncSnapshot: (projectId, ownerId) =>
+        this.getOwnerSyncSnapshot(projectId, ownerId),
+      assertRuntimeAcceptingRequests: () =>
+        this.assertRuntimeAcceptingRequests(),
+      assertProjectLifecycleAllowsMutation: (projectId) =>
+        this.assertProjectLifecycleAllowsMutation(projectId),
+      beginProjectOperation: (projectId) =>
+        this.beginProjectOperation(projectId),
+      finishProjectOperation: (operation) =>
+        this.finishProjectOperation(operation),
+      hasOtherProjectOperations: (projectId, ignored) =>
+        this.hasOtherProjectOperations(projectId, ignored),
+      recordOwnerSyncTimelineResult: (projectId, ownerId, result) =>
+        this.recordOwnerSyncTimelineResult(projectId, ownerId, result),
+      log: (record) => this.log(record),
+    };
+  }
+
+  private async commitImportedProject(input: {
+    project: Project;
+    persistedProject: PersistedProjectV1;
+    browserActiveProjectId: string;
+  }): Promise<void> {
+    await this.persistStateUpdate((state) => ({
+      ...state,
+      projects: [...state.projects, input.persistedProject],
+    }));
+    this.state = {
+      ...this.state,
+      projects: [...this.state.projects, input.project],
+      activeProjectId: input.browserActiveProjectId,
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: input.project,
+    });
+  }
+
+  private async commitReopenedProject(input: {
+    projectId: string;
+    project: Project;
+    persistedActiveProjectId: string;
+  }): Promise<void> {
+    await this.persistStateUpdate((state) => ({
+      ...state,
+      activeProjectId: input.persistedActiveProjectId,
+      projects: state.projects.map((project) =>
+        project.id === input.projectId ? { ...project, open: true } : project,
+      ),
+    }));
+    this.state = {
+      ...this.state,
+      activeProjectId: input.projectId,
+      projects: updateProject(
+        this.state.projects,
+        input.projectId,
+        () => input.project,
+      ),
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: input.project,
+    });
+  }
+
+  private async commitProjectClosed(
+    projectId: string,
+  ): Promise<ProjectCloseCommit> {
+    const persistedProject = this.persistedState.projects.find(
+      (project) => project.id === projectId,
+    );
+    const browserProject = findProjectById(this.state.projects, projectId);
+    if (!persistedProject || !browserProject) {
+      throw new Error("Project disappeared during close");
+    }
+
+    const previousPersistedOpen = persistedProject.open;
+    const previousBrowserOpen = browserProject.open;
+    const previousPersistedActiveProjectId =
+      this.persistedState.activeProjectId;
+    const previousBrowserActiveProjectId = this.state.activeProjectId;
+    let closeSetPersistedActiveProjectId = "";
+
+    try {
+      await this.persistStateUpdate((state) => {
+        const nextProjects = state.projects.map((entry) =>
+          entry.id === projectId ? { ...entry, open: false } : entry,
+        );
+        closeSetPersistedActiveProjectId = pickActiveProjectId(
+          nextProjects,
+          this.state.activeProjectId === projectId
+            ? undefined
+            : this.state.activeProjectId,
+        );
+        return {
+          ...state,
+          activeProjectId: closeSetPersistedActiveProjectId,
+          projects: nextProjects,
+        };
+      });
+    } catch (error) {
+      try {
+        await this.persist();
+      } catch (rollbackError) {
+        Object.defineProperty(rollbackError, "projectCloseRecovery", {
+          value: true,
+          enumerable: false,
+        });
+        throw rollbackError;
+      }
+      throw error;
+    }
+
+    if (
+      !this.projectLifecycleController.isProjectCloseCommitAllowed(projectId)
+    ) {
+      try {
+        await this.persistStateUpdate((state) =>
+          restorePersistedProjectClose(state, {
+            projectId,
+            previousOpen: previousPersistedOpen,
+            previousActiveProjectId: previousPersistedActiveProjectId,
+            restoreActiveProjectId:
+              state.activeProjectId === closeSetPersistedActiveProjectId,
+            onlyIfClosed: true,
+          }),
+        );
+      } catch (error) {
+        if (error instanceof Error) {
+          Object.defineProperty(error, "projectCloseRecovery", {
+            value: true,
+            enumerable: false,
+          });
+        }
+        throw error;
+      }
+      const cancellation = new Error("Project close cancelled");
+      Object.defineProperty(cancellation, "projectCloseCancelled", {
+        value: true,
+        enumerable: false,
+      });
+      throw cancellation;
+    }
+
+    const currentProject = findProjectById(this.state.projects, projectId);
+    if (!currentProject) {
+      throw new Error("Project disappeared during close");
+    }
+    const nextProject = setProjectOpen(currentProject, false);
+    const nextProjects = updateProject(
+      this.state.projects,
+      projectId,
+      () => nextProject,
+    );
+    const closeSetBrowserActiveProjectId = pickActiveProjectId(
+      nextProjects,
+      this.state.activeProjectId === projectId
+        ? undefined
+        : this.state.activeProjectId,
+    );
+    this.state = {
+      ...this.state,
+      activeProjectId: closeSetBrowserActiveProjectId,
+      projects: nextProjects,
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: nextProject,
+    });
+
+    for (const [commitId, identity] of this.projectCloseCommitIdentitiesById) {
+      if (identity.projectId === projectId) {
+        this.projectCloseCommitIdentitiesById.delete(commitId);
+      }
+    }
+    let commitId = randomUUID();
+    while (this.projectCloseCommitIdentitiesById.has(commitId)) {
+      commitId = randomUUID();
+    }
+    const closedPersistedProject = this.persistedState.projects.find(
+      (project) => project.id === projectId,
+    );
+    if (!closedPersistedProject) {
+      throw new Error("Persisted project disappeared during close");
+    }
+    this.projectCloseCommitIdentitiesById.set(commitId, {
+      projectId,
+      persistedProject: closedPersistedProject,
+      browserProject: nextProject,
+    });
+    return {
+      commitId,
+      projectId,
+      previousPersistedOpen,
+      previousBrowserOpen,
+      previousPersistedActiveProjectId,
+      previousBrowserActiveProjectId,
+      committedOpen: false,
+      closeSetPersistedActiveProjectId,
+      closeSetBrowserActiveProjectId,
+    };
+  }
+
+  private async rollbackProjectClose(
+    commit: ProjectCloseCommit,
+  ): Promise<boolean> {
+    const identity = this.projectCloseCommitIdentitiesById.get(commit.commitId);
+    const currentPersistedProject = this.persistedState.projects.find(
+      (project) => project.id === commit.projectId,
+    );
+    const currentBrowserProject = findProjectById(
+      this.state.projects,
+      commit.projectId,
+    );
+    if (
+      !identity ||
+      identity.projectId !== commit.projectId ||
+      !currentPersistedProject ||
+      !currentBrowserProject ||
+      currentPersistedProject !== identity.persistedProject ||
+      currentBrowserProject !== identity.browserProject ||
+      currentPersistedProject.open !== commit.committedOpen ||
+      currentBrowserProject.open !== commit.committedOpen
+    ) {
+      return false;
+    }
+
+    const shouldRestorePersistedActive =
+      this.persistedState.activeProjectId ===
+      commit.closeSetPersistedActiveProjectId;
+    const shouldRestoreBrowserActive =
+      this.state.activeProjectId === commit.closeSetBrowserActiveProjectId;
+    await this.persistStateUpdate((state) =>
+      restorePersistedProjectClose(state, {
+        projectId: commit.projectId,
+        previousOpen: commit.previousPersistedOpen,
+        previousActiveProjectId: commit.previousPersistedActiveProjectId,
+        restoreActiveProjectId: shouldRestorePersistedActive,
+        onlyIfClosed: false,
+      }),
+    );
+
+    const restoredBrowserProject = restoreProjectOpen(
+      currentBrowserProject,
+      commit.previousBrowserOpen,
+    );
+    this.state = {
+      ...this.state,
+      activeProjectId: shouldRestoreBrowserActive
+        ? commit.previousBrowserActiveProjectId
+        : this.state.activeProjectId,
+      projects: updateProject(
+        this.state.projects,
+        commit.projectId,
+        () => restoredBrowserProject,
+      ),
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: restoredBrowserProject,
+    });
+    this.projectCloseCommitIdentitiesById.delete(commit.commitId);
+    return true;
+  }
+
+  private applyProjectMemorySnapshot(
+    projectId: string,
+    nodes: Project["memory"],
+    forceEmit: boolean,
+  ): Project | undefined {
+    const currentProject = findProjectById(this.state.projects, projectId);
+    if (!currentProject) return undefined;
+    const folderIds = new Set(
+      nodes.flatMap(function collectFolderIds(node): string[] {
+        if (node.type !== "folder") return [];
+        return [node.id, ...node.children.flatMap(collectFolderIds)];
+      }),
+    );
+    const nextProject: Project = {
+      ...currentProject,
+      memory: nodes,
+      expandedFolderIds: currentProject.expandedFolderIds.filter((id) =>
+        folderIds.has(id),
+      ),
+      memoryRevision: (currentProject.memoryRevision ?? 0) + 1,
+    };
+    if (
+      !forceEmit &&
+      sameJsonValue(currentProject.memory, nextProject.memory) &&
+      sameJsonValue(
+        currentProject.expandedFolderIds,
+        nextProject.expandedFolderIds,
+      )
+    ) {
+      return currentProject;
+    }
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        projectId,
+        () => nextProject,
+      ),
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: nextProject,
+    });
+    return nextProject;
+  }
+
+  private applyProjectGitSnapshot(
+    projectId: string,
+    gitStatus: GitCheckoutStatus,
+    agentWorktreeStatuses: ReadonlyMap<string, GitCheckoutStatus>,
+    retainedWorktreeStatuses: readonly (GitCheckoutStatus | undefined)[],
+  ): Project | undefined {
+    const currentProject = findProjectById(this.state.projects, projectId);
+    if (!currentProject) return undefined;
+    const nextProject: Project = {
+      ...currentProject,
+      gitStatus,
+      agents: currentProject.agents.map((agent) => {
+        const status = agentWorktreeStatuses.get(agent.id);
+        return status ? { ...agent, worktreeStatus: status } : agent;
+      }),
+      retainedWorktrees: (currentProject.retainedWorktrees ?? []).map(
+        (worktree, index) => ({
+          ...worktree,
+          status: retainedWorktreeStatuses[index],
+        }),
+      ),
+    };
+    if (
+      sameJsonValue(currentProject.gitStatus, nextProject.gitStatus) &&
+      sameJsonValue(
+        currentProject.agents.map((agent) => agent.worktreeStatus),
+        nextProject.agents.map((agent) => agent.worktreeStatus),
+      ) &&
+      sameJsonValue(
+        currentProject.retainedWorktrees,
+        nextProject.retainedWorktrees,
+      )
+    ) {
+      return currentProject;
+    }
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        projectId,
+        () => nextProject,
+      ),
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: nextProject,
+    });
+    return nextProject;
+  }
+
+  private getOwnerSyncReadiness(
+    projectId: string,
+    ownerId: string,
+  ): OwnerSyncReadiness {
+    this.assertRuntimeAcceptingRequests();
+    this.assertProjectLifecycleAllowsMutation(projectId);
+    const project = findProjectById(this.state.projects, projectId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    if (!this.appServer || this.appServerFailed) {
+      return { ready: false, message: this.appServerUnavailableMessage() };
+    }
+    if (!project || !owner || owner.kind !== "owner") {
+      return { ready: false, message: "Owner is no longer available" };
+    }
+    const currentTurnCanSync =
+      owner.activeTurnId !== undefined && owner.status === "Running";
+    if (!currentTurnCanSync && isOwnerTurnBusy(owner)) {
+      return {
+        ready: false,
+        message: "Owner is not at a safe turn boundary for synchronization",
+      };
+    }
+    if (this.findPendingActionForOwner(owner.id)) {
+      return {
+        ready: false,
+        message: "Resolve the pending Action Required before syncing",
+      };
+    }
+    const activeWorker = project.agents.find(
+      (agent) =>
+        agent.kind === "worker" &&
+        (agent.activeTurnId !== undefined ||
+          agent.status === "Active" ||
+          agent.status === "Running" ||
+          agent.status === "Action required" ||
+          agent.status === "Interrupting"),
+    );
+    if (activeWorker) {
+      return {
+        ready: false,
+        message:
+          "A Worker turn is active; wait for all Worker activity to finish before syncing",
+      };
+    }
+    if (this.compactionController.hasPendingForOwner(owner.id)) {
+      return {
+        ready: false,
+        message: "Wait for context compaction to finish before syncing",
+      };
+    }
+    if (this.isOwnerMutationBusy(owner.id)) {
+      return {
+        ready: false,
+        message: "Owner operation is already in progress",
+      };
+    }
+    return { ready: true };
+  }
+
+  private getOwnerSyncSnapshot(
+    projectId: string,
+    ownerId: string,
+  ): OwnerSyncSnapshot | undefined {
+    const project = findProjectById(this.state.projects, projectId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    if (!project || !owner || owner.kind !== "owner") return undefined;
+    return {
+      projectId,
+      ownerId,
+      threadId: owner.threadId ?? "",
+      repoRoot: project.repoPath,
+      gitCommonDir: project.gitCommonDir ?? "",
+      ownerWorktreePath: owner.worktreePath ?? "",
+      ownerBranch: owner.branch ?? "",
+    };
+  }
+
+  private createTemporarySessionControllerHost(): TemporarySessionControllerHost {
+    const queue: TemporarySessionQueueAdapter = {
+      findPersistedQueuedMessage: (clientUserMessageId) =>
+        this.messageDispatchController.findPersistedQueuedMessage(
+          clientUserMessageId,
+        ),
+      findPersistedUserMessageOutcome: (clientUserMessageId) =>
+        this.messageDispatchController.findPersistedUserMessageOutcome(
+          clientUserMessageId,
+        ),
+      messageTargetMatches: (record, target) =>
+        this.messageDispatchController.messageTargetMatches(record, {
+          target: {
+            kind: "temporary-session",
+            sessionId: target.sessionId,
+          },
+          body: target.body,
+          dispatchMode: target.dispatchMode,
+        }),
+      restoreQueuedTemporaryMessage: (record, error) =>
+        this.messageDispatchController.restoreQueuedTemporaryMessage(
+          record,
+          error,
+        ),
+      queuedMessageResponse: (record) =>
+        this.messageDispatchController.queuedMessageResponse(record),
+      persistedOutcomeResponse: (record) =>
+        this.messageDispatchController.persistedOutcomeResponse(record),
+      pauseTarget: (sessionId) =>
+        this.messageDispatchController.pauseTarget({
+          kind: "temporary-session",
+          sessionId,
+        }),
+      resumeTarget: (sessionId) =>
+        this.messageDispatchController.resumeTarget({
+          kind: "temporary-session",
+          sessionId,
+        }),
+      enqueueMessage: (record) =>
+        this.messageDispatchController.enqueueMessage(record),
+      persistAcceptedUserMessage: (outcome) =>
+        this.messageDispatchController.persistAcceptedUserMessage(outcome),
+      finalizeAcceptedMessages: (sessionId) =>
+        this.messageDispatchController.finalizePendingAcceptedMessagesForTarget(
+          {
+            kind: "temporary-session",
+            sessionId,
+          },
+        ),
+      dispatchNextQueuedMessage: (sessionId) => {
+        void this.messageDispatchController.maybeDispatchNextQueuedMessage({
+          kind: "temporary-session",
+          sessionId,
+        });
+      },
+    };
+
+    return {
+      getTemporarySessions: () => this.state.temporarySessions ?? [],
+      getTemporarySessionById: (sessionId) =>
+        this.findTemporarySessionById(sessionId),
+      getTemporarySessionByThreadId: (threadId) =>
+        this.findTemporarySessionByThreadId(threadId),
+      getPersistedTemporarySessionById: (sessionId) =>
+        this.findPersistedTemporarySessionById(sessionId),
+      getPersistedTemporarySessionByCreateId: (
+        clientCreateTemporarySessionId,
+      ) =>
+        this.findPersistedTemporarySessionByCreateId(
+          clientCreateTemporarySessionId,
+        ),
+      replaceTemporarySessions: (sessions) =>
+        this.setTemporarySessions(sessions),
+      emitTemporarySession: (sessionId) => this.emitTemporarySession(sessionId),
+      updateTemporarySession: (sessionId, patch, emit = true) =>
+        this.updateTemporarySession(
+          sessionId,
+          (current) => {
+            const conversation = patch.mergeTimelineItems
+              ? patch.mergeTimelineItems.reduce(
+                  (nextConversation, item) =>
+                    upsertTimelineItem(nextConversation, item),
+                  current.conversation,
+                )
+              : current.conversation;
+            return {
+              ...current,
+              ...(patch.status === undefined ? {} : { status: patch.status }),
+              ...(patch.open === undefined ? {} : { open: patch.open }),
+              ...(patch.threadId === undefined
+                ? {}
+                : { threadId: patch.threadId }),
+              ...(patch.effectivePolicy === undefined
+                ? {}
+                : { effectivePolicy: patch.effectivePolicy }),
+              ...(patch.activeTurnId === undefined
+                ? {}
+                : { activeTurnId: patch.activeTurnId ?? undefined }),
+              ...(patch.runtimeError === undefined
+                ? {}
+                : { runtimeError: patch.runtimeError ?? undefined }),
+              updatedAt: patch.updatedAt,
+              conversation,
+            };
+          },
+          emit,
+        ),
+      upsertTemporaryConversationItem: (sessionId, item) =>
+        this.upsertTemporaryConversationItem(sessionId, item),
+      updateTemporaryConversationItem: (sessionId, itemId, updater) =>
+        this.updateTemporaryConversationItem(sessionId, itemId, updater),
+      removeTemporaryConversationItem: (sessionId, itemId) =>
+        this.removeTemporaryConversationItem(sessionId, itemId),
+      emitTemporaryActionResolved: (sessionId, conversationId, actionId) =>
+        this.emit({
+          revision: this.state.revision,
+          type: "action.resolved",
+          sessionId,
+          conversationId,
+          actionId,
+        }),
+      appendPersistedTemporarySession: (session) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          temporarySessions: [...(state.temporarySessions ?? []), session],
+        })),
+      updatePersistedTemporarySession: (sessionId, patch) =>
+        this.persistStateUpdate((state) => ({
+          ...state,
+          temporarySessions: (state.temporarySessions ?? []).map((session) =>
+            session.id === sessionId ? { ...session, ...patch } : session,
+          ),
+        })),
+      acquireAppServer: async () => {
+        const transport = await this.ensureAppServer();
+        return {
+          request: (method, params) => transport.request(method, params),
+          isCurrent: () =>
+            !this.shuttingDown &&
+            !this.appServerFailed &&
+            this.appServer === transport,
+        };
+      },
+      assertAppServerAvailable: () => {
+        if (!this.appServer) {
+          throw new Error(this.appServerUnavailableMessage());
+        }
+      },
+      isShuttingDown: () => this.shuttingDown,
+      assertAcceptingRequests: () => this.assertRuntimeAcceptingRequests(),
+      resolveTemporaryModelSettings: (model, effort) =>
+        resolveCreateOwnerSettings(
+          this.state.runtime.modelCatalog,
+          model,
+          effort,
+        ),
+      resolveTemporarySessionPrompt: async (input) => {
+        const workerProfilePrompt =
+          input.presetKind === "worker"
+            ? (await this.workerPresetCatalog.get(input.presetId))?.prompt
+            : undefined;
+        if (input.presetKind === "worker" && !workerProfilePrompt) {
+          throw new Error("Unknown worker preset: " + input.presetId);
+        }
+        return resolveTemporarySessionPrompt({
+          ...input,
+          ...(workerProfilePrompt ? { workerProfilePrompt } : {}),
+        });
+      },
+      getActiveTurnId,
+      createTransportFailureActivity: (sessionId, message) =>
+        createTransportFailureActivity(sessionId, message),
+      now: () => this.now(),
+      createDeferredPromise: <T>() => createDeferredPromise<T>(),
+      log: (record) => this.log(record),
+      queue,
+    };
+  }
+
+  static async create(options: CoordinatorOptions = {}): Promise<Coordinator> {
+    const runtime = new Coordinator(options);
+    await runtime.start();
+    return runtime;
+  }
+
+  subscribe(listener: (event: CoordinatorEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  snapshot(): BrowserState {
+    return this.state;
+  }
+
+  setMcpEndpoint(endpoint: string): void {
+    this.mcpBridgeController.setEndpoint(endpoint);
+  }
+
+  private recordOwnerSyncTimelineResult(
+    projectId: string,
+    ownerId: string,
+    result: OwnerSyncResult,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    const conversation = owner
+      ? findConversation(project!, owner.conversationId)
+      : undefined;
+    if (!project || !owner || !conversation) {
+      return;
+    }
+
+    const body = MCP_SERVER_NAME + "/sync_owner_to_source";
+    const existing = [...(conversation.timelineItems ?? [])]
+      .reverse()
+      .find(
+        (item) =>
+          item.kind === "activity" &&
+          item.activityType === "mcpTool" &&
+          item.body === body &&
+          (!item.status ||
+            item.status === "inProgress" ||
+            item.status === "in-progress" ||
+            item.status === "queued"),
+      );
+    const item: TimelineItem = {
+      kind: "activity",
+      id: existing?.id ?? "ownerflow-sync-" + shortId(),
+      activityType: "mcpTool",
+      title: "Owner Git sync",
+      body,
+      detail: JSON.stringify({ phase: "result", result }, null, 2),
+      status: result.status,
+    };
+    this.upsertConversationItem(projectId, conversation.id, item);
+  }
+
+  async handleMcpBridgeRequest(token: string, body: unknown): Promise<unknown> {
+    return this.mcpBridgeController.handleBridgeRequest(token, body);
+  }
+
+  private async persistSubmittedArtifact(
+    projectId: string,
+    workerId: string,
+    metadata: ArtifactDocumentMetadata,
+  ): Promise<void> {
+    await this.persistStateUpdate((state) => ({
+      ...state,
+      projects: state.projects.map((entry) =>
+        entry.id !== projectId
+          ? entry
+          : {
+              ...entry,
+              workers: (entry.workers ?? []).map((candidate) =>
+                candidate.id !== workerId
+                  ? candidate
+                  : {
+                      ...candidate,
+                      artifacts: [
+                        ...(candidate.artifacts ?? []).filter(
+                          (artifact) =>
+                            artifact.documentName !== metadata.documentName,
+                        ),
+                        metadata,
+                      ],
+                    },
+              ),
+            },
+      ),
+    }));
+    const nextProject = findProjectById(this.state.projects, projectId);
+    if (!nextProject) return;
+    const nextWorker = nextProject.workers?.find(
+      (candidate) => candidate.id === workerId,
+    );
+    if (!nextWorker) return;
+    const nextArtifacts = [
+      ...(nextWorker.artifacts ?? []).filter(
+        (artifact) => artifact.documentName !== metadata.documentName,
+      ),
+      metadata,
+    ];
+    this.state = {
+      ...this.state,
+      projects: updateProject(this.state.projects, projectId, (current) => ({
+        ...current,
+        workers: (current.workers ?? []).map((candidate) =>
+          candidate.id === workerId
+            ? { ...candidate, artifacts: nextArtifacts }
+            : candidate,
+        ),
+      })),
+      revision: this.nextRevision(),
+    };
+    this.emitProject(projectId);
+  }
+
+  async submitArtifact(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+    workerName: string,
+    path: string,
+  ): Promise<ArtifactDocumentMetadata> {
+    this.assertRuntimeAcceptingRequests();
+    return this.artifactService.submit(
+      projectId,
+      ownerId,
+      workerId,
+      workerName,
+      path,
+    );
+  }
+
+  async listArtifacts(
+    projectId: string,
+    ownerId: string | undefined,
+    workerName: string | undefined,
+    archived: boolean,
+  ): Promise<Array<ArtifactDocumentMetadata | ArtifactArchiveMetadata>> {
+    this.assertRuntimeAcceptingRequests();
+    return this.artifactService.list(projectId, ownerId, workerName, archived);
+  }
+
+  async readArtifact(
+    projectId: string,
+    ownerId: string | undefined,
+    reference: string,
+  ): Promise<ArtifactDocumentContent> {
+    this.assertRuntimeAcceptingRequests();
+    return this.artifactService.read(projectId, ownerId, reference);
+  }
+
+  private findTemporarySessionById(
+    sessionId: string,
+  ): TemporarySession | undefined {
+    return (this.state.temporarySessions ?? []).find(
+      (session) => session.id === sessionId,
+    );
+  }
+
+  private findPersistedTemporarySessionById(
+    sessionId: string,
+  ): PersistedTemporarySessionV1 | undefined {
+    return this.persistedState.temporarySessions?.find(
+      (session) => session.id === sessionId,
+    );
+  }
+
+  private findPersistedTemporarySessionByCreateId(
+    clientCreateTemporarySessionId: string,
+  ): PersistedTemporarySessionV1 | undefined {
+    return this.persistedState.temporarySessions?.find(
+      (session) =>
+        session.clientCreateTemporarySessionId ===
+        clientCreateTemporarySessionId,
+    );
+  }
+
+  private findTemporarySessionByThreadId(
+    threadId: string,
+  ): TemporarySession | undefined {
+    const matches = (this.state.temporarySessions ?? []).filter(
+      (session) => session.threadId === threadId,
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  private setTemporarySessions(sessions: Array<TemporarySession>): void {
+    this.state = {
+      ...this.state,
+      temporarySessions: sessions,
+      revision: this.nextRevision(),
+    };
+  }
+
+  private emitTemporarySession(sessionId: string): void {
+    const session = this.findTemporarySessionById(sessionId);
+    if (!session) {
+      return;
+    }
+
+    this.emit({
+      revision: this.state.revision,
+      type: "temporarySession.upserted",
+      sessionId,
+      session,
+    });
+  }
+
+  private updateTemporarySession(
+    sessionId: string,
+    updater: (session: TemporarySession) => TemporarySession,
+    emit = true,
+  ): TemporarySession | undefined {
+    const current = this.findTemporarySessionById(sessionId);
+    if (!current) {
+      return undefined;
+    }
+
+    const next = updater(current);
+    if (sameJsonValue(current, next)) {
+      return current;
+    }
+
+    this.setTemporarySessions(
+      (this.state.temporarySessions ?? []).map((session) =>
+        session.id === sessionId ? next : session,
+      ),
+    );
+    if (emit) {
+      this.emitTemporarySession(sessionId);
+    }
+    return next;
+  }
+
+  private upsertTemporaryConversationItem(
+    sessionId: string,
+    item: TimelineItem,
+  ): void {
+    this.updateTemporarySession(
+      sessionId,
+      (session) => ({
+        ...session,
+        updatedAt: nowIso(this.now),
+        conversation: upsertTimelineItem(session.conversation, item),
+      }),
+      false,
+    );
+    const session = this.findTemporarySessionById(sessionId);
+    if (!session) {
+      return;
+    }
+    this.emit({
+      revision: this.state.revision,
+      type: item.kind === "action" ? "action.changed" : "timeline.upserted",
+      sessionId,
+      conversationId: session.conversation.id,
+      item,
+    });
+  }
+
+  private updateTemporaryConversationItem(
+    sessionId: string,
+    itemId: string,
+    updater: (item: TimelineItem) => TimelineItem,
+  ): TimelineItem | undefined {
+    let nextItem: TimelineItem | undefined;
+    this.updateTemporarySession(
+      sessionId,
+      (session) => ({
+        ...session,
+        updatedAt: nowIso(this.now),
+        conversation: updateTimelineItem(
+          session.conversation,
+          itemId,
+          (item) => {
+            nextItem = updater(item);
+            return nextItem;
+          },
+        ),
+      }),
+      false,
+    );
+    const session = this.findTemporarySessionById(sessionId);
+    if (session && nextItem) {
+      this.emit({
+        revision: this.state.revision,
+        type:
+          nextItem.kind === "action" ? "action.changed" : "timeline.upserted",
+        sessionId,
+        conversationId: session.conversation.id,
+        item: nextItem,
+      });
+    }
+    return nextItem;
+  }
+
+  private removeTemporaryConversationItem(
+    sessionId: string,
+    itemId: string,
+  ): void {
+    this.updateTemporarySession(sessionId, (session) => ({
+      ...session,
+      updatedAt: nowIso(this.now),
+      conversation: rebuildConversationMessages({
+        ...session.conversation,
+        timelineItems: (session.conversation.timelineItems ?? []).filter(
+          (item) =>
+            item.kind !== "message" ||
+            (item.id !== itemId && item.clientUserMessageId !== itemId),
+        ),
+      }),
+    }));
+  }
+
+  async createTemporarySession(
+    request: CreateTemporarySessionRequest,
+    context: RequestContext = {},
+  ): Promise<CreateTemporarySessionResponse> {
+    return this.temporarySessionController.createTemporarySession(
+      request,
+      context,
+    );
+  }
+
+  async resumeTemporarySession(
+    sessionId: string,
+    request: ResumeTemporarySessionRequest,
+    context: RequestContext = {},
+  ): Promise<ResumeTemporarySessionResponse> {
+    return this.temporarySessionController.resumeTemporarySession(
+      sessionId,
+      request,
+      context,
+    );
+  }
+
+  async sendTemporarySessionMessage(
+    sessionId: string,
+    request: SendTemporarySessionMessageRequest,
+    context: RequestContext = {},
+  ): Promise<SendTemporarySessionMessageResponse> {
+    return this.temporarySessionController.sendTemporarySessionMessage(
+      sessionId,
+      request,
+      context,
+    );
+  }
+
+  async interruptTemporarySession(
+    sessionId: string,
+    context: RequestContext = {},
+  ): Promise<InterruptTemporarySessionResponse> {
+    return this.temporarySessionController.interruptTemporarySession(
+      sessionId,
+      context,
+    );
+  }
+
+  async closeTemporarySession(
+    sessionId: string,
+    request: CloseTemporarySessionRequest,
+    context: RequestContext = {},
+  ): Promise<CloseTemporarySessionResponse> {
+    return this.temporarySessionController.closeTemporarySession(
+      sessionId,
+      request,
+      context,
+    );
+  }
+
+  async logHttpRequestFailure(
+    requestId: string,
+    method: string,
+    path: string,
+    error: unknown,
+  ): Promise<void> {
+    const detail =
+      error instanceof Error
+        ? clipText(error.message)
+        : "Coordinator request failed";
+    await this.log({
+      severity: "error",
+      component: "server",
+      event: "http.request.failed",
+      requestId,
+      method,
+      detail: clipText(path + ": " + detail),
+    });
+  }
+
+  async refreshGitStatuses(): Promise<BrowserState> {
+    await this.projectGitMemoryController.refreshGitStatuses();
+    return this.state;
+  }
+
+  async refreshProjectMemory(
+    projectId: string,
+    forceEmit = false,
+  ): Promise<Project | undefined> {
+    return this.projectGitMemoryController.refreshProjectMemory(
+      projectId,
+      forceEmit,
+    );
+  }
+
+  async readProjectMemoryDocument(
+    projectId: string,
+    documentId: string,
+  ): Promise<ProjectMemoryDocumentResponse> {
+    return this.projectGitMemoryController.readProjectMemoryDocument(
+      projectId,
+      documentId,
+    );
+  }
+
+  async refreshModelCatalog(): Promise<ModelCatalogState | undefined> {
+    const appServer = this.appServer;
+    if (!appServer) {
+      return undefined;
+    }
+
+    try {
+      const catalog = await this.settingsService.loadModelCatalog();
+      this.applyCatalogDefaultEfforts(catalog);
+      const currentRuntime = this.state.runtime;
+      const nextRuntime =
+        currentRuntime.status === "error" &&
+        currentRuntime.message === "Failed to load model catalog"
+          ? createReadyRuntime("Coordinator ready", catalog)
+          : {
+              ...currentRuntime,
+              modelCatalog: catalog,
+            };
+      if (
+        currentRuntime.status !== nextRuntime.status ||
+        currentRuntime.message !== nextRuntime.message ||
+        currentRuntime.detail !== nextRuntime.detail ||
+        !sameModelCatalog(currentRuntime.modelCatalog, catalog)
+      ) {
+        this.setRuntime(nextRuntime);
+      }
+      return catalog;
+    } catch (error) {
+      const safeError = getAppServerErrorInfo(
+        error,
+        "Unexpected app-server failure",
+      );
+      const visibleMessage = formatAppServerErrorInfo(safeError);
+      const errorCatalog: ModelCatalogState = {
+        status: "error",
+        models: [],
+        error: visibleMessage,
+      };
+      const currentRuntime = this.state.runtime;
+      const nextRuntime =
+        currentRuntime.status === "ready" ||
+        (currentRuntime.status === "error" &&
+          currentRuntime.message === "Failed to load model catalog")
+          ? createRuntimeError(
+              "Failed to load model catalog",
+              visibleMessage,
+              errorCatalog,
+            )
+          : {
+              ...currentRuntime,
+              modelCatalog: errorCatalog,
+            };
+      if (
+        currentRuntime.status !== nextRuntime.status ||
+        currentRuntime.message !== nextRuntime.message ||
+        currentRuntime.detail !== nextRuntime.detail ||
+        !sameModelCatalog(currentRuntime.modelCatalog, errorCatalog)
+      ) {
+        this.setRuntime(nextRuntime);
+      }
+      return undefined;
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.shuttingDown) {
+      return this.shutdownPromise ?? Promise.resolve();
+    }
+
+    if (!this.bootPromise) {
+      this.bootPromise = this.boot();
+    }
+
+    return this.bootPromise;
+  }
+
+  async shutdown(): Promise<void> {
+    if (!this.shutdownPromise) {
+      this.shuttingDown = true;
+      this.shutdownPromise = this.performShutdown();
+    }
+    return this.shutdownPromise;
+  }
+
+  private async performShutdown(): Promise<void> {
+    const bootPromise = this.bootPromise;
+    const appServer = this.appServer;
+    const pendingCloseCleanup = this.rejectPendingProjectCloses(
+      "Coordinator shutdown",
+    );
+    try {
+      appServer?.stop();
+      await this.compactionController.rejectAllPending(
+        "Coordinator shutdown",
+        "restore",
+      );
+      this.temporarySessionController.rejectPendingOperations(
+        "Coordinator shutdown",
+      );
+      await Promise.all([
+        bootPromise,
+        ...pendingCloseCleanup,
+        this.waitForAllProjectOperations(),
+        this.temporarySessionController.waitForAllOperations(),
+      ]);
+      await this.waitForPersistedWrites();
+    } finally {
+      this.appServer = null;
+      this.mcpBridgeController.discardAllBindings();
+      this.projectGitMemoryController.clearMemoryOperations();
+    }
+  }
+
+  private async log(record: CoordinatorLogRecord): Promise<void> {
+    try {
+      await this.logger.log(record);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Coordinator logger failed";
+      console.error("OwnerFlow Coordinator logger failed:", message);
+    }
+  }
+
+  private async boot(): Promise<void> {
+    let persistedState: PersistedStateV1;
+    try {
+      persistedState = await this.persistedStateReader();
+    } catch (error) {
+      if (this.shuttingDown) {
+        return;
+      }
+      throw error;
+    }
+    if (this.shuttingDown) {
+      return;
+    }
+
+    this.persistedState = persistedState;
+    this.state = {
+      revision: 0,
+      runtime: {
+        status: "starting",
+        message: "Starting Coordinator",
+        modelCatalog: {
+          status: "loading",
+          models: [],
+        },
+      },
+      projects: [],
+      activeProjectId: pickActiveProjectId(
+        this.persistedState.projects,
+        this.persistedState.activeProjectId,
+      ),
+      temporarySessions: (this.persistedState.temporarySessions ?? []).map(
+        (session) =>
+          this.temporarySessionController.createSessionSnapshot(session),
+      ),
+    };
+
+    if (this.shuttingDown) {
+      return;
+    }
+
+    const appServer = this.createAppServer(this.createAppServerHandlers());
+    if (this.shuttingDown) {
+      appServer.stop();
+      return;
+    }
+    this.appServer = appServer;
+
+    try {
+      await appServer.initialize({
+        clientInfo: {
+          name: "OwnerFlow Coordinator",
+          title: "OwnerFlow",
+          version: "0.0.0",
+        },
+        capabilities: {
+          experimentalApi: true,
+          requestAttestation: false,
+          mcpServerOpenaiFormElicitation: false,
+          optOutNotificationMethods: null,
+          extensions: null,
+        },
+      });
+    } catch (error) {
+      if (
+        this.shuttingDown ||
+        this.appServerFailed ||
+        this.appServer !== appServer
+      ) {
+        return;
+      }
+      const visibleMessage = formatAppServerError(error);
+      this.setRuntime(
+        createRuntimeError(
+          "Coordinator failed to initialize the App Server",
+          visibleMessage,
+        ),
+      );
+      return;
+    }
+    if (this.shuttingDown || this.appServer !== appServer) {
+      return;
+    }
+
+    let accountResponse: unknown;
+    try {
+      accountResponse = await appServer.request("account/read", {});
+    } catch (error) {
+      if (
+        this.shuttingDown ||
+        this.appServerFailed ||
+        this.appServer !== appServer
+      ) {
+        return;
+      }
+      const visibleMessage = formatAppServerError(error);
+      this.setRuntime(
+        createRuntimeError(
+          "Sign in with the normal Codex client",
+          visibleMessage,
+        ),
+      );
+      await this.bootstrapPersistedProjects(false);
+      return;
+    }
+    if (this.shuttingDown || this.appServer !== appServer) {
+      return;
+    }
+
+    const ready = isAccountReady(accountResponse);
+    await this.bootstrapPersistedProjects(ready);
+    if (this.shuttingDown || this.appServer !== appServer) {
+      return;
+    }
+
+    if (!ready) {
+      this.setRuntime(
+        createRuntimeError(
+          "Sign in with the normal Codex client",
+          "Codex account is not ready",
+        ),
+      );
+      return;
+    }
+
+    try {
+      const modelCatalog = await this.settingsService.loadModelCatalog();
+      if (this.shuttingDown || this.appServer !== appServer) {
+        return;
+      }
+      this.applyCatalogDefaultEfforts(modelCatalog);
+      this.setRuntime(createReadyRuntime("Coordinator ready", modelCatalog));
+    } catch (error) {
+      if (
+        this.shuttingDown ||
+        this.appServerFailed ||
+        this.appServer !== appServer
+      ) {
+        return;
+      }
+      const safeError = getAppServerErrorInfo(
+        error,
+        "Unexpected app-server failure",
+      );
+      const visibleMessage = formatAppServerErrorInfo(safeError);
+      this.setRuntime(
+        createRuntimeError("Failed to load model catalog", visibleMessage, {
+          status: "error",
+          models: [],
+          error: visibleMessage,
+        }),
+      );
+    }
+  }
+
+  private async bootstrapPersistedProjects(canResume: boolean): Promise<void> {
+    const nextProjects = this.persistedState.projects
+      .map(createLiveProjectSkeleton)
+      .map(applyInitialLiveSelection);
+
+    this.state = {
+      ...this.state,
+      projects: nextProjects,
+      activeProjectId: pickActiveProjectId(
+        nextProjects,
+        this.persistedState.activeProjectId || this.state.activeProjectId,
+      ),
+    };
+
+    this.messageDispatchController.pausePendingTargets(
+      this.messageDispatchTargetsForCurrentState(),
+    );
+
+    await this.refreshGitStatuses();
+    if (this.shuttingDown) {
+      return;
+    }
+
+    if (!canResume) {
+      this.messageDispatchController.pausePendingTargets(
+        this.messageDispatchTargetsForCurrentState(),
+      );
+      this.messageDispatchController.restoreQueuedMessageTimeline(
+        this.messageDispatchTargetsForCurrentState(),
+      );
+      return;
+    }
+
+    await this.projectLifecycleController.resumeOpenPersistedProjects(
+      this.persistedState.projects,
+    );
+    if (this.shuttingDown) {
+      return;
+    }
+
+    for (const session of this.persistedState.temporarySessions ?? []) {
+      if (session.open !== false && session.threadId) {
+        const recoveryError =
+          await this.temporarySessionController.resumePersistedSession(session);
+        if (recoveryError) {
+          this.setRuntime(
+            createRecoveryFailed(
+              "Temporary session recovery failed",
+              recoveryError,
+            ),
+          );
+        }
+        if (this.shuttingDown) {
+          return;
+        }
+      }
+    }
+
+    this.messageDispatchController.pausePendingTargets(
+      this.messageDispatchTargetsForCurrentState(),
+    );
+    this.messageDispatchController.restoreQueuedMessageTimeline(
+      this.messageDispatchTargetsForCurrentState(),
+    );
+    await this.messageDispatchController.finalizeRecoveredAcceptedQueuedMessages();
+  }
+
+  private createAppServerHandlers(): AppServerHandlers {
+    return this.appServerRouter.createHandlers();
+  }
+
+  private failActiveOwnersForAppServerFailure(message: string): void {
+    this.terminalErrorByOwnerId.clear();
+    this.failPendingActionsForAppServerFailure(message);
+    for (const clientUserMessageId of this.pendingMessagesByClientId.keys()) {
+      this.markMessageFailed(clientUserMessageId, message);
+    }
+
+    const pendingSendClientIdsByOwnerId = new Map<string, string>();
+    for (const operation of this.pendingSendOperationsById.values()) {
+      pendingSendClientIdsByOwnerId.set(
+        operation.ownerId,
+        operation.clientUserMessageId,
+      );
+    }
+    const projection = projectTransportFailure({
+      projects: this.state.projects,
+      message,
+      pendingSendClientIdsByOwnerId,
+      createNoticeId: () => randomUUID(),
+    });
+    if (projection.affectedProjectIds.length === 0) {
+      return;
+    }
+
+    this.state = {
+      ...this.state,
+      projects: projection.projects,
+    };
+    for (const target of projection.pausedTargets) {
+      this.messageDispatchController.pauseTarget(target);
+    }
+    for (const projectId of projection.affectedProjectIds) {
+      this.state = {
+        ...this.state,
+        revision: this.nextRevision(),
+      };
+      this.emitProject(projectId);
+    }
+
+    for (const pending of projection.workerNotices) {
+      void this.enqueueWorkerMessageToOwner({
+        ...pending,
+        body:
+          "Worker turn failed because the App Server connection was lost: " +
+          message,
+        workerError: true,
+      }).catch((error: unknown) =>
+        this.log({
+          severity: "error",
+          component: "runtime",
+          event: "worker.transport-failure.message.persist.failed",
+          projectId: pending.projectId,
+          ownerId: pending.ownerId,
+          detail: clipText(
+            error instanceof Error
+              ? error.message
+              : "Failed to queue Worker error",
+          ),
+        }),
+      );
+    }
+  }
+
+  private applyActiveWorkerTransportFailure(message: string): void {
+    this.failActiveOwnersForAppServerFailure(message);
+  }
+
+  private rejectPendingOwnerTurns(message: string): void {
+    const error = new Error(message);
+    for (const waiter of this.ownerTurnWaiters.values()) {
+      waiter.deferred.reject(error);
+    }
+    this.ownerTurnWaiters.clear();
+  }
+
+  private failPendingActionsForAppServerFailure(message: string): void {
+    for (const record of [...this.pendingActionsByActionId.values()]) {
+      this.updateActionStatus(record.actionId, "failed", message);
+    }
+    this.pendingActionsByActionId.clear();
+    this.pendingActionsByRequestId.clear();
+    this.temporarySessionController.failPendingActions(message);
+  }
+
+  private assertRuntimeAcceptingRequests(): void {
+    if (this.shuttingDown) {
+      throw new Error("Coordinator is shutting down");
+    }
+  }
+
+  private findPersistedOwnerById(
+    ownerId: string,
+  ): { project: PersistedProjectV1; owner: PersistedOwnerV1 } | undefined {
+    for (const project of this.persistedState.projects) {
+      const owner = project.owners.find((entry) => entry.id === ownerId);
+      if (owner) {
+        return { project, owner };
+      }
+    }
+
+    return undefined;
+  }
+
+  private findPersistedWorkerById(
+    workerId: string,
+  ): { project: PersistedProjectV1; worker: PersistedWorkerV1 } | undefined {
+    for (const project of this.persistedState.projects) {
+      const worker = project.workers?.find((entry) => entry.id === workerId);
+      if (worker) {
+        return { project, worker };
+      }
+    }
+
+    return undefined;
+  }
+
+  private getWorkersUsingPreset(preset: WorkerPreset): WorkerPresetUsage[] {
+    const workers: WorkerPresetUsage[] = [];
+    for (const project of this.state.projects) {
+      const persistedWorkers = new Map(
+        (
+          this.persistedState.projects.find((entry) => entry.id === project.id)
+            ?.workers ?? []
+        ).map((worker) => [worker.id, worker]),
+      );
+      for (const worker of project.workers ?? []) {
+        const persistedWorker = persistedWorkers.get(worker.id);
+        const usesPreset = persistedWorker?.sourcePresetRecordId
+          ? persistedWorker.sourcePresetRecordId === preset.recordId
+          : worker.presetId === (preset.seedId ?? preset.name);
+        if (usesPreset) {
+          workers.push({
+            projectId: project.id,
+            projectName: project.name,
+            workerId: worker.id,
+            workerName: worker.name,
+          });
+        }
+      }
+    }
+    return workers;
+  }
+
+  private findUserMessageByClientId(clientUserMessageId: string):
+    | {
+        project: Project;
+        owner: Agent;
+        conversation: Conversation;
+        message: Message;
+      }
+    | undefined {
+    for (const project of this.state.projects) {
+      for (const owner of project.agents) {
+        const conversation = findConversation(project, owner.conversationId);
+        const message = conversation?.timelineItems?.find(
+          (item): item is Message =>
+            item.kind === "message" &&
+            item.authorKind === "user" &&
+            item.clientUserMessageId === clientUserMessageId,
+        );
+        if (conversation && message) {
+          return { project, owner, conversation, message };
+        }
+      }
+    }
+
+    return undefined;
+  }
+
+  private setOwnerError(
+    ownerId: string,
+    message: string,
+    options: { clearActiveTurnId?: boolean } = {},
+  ): void {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    if (!project) {
+      return;
+    }
+
+    const nextProjects = updateProject(
+      this.state.projects,
+      project.id,
+      (entry) => ({
+        ...entry,
+        agents: entry.agents.map((agent) =>
+          agent.id === ownerId
+            ? {
+                ...agent,
+                status: "Error",
+                runtimeError: message,
+                activeTurnId: options.clearActiveTurnId
+                  ? undefined
+                  : agent.activeTurnId,
+              }
+            : agent,
+        ),
+      }),
+    );
+
+    this.state = {
+      ...this.state,
+      projects: nextProjects,
+      revision: this.nextRevision(),
+    };
+    this.emitProject(project.id);
+  }
+
+  private restoreCompactionOwnerStatus(
+    ownerId: string,
+    turnId: string | undefined,
+    previousStatus: Agent["status"],
+  ): boolean {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    if (!project || !owner) {
+      return false;
+    }
+
+    if (owner.activeTurnId && turnId && owner.activeTurnId !== turnId) {
+      return false;
+    }
+
+    if (turnId) {
+      const terminalError = this.terminalErrorByOwnerId.get(ownerId);
+      if (terminalError?.turnId === turnId) {
+        this.terminalErrorByOwnerId.delete(ownerId);
+      }
+    }
+
+    const nextProjects = updateProject(
+      this.state.projects,
+      project.id,
+      (entry) => ({
+        ...entry,
+        agents: entry.agents.map((agent) =>
+          agent.id === ownerId
+            ? {
+                ...agent,
+                status: previousStatus,
+                activeTurnId: undefined,
+                runtimeError: undefined,
+              }
+            : agent,
+        ),
+      }),
+    );
+    this.state = {
+      ...this.state,
+      projects: nextProjects,
+      revision: this.nextRevision(),
+    };
+    this.emitProject(project.id);
+    return true;
+  }
+
+  private nextRevision(): number {
+    return this.state.revision + 1;
+  }
+
+  private emit(event: CoordinatorEvent): void {
+    this.state = {
+      ...this.state,
+      revision: event.revision,
+    };
+
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+
+  private setRuntime(runtime: RuntimeState): void {
+    this.state = {
+      ...this.state,
+      runtime,
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "runtime.changed",
+      runtime,
+    });
+  }
+
+  private async persist(): Promise<void> {
+    const snapshot = this.persistedState;
+    const write = this.persistedWriteChain.then(() =>
+      this.persistedStateWriter(snapshot),
+    );
+    this.persistedWriteChain = write.catch(() => undefined);
+    await write;
+  }
+
+  private async persistStateUpdate(
+    updater: (state: PersistedStateV1) => PersistedStateV1,
+    skipIfUnchanged = false,
+  ): Promise<void> {
+    const mutation = this.persistedMutationChain.then(async () => {
+      const previousPersistedState = this.persistedState;
+      const nextPersistedState = updater(previousPersistedState);
+      if (
+        skipIfUnchanged &&
+        sameJsonValue(previousPersistedState, nextPersistedState)
+      ) {
+        return;
+      }
+      this.persistedState = nextPersistedState;
+      try {
+        await this.persist();
+      } catch (error) {
+        if (this.persistedState === nextPersistedState) {
+          this.persistedState = previousPersistedState;
+        }
+        throw error;
+      }
+    });
+    this.persistedMutationChain = mutation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return mutation;
+  }
+
+  private async waitForPersistedWrites(): Promise<void> {
+    await Promise.all([this.persistedMutationChain, this.persistedWriteChain]);
+  }
+
+  async getSystemSettings(): Promise<SystemSettingsSnapshot> {
+    return this.settingsService.getSystemSettings();
+  }
+
+  async getWorkerPresetCatalog(): Promise<WorkerPresetCatalogSnapshot> {
+    const snapshot = await this.workerPresetCatalog.snapshot();
+    return {
+      presets: snapshot.presets.map(({ recordId, ...preset }) => ({
+        ...preset,
+        workers: this.getWorkersUsingPreset({ ...preset, recordId }),
+      })),
+      pendingPresets: snapshot.pendingPresets,
+      seeds: snapshot.seeds,
+    };
+  }
+
+  async createWorkerPreset(fields: WorkerPresetFields): Promise<WorkerPreset> {
+    assertWorkerPresetSettings(this.state.runtime.modelCatalog, fields);
+    return this.workerPresetCatalog.create(fields);
+  }
+
+  async confirmWorkerPresetDraft(
+    id: string,
+    expectedUpdatedAt: string,
+  ): Promise<WorkerPreset> {
+    const draft = await this.workerPresetCatalog.getPendingDraft(id);
+    if (!draft) {
+      throw new Error("Worker preset draft not found");
+    }
+    assertWorkerPresetSettings(this.state.runtime.modelCatalog, draft);
+    return this.workerPresetCatalog.confirmPendingDraft(id, expectedUpdatedAt);
+  }
+
+  async updateWorkerPreset(
+    currentName: string,
+    expectedUpdatedAt: string,
+    fields: WorkerPresetFields,
+  ): Promise<WorkerPreset> {
+    assertWorkerPresetSettings(this.state.runtime.modelCatalog, fields);
+    return this.workerPresetCatalog.update(
+      currentName,
+      expectedUpdatedAt,
+      fields,
+    );
+  }
+
+  deleteWorkerPreset(
+    name: string,
+    expectedUpdatedAt: string,
+  ): Promise<WorkerPreset> {
+    return this.workerPresetCatalog.delete(name, expectedUpdatedAt);
+  }
+
+  resetWorkerPreset(
+    seedId: string,
+    expectedUpdatedAt?: string,
+  ): Promise<WorkerPreset> {
+    return this.workerPresetCatalog.reset(seedId, expectedUpdatedAt);
+  }
+
+  async getPromptCatalog(): Promise<PromptCatalogSnapshot> {
+    return getPromptCatalog(await this.workerPresetCatalog.list());
+  }
+
+  updatePrompt(
+    promptId: string,
+    expectedText: string,
+    text: string,
+  ): PromptCatalogEntry {
+    return writePrompt(promptId, expectedText, text);
+  }
+
+  async getOwnerContext(
+    ownerId: string,
+    refresh = false,
+  ): Promise<ContextSnapshotResponse> {
+    const found = this.findPersistedOwnerById(ownerId);
+    if (!found) {
+      throw new ContextTargetNotFoundError();
+    }
+    if (refresh) {
+      await this.refreshProjectMemory(found.project.id, true);
+    }
+    const target: ContextTargetSnapshot = {
+      kind: "owner",
+      project: found.project,
+      owner: found.owner,
+      memory: findProjectById(this.state.projects, found.project.id)?.memory,
+    };
+    return this.contextService.assembleContext(target, refresh);
+  }
+
+  async getTemporarySessionContext(
+    sessionId: string,
+    refresh = false,
+  ): Promise<ContextSnapshotResponse> {
+    const session = this.findPersistedTemporarySessionById(sessionId);
+    if (!session) {
+      throw new ContextTargetNotFoundError();
+    }
+    return this.contextService.assembleContext(
+      { kind: "temporary-session", session },
+      refresh,
+    );
+  }
+
+  async getWorkerContext(
+    workerId: string,
+    refresh = false,
+  ): Promise<ContextSnapshotResponse> {
+    const found = this.findPersistedWorkerById(workerId);
+    if (!found) {
+      throw new ContextTargetNotFoundError();
+    }
+    const owner = found.project.owners.find(
+      (entry) => entry.id === found.worker.ownerId,
+    );
+    if (!owner) {
+      throw new ContextTargetNotFoundError();
+    }
+    if (refresh) {
+      await this.refreshProjectMemory(found.project.id, true);
+    }
+    const target: ContextTargetSnapshot = {
+      kind: "worker",
+      project: found.project,
+      owner,
+      worker: found.worker,
+      memory: findProjectById(this.state.projects, found.project.id)?.memory,
+    };
+    return this.contextService.assembleContext(target, refresh);
+  }
+
+  async getOwnerContextHistory(
+    ownerId: string,
+  ): Promise<ContextHistoryResponse> {
+    const found = this.findPersistedOwnerById(ownerId);
+    if (!found) {
+      throw new ContextTargetNotFoundError();
+    }
+    return this.contextService.readStoredContextHistory(found.owner.threadId);
+  }
+
+  async getTemporarySessionContextHistory(
+    sessionId: string,
+  ): Promise<ContextHistoryResponse> {
+    const session = this.findPersistedTemporarySessionById(sessionId);
+    if (!session) {
+      throw new ContextTargetNotFoundError();
+    }
+    if (!session.threadId) {
+      return {
+        status: "unavailable",
+        message: "Temporary session has not started; stored history is empty.",
+      };
+    }
+    return this.contextService.readStoredContextHistory(session.threadId);
+  }
+
+  async getWorkerContextHistory(
+    workerId: string,
+  ): Promise<ContextHistoryResponse> {
+    const found = this.findPersistedWorkerById(workerId);
+    if (!found) {
+      throw new ContextTargetNotFoundError();
+    }
+    return this.contextService.readStoredContextHistory(found.worker.threadId);
+  }
+
+  async getDiagnostics(query: DiagnosticsQuery): Promise<DiagnosticsResponse> {
+    return readCoordinatorDiagnostics(query, { path: this.logger.getPath() });
+  }
+
+  private applyCatalogDefaultEfforts(catalog: ModelCatalogState): void {
+    if (catalog.status !== "ready") {
+      return;
+    }
+
+    const modelByName = new Map(
+      catalog.models.map((model) => [model.model, model]),
+    );
+    const changedProjectIds: string[] = [];
+    const nextProjects = this.state.projects.map((project) => {
+      let changed = false;
+      const agents = project.agents.map((agent) => {
+        if (agent.kind !== "owner" || agent.effort || !agent.model) {
+          return agent;
+        }
+        const model = modelByName.get(agent.model);
+        if (!model) {
+          return agent;
+        }
+        changed = true;
+        return { ...agent, effort: model.defaultReasoningEffort };
+      });
+      if (!changed) {
+        return project;
+      }
+      changedProjectIds.push(project.id);
+      return { ...project, agents };
+    });
+
+    if (changedProjectIds.length === 0) {
+      return;
+    }
+
+    this.state = {
+      ...this.state,
+      projects: nextProjects,
+      revision: this.nextRevision(),
+    };
+    for (const projectId of changedProjectIds) {
+      this.emitProject(projectId);
+    }
+  }
+
+  private refreshProjectGitStatus(
+    projectId: string,
+  ): Promise<Project | undefined> {
+    return this.projectGitMemoryController.refreshProjectGitStatus(projectId);
+  }
+
+  private prepareWorkerArtifactStaging(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+    workerName: string,
+  ): Promise<string> {
+    return this.artifactService.prepareStaging(
+      projectId,
+      ownerId,
+      workerId,
+      workerName,
+    );
+  }
+
+  private removeWorkerArtifactStaging(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+    workerName: string,
+  ): Promise<void> {
+    return this.artifactService.removeStaging(
+      projectId,
+      ownerId,
+      workerId,
+      workerName,
+    );
+  }
+
+  private archiveWorkerArtifacts(input: {
+    projectId: string;
+    ownerId: string;
+    workerId: string;
+    workerName: string;
+    archiveAt: string;
+  }): Promise<ArtifactArchiveMetadata[]> {
+    return this.artifactService.archive(input);
+  }
+
+  private async persistWorkerArchive(
+    projectId: string,
+    archivedArtifacts: readonly ArtifactArchiveMetadata[],
+  ): Promise<void> {
+    if (archivedArtifacts.length === 0) {
+      return;
+    }
+    await this.persistStateUpdate((state) => ({
+      ...state,
+      projects: state.projects.map((project) => {
+        if (project.id !== projectId) {
+          return project;
+        }
+        const existing = project.artifactArchives ?? [];
+        const next = [...existing];
+        for (const archive of archivedArtifacts) {
+          const index = next.findIndex(
+            (entry) =>
+              entry.ownerId === archive.ownerId &&
+              entry.archiveReference === archive.archiveReference,
+          );
+          if (index === -1) {
+            next.push(archive);
+          } else {
+            next[index] = archive;
+          }
+        }
+        return { ...project, artifactArchives: next };
+      }),
+    }));
+  }
+
+  private async commitWorkerClosed(
+    input: WorkerCloseStateInput,
+  ): Promise<Project> {
+    let rewrittenReports = new Map<string, PersistedQueuedMessageV1>();
+    await this.persistStateUpdate((state) => {
+      const result = removePersistedWorker(state, input);
+      rewrittenReports = result.rewrittenReports;
+      return result.state;
+    });
+
+    const project = findProjectById(this.state.projects, input.projectId);
+    if (!project) {
+      throw new Error("Project disappeared after Worker close");
+    }
+    const nextProject = projectAfterWorkerClose(
+      project,
+      input,
+      rewrittenReports,
+    );
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        input.projectId,
+        () => nextProject,
+      ),
+      revision: this.nextRevision(),
+    };
+    this.emitProject(input.projectId);
+    return nextProject;
+  }
+
+  private workerArtifactStagingPath(
+    project: Project,
+    worker: Pick<Worker, "ownerId" | "id" | "name">,
+  ): string {
+    return this.artifactService.stagingPath(project, worker);
+  }
+
+  private appServerUnavailableMessage(
+    fallback = "App Server is not available",
+  ): string {
+    return this.appServerFailureReason ?? fallback;
+  }
+
+  private async ensureAppServer(): Promise<AppServerTransport> {
+    if (!this.appServer) {
+      throw new Error(this.appServerUnavailableMessage());
+    }
+
+    return this.appServer;
+  }
+
+  private createWorkerTransportHost(): WorkerTransportHost {
+    return {
+      ensureAppServer: () => this.ensureAppServer(),
+      createBindingLease: ({ projectId, ownerId, workerId }) => {
+        const lease = this.mcpBridgeController.createBindingLease({
+          projectId,
+          ownerId,
+          agentId: workerId,
+          kind: "worker",
+        });
+        return lease
+          ? { config: lease.config, handle: lease.handle }
+          : undefined;
+      },
+      isCurrent: (transport) =>
+        !this.shuttingDown &&
+        !this.appServerFailed &&
+        this.appServer === transport,
+      discardWorkerBindings: (projectId, workerId) =>
+        this.mcpBridgeController.discardWorkerBindings(projectId, workerId),
+    };
+  }
+
+  private async acquireWorkerCloseTransport(
+    projectId: string,
+    _ownerId: string,
+    _workerId: string,
+  ): Promise<WorkerCloseTransportLease> {
+    const appServer = await this.ensureAppServer();
+    return {
+      isCurrent: () =>
+        !this.shuttingDown &&
+        !this.appServerFailed &&
+        this.appServer === appServer &&
+        isProjectOpen(findProjectById(this.state.projects, projectId) ?? {}),
+      deleteThread: async (threadId) => {
+        await appServer.request("thread/delete", { threadId });
+      },
+    };
+  }
+
+  async inspectRepository(
+    request: RepositoryInspectionRequest,
+  ): Promise<RepositoryInspectionResponse> {
+    return this.projectLifecycleController.inspectRepository(request);
+  }
+
+  private assertProjectLifecycleAllowsMutation(projectId: string): void {
+    this.projectLifecycleController.assertProjectLifecycleAllowsMutation(
+      projectId,
+    );
+  }
+
+  private assertProjectLifecycleAllowsMcp(
+    projectId: string,
+    activeTurnId: string | undefined,
+  ): void {
+    this.projectLifecycleController.assertProjectLifecycleAllowsMcp(
+      projectId,
+      activeTurnId,
+    );
+  }
+
+  private beginProjectOperation(projectId: string): ProjectOperationWaiter {
+    return this.projectLifecycleController.beginProjectOperation(projectId);
+  }
+
+  private finishProjectOperation(operation: ProjectOperationWaiter): void {
+    this.projectLifecycleController.finishProjectOperation(operation);
+  }
+
+  private hasOtherProjectOperations(
+    projectId: string,
+    ignored?: ProjectOperationWaiter,
+  ): boolean {
+    return this.projectLifecycleController.hasOtherProjectOperations(
+      projectId,
+      ignored,
+    );
+  }
+
+  private waitForAllProjectOperations(): Promise<void> {
+    return this.projectLifecycleController.waitForAllProjectOperations();
+  }
+
+  private hasPendingProjectClose(projectId: string): boolean {
+    return this.projectLifecycleController.hasPendingProjectClose(projectId);
+  }
+
+  private rejectPendingProjectCloses(message: string): Array<Promise<void>> {
+    return this.projectLifecycleController.rejectPendingProjectCloses(message);
+  }
+
+  private isOwnerMutationBusy(ownerId: string): boolean {
+    return (
+      Array.from(this.pendingSendOperationsById.values()).some(
+        (entry) => entry.ownerId === ownerId,
+      ) ||
+      this.ownerModelController.hasPending(ownerId) ||
+      this.ownerDeletionController.hasPending(ownerId) ||
+      this.compactionController.hasPendingForOwner(ownerId)
+    );
+  }
+
+  private assertOwnerMutationAvailable(ownerId: string): void {
+    if (this.isOwnerMutationBusy(ownerId)) {
+      throw new Error("Owner operation is already in progress");
+    }
+  }
+
+  private resolveOwnerTurnWaiter(
+    ownerId: string,
+    turnId: string,
+    error?: unknown,
+  ): void {
+    const key = ownerId + "\u0000" + turnId;
+    const waiter = this.ownerTurnWaiters.get(key);
+    if (!waiter) {
+      return;
+    }
+    this.ownerTurnWaiters.delete(key);
+    if (error) {
+      waiter.deferred.reject(error);
+    } else {
+      waiter.deferred.resolve();
+    }
+  }
+
+  private waitForOwnerTurnTerminalForProject(
+    projectId: string,
+    ownerId: string,
+    turnId: string,
+    cancellation: Promise<void>,
+  ): Promise<void> {
+    const owner = findProjectById(this.state.projects, projectId)?.agents.find(
+      (agent) => agent.id === ownerId,
+    );
+    if (!owner || owner.activeTurnId !== turnId) {
+      return Promise.resolve();
+    }
+    const key = ownerId + "\u0000" + turnId;
+    let waiter = this.ownerTurnWaiters.get(key);
+    if (!waiter) {
+      waiter = {
+        projectId,
+        ownerId,
+        turnId,
+        deferred: createDeferredPromise<void>(),
+      };
+      this.ownerTurnWaiters.set(key, waiter);
+    }
+    const terminal = waiter.deferred.promise.finally(() => {
+      if (this.ownerTurnWaiters.get(key) === waiter) {
+        this.ownerTurnWaiters.delete(key);
+      }
+    });
+    return Promise.race([terminal, cancellation]);
+  }
+
+  private resolveMessageDispatchTarget(
+    targetKind: "agent" | "temporary-session",
+    targetId: string,
+    projectId?: string,
+  ): MessageDispatchTarget {
+    if (targetKind === "temporary-session") {
+      return { kind: "temporary-session", sessionId: targetId };
+    }
+    const resolvedProjectId =
+      projectId ?? findProjectByAgentId(this.state.projects, targetId)?.id;
+    if (!resolvedProjectId) {
+      throw new Error("Owner project is not available");
+    }
+    return { kind: "agent", projectId: resolvedProjectId, agentId: targetId };
+  }
+
+  async resendAcceptedMessage(
+    targetKind: "agent" | "temporary-session",
+    targetId: string,
+    sourceClientUserMessageId: string,
+    projectId?: string,
+  ): Promise<SendMessageResponse> {
+    this.assertRuntimeAcceptingRequests();
+    const target = this.resolveMessageDispatchTarget(
+      targetKind,
+      targetId,
+      projectId,
+    );
+    const source = this.messageDispatchController.acceptedMessageForResend(
+      sourceClientUserMessageId,
+    );
+    if (
+      !source ||
+      !this.messageDispatchController.messageTargetMatches(source, {
+        target,
+        body: source.body,
+        sender: source.sender,
+        dispatchMode: source.requestedDispatchMode ?? source.dispatchMode,
+      })
+    ) {
+      throw new Error("Accepted message not found");
+    }
+
+    const clientUserMessageId =
+      "resend:" + sourceClientUserMessageId + ":" + randomUUID();
+    const createdAt = nowIso(this.now);
+    let record: PersistedQueuedMessageV1;
+    if (target.kind === "agent") {
+      this.assertProjectLifecycleAllowsMutation(target.projectId);
+      const project = findProjectById(this.state.projects, target.projectId);
+      const agent = project?.agents.find(
+        (entry) => entry.id === target.agentId,
+      );
+      const conversation =
+        project && agent
+          ? findConversation(project, agent.conversationId)
+          : undefined;
+      if (!project || !agent || !conversation?.id || !agent.threadId) {
+        throw new Error("Message target is not available");
+      }
+      record = {
+        version: 1,
+        clientUserMessageId,
+        targetKind: "agent",
+        targetId: agent.id,
+        projectId: project.id,
+        conversationId: conversation.id,
+        threadId: agent.threadId,
+        body: source.body,
+        ...(source.sender ? { sender: source.sender } : {}),
+        dispatchMode: "queue",
+        requestedDispatchMode: "queue",
+        ...(source.artifactReferences
+          ? { artifactReferences: [...source.artifactReferences] }
+          : {}),
+        createdAt,
+      };
+    } else {
+      const session = this.temporarySessionController.getTemporarySessionById(
+        target.sessionId,
+      );
+      if (!session?.open) {
+        throw new Error("Temporary session is not available");
+      }
+      record = {
+        version: 1,
+        clientUserMessageId,
+        targetKind: "temporary-session",
+        targetId: session.id,
+        conversationId: session.conversation.id,
+        ...(session.threadId ? { threadId: session.threadId } : {}),
+        body: source.body,
+        ...(source.sender ? { sender: source.sender } : {}),
+        dispatchMode: "queue",
+        requestedDispatchMode: "queue",
+        ...(source.artifactReferences
+          ? { artifactReferences: [...source.artifactReferences] }
+          : {}),
+        createdAt,
+      };
+    }
+    return this.messageDispatchController.enqueueMessage(record, {
+      resumeTarget: true,
+    });
+  }
+
+  async retryQueuedMessage(
+    targetKind: "agent" | "temporary-session",
+    targetId: string,
+    clientUserMessageId: string,
+    projectId?: string,
+  ): Promise<RetryQueuedMessageResponse> {
+    this.assertRuntimeAcceptingRequests();
+    const target = this.resolveMessageDispatchTarget(
+      targetKind,
+      targetId,
+      projectId,
+    );
+    return this.messageDispatchController.retryQueuedMessage(
+      target,
+      clientUserMessageId,
+    );
+  }
+
+  async removeQueuedMessage(
+    targetKind: "agent" | "temporary-session",
+    targetId: string,
+    clientUserMessageId: string,
+    projectId?: string,
+  ): Promise<RemoveQueuedMessageResponse> {
+    this.assertRuntimeAcceptingRequests();
+    return this.messageDispatchController.removeQueuedMessage(
+      this.resolveMessageDispatchTarget(targetKind, targetId, projectId),
+      clientUserMessageId,
+    );
+  }
+
+  getProjectArtifactStorage(projectId: string): ArtifactStorageConfig {
+    this.assertRuntimeAcceptingRequests();
+    const project = this.persistedState.projects.find(
+      (entry) => entry.id === projectId,
+    );
+    if (!project) {
+      throw new ArtifactProjectNotFoundError();
+    }
+    return artifactStorageConfigForProject(project);
+  }
+
+  async setProjectArtifactStorageMode(
+    projectId: string,
+    mode: ArtifactStorageMode,
+  ): Promise<Project> {
+    this.assertRuntimeAcceptingRequests();
+    if (mode !== "app-data" && mode !== "project-local") {
+      throw new Error("Artifact storage mode is invalid");
+    }
+
+    const releaseLock =
+      await this.artifactStorageLock.acquireConfiguration(projectId);
+    const operation = this.beginProjectOperation(projectId);
+    try {
+      this.assertProjectLifecycleAllowsMutation(projectId);
+      const persistedProject = this.persistedState.projects.find(
+        (entry) => entry.id === projectId,
+      );
+      const currentProject = findProjectById(this.state.projects, projectId);
+      if (!persistedProject || !currentProject) {
+        throw new ArtifactProjectNotFoundError();
+      }
+
+      const currentConfig = artifactStorageConfigForProject(persistedProject);
+      if (currentConfig.lockedAt !== undefined) {
+        throw new Error(
+          "Artifact storage mode is locked after Worker creation",
+        );
+      }
+      if (currentConfig.mode === mode) {
+        return currentProject;
+      }
+
+      if (mode === "project-local") {
+        await ensureOwnerFlowLocalExclude(persistedProject.repoRoot);
+      }
+
+      const nextConfig: ArtifactStorageConfig = { mode };
+      await this.persistStateUpdate((state) => ({
+        ...state,
+        projects: state.projects.map((project) =>
+          project.id === projectId
+            ? { ...project, artifactStorage: nextConfig }
+            : project,
+        ),
+      }));
+
+      const latestProject =
+        findProjectById(this.state.projects, projectId) ?? currentProject;
+      const nextProject = {
+        ...latestProject,
+        artifactStorage: nextConfig,
+      };
+      this.state = {
+        ...this.state,
+        projects: updateProject(
+          this.state.projects,
+          projectId,
+          () => nextProject,
+        ),
+        revision: this.nextRevision(),
+      };
+      this.emitProject(projectId);
+      return nextProject;
+    } finally {
+      this.finishProjectOperation(operation);
+      releaseLock();
+    }
+  }
+
+  async importProject(
+    request: ImportProjectRequest,
+  ): Promise<ImportProjectResponse> {
+    try {
+      return await this.projectLifecycleController.importProject(request);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error as Error & { projectCloseRecovery?: boolean })
+          .projectCloseRecovery
+      ) {
+        this.setRuntime(
+          createRecoveryFailed("Project close recovery failed", error.message),
+        );
+      }
+      throw error;
+    }
+  }
+
+  async closeProject(
+    projectId: string,
+    request: CloseProjectRequest,
+  ): Promise<CloseProjectResponse> {
+    try {
+      return await this.projectLifecycleController.closeProject(
+        projectId,
+        request,
+      );
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        (error as Error & { projectCloseRecovery?: boolean })
+          .projectCloseRecovery
+      ) {
+        this.setRuntime(
+          createRecoveryFailed("Project close recovery failed", error.message),
+        );
+      }
+      throw error;
+    }
+  }
+
+  private findPersistedProjectByCanonicalRoot(
+    canonicalRoot: string,
+  ): PersistedProjectV1 | undefined {
+    return this.persistedState.projects.find((project) =>
+      sameCanonicalRoot(project.repoRoot, canonicalRoot),
+    );
+  }
+
+  private findPersistedCompaction(
+    clientCompactionId: string,
+  ): PersistedCompactionMarkerV1 | undefined {
+    for (const project of this.persistedState.projects) {
+      const marker = project.compactionMarkers?.find(
+        (entry) => entry.clientCompactionId === clientCompactionId,
+      );
+      if (marker) {
+        return marker;
+      }
+    }
+
+    return undefined;
+  }
+
+  private updateStateAfterOwnerDetach(
+    projectId: string,
+    ownerId: string,
+    retainedWorktree: PersistedRetainedWorktreeV1,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    if (!project) {
+      throw new Error("Project is not available after Owner deletion");
+    }
+    const nextProject = projectAfterOwnerDetach(
+      project,
+      ownerId,
+      retainedWorktree,
+    );
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        projectId,
+        () => nextProject,
+      ),
+      activeProjectId: projectId,
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: nextProject,
+    });
+  }
+
+  private removeWorkerRecordsForOwner(
+    projectId: string,
+    ownerId: string,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    const nextProject = project && projectWithoutOwnerWorkers(project, ownerId);
+    if (!nextProject) {
+      return;
+    }
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        projectId,
+        () => nextProject,
+      ),
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: nextProject,
+    });
+  }
+
+  private updateRetainedWorktreeState(
+    projectId: string,
+    worktreePath: string,
+    removed: boolean,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    if (!project) {
+      return;
+    }
+    const nextProject = projectWithRetainedWorktreeStatus(
+      project,
+      worktreePath,
+      removed,
+    );
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        projectId,
+        () => nextProject,
+      ),
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: nextProject,
+    });
+  }
+
+  private async persistDetachedOwner(
+    projectId: string,
+    ownerId: string,
+    ownerWorktreePath: string,
+    retainedWorktree: PersistedRetainedWorktreeV1,
+    deletion: PersistedOwnerDeletionV1,
+  ): Promise<void> {
+    await this.persistStateUpdate((state) =>
+      persistedStateAfterOwnerDetach(state, {
+        projectId,
+        ownerId,
+        ownerWorktreePath,
+        retainedWorktree,
+        deletion,
+      }),
+    );
+  }
+
+  async deleteOwner(
+    ownerId: string,
+    request: DeleteOwnerRequest,
+    context: RequestContext = {},
+  ): Promise<DeleteOwnerResponse> {
+    return this.ownerDeletionController.deleteOwner(ownerId, request, {
+      requestId: context.requestId,
+    });
+  }
+
+  async compactOwner(
+    ownerId: string,
+    request: CompactOwnerRequest,
+    context: RequestContext = {},
+  ): Promise<CompactOwnerResponse> {
+    return this.compactionController.compactOwner(ownerId, request, {
+      requestId: context.requestId,
+    });
+  }
+
+  async createOwner(
+    projectId: string,
+    request: CreateOwnerRequest,
+    context: RequestContext = {},
+  ): Promise<CreateOwnerResponse> {
+    return this.ownerCreationController.createOwner(projectId, request, {
+      requestId: context.requestId,
+    });
+  }
+
+  async createWorker(
+    projectId: string,
+    ownerId: string,
+    request: CreateWorkerRequest,
+    context: RequestContext = {},
+  ): Promise<{
+    accepted: boolean;
+    project: Project;
+    worker: Worker;
+    clientCreateWorkerId: string;
+    error?: string;
+  }> {
+    return this.workerController.createWorker(
+      projectId,
+      ownerId,
+      request,
+      context,
+    );
+  }
+
+  private async enqueueWorkerMessageToOwner(input: {
+    projectId: string;
+    ownerId: string;
+    workerId: string;
+    messageId: string;
+    body: string;
+    workerError?: boolean;
+    artifactReferences?: string[];
+  }): Promise<void> {
+    const project = findProjectById(this.state.projects, input.projectId);
+    const owner = project?.agents.find(
+      (agent) => agent.id === input.ownerId && agent.kind === "owner",
+    );
+    const worker = project?.workers?.find(
+      (entry) => entry.id === input.workerId && entry.ownerId === input.ownerId,
+    );
+    const ownerThreadId = owner?.threadId;
+    if (!project || !owner || !worker?.threadId || !ownerThreadId) {
+      throw new Error("Worker Owner message target is unavailable");
+    }
+    const conversation = findConversation(project, owner.conversationId);
+    if (!conversation) {
+      throw new Error("Worker Owner conversation is unavailable");
+    }
+    const record: PersistedQueuedMessageV1 = {
+      version: 1,
+      clientUserMessageId: input.messageId,
+      targetKind: "agent",
+      targetId: owner.id,
+      projectId: project.id,
+      conversationId: conversation.id,
+      threadId: ownerThreadId,
+      body: input.body,
+      sender: {
+        kind: "worker",
+        name: worker.name,
+        workerId: worker.id,
+        ...(input.workerError ? { workerError: true } : {}),
+      },
+      dispatchMode: "queue",
+      ...(input.artifactReferences
+        ? { artifactReferences: [...input.artifactReferences] }
+        : {}),
+      createdAt: nowIso(this.now),
+    };
+    await this.messageDispatchController.persistQueuedMessage(record);
+    const saved = this.messageDispatchController.findPersistedQueuedMessage(
+      record.clientUserMessageId,
+    );
+    if (!saved) {
+      return;
+    }
+    this.messageDispatchController.recordQueuedMessageTimeline(saved);
+    void this.messageDispatchController.maybeDispatchNextQueuedMessage({
+      kind: "agent",
+      projectId: project.id,
+      agentId: owner.id,
+    });
+  }
+
+  private messageBodyForAgent(
+    body: string,
+    sender?: PersistedMessageSenderV1,
+  ): string {
+    if (!sender) {
+      return body;
+    }
+    return (
+      (sender.kind === "owner" ? "Owner " : "Worker ") +
+      sender.name +
+      ": " +
+      body
+    );
+  }
+
+  async sendMessage(
+    ownerId: string,
+    request: SendMessageRequest,
+    context: RequestContext = {},
+  ): Promise<SendMessageResponse> {
+    const dispatchMode = request.dispatchMode ?? "queue";
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    if (!project) {
+      throw new Error("Owner not found");
+    }
+    const owner = project.agents.find((agent) => agent.id === ownerId);
+    if (!owner || !owner.threadId) {
+      throw new Error("Owner thread is not available");
+    }
+    const conversation = findConversation(project, owner.conversationId);
+    if (!conversation) {
+      throw new Error("Owner conversation not found");
+    }
+    const target: MessageDispatchMessageTarget = {
+      target: {
+        kind: "agent",
+        projectId: project.id,
+        agentId: ownerId,
+      },
+      body: request.body,
+      sender: context.sender,
+      dispatchMode: request.dispatchMode,
+    };
+    const persistedQueued =
+      this.messageDispatchController.findPersistedQueuedMessage(
+        request.clientUserMessageId,
+      );
+    const requestedDispatchMode = context.dispatchQueued
+      ? (persistedQueued?.requestedDispatchMode ?? dispatchMode)
+      : dispatchMode;
+    if (persistedQueued && !context.dispatchQueued) {
+      if (
+        !this.messageDispatchController.messageTargetMatches(
+          persistedQueued,
+          target,
+        )
+      ) {
+        throw new Error(
+          "clientUserMessageId conflicts with an existing queued message",
+        );
+      }
+      this.messageDispatchController.restoreQueuedAgentMessage(persistedQueued);
+      if (owner.kind === "worker") {
+        void this.messageDispatchController.maybeDispatchNextQueuedMessage(
+          target.target,
+        );
+      }
+      if (persistedQueued.acceptedTurnId) {
+        return {
+          accepted: true,
+          turnId: persistedQueued.acceptedTurnId,
+          clientUserMessageId: request.clientUserMessageId,
+          dispatchMode: "queue",
+          outcome: "accepted",
+          queued: false,
+        };
+      }
+      return this.messageDispatchController.queuedMessageResponse(
+        persistedQueued,
+      );
+    }
+    const persistedOutcome =
+      this.messageDispatchController.findPersistedUserMessageOutcome(
+        request.clientUserMessageId,
+      );
+    if (persistedOutcome) {
+      if (
+        !this.messageDispatchController.messageTargetMatches(
+          persistedOutcome,
+          target,
+        )
+      ) {
+        throw new Error(
+          "clientUserMessageId conflicts with an existing message outcome",
+        );
+      }
+      return this.messageDispatchController.persistedOutcomeResponse(
+        persistedOutcome,
+      );
+    }
+    if (
+      owner.kind === "worker" &&
+      this.workerController.hasPendingClose(owner.id)
+    ) {
+      throw new Error("Worker is closing");
+    }
+    const activeAction = this.findPendingActionForOwner(ownerId);
+    if (activeAction) {
+      throw new Error("Resolve the pending action before sending a message");
+    }
+    if (this.compactionController.hasPendingForOwner(ownerId)) {
+      throw new Error(
+        "Wait for context compaction to finish before sending a message",
+      );
+    }
+    if (!this.appServer) {
+      throw new Error(this.appServerUnavailableMessage());
+    }
+    const terminalError = this.terminalErrorByOwnerId.get(ownerId);
+    if (
+      (owner.status === "Error" &&
+        (owner.activeTurnId !== undefined ||
+          terminalError?.phase !== "final")) ||
+      owner.status === "Recovery failed" ||
+      owner.status === "Interrupting" ||
+      (terminalError &&
+        owner.activeTurnId !== undefined &&
+        terminalError.turnId === owner.activeTurnId)
+    ) {
+      throw new Error("Current turn is finishing after an App Server error");
+    }
+
+    const existingMessage = context.sender
+      ? undefined
+      : this.findUserMessageByClientId(request.clientUserMessageId);
+    if (existingMessage) {
+      if (
+        !sameSendIdentity(
+          {
+            ownerId: existingMessage.owner.id,
+            body: existingMessage.message.body,
+            clientUserMessageId: request.clientUserMessageId,
+            dispatchMode: existingMessage.message.dispatchMode,
+          },
+          {
+            ownerId,
+            body: request.body,
+            clientUserMessageId: request.clientUserMessageId,
+            dispatchMode: request.dispatchMode,
+          },
+        )
+      ) {
+        throw new Error(
+          "clientUserMessageId conflicts with an existing delivered message",
+        );
+      }
+
+      if (
+        existingMessage.message.deliveryStatus === "queued" &&
+        !context.dispatchQueued
+      ) {
+        return {
+          accepted: true,
+          clientUserMessageId: request.clientUserMessageId,
+          dispatchMode: existingMessage.message.dispatchMode ?? "queue",
+          outcome: "queued",
+          queued: true,
+        };
+      }
+      if (existingMessage.message.deliveryStatus === "sent") {
+        return {
+          accepted: true,
+          turnId: existingMessage.owner.activeTurnId,
+          clientUserMessageId: request.clientUserMessageId,
+          dispatchMode: existingMessage.message.dispatchMode ?? dispatchMode,
+          outcome: "accepted",
+          queued: false,
+        };
+      }
+    }
+
+    const pendingSend = this.pendingSendOperationsById.get(
+      request.clientUserMessageId,
+    );
+    if (pendingSend) {
+      if (
+        !sameSendIdentity(pendingSend, {
+          ownerId,
+          body: request.body,
+          clientUserMessageId: request.clientUserMessageId,
+          dispatchMode: request.dispatchMode,
+        })
+      ) {
+        throw new Error(
+          "clientUserMessageId conflicts with another in-flight message",
+        );
+      }
+      return pendingSend.promise;
+    }
+
+    this.assertProjectLifecycleAllowsMutation(project.id);
+    const activeAtSubmission = owner.activeTurnId !== undefined;
+    if (
+      !context.dispatchQueued &&
+      !(dispatchMode === "steer" && activeAtSubmission)
+    ) {
+      const queuedRecord: PersistedQueuedMessageV1 = {
+        version: 1,
+        clientUserMessageId: request.clientUserMessageId,
+        targetKind: "agent",
+        targetId: ownerId,
+        projectId: project.id,
+        conversationId: conversation.id,
+        threadId: owner.threadId,
+        body: request.body,
+        ...(context.sender ? { sender: context.sender } : {}),
+        dispatchMode: "queue",
+        requestedDispatchMode: dispatchMode,
+        ...(context.artifactReferences
+          ? { artifactReferences: [...context.artifactReferences] }
+          : {}),
+        createdAt: nowIso(this.now),
+      };
+      return this.messageDispatchController.enqueueMessage(queuedRecord);
+    }
+    this.assertOwnerMutationAvailable(ownerId);
+    const mode =
+      dispatchMode === "steer" && activeAtSubmission ? "steer" : "start";
+    let acceptedTurnId: string | undefined;
+    const draft = createMessageDraft(
+      request.clientUserMessageId,
+      request.body,
+      "sending",
+      dispatchMode,
+      "Now",
+      false,
+      context.sender,
+    );
+    this.upsertConversationItem(project.id, conversation.id, draft);
+    this.pendingMessagesByClientId.set(request.clientUserMessageId, {
+      clientUserMessageId: request.clientUserMessageId,
+      projectId: project.id,
+      conversationId: conversation.id,
+      ownerId,
+      body: request.body,
+      dispatchMode,
+      sender: context.sender,
+      expectedTurnId: owner.activeTurnId,
+    });
+
+    const deferred = createDeferredPromise<SendMessageResponse>();
+    this.pendingSendOperationsById.set(request.clientUserMessageId, {
+      ownerId,
+      clientUserMessageId: request.clientUserMessageId,
+      body: request.body,
+      dispatchMode,
+      promise: deferred.promise,
+    });
+    const projectOperation = this.beginProjectOperation(project.id);
+
+    let operationMode = mode;
+    const operation = async (): Promise<void> => {
+      let currentProject =
+        findProjectById(this.state.projects, project.id) ?? project;
+      let currentOwner = findAgentById(currentProject, ownerId) ?? owner;
+      operationMode =
+        dispatchMode === "steer" && currentOwner.activeTurnId
+          ? "steer"
+          : "start";
+      const appServer = await this.ensureAppServer();
+      currentProject =
+        findProjectById(this.state.projects, project.id) ?? currentProject;
+      currentOwner = findAgentById(currentProject, ownerId) ?? currentOwner;
+      operationMode =
+        dispatchMode === "steer" && currentOwner.activeTurnId
+          ? "steer"
+          : "start";
+      if (currentOwner.kind === "worker" && !currentOwner.activeTurnId) {
+        await this.workerController.updateWorkerRuntime(
+          currentProject.id,
+          ownerId,
+          {
+            status: "Running",
+          },
+        );
+        currentProject =
+          findProjectById(this.state.projects, project.id) ?? currentProject;
+        currentOwner = findAgentById(currentProject, ownerId) ?? currentOwner;
+      }
+      if (operationMode === "steer" && currentOwner.activeTurnId) {
+        this.assertProjectLifecycleAllowsMutation(currentProject.id);
+        const steerResult = await appServer.request("turn/steer", {
+          threadId: currentOwner.threadId,
+          clientUserMessageId: request.clientUserMessageId,
+          input: [
+            {
+              type: "text",
+              text: this.messageBodyForAgent(request.body, context.sender),
+              text_elements: [],
+            },
+          ],
+          expectedTurnId: currentOwner.activeTurnId,
+        });
+        const turnId = getString(getRecord(steerResult)?.turnId);
+        if (!turnId) {
+          throw new Error("turn/steer did not return a turn id");
+        }
+        acceptedTurnId = turnId;
+        this.markMessageAccepted(request.clientUserMessageId);
+        this.updateOwnerStatus(ownerId, "Running", turnId);
+        await this.messageDispatchController.persistAcceptedUserMessage({
+          version: 1,
+          clientUserMessageId: request.clientUserMessageId,
+          targetKind: "agent",
+          targetId: ownerId,
+          projectId: project.id,
+          body: request.body,
+          ...(context.sender ? { sender: context.sender } : {}),
+          dispatchMode,
+          requestedDispatchMode,
+          ...((context.artifactReferences ??
+          persistedQueued?.artifactReferences)
+            ? {
+                artifactReferences: [
+                  ...(context.artifactReferences ??
+                    persistedQueued?.artifactReferences ??
+                    []),
+                ],
+              }
+            : {}),
+          outcome: "accepted",
+          turnId,
+          createdAt: nowIso(this.now),
+        });
+        deferred.resolve({
+          accepted: true,
+          turnId,
+          clientUserMessageId: request.clientUserMessageId,
+          dispatchMode,
+          outcome: "accepted",
+          queued: false,
+        });
+        return;
+      }
+
+      this.assertProjectLifecycleAllowsMutation(currentProject.id);
+      let workerPermission: WorkerPermissionPolicy | undefined;
+      if (currentOwner.kind === "worker") {
+        const ownerId = currentOwner.parentOwnerId;
+        if (!ownerId) {
+          throw new Error("Worker Owner is not available");
+        }
+        const stagingPath = await this.prepareWorkerArtifactStaging(
+          currentProject.id,
+          ownerId,
+          currentOwner.id,
+          currentOwner.name,
+        );
+        const ownerWorktreePath = currentProject.agents.find(
+          (agent) => agent.id === currentOwner.parentOwnerId,
+        )?.worktreePath;
+        if (!ownerWorktreePath) {
+          throw new Error("Worker Owner worktree is not available");
+        }
+        workerPermission = await workerPermissionForPreset({
+          workspaceAccess: currentOwner.workspaceAccess ?? "read-only",
+          ownerWorktreePath,
+          stagingPath,
+          presetId: currentOwner.presetId,
+        });
+      }
+      const ownerSandboxPolicy = ownerTurnSandboxPolicy(currentOwner);
+      const startResult = await appServer.request("turn/start", {
+        threadId: currentOwner.threadId,
+        clientUserMessageId: request.clientUserMessageId,
+        input: [
+          {
+            type: "text",
+            text: this.messageBodyForAgent(request.body, context.sender),
+            text_elements: [],
+          },
+        ],
+        ...(currentOwner.model ? { model: currentOwner.model } : {}),
+        ...(resolveOwnerEffort(this.state.runtime.modelCatalog, currentOwner)
+          ? {
+              effort: resolveOwnerEffort(
+                this.state.runtime.modelCatalog,
+                currentOwner,
+              ),
+            }
+          : {}),
+        ...(currentOwner.kind === "worker"
+          ? {
+              ...(workerPermission
+                ? {
+                    sandboxPolicy: workerPermission.sandboxPolicy,
+                    runtimeWorkspaceRoots:
+                      workerPermission.runtimeWorkspaceRoots,
+                  }
+                : {}),
+            }
+          : {}),
+        ...(currentOwner.kind === "owner"
+          ? ownerSandboxPolicy
+            ? { sandboxPolicy: ownerSandboxPolicy }
+            : {}
+          : {}),
+      });
+      const turn = getRecord(startResult)?.turn;
+      const turnRecord = getRecord(turn);
+      const turnId = getString(turnRecord?.id);
+      if (!turnId) {
+        throw new Error("turn/start did not return a turn id");
+      }
+      acceptedTurnId = turnId;
+      this.markMessageAccepted(request.clientUserMessageId);
+      this.updateOwnerStatus(ownerId, "Running", turnId);
+      if (turnRecord) {
+        this.applyTurnSnapshot(currentProject.id, ownerId, turnRecord, false);
+      }
+      await this.messageDispatchController.persistAcceptedUserMessage({
+        version: 1,
+        clientUserMessageId: request.clientUserMessageId,
+        targetKind: "agent",
+        targetId: ownerId,
+        projectId: project.id,
+        body: request.body,
+        ...(context.sender ? { sender: context.sender } : {}),
+        dispatchMode,
+        requestedDispatchMode,
+        ...((context.artifactReferences ?? persistedQueued?.artifactReferences)
+          ? {
+              artifactReferences: [
+                ...(context.artifactReferences ??
+                  persistedQueued?.artifactReferences ??
+                  []),
+              ],
+            }
+          : {}),
+        outcome: "accepted",
+        turnId,
+        createdAt: nowIso(this.now),
+      });
+      deferred.resolve({
+        accepted: true,
+        turnId,
+        clientUserMessageId: request.clientUserMessageId,
+        dispatchMode,
+        outcome: "accepted",
+        queued: false,
+      });
+    };
+    const scheduledOperation =
+      owner.kind === "worker"
+        ? this.workerController.enqueueWorkerOperation(owner.id, () =>
+            operation(),
+          )
+        : operation();
+    void scheduledOperation
+      .catch(async (error) => {
+        const safeError = getAppServerErrorInfo(
+          error,
+          "Unexpected app-server failure",
+        );
+        const visibleMessage = formatAppServerErrorInfo(safeError);
+        if (acceptedTurnId === undefined) {
+          if (
+            error instanceof AppServerRequestError &&
+            error.requestOutcome === "uncertain"
+          ) {
+            try {
+              await this.messageDispatchController.persistUncertainAgentMessage(
+                {
+                  project,
+                  owner,
+                  conversationId: conversation.id,
+                  clientUserMessageId: request.clientUserMessageId,
+                  body: request.body,
+                  dispatchMode: request.dispatchMode,
+                  sender: context.sender,
+                  error: visibleMessage,
+                },
+              );
+            } catch (persistError) {
+              await this.log({
+                severity: "error",
+                component: "runtime",
+                event: "message.uncertain-outcome.persist.failed",
+                requestId: context.requestId,
+                projectId: project.id,
+                ownerId,
+                itemId: request.clientUserMessageId,
+                detail:
+                  persistError instanceof Error
+                    ? persistError.message
+                    : "Failed to persist uncertain message outcome",
+              });
+              this.markMessageFailed(
+                request.clientUserMessageId,
+                visibleMessage,
+              );
+            }
+          } else {
+            this.markMessageFailed(request.clientUserMessageId, visibleMessage);
+          }
+        }
+        if (
+          acceptedTurnId === undefined &&
+          owner.kind === "worker" &&
+          operationMode === "start"
+        ) {
+          const workerRecord = findProjectById(
+            this.state.projects,
+            project.id,
+          )?.workers?.find((entry) => entry.id === ownerId);
+          if (workerRecord) {
+            await this.workerController.updateWorkerRuntime(
+              project.id,
+              ownerId,
+              {
+                status: "Error",
+                runtimeError: visibleMessage,
+              },
+            );
+            await this.enqueueWorkerMessageToOwner({
+              projectId: project.id,
+              ownerId: workerRecord.ownerId,
+              workerId: workerRecord.id,
+              messageId:
+                "worker-send-error:" +
+                workerRecord.id +
+                ":" +
+                request.clientUserMessageId,
+              body: "Worker turn failed to start: " + visibleMessage,
+              workerError: true,
+            });
+          }
+        }
+        const currentAgent = findAgentById(
+          findProjectById(this.state.projects, project.id) ?? project,
+          ownerId,
+        );
+        if (
+          acceptedTurnId !== undefined &&
+          currentAgent?.activeTurnId === acceptedTurnId &&
+          (currentAgent.status !== "Error" ||
+            currentAgent.runtimeError === visibleMessage)
+        ) {
+          this.setOwnerError(ownerId, visibleMessage);
+        } else if (acceptedTurnId === undefined && owner.kind !== "worker") {
+          this.setOwnerError(ownerId, visibleMessage, {
+            clearActiveTurnId: operationMode === "start",
+          });
+        }
+        await this.log({
+          severity: "error",
+          component: "runtime",
+          event: "message.send.failed",
+          requestId: context.requestId,
+          projectId: project.id,
+          ownerId,
+          threadId: owner.threadId,
+          turnId: owner.activeTurnId,
+          itemId: request.clientUserMessageId,
+          category: safeError.category,
+          upstreamStatus: safeError.upstreamStatus,
+          detail: visibleMessage,
+        });
+        deferred.reject(
+          new AppServerRequestError(
+            { ...safeError, message: visibleMessage },
+            error instanceof AppServerRequestError
+              ? error.requestOutcome
+              : "rejected",
+          ),
+        );
+      })
+      .finally(() => {
+        this.pendingSendOperationsById.delete(request.clientUserMessageId);
+        this.finishProjectOperation(projectOperation);
+      });
+
+    return deferred.promise;
+  }
+
+  async sendWorkerMessage(
+    workerId: string,
+    request: SendMessageRequest,
+    context: RequestContext = {},
+  ): Promise<WorkerSendResponse> {
+    const project = findProjectByAgentId(this.state.projects, workerId);
+    if (!project) {
+      throw new Error("Worker not found");
+    }
+    return this.workerController.sendWorkerMessage(
+      project.id,
+      workerId,
+      request,
+      context,
+    );
+  }
+
+  async interruptOwner(
+    ownerId: string,
+    context: RequestContext = {},
+  ): Promise<InterruptOwnerResponse> {
+    return this.agentInterruptController.interruptAgent(ownerId, context);
+  }
+
+  async interruptWorker(
+    workerId: string,
+    context: RequestContext = {},
+  ): Promise<WorkerInterruptResponse> {
+    const project = findProjectByAgentId(this.state.projects, workerId);
+    if (!project) {
+      throw new Error("Worker not found");
+    }
+    return this.workerController.interruptWorker(project.id, workerId, context);
+  }
+
+  async closeWorker(
+    workerId: string,
+    request: CloseWorkerRequest,
+    context: RequestContext = {},
+  ): Promise<CloseWorkerResponse> {
+    const project = findProjectByAgentId(this.state.projects, workerId);
+    if (!project) {
+      throw new Error("Worker not found");
+    }
+    return this.workerController.closeWorker(
+      project.id,
+      workerId,
+      request,
+      context,
+    );
+  }
+
+  async updateOwnerModel(
+    ownerId: string,
+    request: UpdateOwnerModelRequest,
+    context: RequestContext = {},
+  ): Promise<UpdateOwnerModelResponse> {
+    return this.ownerModelController.updateOwnerModel(ownerId, request, {
+      requestId: context.requestId,
+    });
+  }
+
+  async respondAction(
+    actionId: string,
+    request: ActionResponseRequest,
+  ): Promise<ActionResponseResult> {
+    this.assertRuntimeAcceptingRequests();
+    const pending = this.pendingActionsByActionId.get(actionId);
+    const temporaryPending =
+      this.temporarySessionController.findPendingAction(actionId);
+    if (!pending && !temporaryPending) {
+      return {
+        actionId,
+        accepted: false,
+        error: "Action not found",
+      };
+    }
+
+    const operation = (async (): Promise<ActionResponseResult> => {
+      try {
+        const appServer = await this.ensureAppServer();
+        if (temporaryPending) {
+          this.temporarySessionController.setActionStatus(
+            actionId,
+            "responding",
+          );
+        } else {
+          this.updateActionStatus(actionId, "responding");
+        }
+        await appServer.respond(
+          (pending ?? temporaryPending)?.requestId ?? actionId,
+          request.response,
+        );
+      } catch (error) {
+        const visibleMessage = formatAppServerError(error);
+        if (temporaryPending) {
+          this.temporarySessionController.setActionStatus(
+            actionId,
+            "failed",
+            visibleMessage,
+          );
+        } else {
+          this.updateActionStatus(actionId, "failed", visibleMessage);
+        }
+        throw new Error(visibleMessage);
+      }
+
+      return {
+        actionId,
+        accepted: true,
+      };
+    })();
+    return temporaryPending
+      ? this.temporarySessionController.trackOperation(operation)
+      : operation;
+  }
+
+  private applyThreadSnapshot(
+    projectId: string,
+    ownerId: string,
+    thread: JsonRecord,
+    recoveryFailed: boolean,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    if (!project || !owner) {
+      return;
+    }
+    const threadId = owner.threadId ?? "";
+    const snapshot = projectThreadSnapshot({
+      project,
+      agent: owner,
+      thread,
+      recoveryFailed,
+      now: this.now,
+      terminalError: this.terminalErrorByOwnerId.get(ownerId),
+      terminalPersistenceFailure: this.workerTerminalAttention.get(ownerId),
+      rejectedCompaction: this.compactionController.getRejectedOwnerState(
+        ownerId,
+        threadId,
+      ),
+      compactionMarkers:
+        this.compactionController.persistedMarkersForOwner(
+          projectId,
+          ownerId,
+        ) ?? [],
+      pendingCompaction: this.compactionController.hasPendingForOwnerThread(
+        ownerId,
+        threadId,
+      ),
+      isRejectedCompactionItem: (itemId) =>
+        this.compactionController.isRejectedIdentity(itemId, undefined),
+      attributeMessage: (item) => this.messageWithPersistedSource(item),
+    });
+    if (snapshot.terminalError) {
+      this.terminalErrorByOwnerId.set(ownerId, snapshot.terminalError);
+    } else {
+      this.terminalErrorByOwnerId.delete(ownerId);
+    }
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        projectId,
+        () => snapshot.project,
+      ),
+      activeProjectId: projectId,
+      revision: this.nextRevision(),
+    };
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: snapshot.project,
+    });
+  }
+
+  private applyTurnSnapshot(
+    projectId: string,
+    ownerId: string,
+    turn: JsonRecord,
+    recoveryFailed: boolean,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    const conversation =
+      project && owner
+        ? findConversation(project, owner.conversationId)
+        : undefined;
+    if (!project || !owner || !conversation) {
+      return;
+    }
+    const turnId = getString(turn.id);
+    const threadId = owner.threadId ?? "";
+    const snapshot = projectTurnSnapshot({
+      project,
+      agent: owner,
+      conversation,
+      turn,
+      recoveryFailed,
+      now: this.now,
+      terminalError: this.terminalErrorByOwnerId.get(ownerId),
+      terminalPersistenceFailure: this.workerTerminalAttention.get(ownerId),
+      canClearWorkerRuntimeError:
+        this.workerTerminalAttention.canClearOnNewTurnContent(
+          owner,
+          projectId,
+          turnId ?? "",
+        ),
+      rejectedCompaction: this.compactionController.getRejectedOwnerState(
+        ownerId,
+        threadId,
+      ),
+      compactionMarkers:
+        this.compactionController.persistedMarkersForOwner(
+          projectId,
+          ownerId,
+        ) ?? [],
+      pendingCompaction: this.compactionController.hasPendingForOwnerThread(
+        ownerId,
+        threadId,
+      ),
+      isRejectedCompactionItem: (itemId, itemTurnId) =>
+        this.compactionController.isRejectedIdentity(itemId, itemTurnId),
+      attributeMessage: (item) => this.messageWithPersistedSource(item),
+    });
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        projectId,
+        () => snapshot.project,
+      ),
+      revision: this.nextRevision(),
+    };
+    if (snapshot.clearSupersededWorkerFailure && turnId !== undefined) {
+      this.workerTerminalAttention.clearSuperseded(projectId, ownerId, turnId);
+    }
+    if (snapshot.terminalError) {
+      this.terminalErrorByOwnerId.set(ownerId, snapshot.terminalError);
+    } else {
+      this.terminalErrorByOwnerId.delete(ownerId);
+    }
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project: snapshot.project,
+    });
+  }
+
+  private async updateWorkerRuntime(
+    projectId: string,
+    workerId: string,
+    values: WorkerRuntimeValues,
+    shouldApply?: () => boolean,
+  ): Promise<boolean> {
+    const hasPersistedUpdate =
+      values.model !== undefined ||
+      values.effort !== undefined ||
+      values.threadId !== undefined ||
+      values.workspaceAccess !== undefined ||
+      values.developerContext !== undefined;
+    let previousPersistedWorker: PersistedWorkerV1 | undefined;
+    let updatedPersistedWorker: PersistedWorkerV1 | undefined;
+
+    if (hasPersistedUpdate) {
+      await this.persistStateUpdate(
+        (state) => ({
+          ...state,
+          projects: state.projects.map((project) =>
+            project.id === projectId
+              ? {
+                  ...project,
+                  workers: (project.workers ?? []).map((worker) => {
+                    if (worker.id !== workerId) return worker;
+                    previousPersistedWorker = worker;
+                    updatedPersistedWorker = applyPersistedWorkerRuntimeRecord(
+                      worker,
+                      values,
+                    );
+                    return updatedPersistedWorker;
+                  }),
+                }
+              : project,
+          ),
+        }),
+        true,
+      );
+    }
+
+    if (shouldApply && !shouldApply()) {
+      if (previousPersistedWorker && updatedPersistedWorker) {
+        await this.persistStateUpdate((state) => ({
+          ...state,
+          projects: state.projects.map((project) =>
+            project.id === projectId
+              ? {
+                  ...project,
+                  workers: (project.workers ?? []).map((worker) =>
+                    worker.id === workerId &&
+                    sameJsonValue(worker, updatedPersistedWorker)
+                      ? previousPersistedWorker!
+                      : worker,
+                  ),
+                }
+              : project,
+          ),
+        }));
+      }
+      return false;
+    }
+
+    const nextProjects = updateProject(
+      this.state.projects,
+      projectId,
+      (project) => ({
+        ...project,
+        workers: (project.workers ?? []).map((worker) => {
+          return worker.id === workerId
+            ? applyWorkerRuntimeRecord(worker, values)
+            : worker;
+        }),
+        agents: project.agents.map((agent) =>
+          agent.id === workerId
+            ? applyWorkerRuntimeAgent(agent, values)
+            : agent,
+        ),
+      }),
+    );
+    this.state = {
+      ...this.state,
+      projects: nextProjects,
+      revision: this.nextRevision(),
+    };
+    this.emitProject(projectId);
+    return true;
+  }
+
+  private updateOwnerStatus(
+    ownerId: string,
+    status: Agent["status"],
+    activeTurnId?: string,
+  ): void {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    if (!project) {
+      return;
+    }
+
+    const currentOwner = project.agents.find((agent) => agent.id === ownerId);
+    if (!currentOwner) {
+      return;
+    }
+    const terminalPersistenceFailure =
+      currentOwner.kind === "worker"
+        ? this.workerTerminalAttention.get(ownerId)
+        : undefined;
+    const preserveTerminalPersistenceFailure =
+      terminalPersistenceFailure?.projectId === project.id;
+    if (
+      currentOwner.kind === "worker" &&
+      currentOwner.status === "Interrupted" &&
+      status === "Idle"
+    ) {
+      return;
+    }
+    const hasUnfinishedTurnError =
+      currentOwner.status === "Error" &&
+      currentOwner.activeTurnId !== undefined;
+    const hasPendingAction = Boolean(this.findPendingActionForOwner(ownerId));
+    const rejectedCompaction = currentOwner.threadId
+      ? this.compactionController.getRejectedOwnerState(
+          ownerId,
+          currentOwner.threadId,
+        )
+      : undefined;
+    if (
+      rejectedCompaction?.preserveOwnerState ||
+      this.terminalErrorByOwnerId.has(ownerId) ||
+      hasUnfinishedTurnError ||
+      (hasPendingAction && currentOwner.status === "Action required")
+    ) {
+      // Status notifications do not identify the turn whose final state they
+      // describe. Keep an active-turn error until an explicit turn snapshot
+      // or a new user send establishes the next turn.
+      return;
+    }
+
+    const nextProjects = updateProject(
+      this.state.projects,
+      project.id,
+      (entry) => ({
+        ...entry,
+        workers: entry.workers?.map((worker) =>
+          worker.id === ownerId ? { ...worker, status } : worker,
+        ),
+        agents: entry.agents.map((agent) =>
+          agent.id === ownerId
+            ? {
+                ...agent,
+                status,
+                activeTurnId: activeTurnId ?? agent.activeTurnId,
+                runtimeError: preserveTerminalPersistenceFailure
+                  ? terminalPersistenceFailure?.message
+                  : currentOwner.kind === "worker" && currentOwner.runtimeError
+                    ? currentOwner.runtimeError
+                    : status === "Error" || status === "Recovery failed"
+                      ? agent.runtimeError
+                      : undefined,
+              }
+            : agent,
+        ),
+      }),
+    );
+
+    this.state = {
+      ...this.state,
+      projects: nextProjects,
+      revision: this.nextRevision(),
+    };
+    this.emitProject(project.id);
+  }
+
+  private restoreInterruptedAgentStatus(
+    ownerId: string,
+    previousStatus: Agent["status"],
+  ): boolean {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    if (!owner) {
+      return false;
+    }
+
+    // A completion notification may have won the race with the failed request.
+    // Preserve that newer terminal state instead of overwriting it.
+    if (owner.status !== "Interrupting") {
+      return true;
+    }
+
+    this.updateOwnerStatus(ownerId, previousStatus);
+    return true;
+  }
+
+  private updateConversation(
+    projectId: string,
+    conversationId: string,
+    updater: (conversation: Conversation) => Conversation,
+  ): void {
+    const nextProjects = updateProject(
+      this.state.projects,
+      projectId,
+      (project) => ({
+        ...project,
+        conversations: project.conversations.map((conversation) =>
+          conversation.id === conversationId
+            ? updater(conversation)
+            : conversation,
+        ),
+      }),
+    );
+
+    this.state = {
+      ...this.state,
+      projects: nextProjects,
+      revision: this.nextRevision(),
+    };
+  }
+
+  private emitProject(projectId: string): void {
+    const project = findProjectById(this.state.projects, projectId);
+    if (!project) {
+      return;
+    }
+
+    this.emit({
+      revision: this.state.revision,
+      type: "project.upserted",
+      project,
+    });
+  }
+
+  private emitConversationItem(
+    projectId: string,
+    conversationId: string,
+    item: TimelineItem,
+  ): void {
+    const attributedItem = this.messageWithPersistedSource(item);
+    this.emit({
+      revision: this.state.revision,
+      type:
+        attributedItem.kind === "action"
+          ? "action.changed"
+          : "timeline.upserted",
+      projectId,
+      conversationId,
+      item: attributedItem,
+    });
+  }
+
+  private upsertConversationItem(
+    projectId: string,
+    conversationId: string,
+    item: TimelineItem,
+  ): void {
+    const attributedItem = this.messageWithPersistedSource(item);
+    this.updateConversation(projectId, conversationId, (conversation) =>
+      upsertTimelineItem(conversation, attributedItem),
+    );
+    this.emitConversationItem(projectId, conversationId, attributedItem);
+  }
+
+  private messageWithPersistedSource(item: TimelineItem): TimelineItem {
+    if (item.kind !== "message") {
+      return item;
+    }
+    const clientUserMessageId = item.clientUserMessageId ?? item.id;
+    const sender =
+      this.persistedState.queuedMessages?.find(
+        (record) => record.clientUserMessageId === clientUserMessageId,
+      )?.sender ??
+      this.persistedState.userMessageOutcomes?.find(
+        (record) => record.clientUserMessageId === clientUserMessageId,
+      )?.sender ??
+      item.source;
+    if (!sender) {
+      return item;
+    }
+    return {
+      ...item,
+      source: sender,
+      authorKind: sender.kind,
+      authorLabel:
+        (sender.kind === "owner" ? "Owner " : "Worker ") + sender.name,
+    };
+  }
+
+  private updateConversationItem(
+    projectId: string,
+    conversationId: string,
+    itemId: string,
+    updater: (item: TimelineItem) => TimelineItem,
+  ): TimelineItem | undefined {
+    let nextItem: TimelineItem | undefined;
+
+    this.updateConversation(projectId, conversationId, (conversation) =>
+      updateTimelineItem(conversation, itemId, (item) => {
+        nextItem = updater(item);
+        return nextItem;
+      }),
+    );
+
+    if (nextItem) {
+      this.emitConversationItem(projectId, conversationId, nextItem);
+    }
+
+    return nextItem;
+  }
+
+  private async persistCompactionMarker(
+    projectId: string,
+    marker: PersistedCompactionMarkerV1,
+  ): Promise<void> {
+    await this.persistStateUpdate((state) => ({
+      ...state,
+      projects: state.projects.map((entry) =>
+        entry.id === projectId
+          ? {
+              ...entry,
+              compactionMarkers: [
+                ...(entry.compactionMarkers ?? []).filter(
+                  (existingMarker) => existingMarker.itemId !== marker.itemId,
+                ),
+                marker,
+              ],
+            }
+          : entry,
+      ),
+    }));
+  }
+
+  private updateActionStatus(
+    actionId: string,
+    status: "pending" | "responding" | "resolved" | "failed",
+    error?: string,
+  ): void {
+    const record = this.pendingActionsByActionId.get(actionId);
+    if (!record) {
+      return;
+    }
+
+    const project = findProjectById(this.state.projects, record.projectId);
+    let updatedAction: TimelineActionItem | undefined;
+    if (project) {
+      this.updateConversation(
+        record.projectId,
+        record.conversationId,
+        (conversation) =>
+          updateTimelineItem(conversation, actionId, (item) => {
+            if (item.kind !== "action") {
+              return item;
+            }
+
+            updatedAction = {
+              ...item,
+              status,
+              ...(status === "failed" && error ? { error } : {}),
+            };
+            return updatedAction;
+          }),
+      );
+    }
+
+    if (updatedAction && status !== "resolved") {
+      this.emitConversationItem(
+        record.projectId,
+        record.conversationId,
+        updatedAction,
+      );
+    }
+
+    if (status === "resolved" || status === "failed") {
+      this.pendingActionsByActionId.delete(actionId);
+      const requestId = normalizeRequestId(record.requestId);
+      if (requestId) {
+        this.pendingActionsByRequestId.delete(requestId);
+      }
+    }
+  }
+
+  private markMessageAccepted(clientUserMessageId: string): void {
+    const record = this.pendingMessagesByClientId.get(clientUserMessageId);
+    if (!record) {
+      return;
+    }
+
+    this.updateConversationItem(
+      record.projectId,
+      record.conversationId,
+      clientUserMessageId,
+      (item) =>
+        item.kind === "message"
+          ? {
+              ...item,
+              deliveryStatus: "sent",
+            }
+          : item,
+    );
+    this.pendingMessagesByClientId.delete(clientUserMessageId);
+  }
+
+  private markMessageFailed(
+    clientUserMessageId: string,
+    errorMessage: string,
+  ): void {
+    const record = this.pendingMessagesByClientId.get(clientUserMessageId);
+    if (!record) {
+      return;
+    }
+
+    this.updateConversationItem(
+      record.projectId,
+      record.conversationId,
+      clientUserMessageId,
+      (item) =>
+        item.kind === "message"
+          ? {
+              ...item,
+              deliveryStatus: "failed",
+              deliveryError: errorMessage,
+            }
+          : item,
+    );
+    this.pendingMessagesByClientId.delete(clientUserMessageId);
+  }
+
+  private findPendingActionForOwner(
+    ownerId: string,
+  ): PendingActionRecord | undefined {
+    for (const record of this.pendingActionsByActionId.values()) {
+      const project = findProjectById(this.state.projects, record.projectId);
+      if (!project) {
+        continue;
+      }
+      const owner = project.agents.find((agent) => agent.id === ownerId);
+      if (owner) {
+        return record;
+      }
+    }
+    return undefined;
+  }
+}

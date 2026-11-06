@@ -1,0 +1,178 @@
+import type {
+  AgentKind,
+  OwnerWorktreeOrigin,
+  Selection,
+  TemporarySessionPermissionProfile,
+  TemporarySessionEffectivePolicy,
+  WorkerWorkspaceAccess,
+  UserDispatchMode,
+  MessageSource,
+} from "./domain";
+import type {
+  ArtifactDocumentMetadata,
+  ArtifactStorageConfig,
+  ArtifactArchiveMetadata,
+} from "./artifacts";
+
+export type PersistedUserMessageTargetKindV1 = "agent" | "temporary-session";
+
+export type PersistedMessageSenderV1 = MessageSource;
+
+export interface PersistedQueuedMessageV1 {
+  version: 1;
+  clientUserMessageId: string;
+  targetKind: PersistedUserMessageTargetKindV1;
+  targetId: string;
+  projectId?: string;
+  conversationId: string;
+  threadId?: string;
+  body: string;
+  sender?: PersistedMessageSenderV1;
+  dispatchMode: "queue";
+  requestedDispatchMode?: UserDispatchMode;
+  artifactReferences?: string[];
+  createdAt: string;
+  requiresRetry?: boolean;
+  error?: string;
+  outcomeUnknown?: boolean;
+  acceptedTurnId?: string;
+}
+
+export interface PersistedUserMessageOutcomeV1 {
+  version: 1;
+  clientUserMessageId: string;
+  targetKind: PersistedUserMessageTargetKindV1;
+  targetId: string;
+  projectId?: string;
+  body: string;
+  sender?: PersistedMessageSenderV1;
+  dispatchMode: UserDispatchMode;
+  requestedDispatchMode?: UserDispatchMode;
+  artifactReferences?: string[];
+  outcome: "accepted";
+  turnId?: string;
+  createdAt: string;
+}
+
+export interface PersistedTemporarySessionV1 {
+  id: string;
+  clientCreateTemporarySessionId: string;
+  title: string;
+  threadId?: string;
+  scratchPath: string;
+  presetKind: AgentKind;
+  presetId: string;
+  model: string;
+  effort?: string;
+  permissions: TemporarySessionPermissionProfile;
+  effectivePolicy?: TemporarySessionEffectivePolicy;
+  createdAt: string;
+  updatedAt: string;
+  open?: boolean;
+  developerInstructions: string;
+  resolvedProfilePrompt?: string;
+}
+
+export interface PersistedDeveloperContextV1 {
+  developerInstructions: string;
+  provenance: "thread-start" | "legacy-resume";
+}
+
+export interface PersistedRetainedWorktreeV1 {
+  worktreePath: string;
+  branch: string;
+  repoRoot: string;
+  gitCommonDir: string;
+  removed?: boolean;
+}
+
+export interface PersistedCompactionMarkerV1 {
+  clientCompactionId: string;
+  itemId: string;
+  providerItemId?: string;
+  ownerId: string;
+  threadId: string;
+  createdAt: string;
+}
+
+export type OwnerDeleteWorktreeMode = "keep" | "remove";
+
+export interface PersistedOwnerDeletionV1 {
+  clientDeleteOwnerId: string;
+  projectId: string;
+  ownerId: string;
+  worktreeMode: OwnerDeleteWorktreeMode;
+  confirmRemoval: boolean;
+  confirmDiscardChanges: boolean;
+  worktree: PersistedRetainedWorktreeV1;
+  worktreeRemoved: boolean;
+  status: "completed" | "cleanup-failed";
+  error?: string;
+}
+
+export interface PersistedOwnerV1 {
+  id: string;
+  clientCreateOwnerId: string;
+  name: string;
+  prompt: string;
+  presetId?: string;
+  model?: string;
+  effort?: string;
+  modelChangeId?: string;
+  branch: string;
+  worktreePath: string;
+  threadId: string;
+  worktreeOrigin?: OwnerWorktreeOrigin;
+  recoveryError?: string;
+  developerContext?: PersistedDeveloperContextV1;
+}
+
+export interface PersistedWorkerV1 {
+  id: string;
+  clientCreateWorkerId: string;
+  ownerId: string;
+  name: string;
+  message?: string;
+  customPresetName?: string;
+  task: string;
+  prompt: string;
+  presetId: string;
+  sourcePresetRecordId?: string;
+  model: string;
+  effort?: string;
+  modelContextWindow?: number;
+  modelAutoCompactTokenLimit?: number;
+  threadId: string;
+  workspaceAccess: WorkerWorkspaceAccess;
+  createdAt: string;
+  artifacts?: ArtifactDocumentMetadata[];
+  developerContext?: PersistedDeveloperContextV1;
+}
+
+export interface PersistedProjectV1 {
+  id: string;
+  name: string;
+  repoRoot: string;
+  gitCommonDir: string;
+  open?: boolean;
+  baseCommit?: string;
+  importedAt: string;
+  trust: "trusted";
+  selection?: Selection;
+  owners: Array<PersistedOwnerV1>;
+  workers?: Array<PersistedWorkerV1>;
+  retainedWorktrees?: Array<PersistedRetainedWorktreeV1>;
+  compactionMarkers?: Array<PersistedCompactionMarkerV1>;
+  artifactStorage?: ArtifactStorageConfig;
+  artifactArchives?: Array<ArtifactArchiveMetadata>;
+}
+
+export interface PersistedStateV1 {
+  version: 1;
+  activeProjectId?: string;
+  projects: Array<PersistedProjectV1>;
+  ownerDeletions?: Array<PersistedOwnerDeletionV1>;
+  temporarySessions?: Array<PersistedTemporarySessionV1>;
+  queuedMessages?: Array<PersistedQueuedMessageV1>;
+  userMessageOutcomes?: Array<PersistedUserMessageOutcomeV1>;
+}

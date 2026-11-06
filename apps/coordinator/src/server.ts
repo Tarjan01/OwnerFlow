@@ -1,0 +1,1474 @@
+import { randomUUID } from "node:crypto";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import type {
+  ActionResponseRequest,
+  ActionResponseResult,
+  ApiErrorResponse,
+  CompactOwnerRequest,
+  CompactOwnerResponse,
+  CloseProjectRequest,
+  CloseProjectResponse,
+  CloseWorkerRequest,
+  CloseWorkerResponse,
+  CloseTemporarySessionRequest,
+  CloseTemporarySessionResponse,
+  CreateOwnerRequest,
+  CreateOwnerResponse,
+  CreateTemporarySessionRequest,
+  CreateTemporarySessionResponse,
+  DeleteOwnerRequest,
+  DeleteOwnerResponse,
+  ImportProjectRequest,
+  ImportProjectResponse,
+  InterruptOwnerResponse,
+  InterruptTemporarySessionResponse,
+  ProjectMemoryDocumentResponse,
+  RepositoryInspectionRequest,
+  RepositoryInspectionResponse,
+  RemoveQueuedMessageResponse,
+  RetryQueuedMessageResponse,
+  SendMessageRequest,
+  SendMessageResponse,
+  SendTemporarySessionMessageRequest,
+  SendTemporarySessionMessageResponse,
+  ResumeTemporarySessionRequest,
+  ResumeTemporarySessionResponse,
+  TemporarySessionPermissionProfile,
+  StateEnvelope,
+  SystemSettingsEnvelope,
+  ContextHistoryResponse,
+  ContextSnapshotResponse,
+  DiagnosticsResponse,
+  UpdateOwnerModelRequest,
+  UpdateOwnerModelResponse,
+  WorkerPresetCatalogEnvelope,
+  WorkerPresetCreateRequest,
+  WorkerPresetDraftConfirmRequest,
+  WorkerPresetDeleteRequest,
+  WorkerPresetFields,
+  WorkerPresetMutationResponse,
+  WorkerPreset,
+  WorkerPresetRecord,
+  WorkerPresetResetRequest,
+  WorkerPresetUpdateRequest,
+  ArtifactStorageMode,
+  ArtifactStorageConfigResponse,
+  ArtifactListResponse,
+  ArtifactReadResponse,
+} from "@ownerflow/shared";
+import {
+  ArtifactNotFoundError,
+  ArtifactProjectNotFoundError,
+  ContextTargetNotFoundError,
+  Coordinator,
+  McpUnauthorizedError,
+  type CoordinatorOptions,
+} from "./coordinator";
+import {
+  AppServerRequestError,
+  formatAppServerError,
+} from "./app-server/client";
+import { MemoryDocumentUnavailableError } from "./memory/store";
+import {
+  DiagnosticsReadError,
+  type DiagnosticsQuery,
+} from "./diagnostics/logger";
+import { PromptCatalogConflictError } from "./promptCatalog";
+import {
+  WorkerPresetCatalogConflictError,
+  WorkerPresetNotFoundError,
+  WorkerPresetValidationError,
+} from "./worker/presetCatalog";
+
+export interface CoordinatorServerOptions extends CoordinatorOptions {
+  host?: string;
+  port?: number;
+}
+
+export interface CoordinatorServerHandle {
+  runtime: Coordinator;
+  server: Server;
+  url: string;
+  close: () => Promise<void>;
+}
+
+interface SseClient {
+  id: string;
+  response: ServerResponse;
+}
+
+class RequestValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RequestValidationError";
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function requireNonEmptyString(
+  record: Record<string, unknown>,
+  field: string,
+): string {
+  const value = record[field];
+  if (typeof value !== "string" || !value.trim()) {
+    throw new RequestValidationError(field + " must be a non-empty string");
+  }
+
+  return value;
+}
+
+function parseOptionalPositiveInteger(
+  record: Record<string, unknown>,
+  field: string,
+): number | undefined {
+  const value = record[field];
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    throw new RequestValidationError(field + " must be a positive integer");
+  }
+  return value;
+}
+
+function parseContextRefresh(url: URL): boolean {
+  for (const key of url.searchParams.keys()) {
+    if (key !== "refresh") {
+      throw new RequestValidationError("Unknown context query parameter");
+    }
+  }
+  const refresh = url.searchParams.get("refresh");
+  if (refresh === null) {
+    return false;
+  }
+  if (refresh !== "true") {
+    throw new RequestValidationError("refresh must be true");
+  }
+  return true;
+}
+
+function parseNoQuery(url: URL): void {
+  if (Array.from(url.searchParams.keys()).length > 0) {
+    throw new RequestValidationError("Query parameters are not supported");
+  }
+}
+
+function parseArtifactStorageModeRequest(value: unknown): ArtifactStorageMode {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== "mode") {
+      throw new RequestValidationError("Unknown artifact config field: " + key);
+    }
+  }
+  const mode = value.mode;
+  if (mode !== "app-data" && mode !== "project-local") {
+    throw new RequestValidationError("mode must be app-data or project-local");
+  }
+  return mode;
+}
+
+function parseArtifactListQuery(url: URL): {
+  ownerId?: string;
+  workerName?: string;
+  archived: boolean;
+} {
+  for (const key of url.searchParams.keys()) {
+    if (
+      (key !== "ownerId" && key !== "workerName" && key !== "archived") ||
+      url.searchParams.getAll(key).length !== 1
+    ) {
+      throw new RequestValidationError("Invalid artifact query parameter");
+    }
+  }
+  const workerName = url.searchParams.get("workerName");
+  const ownerId = url.searchParams.get("ownerId");
+  if (ownerId !== null && !ownerId.trim()) {
+    throw new RequestValidationError("ownerId must be non-empty");
+  }
+  if (workerName !== null && !workerName.trim()) {
+    throw new RequestValidationError("workerName must be non-empty");
+  }
+  const archivedValue = url.searchParams.get("archived");
+  if (
+    archivedValue !== null &&
+    archivedValue !== "true" &&
+    archivedValue !== "false"
+  ) {
+    throw new RequestValidationError("archived must be true or false");
+  }
+  return {
+    ...(ownerId === null ? {} : { ownerId }),
+    ...(workerName === null ? {} : { workerName }),
+    archived: archivedValue === "true",
+  };
+}
+
+function parseArtifactReadQuery(url: URL): {
+  ownerId: string;
+  reference: string;
+} {
+  if (
+    Array.from(url.searchParams.keys()).some(
+      (key) =>
+        (key !== "reference" && key !== "ownerId") ||
+        url.searchParams.getAll(key).length !== 1,
+    )
+  ) {
+    throw new RequestValidationError("Invalid artifact read query parameter");
+  }
+  const query = Object.fromEntries(url.searchParams.entries());
+  return {
+    ownerId: requireNonEmptyString(query, "ownerId"),
+    reference: requireNonEmptyString(query, "reference"),
+  };
+}
+
+function parseDiagnosticsQuery(url: URL): DiagnosticsQuery {
+  const allowed = new Set([
+    "limit",
+    "projectId",
+    "ownerId",
+    "sessionId",
+    "threadId",
+  ]);
+  for (const key of url.searchParams.keys()) {
+    if (!allowed.has(key) || url.searchParams.getAll(key).length !== 1) {
+      throw new RequestValidationError("Invalid diagnostics query parameter");
+    }
+  }
+  const rawLimit = url.searchParams.get("limit");
+  const limit = rawLimit === null ? 100 : Number(rawLimit);
+  if (!/^\d+$/.test(rawLimit ?? "100") || limit < 1 || limit > 200) {
+    throw new RequestValidationError("limit must be an integer from 1 to 200");
+  }
+  const query: DiagnosticsQuery = { limit };
+  for (const key of [
+    "projectId",
+    "ownerId",
+    "sessionId",
+    "threadId",
+  ] as const) {
+    const value = url.searchParams.get(key);
+    if (value !== null) {
+      if (!value.trim() || value.length > 256) {
+        throw new RequestValidationError(key + " must be a non-empty value");
+      }
+      query[key] = value;
+    }
+  }
+  return query;
+}
+
+function parseCreateOwnerRequest(value: unknown): CreateOwnerRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+
+  const presetId = value.presetId;
+  if (presetId !== undefined && (typeof presetId !== "string" || !presetId)) {
+    throw new RequestValidationError("presetId must be a non-empty string");
+  }
+  const effort = value.effort;
+  if (effort !== undefined && (typeof effort !== "string" || !effort.trim())) {
+    throw new RequestValidationError("effort must be a non-empty string");
+  }
+
+  return {
+    clientCreateOwnerId: requireNonEmptyString(value, "clientCreateOwnerId"),
+    model: requireNonEmptyString(value, "model"),
+    ...(effort === undefined ? {} : { effort }),
+    ...(presetId === undefined ? {} : { presetId }),
+    name: requireNonEmptyString(value, "name"),
+    prompt: requireNonEmptyString(value, "prompt"),
+  };
+}
+
+function parseWorkerPresetFields(value: unknown): WorkerPresetFields {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  const workspaceAccess = value.workspaceAccess;
+  if (
+    workspaceAccess !== "read-only" &&
+    workspaceAccess !== "workspace-write"
+  ) {
+    throw new RequestValidationError(
+      "workspaceAccess must be read-only or workspace-write",
+    );
+  }
+  const modelContextWindow = parseOptionalPositiveInteger(
+    value,
+    "modelContextWindow",
+  );
+  const modelAutoCompactTokenLimit = parseOptionalPositiveInteger(
+    value,
+    "modelAutoCompactTokenLimit",
+  );
+  return {
+    name: requireNonEmptyString(value, "name"),
+    model: requireNonEmptyString(value, "model"),
+    effort: requireNonEmptyString(value, "effort"),
+    prompt: requireNonEmptyString(value, "prompt"),
+    workspaceAccess,
+    ...(modelContextWindow === undefined ? {} : { modelContextWindow }),
+    ...(modelAutoCompactTokenLimit === undefined
+      ? {}
+      : { modelAutoCompactTokenLimit }),
+  };
+}
+
+function parseWorkerPresetCreateRequest(
+  value: unknown,
+): WorkerPresetCreateRequest {
+  return parseWorkerPresetFields(value);
+}
+
+function parseWorkerPresetUpdateRequest(
+  value: unknown,
+): WorkerPresetUpdateRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  return {
+    ...parseWorkerPresetFields(value),
+    expectedUpdatedAt: requireNonEmptyString(value, "expectedUpdatedAt"),
+  };
+}
+
+function parseWorkerPresetDeleteRequest(
+  value: unknown,
+): WorkerPresetDeleteRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  return {
+    expectedUpdatedAt: requireNonEmptyString(value, "expectedUpdatedAt"),
+  };
+}
+
+function parseWorkerPresetResetRequest(
+  value: unknown,
+): WorkerPresetResetRequest {
+  if (value === undefined) {
+    return {};
+  }
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  if (value.expectedUpdatedAt === undefined) {
+    return {};
+  }
+  return {
+    expectedUpdatedAt: requireNonEmptyString(value, "expectedUpdatedAt"),
+  };
+}
+
+function parseWorkerPresetDraftConfirmRequest(
+  value: unknown,
+): WorkerPresetDraftConfirmRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  return {
+    expectedUpdatedAt: requireNonEmptyString(value, "expectedUpdatedAt"),
+  };
+}
+
+function publicWorkerPreset(preset: WorkerPreset): WorkerPresetRecord {
+  const publicRecord: Partial<WorkerPreset> = { ...preset };
+  delete publicRecord.recordId;
+  return publicRecord as WorkerPresetRecord;
+}
+
+function parseUpdateOwnerModelRequest(value: unknown): UpdateOwnerModelRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+
+  return {
+    clientSetOwnerModelId: requireNonEmptyString(
+      value,
+      "clientSetOwnerModelId",
+    ),
+    model: requireNonEmptyString(value, "model"),
+    ...(value.effort === undefined
+      ? {}
+      : { effort: requireNonEmptyString(value, "effort") }),
+  };
+}
+
+function parseSendMessageRequest(value: unknown): SendMessageRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+
+  const dispatchMode = value.dispatchMode;
+  if (
+    dispatchMode !== undefined &&
+    dispatchMode !== "queue" &&
+    dispatchMode !== "steer"
+  ) {
+    throw new RequestValidationError("dispatchMode must be queue or steer");
+  }
+
+  return {
+    clientUserMessageId: requireNonEmptyString(value, "clientUserMessageId"),
+    body: requireNonEmptyString(value, "body"),
+    dispatchMode: dispatchMode === undefined ? "queue" : dispatchMode,
+  };
+}
+
+function parseDeleteOwnerRequest(value: unknown): DeleteOwnerRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+
+  const worktreeMode = value.worktreeMode;
+  if (worktreeMode !== "keep" && worktreeMode !== "remove") {
+    throw new RequestValidationError("worktreeMode must be keep or remove");
+  }
+
+  const confirmRemoval = value.confirmRemoval;
+  if (confirmRemoval !== undefined && typeof confirmRemoval !== "boolean") {
+    throw new RequestValidationError("confirmRemoval must be a boolean");
+  }
+
+  const confirmDiscardChanges = value.confirmDiscardChanges;
+  if (
+    confirmDiscardChanges !== undefined &&
+    typeof confirmDiscardChanges !== "boolean"
+  ) {
+    throw new RequestValidationError("confirmDiscardChanges must be a boolean");
+  }
+  if (worktreeMode === "remove" && confirmRemoval !== true) {
+    throw new RequestValidationError(
+      "confirmRemoval must be true when worktreeMode is remove",
+    );
+  }
+
+  return {
+    clientDeleteOwnerId: requireNonEmptyString(value, "clientDeleteOwnerId"),
+    worktreeMode,
+    ...(confirmRemoval === undefined ? {} : { confirmRemoval }),
+    ...(confirmDiscardChanges === undefined ? {} : { confirmDiscardChanges }),
+  };
+}
+
+function parseCompactOwnerRequest(value: unknown): CompactOwnerRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+
+  return {
+    clientCompactionId: requireNonEmptyString(value, "clientCompactionId"),
+  };
+}
+
+function parseCloseProjectRequest(value: unknown): CloseProjectRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+
+  return {
+    clientCloseProjectId: requireNonEmptyString(value, "clientCloseProjectId"),
+  };
+}
+
+function parseCloseWorkerRequest(value: unknown): CloseWorkerRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  return {
+    clientCloseWorkerId: requireNonEmptyString(value, "clientCloseWorkerId"),
+  };
+}
+
+function parseTemporaryPermissions(
+  value: unknown,
+): TemporarySessionPermissionProfile {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("permissions must be an object");
+  }
+  for (const field of ["network", "localRead", "localWrite"] as const) {
+    if (typeof value[field] !== "boolean") {
+      throw new RequestValidationError(
+        "permissions." + field + " must be a boolean",
+      );
+    }
+  }
+  return {
+    network: value.network as boolean,
+    localRead: value.localRead as boolean,
+    localWrite: value.localWrite as boolean,
+  };
+}
+
+function parseCreateTemporarySessionRequest(
+  value: unknown,
+): CreateTemporarySessionRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  const presetKind = value.presetKind;
+  if (presetKind !== "owner" && presetKind !== "worker") {
+    throw new RequestValidationError("presetKind must be owner or worker");
+  }
+  return {
+    clientCreateTemporarySessionId: requireNonEmptyString(
+      value,
+      "clientCreateTemporarySessionId",
+    ),
+    title: requireNonEmptyString(value, "title"),
+    presetKind,
+    presetId: requireNonEmptyString(value, "presetId"),
+    model: requireNonEmptyString(value, "model"),
+    ...(value.effort === undefined
+      ? {}
+      : { effort: requireNonEmptyString(value, "effort") }),
+    permissions: parseTemporaryPermissions(value.permissions),
+  };
+}
+
+function parseSendTemporarySessionMessageRequest(
+  value: unknown,
+): SendTemporarySessionMessageRequest {
+  const parsed = parseSendMessageRequest(value);
+  return parsed;
+}
+
+function parseCloseTemporarySessionRequest(
+  value: unknown,
+): CloseTemporarySessionRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  return {
+    clientCloseTemporarySessionId: requireNonEmptyString(
+      value,
+      "clientCloseTemporarySessionId",
+    ),
+  };
+}
+
+function parseResumeTemporarySessionRequest(
+  value: unknown,
+): ResumeTemporarySessionRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  return {
+    clientResumeTemporarySessionId: requireNonEmptyString(
+      value,
+      "clientResumeTemporarySessionId",
+    ),
+  };
+}
+
+function jsonResponse(
+  response: ServerResponse,
+  statusCode: number,
+  body: unknown,
+): void {
+  response.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+  });
+  response.end(JSON.stringify(body));
+}
+
+function errorResponse(
+  response: ServerResponse,
+  statusCode: number,
+  message: string,
+  detail?: string,
+): void {
+  const body: ApiErrorResponse = detail
+    ? { error: message, detail }
+    : { error: message };
+  jsonResponse(response, statusCode, body);
+}
+
+async function readJsonBody(request: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+
+  for await (const chunk of request) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  }
+
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) {
+    return {};
+  }
+
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new RequestValidationError("Request body must be valid JSON");
+  }
+}
+
+function sendSse(response: ServerResponse, event: string, data: unknown): void {
+  response.write("event: " + event + "\n");
+  response.write("data: " + JSON.stringify(data) + "\n\n");
+}
+
+function sendSseComment(response: ServerResponse, comment: string): void {
+  response.write(": " + comment + "\n\n");
+}
+
+function parsePort(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseMcpAuthorization(request: IncomingMessage): string {
+  const remoteAddress = request.socket.remoteAddress;
+  if (
+    remoteAddress &&
+    remoteAddress !== "127.0.0.1" &&
+    remoteAddress !== "::1" &&
+    remoteAddress !== "::ffff:127.0.0.1"
+  ) {
+    throw new McpUnauthorizedError();
+  }
+  const header = request.headers.authorization;
+  const match = header?.match(/^Bearer\s+([^\s]+)$/i);
+  if (!match?.[1]) {
+    throw new McpUnauthorizedError();
+  }
+  return match[1];
+}
+
+export async function createCoordinatorServer(
+  options: CoordinatorServerOptions = {},
+): Promise<CoordinatorServerHandle> {
+  const runtime = new Coordinator(options);
+
+  const clients = new Map<string, SseClient>();
+  const server = createServer(async (request, response) => {
+    const requestId = randomUUID();
+    try {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+
+      if (request.method === "POST" && url.pathname === "/api/internal/mcp") {
+        parseNoQuery(url);
+        const token = parseMcpAuthorization(request);
+        const result = await runtime.handleMcpBridgeRequest(
+          token,
+          await readJsonBody(request),
+        );
+        jsonResponse(response, 200, result);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/state") {
+        await runtime.start();
+        await runtime.refreshGitStatuses();
+        await runtime.refreshModelCatalog();
+        const snapshot = runtime.snapshot();
+        const state: StateEnvelope = {
+          revision: snapshot.revision,
+          state: snapshot,
+        };
+        jsonResponse(response, 200, state);
+        return;
+      }
+
+      const artifactConfigMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/artifacts\/config$/,
+      );
+      if (artifactConfigMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const projectId = decodeURIComponent(artifactConfigMatch[1] ?? "");
+        if (request.method === "GET") {
+          const body: ArtifactStorageConfigResponse =
+            runtime.getProjectArtifactStorage(projectId);
+          jsonResponse(response, 200, body);
+          return;
+        }
+        if (request.method === "PUT") {
+          const mode = parseArtifactStorageModeRequest(
+            await readJsonBody(request),
+          );
+          const project = await runtime.setProjectArtifactStorageMode(
+            projectId,
+            mode,
+          );
+          jsonResponse(response, 200, project.artifactStorage);
+          return;
+        }
+      }
+
+      const artifactReadMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/artifacts\/read$/,
+      );
+      if (request.method === "GET" && artifactReadMatch) {
+        await runtime.start();
+        const query = parseArtifactReadQuery(url);
+        const result: ArtifactReadResponse = await runtime.readArtifact(
+          decodeURIComponent(artifactReadMatch[1] ?? ""),
+          query.ownerId,
+          query.reference,
+        );
+        jsonResponse(response, 200, result);
+        return;
+      }
+
+      const artifactListMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/artifacts$/,
+      );
+      if (request.method === "GET" && artifactListMatch) {
+        await runtime.start();
+        const query = parseArtifactListQuery(url);
+        const result: ArtifactListResponse = {
+          archived: query.archived,
+          artifacts: await runtime.listArtifacts(
+            decodeURIComponent(artifactListMatch[1] ?? ""),
+            query.ownerId,
+            query.workerName,
+            query.archived,
+          ),
+        };
+        jsonResponse(response, 200, result);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/settings") {
+        await runtime.start();
+        const settings = await runtime.getSystemSettings();
+        const snapshot = runtime.snapshot();
+        const body: SystemSettingsEnvelope = {
+          revision: snapshot.revision,
+          settings,
+        };
+        jsonResponse(response, 200, body);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/worker-presets") {
+        parseNoQuery(url);
+        await runtime.start();
+        const body: WorkerPresetCatalogEnvelope = {
+          catalog: await runtime.getWorkerPresetCatalog(),
+        };
+        jsonResponse(response, 200, body);
+        return;
+      }
+
+      const pendingWorkerPresetMatch = url.pathname.match(
+        /^\/api\/worker-presets\/pending\/([^/]+)\/confirm$/,
+      );
+      if (request.method === "POST" && pendingWorkerPresetMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const confirmation = parseWorkerPresetDraftConfirmRequest(
+          await readJsonBody(request),
+        );
+        const preset = await runtime.confirmWorkerPresetDraft(
+          decodeURIComponent(pendingWorkerPresetMatch[1] ?? ""),
+          confirmation.expectedUpdatedAt,
+        );
+        const body: WorkerPresetMutationResponse = {
+          preset: publicWorkerPreset(preset),
+          catalog: await runtime.getWorkerPresetCatalog(),
+        };
+        jsonResponse(response, 200, body);
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/api/worker-presets") {
+        parseNoQuery(url);
+        await runtime.start();
+        const fields = parseWorkerPresetCreateRequest(
+          await readJsonBody(request),
+        );
+        const preset = await runtime.createWorkerPreset(fields);
+        const body: WorkerPresetMutationResponse = {
+          preset: publicWorkerPreset(preset),
+          catalog: await runtime.getWorkerPresetCatalog(),
+        };
+        jsonResponse(response, 201, body);
+        return;
+      }
+
+      const workerPresetResetMatch = url.pathname.match(
+        /^\/api\/worker-presets\/seeds\/([^/]+)\/reset$/,
+      );
+      if (request.method === "POST" && workerPresetResetMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const reset = parseWorkerPresetResetRequest(
+          await readJsonBody(request),
+        );
+        const preset = await runtime.resetWorkerPreset(
+          decodeURIComponent(workerPresetResetMatch[1] ?? ""),
+          reset.expectedUpdatedAt,
+        );
+        const body: WorkerPresetMutationResponse = {
+          preset: publicWorkerPreset(preset),
+          catalog: await runtime.getWorkerPresetCatalog(),
+        };
+        jsonResponse(response, 200, body);
+        return;
+      }
+
+      const workerPresetMatch = url.pathname.match(
+        /^\/api\/worker-presets\/([^/]+)$/,
+      );
+      if (request.method === "PUT" && workerPresetMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const update = parseWorkerPresetUpdateRequest(
+          await readJsonBody(request),
+        );
+        const preset = await runtime.updateWorkerPreset(
+          decodeURIComponent(workerPresetMatch[1] ?? ""),
+          update.expectedUpdatedAt,
+          update,
+        );
+        const body: WorkerPresetMutationResponse = {
+          preset: publicWorkerPreset(preset),
+          catalog: await runtime.getWorkerPresetCatalog(),
+        };
+        jsonResponse(response, 200, body);
+        return;
+      }
+
+      if (request.method === "DELETE" && workerPresetMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const deletion = parseWorkerPresetDeleteRequest(
+          await readJsonBody(request),
+        );
+        const preset = await runtime.deleteWorkerPreset(
+          decodeURIComponent(workerPresetMatch[1] ?? ""),
+          deletion.expectedUpdatedAt,
+        );
+        const body: WorkerPresetMutationResponse = {
+          preset: publicWorkerPreset(preset),
+          catalog: await runtime.getWorkerPresetCatalog(),
+        };
+        jsonResponse(response, 200, body);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/prompts") {
+        parseNoQuery(url);
+        jsonResponse(response, 200, {
+          prompts: await runtime.getPromptCatalog(),
+        });
+        return;
+      }
+
+      const promptMatch = url.pathname.match(/^\/api\/prompts\/([^/]+)$/);
+      if (request.method === "POST" && promptMatch) {
+        parseNoQuery(url);
+        const body = await readJsonBody(request);
+        if (!isRecord(body)) {
+          throw new RequestValidationError("Request body must be an object");
+        }
+        const prompt = runtime.updatePrompt(
+          decodeURIComponent(promptMatch[1] ?? ""),
+          requireNonEmptyString(body, "expectedText"),
+          requireNonEmptyString(body, "text"),
+        );
+        jsonResponse(response, 200, { prompt });
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/diagnostics") {
+        await runtime.start();
+        const result = await runtime.getDiagnostics(parseDiagnosticsQuery(url));
+        jsonResponse(response, 200, result as DiagnosticsResponse);
+        return;
+      }
+
+      const ownerContextMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/context$/,
+      );
+      if (request.method === "GET" && ownerContextMatch) {
+        await runtime.start();
+        const result = await runtime.getOwnerContext(
+          decodeURIComponent(ownerContextMatch[1] ?? ""),
+          parseContextRefresh(url),
+        );
+        jsonResponse(response, 200, result as ContextSnapshotResponse);
+        return;
+      }
+
+      const ownerHistoryMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/context\/history$/,
+      );
+      if (request.method === "GET" && ownerHistoryMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result = await runtime.getOwnerContextHistory(
+          decodeURIComponent(ownerHistoryMatch[1] ?? ""),
+        );
+        jsonResponse(response, 200, result as ContextHistoryResponse);
+        return;
+      }
+
+      const workerContextMatch = url.pathname.match(
+        /^\/api\/workers\/([^/]+)\/context$/,
+      );
+      if (request.method === "GET" && workerContextMatch) {
+        await runtime.start();
+        const result = await runtime.getWorkerContext(
+          decodeURIComponent(workerContextMatch[1] ?? ""),
+          parseContextRefresh(url),
+        );
+        jsonResponse(response, 200, result as ContextSnapshotResponse);
+        return;
+      }
+
+      const workerHistoryMatch = url.pathname.match(
+        /^\/api\/workers\/([^/]+)\/context\/history$/,
+      );
+      if (request.method === "GET" && workerHistoryMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result = await runtime.getWorkerContextHistory(
+          decodeURIComponent(workerHistoryMatch[1] ?? ""),
+        );
+        jsonResponse(response, 200, result as ContextHistoryResponse);
+        return;
+      }
+
+      const temporaryContextMatch = url.pathname.match(
+        /^\/api\/temporary-sessions\/([^/]+)\/context$/,
+      );
+      if (request.method === "GET" && temporaryContextMatch) {
+        await runtime.start();
+        const result = await runtime.getTemporarySessionContext(
+          decodeURIComponent(temporaryContextMatch[1] ?? ""),
+          parseContextRefresh(url),
+        );
+        jsonResponse(response, 200, result as ContextSnapshotResponse);
+        return;
+      }
+
+      const temporaryHistoryMatch = url.pathname.match(
+        /^\/api\/temporary-sessions\/([^/]+)\/context\/history$/,
+      );
+      if (request.method === "GET" && temporaryHistoryMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result = await runtime.getTemporarySessionContextHistory(
+          decodeURIComponent(temporaryHistoryMatch[1] ?? ""),
+        );
+        jsonResponse(response, 200, result as ContextHistoryResponse);
+        return;
+      }
+
+      if (request.method === "GET" && url.pathname === "/api/events") {
+        response.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache, no-transform",
+          connection: "keep-alive",
+        });
+        response.flushHeaders?.();
+
+        const clientId = randomUUID();
+        const client: SseClient = { id: clientId, response };
+        clients.set(clientId, client);
+        sendSse(response, "ready", { revision: runtime.snapshot().revision });
+
+        const unsubscribe = runtime.subscribe((event) => {
+          if (!clients.has(clientId)) {
+            return;
+          }
+
+          sendSse(response, "update", event);
+        });
+
+        request.on("close", () => {
+          clients.delete(clientId);
+          unsubscribe();
+        });
+
+        sendSseComment(response, "connected");
+        return;
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/api/repositories/inspect"
+      ) {
+        const body = (await readJsonBody(
+          request,
+        )) as RepositoryInspectionRequest;
+        const result = await runtime.inspectRepository(body);
+        jsonResponse(response, 200, result as RepositoryInspectionResponse);
+        return;
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/api/projects/import"
+      ) {
+        const body = (await readJsonBody(request)) as ImportProjectRequest;
+        const result = await runtime.importProject(body);
+        jsonResponse(response, 200, result as ImportProjectResponse);
+        return;
+      }
+
+      if (
+        request.method === "POST" &&
+        (url.pathname === "/api/temporary-sessions" ||
+          url.pathname === "/api/sessions")
+      ) {
+        await runtime.start();
+        const body = parseCreateTemporarySessionRequest(
+          await readJsonBody(request),
+        );
+        const result = await runtime.createTemporarySession(body, {
+          requestId,
+        });
+        jsonResponse(response, 200, result as CreateTemporarySessionResponse);
+        return;
+      }
+
+      const temporaryMessageMatch = url.pathname.match(
+        /^\/api\/(?:temporary-sessions|sessions)\/([^/]+)\/messages$/,
+      );
+      const temporaryQueueActionMatch = url.pathname.match(
+        /^\/api\/(?:temporary-sessions|sessions)\/([^/]+)\/messages\/([^/]+)\/(retry|remove|resend)$/,
+      );
+      if (request.method === "POST" && temporaryQueueActionMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const sessionId = decodeURIComponent(
+          temporaryQueueActionMatch[1] ?? "",
+        );
+        const clientUserMessageId = decodeURIComponent(
+          temporaryQueueActionMatch[2] ?? "",
+        );
+        const action = temporaryQueueActionMatch[3];
+        const result =
+          action === "retry"
+            ? await runtime.retryQueuedMessage(
+                "temporary-session",
+                sessionId,
+                clientUserMessageId,
+              )
+            : action === "remove"
+              ? await runtime.removeQueuedMessage(
+                  "temporary-session",
+                  sessionId,
+                  clientUserMessageId,
+                )
+              : await runtime.resendAcceptedMessage(
+                  "temporary-session",
+                  sessionId,
+                  clientUserMessageId,
+                );
+        jsonResponse(
+          response,
+          200,
+          result as
+            | RetryQueuedMessageResponse
+            | RemoveQueuedMessageResponse
+            | SendMessageResponse,
+        );
+        return;
+      }
+      if (request.method === "POST" && temporaryMessageMatch) {
+        await runtime.start();
+        const body = parseSendTemporarySessionMessageRequest(
+          await readJsonBody(request),
+        );
+        const result = await runtime.sendTemporarySessionMessage(
+          decodeURIComponent(temporaryMessageMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(
+          response,
+          200,
+          result as SendTemporarySessionMessageResponse,
+        );
+        return;
+      }
+
+      const temporaryInterruptMatch = url.pathname.match(
+        /^\/api\/(?:temporary-sessions|sessions)\/([^/]+)\/interrupt$/,
+      );
+      if (request.method === "POST" && temporaryInterruptMatch) {
+        await runtime.start();
+        const result = await runtime.interruptTemporarySession(
+          decodeURIComponent(temporaryInterruptMatch[1] ?? ""),
+          { requestId },
+        );
+        jsonResponse(
+          response,
+          200,
+          result as InterruptTemporarySessionResponse,
+        );
+        return;
+      }
+
+      const temporaryCloseMatch = url.pathname.match(
+        /^\/api\/(?:temporary-sessions|sessions)\/([^/]+)\/close$/,
+      );
+      if (request.method === "POST" && temporaryCloseMatch) {
+        await runtime.start();
+        const body = parseCloseTemporarySessionRequest(
+          await readJsonBody(request),
+        );
+        const result = await runtime.closeTemporarySession(
+          decodeURIComponent(temporaryCloseMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result as CloseTemporarySessionResponse);
+        return;
+      }
+
+      const temporaryResumeMatch = url.pathname.match(
+        /^\/api\/(?:temporary-sessions|sessions)\/([^/]+)\/resume$/,
+      );
+      if (request.method === "POST" && temporaryResumeMatch) {
+        await runtime.start();
+        const body = parseResumeTemporarySessionRequest(
+          await readJsonBody(request),
+        );
+        const result = await runtime.resumeTemporarySession(
+          decodeURIComponent(temporaryResumeMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result as ResumeTemporarySessionResponse);
+        return;
+      }
+
+      const closeProjectMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/close$/,
+      );
+      if (request.method === "POST" && closeProjectMatch) {
+        const body = parseCloseProjectRequest(await readJsonBody(request));
+        const result = await runtime.closeProject(
+          decodeURIComponent(closeProjectMatch[1] ?? ""),
+          body,
+        );
+        jsonResponse(response, 200, result as CloseProjectResponse);
+        return;
+      }
+
+      const memoryDocumentMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/memory\/([^/]+)$/,
+      );
+      if (request.method === "GET" && memoryDocumentMatch) {
+        const result = await runtime.readProjectMemoryDocument(
+          decodeURIComponent(memoryDocumentMatch[1] ?? ""),
+          decodeURIComponent(memoryDocumentMatch[2] ?? ""),
+        );
+        jsonResponse(response, 200, result as ProjectMemoryDocumentResponse);
+        return;
+      }
+
+      const ownerMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/owners$/,
+      );
+      if (request.method === "POST" && ownerMatch) {
+        const body = parseCreateOwnerRequest(await readJsonBody(request));
+        const result = await runtime.createOwner(
+          decodeURIComponent(ownerMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result as CreateOwnerResponse);
+        return;
+      }
+
+      const messageMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/messages$/,
+      );
+      const ownerQueueActionMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/messages\/([^/]+)\/(retry|remove|resend)$/,
+      );
+      if (request.method === "POST" && ownerQueueActionMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const ownerId = decodeURIComponent(ownerQueueActionMatch[1] ?? "");
+        const clientUserMessageId = decodeURIComponent(
+          ownerQueueActionMatch[2] ?? "",
+        );
+        const action = ownerQueueActionMatch[3];
+        const result =
+          action === "retry"
+            ? await runtime.retryQueuedMessage(
+                "agent",
+                ownerId,
+                clientUserMessageId,
+              )
+            : action === "remove"
+              ? await runtime.removeQueuedMessage(
+                  "agent",
+                  ownerId,
+                  clientUserMessageId,
+                )
+              : await runtime.resendAcceptedMessage(
+                  "agent",
+                  ownerId,
+                  clientUserMessageId,
+                );
+        jsonResponse(
+          response,
+          200,
+          result as
+            | RetryQueuedMessageResponse
+            | RemoveQueuedMessageResponse
+            | SendMessageResponse,
+        );
+        return;
+      }
+      if (request.method === "POST" && messageMatch) {
+        const body = parseSendMessageRequest(await readJsonBody(request));
+        const result = await runtime.sendMessage(
+          decodeURIComponent(messageMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result as SendMessageResponse);
+        return;
+      }
+
+      const workerMessageMatch = url.pathname.match(
+        /^\/api\/workers\/([^/]+)\/messages$/,
+      );
+      const workerQueueActionMatch = url.pathname.match(
+        /^\/api\/workers\/([^/]+)\/messages\/([^/]+)\/(retry|remove|resend)$/,
+      );
+      if (request.method === "POST" && workerQueueActionMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const workerId = decodeURIComponent(workerQueueActionMatch[1] ?? "");
+        const clientUserMessageId = decodeURIComponent(
+          workerQueueActionMatch[2] ?? "",
+        );
+        const action = workerQueueActionMatch[3];
+        const result =
+          action === "retry"
+            ? await runtime.retryQueuedMessage(
+                "agent",
+                workerId,
+                clientUserMessageId,
+              )
+            : action === "remove"
+              ? await runtime.removeQueuedMessage(
+                  "agent",
+                  workerId,
+                  clientUserMessageId,
+                )
+              : await runtime.resendAcceptedMessage(
+                  "agent",
+                  workerId,
+                  clientUserMessageId,
+                );
+        jsonResponse(
+          response,
+          200,
+          result as
+            | RetryQueuedMessageResponse
+            | RemoveQueuedMessageResponse
+            | SendMessageResponse,
+        );
+        return;
+      }
+      if (request.method === "POST" && workerMessageMatch) {
+        const body = parseSendMessageRequest(await readJsonBody(request));
+        const result = await runtime.sendWorkerMessage(
+          decodeURIComponent(workerMessageMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result);
+        return;
+      }
+
+      const interruptMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/interrupt$/,
+      );
+      if (request.method === "POST" && interruptMatch) {
+        const result = await runtime.interruptOwner(
+          decodeURIComponent(interruptMatch[1] ?? ""),
+          { requestId },
+        );
+        jsonResponse(response, 200, result as InterruptOwnerResponse);
+        return;
+      }
+
+      const workerInterruptMatch = url.pathname.match(
+        /^\/api\/workers\/([^/]+)\/interrupt$/,
+      );
+      if (request.method === "POST" && workerInterruptMatch) {
+        const result = await runtime.interruptWorker(
+          decodeURIComponent(workerInterruptMatch[1] ?? ""),
+          { requestId },
+        );
+        jsonResponse(response, 200, result);
+        return;
+      }
+
+      const workerCloseMatch = url.pathname.match(
+        /^\/api\/workers\/([^/]+)\/close$/,
+      );
+      if (request.method === "POST" && workerCloseMatch) {
+        const body = parseCloseWorkerRequest(await readJsonBody(request));
+        const result = await runtime.closeWorker(
+          decodeURIComponent(workerCloseMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result as CloseWorkerResponse);
+        return;
+      }
+
+      const ownerModelMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/model$/,
+      );
+      if (request.method === "POST" && ownerModelMatch) {
+        const body = parseUpdateOwnerModelRequest(await readJsonBody(request));
+        const result = await runtime.updateOwnerModel(
+          decodeURIComponent(ownerModelMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result as UpdateOwnerModelResponse);
+        return;
+      }
+
+      const deleteOwnerMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/delete$/,
+      );
+      if (request.method === "POST" && deleteOwnerMatch) {
+        const body = parseDeleteOwnerRequest(await readJsonBody(request));
+        const result = await runtime.deleteOwner(
+          decodeURIComponent(deleteOwnerMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result as DeleteOwnerResponse);
+        return;
+      }
+
+      const compactOwnerMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/compact$/,
+      );
+      if (request.method === "POST" && compactOwnerMatch) {
+        const body = parseCompactOwnerRequest(await readJsonBody(request));
+        const result = await runtime.compactOwner(
+          decodeURIComponent(compactOwnerMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result as CompactOwnerResponse);
+        return;
+      }
+
+      const actionMatch = url.pathname.match(
+        /^\/api\/actions\/([^/]+)\/respond$/,
+      );
+      if (request.method === "POST" && actionMatch) {
+        const body = (await readJsonBody(request)) as ActionResponseRequest;
+        const result = await runtime.respondAction(
+          decodeURIComponent(actionMatch[1] ?? ""),
+          body,
+        );
+        jsonResponse(response, 200, result as ActionResponseResult);
+        return;
+      }
+
+      errorResponse(response, 404, "Not found");
+    } catch (error) {
+      const message =
+        error instanceof AppServerRequestError
+          ? formatAppServerError(error)
+          : error instanceof Error
+            ? error.message
+            : "Coordinator request failed";
+      await runtime.logHttpRequestFailure(
+        requestId,
+        request.method ?? "UNKNOWN",
+        request.url ?? "/",
+        error,
+      );
+      if (error instanceof RequestValidationError) {
+        errorResponse(response, 400, "Invalid request body", message);
+      } else if (error instanceof URIError) {
+        errorResponse(response, 400, "Invalid route parameter");
+      } else if (error instanceof ContextTargetNotFoundError) {
+        errorResponse(response, 404, "Context target not found");
+      } else if (error instanceof ArtifactProjectNotFoundError) {
+        errorResponse(response, 404, "Project not found");
+      } else if (error instanceof ArtifactNotFoundError) {
+        errorResponse(response, 404, "Artifact not found");
+      } else if (error instanceof DiagnosticsReadError) {
+        errorResponse(response, 500, "Coordinator diagnostics unavailable");
+      } else if (error instanceof PromptCatalogConflictError) {
+        errorResponse(response, 409, "Prompt changed since it was loaded");
+      } else if (error instanceof WorkerPresetCatalogConflictError) {
+        errorResponse(response, 409, error.message);
+      } else if (error instanceof WorkerPresetNotFoundError) {
+        errorResponse(response, 404, error.message);
+      } else if (error instanceof WorkerPresetValidationError) {
+        errorResponse(response, 400, "Invalid Worker preset", error.message);
+      } else if (error instanceof MemoryDocumentUnavailableError) {
+        errorResponse(response, 404, "Memory document unavailable");
+      } else if (error instanceof McpUnauthorizedError) {
+        errorResponse(response, 401, "MCP session is not authorized");
+      } else {
+        errorResponse(response, 500, "Coordinator request failed", message);
+      }
+    }
+  });
+
+  const host = options.host ?? "127.0.0.1";
+  const port =
+    options.port ?? parsePort(process.env.OWNERFLOW_COORDINATOR_PORT, 8787);
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    server.once("error", rejectPromise);
+    server.listen(port, host, () => {
+      server.off("error", rejectPromise);
+      resolvePromise();
+    });
+  });
+
+  const address = server.address();
+  const boundPort =
+    address && typeof address !== "string" ? address.port : port;
+  const endpointHost = host === "0.0.0.0" ? "127.0.0.1" : host;
+  runtime.setMcpEndpoint(
+    "http://" + endpointHost + ":" + boundPort + "/api/internal/mcp",
+  );
+  void runtime.start();
+
+  let closePromise: Promise<void> | undefined;
+
+  return {
+    runtime,
+    server,
+    url: "http://" + host + ":" + boundPort,
+    close: async () => {
+      closePromise ??= (async () => {
+        const serverClosed = new Promise<void>((resolvePromise) =>
+          server.close(() => resolvePromise()),
+        );
+        await runtime.shutdown();
+        await serverClosed;
+      })();
+      await closePromise;
+    },
+  };
+}

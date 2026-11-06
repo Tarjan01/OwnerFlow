@@ -1,0 +1,26 @@
+{
+  "name": "@ownerflow/coordinator",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js --sourcemap && esbuild src/mcp.ts --bundle --platform=node --format=esm --outfile=dist/mcp.js --sourcemap",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "format": "prettier --check .",
+    "cli": "tsx src/cli.ts",
+    "scenario": "tsx src/cli.ts scenario"
+  },
+  "dependencies": {
+    "@ownerflow/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "esbuild": "^0.25.9",
+    "prettier": "^3.6.2",
+    "tsx": "^4.20.5",
+    "typescript": "~5.8.3",
+    "vitest": "^3.2.4"
+  }
+}

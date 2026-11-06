@@ -1,0 +1,702 @@
+import { execFileSync } from "node:child_process";
+import { expect, test } from "vitest";
+import { allowedMcpToolNamesForKind, McpServerSession } from "./mcpServer";
+
+function response(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+test("implements MCP initialize, tools/list, and read tool framing", async () => {
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(body).toMatchObject({
+        operation: "read",
+        stage: "execute",
+        path: "AGENTS.md",
+      });
+      return response({
+        status: "succeeded",
+        operation: "read",
+        path: "AGENTS.md",
+        message: "Project Memory document read",
+        markdown: "# Guidance\n",
+      });
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
+  );
+  expect(writes[0]).toMatchObject({
+    id: 1,
+    result: {
+      capabilities: { tools: {} },
+      serverInfo: { name: "ownerflow_memory" },
+    },
+  });
+  expect(
+    (writes[0]?.result as Record<string, unknown> | undefined)?.capabilities,
+  ).toEqual({ tools: {} });
+  await session.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+  );
+  expect(writes[1]).toMatchObject({ id: 2 });
+  expect(
+    ((writes[1]?.result as Record<string, unknown> | undefined)?.tools ??
+      []) as Array<unknown>,
+  ).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ name: "memory_read" }),
+      expect.objectContaining({ name: "memory_delete" }),
+      expect.objectContaining({ name: "create_worker" }),
+      expect.objectContaining({ name: "worker_list" }),
+      expect.objectContaining({ name: "worker_preset_list" }),
+      expect.objectContaining({ name: "worker_preset_read" }),
+    ]),
+  );
+  const tools =
+    (writes[1]?.result as { tools?: Array<Record<string, unknown>> }).tools ??
+    [];
+  const createWorkerTool = tools.find((tool) => tool.name === "create_worker");
+  expect(
+    (
+      createWorkerTool?.inputSchema as {
+        properties?: {
+          preset?: { type?: string; enum?: Array<string> };
+          workspaceAccess?: { type?: string; enum?: Array<string> };
+        };
+      }
+    )?.properties?.preset,
+  ).toEqual({ type: "string" });
+  expect(
+    (
+      createWorkerTool?.inputSchema as {
+        properties?: {
+          workspaceAccess?: { type?: string; enum?: Array<string> };
+          modelContextWindow?: {
+            type?: string;
+            minimum?: number;
+            multipleOf?: number;
+          };
+          modelAutoCompactTokenLimit?: {
+            type?: string;
+            minimum?: number;
+            multipleOf?: number;
+          };
+        };
+      }
+    )?.properties?.workspaceAccess,
+  ).toEqual({
+    type: "string",
+    enum: ["read-only", "workspace-write"],
+  });
+  expect(
+    (
+      createWorkerTool?.inputSchema as {
+        properties?: Record<string, unknown>;
+      }
+    )?.properties?.modelContextWindow,
+  ).toEqual({ type: "number", minimum: 1, multipleOf: 1 });
+  expect(
+    (
+      createWorkerTool?.inputSchema as {
+        properties?: Record<string, unknown>;
+      }
+    )?.properties?.modelAutoCompactTokenLimit,
+  ).toEqual({ type: "number", minimum: 1, multipleOf: 1 });
+  const workerReadTool = tools.find((tool) => tool.name === "worker_read");
+  const workerListTool = tools.find((tool) => tool.name === "worker_list");
+  expect(workerListTool?.description).toContain("latestMessage");
+  expect(workerListTool?.description).toContain("100 Unicode code points");
+  expect(workerReadTool?.description).toContain("latest five turns");
+  expect(workerReadTool?.description).toContain("truncate");
+  expect(workerReadTool?.inputSchema).toEqual({
+    type: "object",
+    properties: {
+      name: { type: "string" },
+      limit: { type: "number" },
+      truncate: { type: "number" },
+    },
+    required: ["name"],
+    additionalProperties: false,
+  });
+  const workerSendTool = tools.find((tool) => tool.name === "worker_send");
+  expect(workerSendTool?.description).toContain("FIFO");
+  expect(workerSendTool?.description).toContain("active Worker turn");
+  expect(workerSendTool?.description).toContain('dispatchMode: "steer"');
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "memory_read", arguments: { path: "AGENTS.md" } },
+    }),
+  );
+  expect(writes[2]).toMatchObject({
+    id: 3,
+    result: {
+      isError: false,
+      content: [{ type: "text", text: "# Guidance\n" }],
+      structuredContent: { status: "succeeded", markdown: "# Guidance\n" },
+    },
+  });
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "memory_read",
+        arguments: { path: "AGENTS.md", ownerId: "model-supplied" },
+      },
+    }),
+  );
+  expect(writes[3]).toMatchObject({
+    id: 4,
+    error: { message: "Unknown memory_read argument: ownerId" },
+  });
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "worker_read",
+        arguments: { workerId: "worker-1" },
+      },
+    }),
+  );
+  expect(writes[4]).toMatchObject({
+    id: 5,
+    error: { message: "Unknown worker_read argument: workerId" },
+  });
+});
+
+test("forwards Worker tool arguments and the MCP request id", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push(body);
+      return response({ accepted: true, operation: body.operation });
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: {
+        name: "create_worker",
+        arguments: {
+          preset: "Research Worker",
+          model: "inherit-owner",
+          effort: "inherit-owner",
+          modelContextWindow: 64000,
+          modelAutoCompactTokenLimit: 56000,
+          system_prompt: "Inspect current API behavior.",
+          task: "Inspect the API",
+          message: "Inspect current API behavior.",
+        },
+      },
+    }),
+  );
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "worker_list", arguments: {} },
+    }),
+  );
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: {
+        name: "worker_read",
+        arguments: { name: "Alice", limit: 3, truncate: 120 },
+      },
+    }),
+  );
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 14,
+      method: "tools/call",
+      params: {
+        name: "worker_send",
+        arguments: { name: "Alice", message: "Continue the inspection" },
+      },
+    }),
+  );
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 15,
+      method: "tools/call",
+      params: {
+        name: "worker_interrupt",
+        arguments: { name: "Alice" },
+      },
+    }),
+  );
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 16,
+      method: "tools/call",
+      params: {
+        name: "worker_preset_read",
+        arguments: { preset: "Research Worker" },
+      },
+    }),
+  );
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 17,
+      method: "tools/call",
+      params: {
+        name: "artifact_list",
+        arguments: { workerName: " Alice ", archived: true },
+      },
+    }),
+  );
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 18,
+      method: "tools/call",
+      params: {
+        name: "artifact_list",
+        arguments: { workerName: " ", archived: false },
+      },
+    }),
+  );
+
+  expect(requests).toEqual([
+    {
+      operation: "create_worker",
+      stage: "execute",
+      preset: "Research Worker",
+      model: "inherit-owner",
+      effort: "inherit-owner",
+      modelContextWindow: 64000,
+      modelAutoCompactTokenLimit: 56000,
+      systemPrompt: "Inspect current API behavior.",
+      task: "Inspect the API",
+      message: "Inspect current API behavior.",
+      requestId: "11",
+    },
+    { operation: "worker_list", stage: "execute" },
+    {
+      operation: "worker_read",
+      stage: "execute",
+      name: "Alice",
+      limit: 3,
+      truncate: 120,
+    },
+    {
+      operation: "worker_send",
+      stage: "execute",
+      name: "Alice",
+      message: "Continue the inspection",
+    },
+    {
+      operation: "worker_interrupt",
+      stage: "execute",
+      name: "Alice",
+    },
+    {
+      operation: "worker_preset_read",
+      stage: "execute",
+      preset: "Research Worker",
+    },
+    {
+      operation: "artifact_list",
+      stage: "execute",
+      workerName: " Alice ",
+      archived: true,
+    },
+    {
+      operation: "artifact_list",
+      stage: "execute",
+      workerName: " ",
+      archived: false,
+    },
+  ]);
+  expect(writes).toHaveLength(8);
+  expect(writes.map((write) => write.id)).toEqual([
+    11, 12, 13, 14, 15, 16, 17, 18,
+  ]);
+});
+
+test("rejects invalid Worker context token arguments at the MCP boundary", async () => {
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => writes.push(message),
+  });
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 21,
+      method: "tools/call",
+      params: {
+        name: "create_worker",
+        arguments: {
+          preset: "Research Worker",
+          task: "Inspect",
+          message: "Inspect",
+          modelContextWindow: 0,
+        },
+      },
+    }),
+  );
+  expect(writes[0]).toMatchObject({
+    id: 21,
+    error: { message: expect.stringContaining("must be at least 1") },
+  });
+});
+
+test("filters Owner-only tools from a Worker MCP session", async () => {
+  const ownerWrites: Array<Record<string, unknown>> = [];
+  const workerWrites: Array<Record<string, unknown>> = [];
+  const owner = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "owner-token",
+    write: (message) => ownerWrites.push(message),
+  });
+  const worker = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "worker-token",
+    allowedToolNames: [
+      "memory_list",
+      "memory_read",
+      "worker_notify_owner",
+      "artifact_submit",
+    ],
+    write: (message) => workerWrites.push(message),
+  });
+
+  await owner.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  );
+  await worker.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+  );
+  const ownerTools = (
+    (ownerWrites[0]?.result as { tools?: Array<{ name: string }> } | undefined)
+      ?.tools ?? []
+  ).map((tool) => tool.name);
+  const workerTools = (
+    (workerWrites[0]?.result as { tools?: Array<{ name: string }> } | undefined)
+      ?.tools ?? []
+  ).map((tool) => tool.name);
+  expect(ownerTools).toContain("sync_owner_to_source");
+  expect(ownerTools).not.toContain("worker_notify_owner");
+  expect(workerTools).not.toContain("sync_owner_to_source");
+  expect(workerTools).toContain("worker_notify_owner");
+  expect(workerTools).toEqual([
+    "memory_list",
+    "memory_read",
+    "worker_notify_owner",
+    "artifact_submit",
+  ]);
+});
+
+test("frames worker_notify_owner with only its message", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "worker-token",
+    allowedToolNames: allowedMcpToolNamesForKind("worker"),
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return response({
+        accepted: true,
+      });
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "worker_notify_owner",
+        arguments: { message: "Progress is ready" },
+      },
+    }),
+  );
+
+  expect(requests).toEqual([
+    {
+      operation: "worker_notify_owner",
+      stage: "execute",
+      message: "Progress is ready",
+    },
+  ]);
+  expect(writes[0]).toMatchObject({
+    id: 1,
+    result: {
+      isError: false,
+      structuredContent: {
+        accepted: true,
+      },
+    },
+  });
+});
+
+test("temporary or unknown MCP kinds do not receive worker_notify_owner", () => {
+  expect(allowedMcpToolNamesForKind("temporary")).not.toContain(
+    "worker_notify_owner",
+  );
+  expect(allowedMcpToolNamesForKind("temporary")).toEqual([]);
+  expect(allowedMcpToolNamesForKind(undefined)).toEqual([]);
+});
+
+test("Worker MCP subprocess tools/list uses the configured Worker kind", () => {
+  const output = execFileSync(
+    process.execPath,
+    ["--import", "tsx", "src/mcp.ts"],
+    {
+      cwd: process.cwd(),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        OWNERFLOW_MCP_ENDPOINT: "http://127.0.0.1/internal",
+        OWNERFLOW_MCP_TOKEN: "test-token",
+        OWNERFLOW_MCP_KIND: "worker",
+      },
+      input:
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/list",
+          params: {},
+        }) + "\n",
+    },
+  );
+  const response = JSON.parse(output.trim()) as {
+    result?: { tools?: Array<{ name: string }> };
+  };
+  const names = (response.result?.tools ?? []).map((tool) => tool.name);
+
+  expect(names).toEqual([
+    "memory_list",
+    "memory_read",
+    "worker_notify_owner",
+    "artifact_submit",
+  ]);
+});
+
+test("accepts dynamic preset names without a static enum", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return response({ accepted: true });
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 16,
+      method: "tools/call",
+      params: {
+        name: "create_worker",
+        arguments: {
+          preset: "New User Preset",
+          task: "Inspect",
+          message: "Inspect the code.",
+        },
+      },
+    }),
+  );
+
+  expect(requests).toEqual([
+    {
+      operation: "create_worker",
+      stage: "execute",
+      preset: "New User Preset",
+      task: "Inspect",
+      message: "Inspect the code.",
+      requestId: "16",
+    },
+  ]);
+  expect(writes[0]).toMatchObject({
+    id: 16,
+    result: { isError: false },
+  });
+});
+
+test("keeps delete pending until parent elicitation accepts, and reports rejection", async () => {
+  let callCount = 0;
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      callCount += 1;
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      if (body.stage === "prepare") {
+        return response({
+          status: "awaiting_approval",
+          operation: "delete",
+          path: "FlowMemory/note.md",
+          message: "Approve deleting FlowMemory/note.md",
+        });
+      }
+      return response({
+        status: "succeeded",
+        operation: "delete",
+        path: "FlowMemory/note.md",
+        message: "Project Memory delete succeeded and the tree was refreshed",
+      });
+    },
+  });
+
+  const accepted = session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "memory_delete",
+        arguments: { path: "FlowMemory/note.md", expectedMarkdown: "body\n" },
+      },
+    }),
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({
+    method: "elicitation/create",
+    params: { message: "Approve deleting FlowMemory/note.md" },
+  });
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: writes[0]?.id,
+      result: { action: "accept", content: { confirm: true } },
+    }),
+  );
+  await accepted;
+  expect(callCount).toBe(2);
+  expect(writes.at(-1)).toMatchObject({ id: 4, result: { isError: false } });
+
+  const declinedWrites: Array<Record<string, unknown>> = [];
+  const declined = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => declinedWrites.push(message),
+    fetchImpl: async () =>
+      response({
+        status: "rejected",
+        operation: "delete",
+        path: "FlowMemory/note.md",
+        message: "Project Memory delete was declined or cancelled",
+      }),
+  });
+  const rejected = declined.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "memory_delete",
+        arguments: { path: "FlowMemory/note.md", expectedMarkdown: "body\n" },
+      },
+    }),
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await declined.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: declinedWrites[0]?.id,
+      result: { action: "decline", content: null },
+    }),
+  );
+  await rejected;
+  expect(declinedWrites.at(-1)).toMatchObject({
+    id: 5,
+    result: { isError: true, structuredContent: { status: "rejected" } },
+  });
+
+  let cancelledCalls = 0;
+  const cancelledWrites: Array<Record<string, unknown>> = [];
+  const cancelled = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => cancelledWrites.push(message),
+    fetchImpl: async (_input, init) => {
+      cancelledCalls += 1;
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return response({
+        status: body.stage === "prepare" ? "awaiting_approval" : "rejected",
+        operation: "delete",
+        path: "FlowMemory/note.md",
+        message:
+          body.stage === "prepare"
+            ? "Approve deleting FlowMemory/note.md"
+            : "Project Memory delete was declined or cancelled",
+      });
+    },
+  });
+  const cancelledDelete = cancelled.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "memory_delete",
+        arguments: { path: "FlowMemory/note.md", expectedMarkdown: "body\n" },
+      },
+    }),
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await cancelled.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: cancelledWrites[0]?.id,
+      result: { action: "cancel", content: null },
+    }),
+  );
+  await cancelledDelete;
+  expect(cancelledCalls).toBe(2);
+  expect(cancelledWrites.at(-1)).toMatchObject({
+    id: 6,
+    result: { isError: true, structuredContent: { status: "rejected" } },
+  });
+});

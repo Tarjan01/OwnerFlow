@@ -1,0 +1,631 @@
+import type {
+  Agent,
+  BrowserState,
+  Conversation,
+  McpElicitationSchema,
+  McpServerElicitationRequestResponse,
+  ModelCatalogModel,
+  ModelCatalogState,
+  PermissionsApprovalResponse,
+  Project,
+  PromptCatalogEntry,
+  PromptCatalogSnapshot,
+  Worker,
+  WorkerPreset,
+  WorkerPresetCatalogSnapshot,
+  WorkerPresetRecord,
+  WorkerPresetSummary,
+  WorkerWorkspaceAccess,
+  TemporarySession,
+  TemporarySessionPermissionProfile,
+  TemporarySessionEffectivePolicy,
+  RuntimeState,
+  SystemSettingsSnapshot,
+  TimelineActionItem,
+  TimelineItem,
+  ToolRequestUserInputAnswer,
+  UserDispatchMode,
+} from "./domain";
+import type {
+  OwnerDeleteWorktreeMode,
+  PersistedProjectV1,
+  PersistedStateV1,
+} from "./persisted";
+import type {
+  ArtifactArchiveMetadata,
+  ArtifactDocumentContent,
+  ArtifactDocumentMetadata,
+  ArtifactStorageConfig,
+  ArtifactStorageMode,
+} from "./artifacts";
+
+export type JsonValue =
+  null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
+
+export type ContextSource =
+  | "ownerflow-persisted"
+  | "ownerflow-runtime"
+  | "source-repository"
+  | "codex-app-server"
+  | "provider-managed";
+
+export type ContextRole =
+  | "developer-instruction"
+  | "profile-prompt"
+  | "project-instruction"
+  | "runtime-setting"
+  | "skill"
+  | "mcp-server"
+  | "effective-config"
+  | "provider-instruction";
+
+export type ContextTemporalScope =
+  "historical-exact" | "current-effective" | "inherited" | "unavailable";
+
+export type ContextSectionStatus =
+  "available" | "empty" | "unavailable" | "error";
+
+export interface ContextRecord {
+  label: string;
+  source: ContextSource;
+  role: ContextRole;
+  temporalScope: ContextTemporalScope;
+  value?: JsonValue;
+  detail?: string;
+}
+
+export interface ContextSection {
+  status: ContextSectionStatus;
+  records: ContextRecord[];
+  message?: string;
+}
+
+export interface ContextTargetIdentity {
+  kind: "owner" | "worker" | "temporary-session";
+  id: string;
+  displayName: string;
+  threadId?: string;
+  projectId?: string;
+}
+
+export interface ContextSnapshotResponse {
+  target: ContextTargetIdentity;
+  developerInstructions: ContextSection;
+  profilePrompt: ContextSection;
+  runtimeInputs: ContextSection;
+  projectMemory: ContextSection;
+  skills: ContextSection;
+  mcpServers: ContextSection;
+  effectiveConfig: ContextSection;
+  providerManagedInstructions: ContextSection;
+}
+
+export interface ContextHistoryResponse {
+  threadId?: string;
+  status: "available" | "unavailable" | "error";
+  data?: JsonValue;
+  message?: string;
+}
+
+export interface DiagnosticsRecord {
+  timestamp: string;
+  severity: "info" | "warn" | "error";
+  component: "server" | "runtime" | "app-server" | "logger";
+  event: string;
+  requestId?: string;
+  appServerRequestId?: string;
+  projectId?: string;
+  ownerId?: string;
+  sessionId?: string;
+  threadId?: string;
+  turnId?: string;
+  itemId?: string;
+  detail?: string;
+  category?: string;
+  upstreamStatus?: number;
+  direction?: "incoming" | "outgoing";
+  method?: string;
+  operation?:
+    "list" | "read" | "create" | "update" | "delete" | "sync_owner_to_source";
+  actorKind?: "owner" | "worker";
+  actorId?: string;
+  relativePath?: string;
+  sourceBranch?: string;
+  ownerBranch?: string;
+  sourceHeadBefore?: string | null;
+  sourceHeadAfter?: string | null;
+  ownerHead?: string | null;
+  memoryCommit?: string;
+  changedPaths?: string[];
+  conflicts?: string[];
+  outcome?:
+    | "succeeded"
+    | "blocked"
+    | "conflict"
+    | "rejected"
+    | "failed"
+    | "awaiting_approval";
+}
+
+export type OwnerSyncStatus = "succeeded" | "blocked" | "conflict" | "failed";
+
+export interface OwnerSyncResult {
+  status: OwnerSyncStatus;
+  operation: "sync_owner_to_source";
+  message: string;
+  sourceBranch?: string;
+  ownerBranch?: string;
+  sourceHeadBefore?: string | null;
+  sourceHeadAfter?: string | null;
+  ownerHead?: string | null;
+  memoryCommit?: string;
+  changedPaths?: string[];
+  conflicts?: string[];
+}
+
+export interface DiagnosticsResponse {
+  records: DiagnosticsRecord[];
+  skippedRecordCount: number;
+  omittedRawTraceCount: number;
+  scannedByteCount: number;
+  tailWindowBytes: number;
+}
+
+export interface ApiErrorResponse {
+  error: string;
+  detail?: string;
+  code?: string;
+}
+
+export interface RepositoryInspectionRequest {
+  repoPath: string;
+}
+
+export interface RepositoryInspectionResponse {
+  repoPath: string;
+  canonicalRoot: string;
+  commonDir: string;
+  currentBranch: string | null;
+  currentHead: string | null;
+  shortHead: string | null;
+  clean: boolean;
+  dirtyPaths: Array<string>;
+  isBare: boolean;
+  alreadyTrusted: boolean;
+  trustKeyPath: string;
+  alreadyImported?: boolean;
+  existingProjectId?: string;
+  existingProjectName?: string;
+  existingProjectOpen?: boolean;
+}
+
+export interface ImportProjectRequest {
+  repoPath: string;
+  projectName: string;
+  canonicalRoot: string;
+  expectedHead: string | null;
+}
+
+export interface ImportProjectResponse {
+  project: Project;
+  inspection: RepositoryInspectionResponse;
+}
+
+export interface CloseProjectRequest {
+  clientCloseProjectId: string;
+}
+
+export interface CloseProjectResponse {
+  accepted: boolean;
+  project: Project;
+  clientCloseProjectId: string;
+}
+
+export interface ProjectMemoryDocumentResponse {
+  id: string;
+  title: string;
+  markdown: string;
+}
+
+export interface CreateOwnerRequest {
+  clientCreateOwnerId: string;
+  model: string;
+  effort?: string;
+  presetId?: string;
+  name: string;
+  prompt: string;
+}
+
+export interface CreateOwnerResponse {
+  project: Project;
+  owner: Agent;
+}
+
+export interface CreateWorkerRequest {
+  clientCreateWorkerId: string;
+  task: string;
+  message: string;
+  preset?: string;
+  custom?: string;
+  model?: string;
+  effort?: string;
+  systemPrompt?: string;
+  workspaceAccess?: WorkerWorkspaceAccess;
+  modelContextWindow?: number;
+  modelAutoCompactTokenLimit?: number;
+}
+
+export interface ArtifactStorageConfigResponse extends ArtifactStorageConfig {}
+
+export interface ArtifactStorageConfigRequest {
+  mode: ArtifactStorageMode;
+}
+
+export interface ArtifactListResponse {
+  artifacts: Array<ArtifactDocumentMetadata | ArtifactArchiveMetadata>;
+  archived: boolean;
+}
+
+export type ArtifactReadResponse = ArtifactDocumentContent;
+
+export interface CreateWorkerResponse {
+  accepted: boolean;
+  project: Project;
+  worker: Worker;
+  clientCreateWorkerId: string;
+  error?: string;
+}
+
+export interface WorkerSummary {
+  name: string;
+  task: string;
+  status: string;
+  presetId: string;
+  model: string;
+  effort?: string;
+  workspaceAccess: string;
+  createdAt: string;
+  latestMessage?: string;
+}
+
+export interface WorkerListResponse {
+  accepted: boolean;
+  ownerId: string;
+  workers: WorkerSummary[];
+}
+
+export interface WorkerPresetListResponse {
+  accepted: boolean;
+  presets: WorkerPresetSummary[];
+}
+
+export interface WorkerPresetReadRequest {
+  name: string;
+}
+
+export interface WorkerPresetDraftConfirmRequest {
+  expectedUpdatedAt: string;
+}
+
+export interface WorkerPresetReadResponse {
+  accepted: boolean;
+  preset?: WorkerPresetRecord;
+  error?: string;
+}
+
+export type WorkerPresetFields = Pick<
+  WorkerPreset,
+  | "name"
+  | "model"
+  | "effort"
+  | "prompt"
+  | "workspaceAccess"
+  | "modelContextWindow"
+  | "modelAutoCompactTokenLimit"
+>;
+
+export interface WorkerPresetCreateRequest extends WorkerPresetFields {}
+
+export interface WorkerPresetUpdateRequest extends WorkerPresetFields {
+  expectedUpdatedAt: string;
+}
+
+export interface WorkerPresetDeleteRequest {
+  expectedUpdatedAt: string;
+}
+
+export interface WorkerPresetResetRequest {
+  expectedUpdatedAt?: string;
+}
+
+export interface WorkerPresetCatalogEnvelope {
+  catalog: WorkerPresetCatalogSnapshot;
+}
+
+export interface WorkerPresetMutationResponse {
+  preset: WorkerPresetRecord;
+  catalog: WorkerPresetCatalogSnapshot;
+}
+
+export interface WorkerReadRequest {
+  name: string;
+  limit?: number;
+  truncate?: number;
+}
+
+export interface WorkerReadMessage {
+  role: "input" | "worker";
+  text: string;
+}
+
+export interface WorkerReadResponse {
+  accepted: boolean;
+  messages?: WorkerReadMessage[];
+  error?: string;
+}
+
+export interface WorkerSendRequest {
+  workerId: string;
+  body: string;
+}
+
+export interface WorkerSendResponse {
+  accepted: boolean;
+  worker: Worker;
+  turnId?: string;
+  clientUserMessageId?: string;
+  dispatchMode?: UserDispatchMode;
+  outcome?: "queued" | "accepted";
+  queued?: boolean;
+  error?: string;
+}
+
+export interface WorkerInterruptResponse {
+  accepted: boolean;
+  worker: Worker;
+  turnId?: string;
+  error?: string;
+}
+
+export interface CloseWorkerRequest {
+  clientCloseWorkerId: string;
+}
+
+export interface CloseWorkerResponse {
+  accepted: boolean;
+  project: Project;
+  workerName: string;
+  clientCloseWorkerId: string;
+  archivedArtifacts: ArtifactArchiveMetadata[];
+  error?: string;
+}
+
+export interface SendMessageRequest {
+  clientUserMessageId: string;
+  body: string;
+  /** Optional only for legacy callers; Web and CLI always send it. */
+  dispatchMode?: UserDispatchMode;
+}
+
+export interface SendMessageResponse {
+  accepted: boolean;
+  turnId?: string;
+  clientUserMessageId: string;
+  dispatchMode?: UserDispatchMode;
+  outcome?: "queued" | "accepted";
+  queued?: boolean;
+  error?: string;
+}
+
+export interface RetryQueuedMessageResponse {
+  accepted: boolean;
+  clientUserMessageId: string;
+  dispatchMode: "queue";
+  outcome?: "queued" | "accepted";
+  queued?: boolean;
+  turnId?: string;
+  error?: string;
+}
+
+export interface RemoveQueuedMessageResponse {
+  accepted: boolean;
+  clientUserMessageId: string;
+  removed: boolean;
+  error?: string;
+}
+
+export interface InterruptOwnerResponse {
+  accepted: boolean;
+  turnId?: string;
+  error?: string;
+}
+
+export interface UpdateOwnerModelRequest {
+  clientSetOwnerModelId: string;
+  model: string;
+  effort?: string;
+}
+
+export interface UpdateOwnerModelResponse {
+  accepted: boolean;
+  project: Project;
+  owner: Agent;
+  clientSetOwnerModelId: string;
+  model: string;
+  effort: string;
+  error?: string;
+}
+
+export interface DeleteOwnerRequest {
+  clientDeleteOwnerId: string;
+  worktreeMode: OwnerDeleteWorktreeMode;
+  confirmRemoval?: boolean;
+  confirmDiscardChanges?: boolean;
+}
+
+export interface DeleteOwnerResponse {
+  accepted: boolean;
+  project: Project;
+  ownerId: string;
+  worktreeMode: OwnerDeleteWorktreeMode;
+  worktreeRemoved: boolean;
+  error?: string;
+}
+
+export interface CompactOwnerRequest {
+  clientCompactionId: string;
+}
+
+export interface CompactOwnerResponse {
+  accepted: boolean;
+  ownerId: string;
+  threadId: string;
+  clientCompactionId: string;
+}
+
+export interface CreateTemporarySessionRequest {
+  clientCreateTemporarySessionId: string;
+  title: string;
+  presetKind: "owner" | "worker";
+  presetId: string;
+  model: string;
+  effort?: string;
+  permissions: TemporarySessionPermissionProfile;
+}
+
+export interface CreateTemporarySessionResponse {
+  session: TemporarySession;
+}
+
+export interface SendTemporarySessionMessageRequest {
+  clientUserMessageId: string;
+  body: string;
+  /** Optional only for legacy callers; Web and CLI always send it. */
+  dispatchMode?: UserDispatchMode;
+}
+
+export interface SendTemporarySessionMessageResponse {
+  accepted: boolean;
+  turnId?: string;
+  clientUserMessageId: string;
+  dispatchMode?: UserDispatchMode;
+  outcome?: "queued" | "accepted";
+  queued?: boolean;
+  error?: string;
+}
+
+export interface InterruptTemporarySessionResponse {
+  accepted: boolean;
+  turnId?: string;
+  error?: string;
+}
+
+export interface CloseTemporarySessionRequest {
+  clientCloseTemporarySessionId: string;
+}
+
+export interface CloseTemporarySessionResponse {
+  accepted: boolean;
+  session: TemporarySession;
+  clientCloseTemporarySessionId: string;
+}
+
+export interface ResumeTemporarySessionRequest {
+  clientResumeTemporarySessionId: string;
+}
+
+export interface ResumeTemporarySessionResponse {
+  accepted: boolean;
+  session: TemporarySession;
+  clientResumeTemporarySessionId: string;
+}
+
+export interface ActionResponseRequest {
+  actionKind: TimelineActionItem["actionKind"];
+  response:
+    | { decision: unknown }
+    | PermissionsApprovalResponse
+    | { answers: Record<string, { answers: Array<string> } | undefined> }
+    | McpServerElicitationRequestResponse;
+}
+
+export interface ActionResponseResult {
+  actionId: string;
+  accepted: boolean;
+  error?: string;
+}
+
+export interface StateResponse {
+  state: BrowserState;
+}
+
+export interface StateEnvelope {
+  revision: number;
+  state: BrowserState;
+}
+
+export interface SystemSettingsEnvelope {
+  revision: number;
+  settings: SystemSettingsSnapshot;
+}
+
+export interface PromptCatalogEnvelope {
+  prompts: PromptCatalogSnapshot;
+}
+
+export interface UpdatePromptRequest {
+  expectedText: string;
+  text: string;
+}
+
+export interface UpdatePromptResponse {
+  prompt: PromptCatalogEntry;
+}
+
+export interface CoordinatorEvent {
+  revision: number;
+  type:
+    | "runtime.changed"
+    | "project.upserted"
+    | "project.removed"
+    | "selection.changed"
+    | "timeline.upserted"
+    | "action.changed"
+    | "action.resolved"
+    | "temporarySession.upserted"
+    | "temporarySession.removed";
+  projectId?: string;
+  sessionId?: string;
+  conversationId?: string;
+  item?: TimelineItem;
+  actionId?: string;
+  runtime?: RuntimeState;
+  project?: Project;
+  session?: TemporarySession;
+  selection?: {
+    projectId: string;
+    selection: Project["selection"];
+  };
+}
+
+export type {
+  Agent,
+  BrowserState,
+  Conversation,
+  McpElicitationSchema,
+  PersistedProjectV1,
+  PersistedStateV1,
+  Project,
+  PromptCatalogEntry,
+  PromptCatalogSnapshot,
+  TemporarySession,
+  TemporarySessionPermissionProfile,
+  TemporarySessionEffectivePolicy,
+  RuntimeState,
+  TimelineActionItem,
+  TimelineItem,
+  ToolRequestUserInputAnswer,
+  ModelCatalogModel,
+  ModelCatalogState,
+  SystemSettingsSnapshot,
+};
