@@ -477,10 +477,14 @@ export class AppServerClient {
     this.childClosePromise = new Promise((resolve) => {
       this.resolveChildClose = resolve;
     });
-    this.child = spawn("codex", ["app-server", "--stdio"], {
-      env: options.env ?? process.env,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    this.child = spawn(
+      "codex",
+      ["app-server", "--stdio", "--disable", "multi_agent"],
+      {
+        env: options.env ?? process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
 
     this.child.stdout.setEncoding("utf8");
     this.child.stderr.setEncoding("utf8");
