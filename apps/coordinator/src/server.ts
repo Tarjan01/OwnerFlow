@@ -314,11 +314,24 @@ function parseWorkerPresetFields(value: unknown): WorkerPresetFields {
     value,
     "modelAutoCompactTokenLimit",
   );
+  const ownerDescription = value.ownerDescription;
+  if (
+    ownerDescription !== undefined &&
+    (typeof ownerDescription !== "string" ||
+      Array.from(ownerDescription.trim()).length > 600)
+  ) {
+    throw new RequestValidationError(
+      "ownerDescription must be at most 600 characters",
+    );
+  }
   return {
     name: requireNonEmptyString(value, "name"),
     model: requireNonEmptyString(value, "model"),
     effort: requireNonEmptyString(value, "effort"),
     prompt: requireNonEmptyString(value, "prompt"),
+    ...(ownerDescription === undefined
+      ? {}
+      : { ownerDescription: ownerDescription.trim() }),
     workspaceAccess,
     ...(modelContextWindow === undefined ? {} : { modelContextWindow }),
     ...(modelAutoCompactTokenLimit === undefined

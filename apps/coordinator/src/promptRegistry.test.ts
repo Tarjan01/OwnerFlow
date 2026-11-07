@@ -17,6 +17,10 @@ describe("prompt registry", () => {
     expect(rendered).toContain("Owner: Frontend Owner");
     expect(rendered).not.toContain("Role:");
     expect(rendered).toContain("Keep the UI concise and truthful.");
+    expect(rendered).toContain("you must first start");
+    expect(rendered).toMatch(
+      /clear goal, file scope, and acceptance\s+criteria/,
+    );
     expect(rendered).toContain("worker_preset_read");
     expect(rendered).toContain("worker_preset_list");
     expect(rendered).not.toContain("implementation-worker");

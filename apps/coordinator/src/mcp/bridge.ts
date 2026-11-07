@@ -360,6 +360,9 @@ function summarizeWorkerPreset(preset: WorkerPreset): WorkerPresetSummary {
     name: preset.name,
     model: preset.model,
     effort: preset.effort,
+    ...(preset.ownerDescription
+      ? { ownerDescription: preset.ownerDescription }
+      : {}),
     workspaceAccess: preset.workspaceAccess,
     ...(preset.modelContextWindow === undefined
       ? {}
@@ -927,6 +930,9 @@ export class McpBridgeController {
           name: preset.name,
           model: preset.model,
           effort: preset.effort,
+          ...(preset.ownerDescription
+            ? { ownerDescription: preset.ownerDescription }
+            : {}),
           prompt: preset.prompt,
           workspaceAccess: preset.workspaceAccess,
           ...(preset.modelContextWindow === undefined

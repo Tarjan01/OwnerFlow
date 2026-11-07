@@ -155,6 +155,7 @@ function ContextSectionView({
             {record.value !== undefined ? (
               record.role === "developer-instruction" ||
               record.role === "profile-prompt" ||
+              record.role === "application-context" ||
               typeof record.value === "object" ? (
                 <details>
                   <summary>Show value</summary>
@@ -467,6 +468,7 @@ export function ContextInspector({
     ? ([
         ["Developer instruction", context.data.developerInstructions],
         ["Profile prompt", context.data.profilePrompt],
+        ["OwnerFlow application context", context.data.applicationContext],
         ["OwnerFlow inputs", context.data.runtimeInputs],
         ["Project Memory", context.data.projectMemory],
         ["Skills", context.data.skills],

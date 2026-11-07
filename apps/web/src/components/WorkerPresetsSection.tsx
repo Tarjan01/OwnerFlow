@@ -44,6 +44,7 @@ const emptyDraft: WorkerPresetFields = {
   model: WORKER_PRESET_INHERIT_OWNER,
   effort: WORKER_PRESET_INHERIT_OWNER,
   prompt: "",
+  ownerDescription: "",
   workspaceAccess: "read-only",
 };
 
@@ -53,10 +54,17 @@ function parseOptionalTokenLimit(value: string): number | undefined {
 }
 
 function fieldsForSave(fields: WorkerPresetFields): WorkerPresetFields {
-  const { modelContextWindow, modelAutoCompactTokenLimit, ...baseFields } =
-    fields;
+  const {
+    modelContextWindow,
+    modelAutoCompactTokenLimit,
+    ownerDescription,
+    ...baseFields
+  } = fields;
   return {
     ...baseFields,
+    ...(ownerDescription?.trim()
+      ? { ownerDescription: ownerDescription.trim() }
+      : {}),
     ...(modelContextWindow === undefined ? {} : { modelContextWindow }),
     ...(modelAutoCompactTokenLimit === undefined
       ? {}
@@ -112,6 +120,7 @@ export function WorkerPresetsSection({
       model: preset.model,
       effort: preset.effort,
       prompt: preset.prompt,
+      ownerDescription: preset.ownerDescription ?? "",
       workspaceAccess: preset.workspaceAccess,
       ...(preset.modelContextWindow === undefined
         ? {}
@@ -398,6 +407,18 @@ export function WorkerPresetsSection({
             />
           </label>
           <label className="worker-preset-editor__prompt">
+            <span>Owner description</span>
+            <textarea
+              className="prompt-editor__input"
+              value={draft.ownerDescription ?? ""}
+              onChange={(event) =>
+                setField("ownerDescription", event.target.value)
+              }
+              rows={3}
+              disabled={saving}
+            />
+          </label>
+          <label className="worker-preset-editor__prompt">
             <span>Prompt</span>
             <textarea
               className="prompt-editor__input"
@@ -451,6 +472,11 @@ export function WorkerPresetsSection({
                   {preset.modelAutoCompactTokenLimit === undefined
                     ? ""
                     : ` · compact ${preset.modelAutoCompactTokenLimit} tokens`}
+                </p>
+                <p className="worker-preset-row__prompt">
+                  {preset.ownerDescription
+                    ? `Owner: ${previewPrompt(preset.ownerDescription)}`
+                    : null}
                 </p>
                 <p className="worker-preset-row__prompt">
                   {previewPrompt(preset.prompt)}

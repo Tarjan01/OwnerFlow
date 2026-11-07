@@ -43,6 +43,10 @@ export type ContextTargetSnapshot =
 export interface ContextServiceHost {
   isAppServerAvailable(): boolean;
   appServerUnavailableMessage(fallback?: string): string;
+  getOwnerApplicationContext(
+    projectId: string,
+    ownerId: string,
+  ): Promise<string>;
   readThread(threadId: string): Promise<unknown>;
   getWorkerArtifactStagingPath(
     projectId: string,
@@ -205,9 +209,22 @@ export class ContextService {
 
     let developerInstructions: ContextSection;
     let profilePrompt: ContextSection;
+    let applicationContext: ContextSection;
     let runtimeInputs: ContextSection;
     let projectMemory: ContextSection;
     if (target.kind === "owner") {
+      applicationContext = contextSection("available", [
+        {
+          label: "OwnerFlow application context",
+          source: "ownerflow-runtime",
+          role: "application-context",
+          temporalScope: "current-effective",
+          value: await this.host.getOwnerApplicationContext(
+            target.project.id,
+            target.owner.id,
+          ),
+        },
+      ]);
       const developer = target.owner.developerContext;
       developerInstructions = developer
         ? contextSection("available", [
@@ -270,6 +287,11 @@ export class ContextService {
           : "No Project Memory metadata is available.",
       );
     } else if (target.kind === "worker") {
+      applicationContext = contextSection(
+        "empty",
+        [],
+        "Owner application context does not apply to Worker threads.",
+      );
       const developer = target.worker.developerContext;
       developerInstructions = developer
         ? contextSection("available", [
@@ -355,6 +377,11 @@ export class ContextService {
           : "No Project Memory metadata is available.",
       );
     } else {
+      applicationContext = contextSection(
+        "empty",
+        [],
+        "Owner application context does not apply to temporary sessions.",
+      );
       developerInstructions = contextSection("available", [
         {
           label: "Rendered developer instruction",
@@ -434,6 +461,7 @@ export class ContextService {
       target: identity,
       developerInstructions,
       profilePrompt,
+      applicationContext,
       runtimeInputs,
       projectMemory,
       skills: dynamicSection(skills, (skill) => ({

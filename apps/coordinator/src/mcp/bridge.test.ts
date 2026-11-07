@@ -3,6 +3,7 @@ import type {
   ArtifactDocumentMetadata,
   Project,
   SendMessageResponse,
+  WorkerPreset,
 } from "@ownerflow/shared";
 import { WORKER_MCP_TOOL_NAMES } from "@ownerflow/shared";
 import {
@@ -168,6 +169,61 @@ function registerWorkerToken(
 }
 
 describe("McpBridgeController", () => {
+  test("exposes Worker preset owner descriptions through MCP list and read", async () => {
+    const preset: WorkerPreset = {
+      recordId: "preset-research",
+      name: "Research Worker",
+      model: "inherit-owner",
+      effort: "inherit-owner",
+      prompt: "Private Worker preset prompt",
+      ownerDescription: "Researches a focused question and reports evidence.",
+      workspaceAccess: "read-only",
+      origin: "seed",
+      seedId: "research-worker",
+      createdAt: "2026-10-27T00:00:00.000Z",
+      updatedAt: "2026-10-27T00:00:00.000Z",
+    };
+    const host = createHost(createWorkerProject());
+    const controller = new McpBridgeController(
+      {
+        ...host,
+        getWorkerPreset: async (name) =>
+          name === preset.name ? preset : undefined,
+        listWorkerPresets: async () => [preset],
+      },
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_preset_list",
+      }),
+    ).resolves.toMatchObject({
+      accepted: true,
+      presets: [
+        {
+          name: "Research Worker",
+          ownerDescription:
+            "Researches a focused question and reports evidence.",
+        },
+      ],
+    });
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_preset_read",
+        preset: preset.name,
+      }),
+    ).resolves.toMatchObject({
+      accepted: true,
+      preset: {
+        name: "Research Worker",
+        ownerDescription: "Researches a focused question and reports evidence.",
+        prompt: "Private Worker preset prompt",
+      },
+    });
+  });
+
   test("returns compact Owner-scoped Worker snapshots through MCP", async () => {
     const project = createWorkerProject();
     const baseWorker = project.workers?.[0];

@@ -39,6 +39,7 @@ function context(name: string): ContextSnapshotResponse {
     },
     developerInstructions: section,
     profilePrompt: { status: "empty", records: [] },
+    applicationContext: { status: "empty", records: [] },
     runtimeInputs: { status: "empty", records: [] },
     projectMemory: { status: "empty", records: [] },
     skills: { status: "empty", records: [] },
@@ -164,6 +165,18 @@ describe("ContextInspector", () => {
         },
       ],
     };
+    response.applicationContext = {
+      status: "available",
+      records: [
+        {
+          label: "OwnerFlow application context",
+          source: "ownerflow-runtime",
+          role: "application-context",
+          temporalScope: "current-effective",
+          value: "Project: Example\nWorker: Researcher [Running]",
+        },
+      ],
+    };
     fetchOwnerContextMock.mockResolvedValue(response);
     const user = userEvent.setup();
 
@@ -188,10 +201,19 @@ describe("ContextInspector", () => {
         /OwnerFlow runtime · runtime-setting · Current\/effective/,
       ),
     ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /OwnerFlow runtime · application-context · Current\/effective/,
+      ),
+    ).toBeInTheDocument();
     await user.click(screen.getAllByText("Show value")[0]);
     expect(screen.getAllByText("Owner A").length).toBeGreaterThan(0);
     await user.click(screen.getAllByText("Show value")[1]);
     expect(screen.getByText("Exact profile text")).toBeInTheDocument();
+    await user.click(screen.getAllByText("Show value")[2]);
+    expect(
+      screen.getByText(/Worker: Researcher \[Running\]/),
+    ).toBeInTheDocument();
     expect(
       screen.getByRole("heading", {
         name: "Provider-managed instructions",

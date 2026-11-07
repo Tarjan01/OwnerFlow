@@ -111,6 +111,10 @@ import {
 import { getPromptCatalog, writePrompt } from "./promptCatalog";
 import { resolveTemporarySessionPrompt } from "./promptRegistry";
 import { WorkerPresetCatalog } from "./worker/presetCatalog";
+import {
+  buildOwnerApplicationContext,
+  OWNERFLOW_WORKER_CONTEXT_KEY,
+} from "./owner/applicationContext";
 import { MCP_SERVER_NAME } from "./mcp/constants";
 import {
   ContextService,
@@ -591,6 +595,8 @@ export class Coordinator {
       isAppServerAvailable: () => this.appServer !== null,
       appServerUnavailableMessage: (fallback) =>
         this.appServerUnavailableMessage(fallback),
+      getOwnerApplicationContext: (projectId, ownerId) =>
+        this.getOwnerApplicationContext(projectId, ownerId),
       readThread: (threadId) => {
         const appServer = this.appServer;
         if (!appServer) {
@@ -5672,6 +5678,22 @@ export class Coordinator {
     );
   }
 
+  private async getOwnerApplicationContext(
+    projectId: string,
+    ownerId: string,
+  ): Promise<string> {
+    const workerPresets = await this.workerPresetCatalog.list();
+    const project = findProjectById(this.state.projects, projectId);
+    if (!project) {
+      throw new Error("Owner application context project is unavailable");
+    }
+    return buildOwnerApplicationContext({
+      project,
+      ownerId,
+      workerPresets,
+    });
+  }
+
   async deleteOwner(
     ownerId: string,
     request: DeleteOwnerRequest,
@@ -6071,6 +6093,18 @@ export class Coordinator {
           findProjectById(this.state.projects, project.id) ?? currentProject;
         currentOwner = findAgentById(currentProject, ownerId) ?? currentOwner;
       }
+      const additionalContext =
+        currentOwner.kind === "owner"
+          ? {
+              [OWNERFLOW_WORKER_CONTEXT_KEY]: {
+                kind: "application",
+                value: await this.getOwnerApplicationContext(
+                  currentProject.id,
+                  currentOwner.id,
+                ),
+              },
+            }
+          : undefined;
       if (operationMode === "steer" && currentOwner.activeTurnId) {
         this.assertProjectLifecycleAllowsMutation(currentProject.id);
         const steerResult = await appServer.request("turn/steer", {
@@ -6084,6 +6118,7 @@ export class Coordinator {
             },
           ],
           expectedTurnId: currentOwner.activeTurnId,
+          ...(additionalContext ? { additionalContext } : {}),
         });
         const turnId = getString(getRecord(steerResult)?.turnId);
         if (!turnId) {
@@ -6189,6 +6224,7 @@ export class Coordinator {
             ? { sandboxPolicy: ownerSandboxPolicy }
             : {}
           : {}),
+        ...(additionalContext ? { additionalContext } : {}),
       });
       const turn = getRecord(startResult)?.turn;
       const turnRecord = getRecord(turn);

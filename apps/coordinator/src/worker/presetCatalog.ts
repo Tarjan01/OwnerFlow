@@ -78,11 +78,30 @@ function normalizeTokenLimit(
   return value;
 }
 
+function normalizeOwnerDescription(value: unknown): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new WorkerPresetValidationError(
+      "Worker preset ownerDescription must be a string",
+    );
+  }
+  const description = value.trim();
+  if (Array.from(description).length > 600) {
+    throw new WorkerPresetValidationError(
+      "Worker preset ownerDescription must be at most 600 characters",
+    );
+  }
+  return description;
+}
+
 function normalizeFields(fields: WorkerPresetFields): WorkerPresetFields {
   const name = fields.name.trim().normalize("NFC");
   const model = fields.model.trim();
   const effort = fields.effort.trim();
   const prompt = fields.prompt.trim();
+  const ownerDescription = normalizeOwnerDescription(fields.ownerDescription);
   const modelContextWindow = normalizeTokenLimit(
     fields.modelContextWindow,
     "modelContextWindow",
@@ -114,6 +133,7 @@ function normalizeFields(fields: WorkerPresetFields): WorkerPresetFields {
     model,
     effort,
     prompt,
+    ...(ownerDescription === undefined ? {} : { ownerDescription }),
     workspaceAccess: fields.workspaceAccess,
     ...(modelContextWindow === undefined ? {} : { modelContextWindow }),
     ...(modelAutoCompactTokenLimit === undefined
@@ -149,6 +169,8 @@ function validateCatalog(value: unknown): PersistedWorkerPresetCatalogV1 {
       typeof entry.model !== "string" ||
       typeof entry.effort !== "string" ||
       typeof entry.prompt !== "string" ||
+      (entry.ownerDescription !== undefined &&
+        typeof entry.ownerDescription !== "string") ||
       !isWorkspaceAccess(entry.workspaceAccess) ||
       (entry.origin !== "seed" && entry.origin !== "custom") ||
       typeof entry.createdAt !== "string" ||
@@ -160,6 +182,14 @@ function validateCatalog(value: unknown): PersistedWorkerPresetCatalogV1 {
         !isPositiveInteger(entry.modelAutoCompactTokenLimit))
     ) {
       throw new WorkerPresetValidationError("Worker preset catalog is invalid");
+    }
+    const normalizedDescription = normalizeOwnerDescription(
+      entry.ownerDescription,
+    );
+    if (normalizedDescription === undefined) {
+      delete entry.ownerDescription;
+    } else {
+      entry.ownerDescription = normalizedDescription;
     }
     const normalizedName = normalizeWorkerPresetName(entry.name);
     if (
@@ -185,6 +215,8 @@ function validateCatalog(value: unknown): PersistedWorkerPresetCatalogV1 {
       typeof entry.model !== "string" ||
       typeof entry.effort !== "string" ||
       typeof entry.prompt !== "string" ||
+      (entry.ownerDescription !== undefined &&
+        typeof entry.ownerDescription !== "string") ||
       !isWorkspaceAccess(entry.workspaceAccess) ||
       typeof entry.createdAt !== "string" ||
       typeof entry.updatedAt !== "string" ||
@@ -207,6 +239,14 @@ function validateCatalog(value: unknown): PersistedWorkerPresetCatalogV1 {
       throw new WorkerPresetValidationError(
         "Worker preset draft catalog is invalid",
       );
+    }
+    const normalizedDescription = normalizeOwnerDescription(
+      entry.ownerDescription,
+    );
+    if (normalizedDescription === undefined) {
+      delete entry.ownerDescription;
+    } else {
+      entry.ownerDescription = normalizedDescription;
     }
     const normalizedName = normalizeWorkerPresetName(entry.name);
     if (
@@ -303,6 +343,7 @@ export class WorkerPresetCatalog {
           existing.model !== fields.model ||
           existing.effort !== fields.effort ||
           existing.prompt !== fields.prompt ||
+          existing.ownerDescription !== fields.ownerDescription ||
           existing.workspaceAccess !== fields.workspaceAccess ||
           existing.request.task !== input.request.task ||
           existing.request.message !== input.request.message ||
@@ -369,6 +410,9 @@ export class WorkerPresetCatalog {
         model: draft.model,
         effort: draft.effort,
         prompt: draft.prompt,
+        ...(draft.ownerDescription === undefined
+          ? {}
+          : { ownerDescription: draft.ownerDescription }),
         workspaceAccess: draft.workspaceAccess,
         ...(draft.modelContextWindow === undefined
           ? {}

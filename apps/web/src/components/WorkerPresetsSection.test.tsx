@@ -11,6 +11,7 @@ const snapshot: WorkerPresetCatalogSnapshot = {
       model: "inherit-owner",
       effort: "inherit-owner",
       prompt: "Collect evidence for the Owner.",
+      ownerDescription: "Researches scoped questions and reports evidence.",
       workspaceAccess: "read-only",
       origin: "seed",
       seedId: "research-worker",
@@ -76,6 +77,7 @@ test("edits catalog records and confirms deletion with Worker identities", async
     model: "inherit-owner",
     effort: "inherit-owner",
     prompt: "Collect evidence for the Owner.",
+    ownerDescription: "Researches scoped questions and reports evidence.",
     workspaceAccess: "read-only",
     expectedUpdatedAt: "2026-10-24T10:00:00.000Z",
   });
@@ -126,12 +128,17 @@ test("creates presets and restores a deleted seed", async () => {
   await user.click(screen.getByRole("button", { name: "Add Worker preset" }));
   await user.type(screen.getByLabelText("Name"), "Focused Worker");
   await user.type(screen.getByLabelText("Prompt"), "Work on the request.");
+  await user.type(
+    screen.getByLabelText("Owner description"),
+    "Builds a scoped change.",
+  );
   await user.click(screen.getByRole("button", { name: "Save preset" }));
   expect(onCreate).toHaveBeenCalledWith({
     name: "Focused Worker",
     model: "inherit-owner",
     effort: "inherit-owner",
     prompt: "Work on the request.",
+    ownerDescription: "Builds a scoped change.",
     workspaceAccess: "read-only",
   });
 
@@ -190,6 +197,7 @@ test("edits and clears optional context token settings", async () => {
     model: "inherit-owner",
     effort: "inherit-owner",
     prompt: "Collect evidence for the Owner.",
+    ownerDescription: "Researches scoped questions and reports evidence.",
     workspaceAccess: "read-only",
     expectedUpdatedAt: "2026-10-24T10:00:00.000Z",
   });
