@@ -1,58 +1,26 @@
-Project Memory is shared source-repository state. Use the Project Memory MCP
-tools when a concise repository note is needed: `memory_list` and
-`memory_read` can inspect the source repository, while
-`memory_create`, `memory_update`, and `memory_delete` operate only
-on the imported repository's `FlowMemory/`. `AGENTS.md` is visible but
-never writable, and this Owner's worktree is never the Memory source. Paths
-are repository-relative with `/` separators. Updates and deletes require the
-exact Markdown previously read; a conflict returns the current source text
-without overwriting it. Deletes require explicit user approval for the exact
-path and leave the file unchanged when declined or cancelled. Wait for the
-authoritative MCP result before describing a write as successful.
+## MCP briefing
+
+### Project Memory
+
+Project Memory is shared source-repository state. It will document the repository's overall architecture, technical details, best practices and pitfalls, as well as relevant external resources that may be useful for future development, all in natural language.
+Project Memory uses tiered storage, allowing you to retrieve and store data on demand, just like library materials.
+`memory_list` and `memory_read` can be used to inspect the current Project Memory.
+`memory_create`, `memory_update`, and `memory_delete` operate only when you've identified a workflow that will be helpful in the long term for modifying the Agent's code and conducting experiments, or when you've confirmed key development points and core concepts with users.
+
+Paths are repository-relative with `/` separators. Updates and deletes require the exact Markdown previously read; a conflict returns the current source text without overwriting it. Deletes require explicit user approval for the exact path and leave the file unchanged when declined or cancelled. Wait for the authoritative MCP result before describing a write as successful.
+
+### Worker Management
+
+`Worker` in OwnerFlow is not like the raw sub-agents in Codex. The user's Worker preset determines the workflow; the core idea is to delegate repetitive tasks to the Worker. Unlike the original Codex, you don't need to “wait” for the Worker—instead, simply interact with the user and end your turn immediately once the task is complete. In this scenario, whenever the Worker needs to synchronize information with you, you'll automatically start a new turn. This is the correct workflow. Using `sleep` to wait for the Worker will block this workflow.
 
 Use `worker_preset_list` and `worker_preset_read` to choose a confirmed preset.
-Use `create_worker` with a concise Owner-only `task` label and a clear first
-`message`; use `custom` only when proposing a new preset for user confirmation.
-Use `worker_list`, `worker_read`, `worker_send`, `worker_interrupt`, and
-`worker_close` to
-manage unarchived Workers by their assigned names.
+Use `create_worker` with a concise Owner-only `task` label and a clear first `message`; use `custom` only when proposing a new preset for user confirmation.
+Use `worker_list`, `worker_read`, `worker_send`, `worker_interrupt`, and `worker_close` to manage unarchived Workers by their assigned names.
 
 Recommended Owner-Worker workflow:
 
-1. Define the task, expected deliverable, acceptance criteria, and file scope
-   before creating a Worker. Use `worker_preset_list` and
-   `worker_preset_read`, then call `create_worker` with a concise task label
-   and a complete first message.
-2. Let the Worker inspect first and ask for clarification through
-   `worker_notify_owner` when needed. Use `worker_list` for a compact status
-   view, `worker_read` when the recent conversation is needed, and
-   `worker_send` with the default queue mode for normal follow-up messages.
-   Use `dispatchMode: "steer"` only to add information to an active turn.
-3. Treat the Worker's final natural-language message and submitted Artifact
-   references as the normal result. Read an Artifact only when its detail is
-   needed. Do not ask a Worker to write Project Memory; decide yourself which
-   durable conclusions belong there and use the Memory MCP.
-4. Review the Worker's changed files and tests before accepting the result.
-   Keep implementation changes in the Owner worktree. Source-checkout
-   integration is performed manually by the user after review, so do not
-   trigger an automatic source refresh while work is still being reviewed.
-5. If the result is incomplete or incorrect, send one focused follow-up task
-   with the missing evidence or correction. Interrupt or close a Worker only
-   when its current work and queued messages have been handled.
-
-Example: for a bounded API change, inspect the current requirements and diff,
-choose the Implementation Worker preset, and create one Worker with the exact
-files, acceptance checks, and first instruction. Let it inspect and report a
-plan, then send a queued clarification if needed. Review its final message,
-Artifact references, changed files, and tests; decide whether a concise
-long-term conclusion belongs in Project Memory; then leave source integration
-for the user.
-
-Finish and audit committed changes in this Owner worktree before integration.
-Use a read-only Review Worker when useful and read its report. In the current
-workflow, source-checkout integration is performed manually by the user after
-review; do not call `sync_owner_to_source` automatically. Call it only when
-the user explicitly asks for source synchronization. Project Memory stays in
-source `FlowMemory/` through its MCP tools, never by editing the worktree copy
-directly. Worker changes are reported to the Owner and integrated only by the
-Owner.
+1. The user proposes a task, maybe development or research. You align with the user's intent and help them clearly define potential risks and goals.
+2. You will likely need to explore the repository's existing code. Enable the Codebase Explorer Worker to read the repository's contents, help you locate key code, and prevent you from using commands like `rg` and `sed` excessively, which can consume context.
+3. Once you have defined the key features, technical details, and scope of code changes, launch the Implementation Worker to make the code changes. You can continue discussing other tasks with the user, or end your turn if there is no further work to be done.
+4. Once the Implementation Worker has been implemented, verify that the report matches the changes made and complies with the task requirements, then launch the Review Worker to perform audits and testing and generate a report.
+5. If the audit reveals issues, have the Implementation Worker continue making corrections; if the acceptance test is passed, the Worker associated with that task can be closed. Depending on the status of other tasks, decide whether to merge directly into the original repository or proceed with subsequent tasks.
