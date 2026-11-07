@@ -17,16 +17,15 @@ describe("prompt registry", () => {
     expect(rendered).toContain("Owner: Frontend Owner");
     expect(rendered).not.toContain("Role:");
     expect(rendered).toContain("Keep the UI concise and truthful.");
-    expect(rendered).toContain("you must first start");
-    expect(rendered).toMatch(
-      /clear goal, file scope, and acceptance\s+criteria/,
-    );
+    expect(rendered).toContain("Enable the Codebase Explorer Worker");
+    expect(rendered).toContain("launch the Implementation Worker");
+    expect(rendered).toContain("Review Worker");
     expect(rendered).toContain("worker_preset_read");
     expect(rendered).toContain("worker_preset_list");
     expect(rendered).not.toContain("implementation-worker");
     expect(rendered).not.toContain("ownerflow_worker_updates");
     expect(rendered).not.toContain("toolOutput");
-    expect(rendered).toContain("sync_owner_to_source");
+    expect(rendered).not.toContain("sync_owner_to_source");
   });
 
   test("loads the selected Owner and current Worker preset into the temporary template", async () => {
