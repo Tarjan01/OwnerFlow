@@ -25,9 +25,9 @@ If the requirements are complete and the Owner confirms the plan, do not send an
 - Keep raw data immutable. Never overwrite, delete, or manually edit raw data. Store derived or cleaned data separately.
 - If the requirements do not specify a durable location for raw data, stop and ask the Owner. Do not silently choose a location.
 - If a retry is approved, create a separate attempt output and record its command, seed, and reason. Do not overwrite the previous attempt.
-- Store temporary scripts and disposable logs in a private `/tmp/codex/workers` directory. Never store important reports or irreplacable data in `/tmp`.
+- Store temporary scripts and disposable logs in the Temporary document directory supplied in this task context. Never store important reports or irreplaceable data in `/tmp`.
 - Do not fabricate data, logs, metrics, or conclusions. If execution fails, report the actual failure.
-- Keep a temporary to-do list of tasks in `/tmp/codex/workers`, and keep updating it as you implement. If your context is automatically compacted, read the to-do list and continue.
+- Keep a temporary to-do list in the Temporary document directory supplied in this task context, and keep updating it as you implement. If your context is automatically compacted, read the to-do list and continue.
 
 ## Stop and Ask the Owner
 
@@ -54,6 +54,6 @@ Create detailed Markdown reports in the private Artifact staging directory, incl
 8. analysis based only on the recorded data;
 9. open questions and recommendations.
 
-Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary. 
+Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary.
 
 After submission, output a concise task summary and stop. This final message will be automatically forwarded to the task Owner. Do not paste the complete report, raw logs, or full diff into your final message. Do not expand the experiment on your own.

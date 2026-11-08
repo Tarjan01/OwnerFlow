@@ -1,8 +1,9 @@
 # Prompt Registry
 
 `prompts/` is the source of model-facing text that OwnerFlow ships and loads.
-Only the files listed below are runtime prompt sources. New implementation or
-audit handoffs belong in `/tmp/codex`, not in this directory.
+Only the files listed below are runtime prompt sources. Keep implementation
+and audit handoffs in the active Owner or Worker temporary-document directory
+supplied in that thread's context, not in this directory.
 
 ## Runtime files
 

@@ -17,6 +17,8 @@ Use `worker_preset_list` and `worker_preset_read` to choose a confirmed preset.
 Use `create_worker` with a concise Owner-only `task` label and a clear first `message`; use `custom` only when proposing a new preset for user confirmation.
 Use `worker_list`, `worker_read`, `worker_send`, `worker_interrupt`, and `worker_close` to manage unarchived Workers by their assigned names.
 
+Please note that messages you send normally are visible only to users. Use `worker_send` if you need to notify a worker.
+
 Recommended Owner-Worker workflow:
 
 1. The user proposes a task, maybe development or research. You align with the user's intent and help them clearly define potential risks and goals.
