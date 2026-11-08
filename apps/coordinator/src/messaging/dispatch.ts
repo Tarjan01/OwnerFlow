@@ -1,7 +1,10 @@
+import { randomUUID } from "node:crypto";
 import type {
   AgentStatus,
   PersistedQueuedMessageV1,
   PersistedMessageSenderV1,
+  PersistedOwnerContextLifecycleV1,
+  PersistedUserMessageAttemptV1,
   PersistedUserMessageOutcomeV1,
   RemoveQueuedMessageResponse,
   RetryQueuedMessageResponse,
@@ -62,6 +65,24 @@ export interface MessageDispatchProjectOperation {
   readonly promise: Promise<void>;
 }
 
+export interface OwnerContextAttemptCommit {
+  projectId: string;
+  ownerId: string;
+  threadId: string;
+  cycle: number;
+  expectedBindingMessageId?: string;
+  nextLifecycle?: PersistedOwnerContextLifecycleV1;
+}
+
+export interface QueuedMessageBatchDispatch {
+  wireRequestId: string;
+  members: readonly PersistedQueuedMessageV1[];
+  persistPreparedAttempt(
+    attempt: PersistedUserMessageAttemptV1,
+    ownerContext?: OwnerContextAttemptCommit,
+  ): Promise<boolean>;
+}
+
 export interface MessageDispatchControllerHost {
   assertAcceptingRequests(): void;
   assertAppServerAvailable(): void;
@@ -91,15 +112,30 @@ export interface MessageDispatchControllerHost {
   findUserMessageOutcome(
     clientUserMessageId: string,
   ): PersistedUserMessageOutcomeV1 | undefined;
+  findUserMessageAttempt(
+    wireRequestId: string,
+  ): PersistedUserMessageAttemptV1 | undefined;
   listQueuedMessages(
     target: MessageDispatchTarget,
   ): readonly PersistedQueuedMessageV1[];
   persistQueuedMessage(record: PersistedQueuedMessageV1): Promise<void>;
-  persistAcceptedUserMessageOutcome(
-    outcome: PersistedUserMessageOutcomeV1,
+  persistQueuedMessageAttempt(
+    attempt: PersistedUserMessageAttemptV1,
+    ownerContext?: OwnerContextAttemptCommit,
+  ): Promise<boolean>;
+  persistAcceptedUserMessageOutcomes(
+    outcomes: readonly PersistedUserMessageOutcomeV1[],
   ): Promise<void>;
-  persistAcceptedQueuedMessageMarker(
-    outcome: PersistedUserMessageOutcomeV1,
+  persistAcceptedQueuedMessageMarkers(
+    outcomes: readonly PersistedUserMessageOutcomeV1[],
+  ): Promise<void>;
+  updateQueuedMessagesRetryState(
+    records: readonly PersistedQueuedMessageV1[],
+    patch: {
+      requiresRetry: boolean;
+      error?: string;
+      outcomeUnknown?: boolean;
+    },
   ): Promise<void>;
   updateQueuedMessageRetryState(
     record: PersistedQueuedMessageV1,
@@ -135,8 +171,14 @@ export interface MessageDispatchControllerHost {
   recordQueuedTemporaryMessageTimeline(record: PersistedQueuedMessageV1): void;
   removeQueuedAgentMessageTimeline(record: PersistedQueuedMessageV1): void;
   removeQueuedTemporaryMessageTimeline(record: PersistedQueuedMessageV1): void;
+  markQueuedMessagesSending(records: readonly PersistedQueuedMessageV1[]): void;
+  markQueuedMessagesAccepted(
+    records: readonly PersistedQueuedMessageV1[],
+  ): void;
 
-  dispatchQueuedMessage(record: PersistedQueuedMessageV1): Promise<void>;
+  dispatchQueuedMessages(
+    batch: QueuedMessageBatchDispatch,
+  ): Promise<{ turnId: string }>;
   now(): Date;
   log(record: CoordinatorLogRecord): Promise<void>;
 }
@@ -158,8 +200,13 @@ export class MessageDispatchController {
     PersistedUserMessageOutcomeV1
   >();
   private readonly pausedTargets = new Set<string>();
+  private readonly inFlightQueuedMemberIds = new Set<string>();
 
   constructor(private readonly host: MessageDispatchControllerHost) {}
+
+  isMessageDispatchInFlight(clientUserMessageId: string): boolean {
+    return this.inFlightQueuedMemberIds.has(clientUserMessageId);
+  }
 
   async persistUncertainAgentMessage(input: {
     project: { id: string };
@@ -176,7 +223,25 @@ export class MessageDispatchController {
     }
     const existing = this.findPersistedQueuedMessage(input.clientUserMessageId);
     if (existing) {
-      this.restoreQueuedAgentMessage(existing, input.error);
+      await this.host.updateQueuedMessageRetryState(existing, {
+        requiresRetry: true,
+        error: input.error,
+        outcomeUnknown: true,
+      });
+      this.restoreQueuedAgentMessage(
+        {
+          ...existing,
+          requiresRetry: true,
+          error: input.error,
+          outcomeUnknown: true,
+        },
+        input.error,
+      );
+      this.pauseTarget({
+        kind: "agent",
+        projectId: input.project.id,
+        agentId: input.owner.id,
+      });
       return;
     }
     const record: PersistedQueuedMessageV1 = {
@@ -403,72 +468,97 @@ export class MessageDispatchController {
   async persistAcceptedUserMessage(
     record: PersistedUserMessageOutcomeV1,
   ): Promise<void> {
-    this.pendingAcceptedUserMessagesByClientId.set(
-      record.clientUserMessageId,
-      record,
-    );
+    await this.persistAcceptedUserMessages([record]);
+  }
+
+  async persistAcceptedUserMessages(
+    records: readonly PersistedUserMessageOutcomeV1[],
+  ): Promise<void> {
+    for (const record of records) {
+      this.pendingAcceptedUserMessagesByClientId.set(
+        record.clientUserMessageId,
+        record,
+      );
+    }
     try {
-      await this.host.persistAcceptedUserMessageOutcome(record);
+      await this.host.persistAcceptedUserMessageOutcomes(records);
     } catch (error) {
-      await this.persistAcceptedQueuedMessageMarker(record).catch(
-        async (markerError: unknown) => {
+      await this.host
+        .persistAcceptedQueuedMessageMarkers(records)
+        .catch(async (markerError: unknown) => {
           await this.host.log({
             severity: "error",
             component: "runtime",
             event: "message.queue.accepted-marker.persist.failed",
-            projectId: record.projectId,
+            projectId: records[0]?.projectId,
             ownerId:
-              record.targetKind === "agent" ? record.targetId : undefined,
-            sessionId:
-              record.targetKind === "temporary-session"
-                ? record.targetId
+              records[0]?.targetKind === "agent"
+                ? records[0].targetId
                 : undefined,
-            itemId: record.clientUserMessageId,
+            sessionId:
+              records[0]?.targetKind === "temporary-session"
+                ? records[0].targetId
+                : undefined,
+            itemId: records[0]?.clientUserMessageId,
             detail:
               markerError instanceof Error
                 ? markerError.message
                 : "Failed to persist accepted queued message marker",
           });
-        },
-      );
+        });
       throw error;
     }
-    if (
-      this.pendingAcceptedUserMessagesByClientId.get(
-        record.clientUserMessageId,
-      ) === record
-    ) {
-      this.pendingAcceptedUserMessagesByClientId.delete(
-        record.clientUserMessageId,
-      );
+    for (const record of records) {
+      if (
+        this.pendingAcceptedUserMessagesByClientId.get(
+          record.clientUserMessageId,
+        ) === record
+      ) {
+        this.pendingAcceptedUserMessagesByClientId.delete(
+          record.clientUserMessageId,
+        );
+      }
     }
-  }
-
-  private async persistAcceptedQueuedMessageMarker(
-    record: PersistedUserMessageOutcomeV1,
-  ): Promise<void> {
-    if (record.dispatchMode !== "queue" || !record.turnId) {
-      return;
-    }
-    const queued = this.findPersistedQueuedMessage(record.clientUserMessageId);
-    if (!queued || !this.samePersistedMessageIdentity(queued, record)) {
-      return;
-    }
-    await this.host.persistAcceptedQueuedMessageMarker(record);
   }
 
   async finalizePendingAcceptedMessagesForTarget(
     target: MessageDispatchTarget,
   ): Promise<void> {
+    const marked = this.queuedMessagesForTarget(target).filter(
+      (record) => record.acceptedTurnId,
+    );
+    for (const record of marked) {
+      const outcome = this.acceptedOutcomeFromQueuedMessage(record);
+      if (
+        outcome &&
+        !this.pendingAcceptedUserMessagesByClientId.has(
+          record.clientUserMessageId,
+        )
+      ) {
+        this.pendingAcceptedUserMessagesByClientId.set(
+          record.clientUserMessageId,
+          outcome,
+        );
+      }
+    }
     const pending = Array.from(
       this.pendingAcceptedUserMessagesByClientId.values(),
     ).filter((record) => {
       const recordTarget = this.targetFromPersistedRecord(record);
       return Boolean(recordTarget && this.sameTarget(recordTarget, target));
     });
-    for (const record of pending) {
+    for (const group of this.groupAcceptedOutcomes(pending)) {
+      if (!this.isCompleteAcceptedAttempt(group)) {
+        continue;
+      }
+      const first = group[0];
+      if (!first) continue;
+      if (this.host.getTargetSnapshot(target)?.activeTurnId === first.turnId) {
+        continue;
+      }
       try {
-        await this.persistAcceptedUserMessage(record);
+        await this.persistAcceptedUserMessages(group);
+        void this.maybeDispatchNextQueuedMessage(target);
       } catch (error) {
         await this.host.log({
           severity: "error",
@@ -478,11 +568,45 @@ export class MessageDispatchController {
           ownerId: target.kind === "agent" ? target.agentId : undefined,
           sessionId:
             target.kind === "temporary-session" ? target.sessionId : undefined,
-          itemId: record.clientUserMessageId,
+          itemId: group[0]?.clientUserMessageId,
           detail: formatAppServerError(error),
         });
       }
     }
+  }
+
+  private groupAcceptedOutcomes(
+    outcomes: readonly PersistedUserMessageOutcomeV1[],
+  ): PersistedUserMessageOutcomeV1[][] {
+    const groups = new Map<string, PersistedUserMessageOutcomeV1[]>();
+    for (const outcome of outcomes) {
+      const key = outcome.latestAttemptId ?? outcome.clientUserMessageId;
+      const group = groups.get(key) ?? [];
+      group.push(outcome);
+      groups.set(key, group);
+    }
+    return Array.from(groups.values());
+  }
+
+  private isCompleteAcceptedAttempt(
+    outcomes: readonly PersistedUserMessageOutcomeV1[],
+  ): boolean {
+    const attemptId = outcomes[0]?.latestAttemptId;
+    if (!attemptId) {
+      return outcomes.length === 1;
+    }
+    const attempt = this.host.findUserMessageAttempt(attemptId);
+    return Boolean(
+      attempt &&
+      attempt.members.length === outcomes.length &&
+      attempt.members.every((member) =>
+        outcomes.some(
+          (outcome) =>
+            outcome.clientUserMessageId === member.clientUserMessageId &&
+            outcome.latestAttemptId === attemptId,
+        ),
+      ),
+    );
   }
 
   recordQueuedMessageTimeline(record: PersistedQueuedMessageV1): void {
@@ -491,6 +615,65 @@ export class MessageDispatchController {
     } else {
       this.host.recordQueuedTemporaryMessageTimeline(record);
     }
+  }
+
+  queuedMessageBatchDispatch(
+    members: readonly PersistedQueuedMessageV1[],
+    onAttemptPersisted: () => void = () => undefined,
+  ): QueuedMessageBatchDispatch {
+    return {
+      wireRequestId: randomUUID(),
+      members,
+      persistPreparedAttempt: async (attempt, ownerContext) => {
+        const persisted = await this.host.persistQueuedMessageAttempt(
+          attempt,
+          ownerContext,
+        );
+        if (persisted) {
+          onAttemptPersisted();
+          this.host.markQueuedMessagesSending(members);
+        }
+        return persisted;
+      },
+    };
+  }
+
+  private async persistAcceptedAttempt(
+    records: readonly PersistedQueuedMessageV1[],
+    turnId: string,
+  ): Promise<void> {
+    const attemptIds = new Set(records.map((record) => record.latestAttemptId));
+    if (attemptIds.size !== 1 || !records[0]?.latestAttemptId) {
+      throw new Error("Queued message attempt is not persisted");
+    }
+    const attempt = this.host.findUserMessageAttempt(
+      records[0].latestAttemptId,
+    );
+    if (!attempt) {
+      throw new Error("Queued message attempt evidence is unavailable");
+    }
+    const outcomes = attempt.members.map((member) => ({
+      version: 1 as const,
+      clientUserMessageId: member.clientUserMessageId,
+      targetKind: attempt.targetKind,
+      targetId: attempt.targetId,
+      ...(attempt.projectId ? { projectId: attempt.projectId } : {}),
+      body: member.body,
+      ...(member.sender ? { sender: member.sender } : {}),
+      dispatchMode: "queue" as const,
+      ...(member.requestedDispatchMode
+        ? { requestedDispatchMode: member.requestedDispatchMode }
+        : {}),
+      ...(member.artifactReferences
+        ? { artifactReferences: [...member.artifactReferences] }
+        : {}),
+      outcome: "accepted" as const,
+      turnId,
+      createdAt: member.createdAt,
+      latestAttemptId: attempt.wireRequestId,
+    }));
+    this.host.markQueuedMessagesAccepted(records);
+    await this.persistAcceptedUserMessages(outcomes);
   }
 
   restoreQueuedAgentMessage(
@@ -543,32 +726,46 @@ export class MessageDispatchController {
   }
 
   async finalizeRecoveredAcceptedQueuedMessages(): Promise<void> {
-    const pending = Array.from(
-      this.pendingAcceptedUserMessagesByClientId.values(),
-    );
-    for (const record of pending) {
-      const target = this.targetFromPersistedRecord(record);
-      if (!target) {
-        continue;
+    const byTarget = new Map<string, MessageDispatchTarget>();
+    for (const outcome of this.pendingAcceptedUserMessagesByClientId.values()) {
+      const target = this.targetFromPersistedRecord(outcome);
+      if (target) {
+        byTarget.set(this.queuedMessageTargetKey(target), target);
       }
-      if (this.host.getTargetSnapshot(target)?.activeTurnId === record.turnId) {
-        continue;
-      }
-      try {
-        await this.persistAcceptedUserMessage(record);
-        void this.maybeDispatchNextQueuedMessage(target);
-      } catch (error) {
-        await this.host.log({
-          severity: "error",
-          component: "runtime",
-          event: "message.accepted.outcome.recovery.failed",
-          projectId: target.kind === "agent" ? target.projectId : undefined,
-          ownerId: target.kind === "agent" ? target.agentId : undefined,
-          sessionId:
-            target.kind === "temporary-session" ? target.sessionId : undefined,
-          itemId: record.clientUserMessageId,
-          detail: formatAppServerError(error),
-        });
+    }
+    for (const target of byTarget.values()) {
+      const pending = Array.from(
+        this.pendingAcceptedUserMessagesByClientId.values(),
+      ).filter((record) => {
+        const recordTarget = this.targetFromPersistedRecord(record);
+        return Boolean(recordTarget && this.sameTarget(recordTarget, target));
+      });
+      for (const group of this.groupAcceptedOutcomes(pending)) {
+        const first = group[0];
+        if (!first || !this.isCompleteAcceptedAttempt(group)) continue;
+        if (
+          this.host.getTargetSnapshot(target)?.activeTurnId === first.turnId
+        ) {
+          continue;
+        }
+        try {
+          await this.persistAcceptedUserMessages(group);
+          void this.maybeDispatchNextQueuedMessage(target);
+        } catch (error) {
+          await this.host.log({
+            severity: "error",
+            component: "runtime",
+            event: "message.accepted.outcome.recovery.failed",
+            projectId: target.kind === "agent" ? target.projectId : undefined,
+            ownerId: target.kind === "agent" ? target.agentId : undefined,
+            sessionId:
+              target.kind === "temporary-session"
+                ? target.sessionId
+                : undefined,
+            itemId: first.clientUserMessageId,
+            detail: formatAppServerError(error),
+          });
+        }
       }
     }
   }
@@ -579,24 +776,34 @@ export class MessageDispatchController {
     if (!record.acceptedTurnId) {
       return undefined;
     }
+    const attempt = record.latestAttemptId
+      ? this.host.findUserMessageAttempt(record.latestAttemptId)
+      : undefined;
+    const member = attempt?.members.find(
+      (entry) => entry.clientUserMessageId === record.clientUserMessageId,
+    );
+    const evidence = member ?? record;
     return {
       version: 1,
       clientUserMessageId: record.clientUserMessageId,
       targetKind: record.targetKind,
       targetId: record.targetId,
       ...(record.projectId ? { projectId: record.projectId } : {}),
-      body: record.body,
-      ...(record.sender ? { sender: record.sender } : {}),
+      body: evidence.body,
+      ...(evidence.sender ? { sender: evidence.sender } : {}),
       dispatchMode: "queue",
-      ...(record.requestedDispatchMode
-        ? { requestedDispatchMode: record.requestedDispatchMode }
+      ...(evidence.requestedDispatchMode
+        ? { requestedDispatchMode: evidence.requestedDispatchMode }
         : {}),
-      ...(record.artifactReferences
-        ? { artifactReferences: [...record.artifactReferences] }
+      ...(evidence.artifactReferences
+        ? { artifactReferences: [...evidence.artifactReferences] }
         : {}),
       outcome: "accepted",
       turnId: record.acceptedTurnId,
-      createdAt: record.createdAt,
+      createdAt: evidence.createdAt,
+      ...(record.latestAttemptId
+        ? { latestAttemptId: record.latestAttemptId }
+        : {}),
     };
   }
 
@@ -757,13 +964,7 @@ export class MessageDispatchController {
       return;
     }
     const record = this.queuedMessageForTarget(target);
-    if (
-      !record ||
-      record.requiresRetry ||
-      record.outcomeUnknown ||
-      record.acceptedTurnId ||
-      this.pendingAcceptedUserMessagesByClientId.has(record.clientUserMessageId)
-    ) {
+    if (!record) {
       return;
     }
     const operation = this.beginQueuedMessageTargetOperation(
@@ -774,6 +975,16 @@ export class MessageDispatchController {
     );
     if (operation.status !== "busy" && operation.promise) {
       await operation.promise;
+    }
+    if (
+      !this.host.isShuttingDown() &&
+      !this.hasQueueOperation(target) &&
+      this.isDispatchAllowed(target)
+    ) {
+      const next = this.queuedMessageForTarget(target);
+      if (next && !this.isQueueBlocked(next)) {
+        void this.maybeDispatchNextQueuedMessage(target);
+      }
     }
   }
 
@@ -793,39 +1004,44 @@ export class MessageDispatchController {
 
   private async dispatchNextQueuedMessageUnderTargetLock(
     target: MessageDispatchTarget,
+    forcedMembers?: readonly PersistedQueuedMessageV1[],
   ): Promise<void> {
-    const record = this.queuedMessageForTarget(target);
-    if (
-      !record ||
-      record.requiresRetry ||
-      record.outcomeUnknown ||
-      record.acceptedTurnId ||
-      this.pendingAcceptedUserMessagesByClientId.has(
-        record.clientUserMessageId,
-      ) ||
-      !this.isDispatchAllowed(target)
-    ) {
+    if (!this.isDispatchAllowed(target)) {
       return;
     }
 
+    await this.reconcileAcceptedMessagesUnderTargetLock(target);
+    const queued = forcedMembers ?? this.queuedMessagesForTarget(target);
+    const head = queued[0];
+    if (!head || this.isQueueBlocked(head)) {
+      return;
+    }
+    const members: PersistedQueuedMessageV1[] = [];
+    for (const record of queued) {
+      if (this.isQueueBlocked(record)) {
+        break;
+      }
+      members.push(record);
+    }
+    if (members.length === 0) {
+      return;
+    }
+
+    for (const record of members) {
+      this.inFlightQueuedMemberIds.add(record.clientUserMessageId);
+    }
     let dispatchStarted = false;
     try {
-      await this.host.updateQueuedMessageRetryState(record, {
-        requiresRetry: false,
-        error: undefined,
-        outcomeUnknown: true,
+      const batch = this.queuedMessageBatchDispatch(members, () => {
+        dispatchStarted = true;
       });
-      if (!this.isDispatchAllowed(target)) {
-        await this.host.updateQueuedMessageRetryState(record, {
-          requiresRetry: false,
-          error: undefined,
-          outcomeUnknown: false,
-        });
-        this.updateQueuedMessageRetryTimeline(record, false, undefined, false);
-        return;
-      }
-      dispatchStarted = true;
-      await this.host.dispatchQueuedMessage(record);
+      const { turnId } = await this.host.dispatchQueuedMessages(batch);
+      const attemptedMembers = members.map(
+        (record) =>
+          this.findPersistedQueuedMessage(record.clientUserMessageId) ?? record,
+      );
+      this.host.markQueuedMessagesAccepted(attemptedMembers);
+      await this.persistAcceptedAttempt(attemptedMembers, turnId);
     } catch (error) {
       const message = formatAppServerError(error);
       if (
@@ -833,44 +1049,55 @@ export class MessageDispatchController {
         !(error instanceof AppServerRequestError)
       ) {
         await this.host
-          .updateQueuedMessageRetryState(record, {
+          .updateQueuedMessagesRetryState(members, {
             requiresRetry: false,
             error: undefined,
             outcomeUnknown: false,
           })
           .catch(() => undefined);
-        this.updateQueuedMessageRetryTimeline(record, false, undefined, false);
+        for (const record of members) {
+          this.updateQueuedMessageRetryTimeline(
+            record,
+            false,
+            undefined,
+            false,
+          );
+        }
         return;
       }
       const outcomeUnknown =
         dispatchStarted &&
         error instanceof AppServerRequestError &&
         error.requestOutcome === "uncertain";
-      const pendingAcceptance = this.pendingAcceptedUserMessagesByClientId.has(
-        record.clientUserMessageId,
+      const pendingAcceptance = members.some((record) =>
+        this.pendingAcceptedUserMessagesByClientId.has(
+          record.clientUserMessageId,
+        ),
       );
       if (!pendingAcceptance) {
         await this.host
-          .updateQueuedMessageRetryState(record, {
+          .updateQueuedMessagesRetryState(members, {
             error: message,
             requiresRetry: true,
             outcomeUnknown,
           })
           .catch(() => undefined);
-        const currentRecord = this.findPersistedQueuedMessage(
-          record.clientUserMessageId,
-        );
-        if (currentRecord && !currentRecord.acceptedTurnId) {
-          const retryableRecord = {
-            ...currentRecord,
-            error: message,
-            requiresRetry: true,
-            outcomeUnknown,
-          };
-          if (retryableRecord.targetKind === "agent") {
-            this.restoreQueuedAgentMessage(retryableRecord, message);
-          } else {
-            this.restoreQueuedTemporaryMessage(retryableRecord, message);
+        for (const record of members) {
+          const currentRecord = this.findPersistedQueuedMessage(
+            record.clientUserMessageId,
+          );
+          if (currentRecord && !currentRecord.acceptedTurnId) {
+            const retryableRecord = {
+              ...currentRecord,
+              error: message,
+              requiresRetry: true,
+              outcomeUnknown,
+            };
+            if (retryableRecord.targetKind === "agent") {
+              this.restoreQueuedAgentMessage(retryableRecord, message);
+            } else {
+              this.restoreQueuedTemporaryMessage(retryableRecord, message);
+            }
           }
         }
       }
@@ -884,9 +1111,75 @@ export class MessageDispatchController {
         ownerId: target.kind === "agent" ? target.agentId : undefined,
         sessionId:
           target.kind === "temporary-session" ? target.sessionId : undefined,
-        itemId: record.clientUserMessageId,
+        itemId: members[0]?.clientUserMessageId,
         detail: message,
       });
+    } finally {
+      for (const record of members) {
+        this.inFlightQueuedMemberIds.delete(record.clientUserMessageId);
+      }
+    }
+  }
+
+  private isQueueBlocked(record: PersistedQueuedMessageV1): boolean {
+    return Boolean(
+      record.requiresRetry ||
+      record.outcomeUnknown ||
+      record.acceptedTurnId ||
+      this.pendingAcceptedUserMessagesByClientId.has(
+        record.clientUserMessageId,
+      ),
+    );
+  }
+
+  private async reconcileAcceptedMessagesUnderTargetLock(
+    target: MessageDispatchTarget,
+  ): Promise<void> {
+    for (const record of this.queuedMessagesForTarget(target)) {
+      if (!record.acceptedTurnId) continue;
+      const outcome = this.acceptedOutcomeFromQueuedMessage(record);
+      if (
+        outcome &&
+        !this.pendingAcceptedUserMessagesByClientId.has(
+          record.clientUserMessageId,
+        )
+      ) {
+        this.pendingAcceptedUserMessagesByClientId.set(
+          record.clientUserMessageId,
+          outcome,
+        );
+      }
+    }
+    const pending = Array.from(
+      this.pendingAcceptedUserMessagesByClientId.values(),
+    ).filter((record) => {
+      const recordTarget = this.targetFromPersistedRecord(record);
+      return Boolean(recordTarget && this.sameTarget(recordTarget, target));
+    });
+    for (const group of this.groupAcceptedOutcomes(pending)) {
+      const first = group[0];
+      if (
+        !first ||
+        !this.isCompleteAcceptedAttempt(group) ||
+        this.host.getTargetSnapshot(target)?.activeTurnId === first.turnId
+      ) {
+        continue;
+      }
+      try {
+        await this.persistAcceptedUserMessages(group);
+      } catch (error) {
+        await this.host.log({
+          severity: "error",
+          component: "runtime",
+          event: "message.accepted.outcome.finalize.failed",
+          projectId: target.kind === "agent" ? target.projectId : undefined,
+          ownerId: target.kind === "agent" ? target.agentId : undefined,
+          sessionId:
+            target.kind === "temporary-session" ? target.sessionId : undefined,
+          itemId: first.clientUserMessageId,
+          detail: formatAppServerError(error),
+        });
+      }
     }
   }
 
@@ -1056,6 +1349,12 @@ export class MessageDispatchController {
     target: MessageDispatchTarget,
     record: PersistedQueuedMessageV1,
   ): Promise<void> {
+    const head = this.queuedMessageForTarget(target);
+    if (head?.clientUserMessageId !== record.clientUserMessageId) {
+      throw new Error(
+        "Retry follows FIFO order. Resolve or remove the messages ahead of this one first.",
+      );
+    }
     this.host.assertAppServerAvailable();
     const readiness = this.host.getRetryReadiness(target, record);
     if (!readiness.ready) {
@@ -1091,7 +1390,39 @@ export class MessageDispatchController {
     }
     this.updateQueuedMessageRetryTimeline(record, false, undefined, false);
     this.resumeTarget(target);
-    await this.dispatchNextQueuedMessageUnderTargetLock(target);
+    await this.dispatchNextQueuedMessageUnderTargetLock(target, [
+      this.retrySnapshot(record),
+    ]);
+  }
+
+  private retrySnapshot(
+    record: PersistedQueuedMessageV1,
+  ): PersistedQueuedMessageV1 {
+    const attempt = record.latestAttemptId
+      ? this.host.findUserMessageAttempt(record.latestAttemptId)
+      : undefined;
+    const member = attempt?.members.find(
+      (entry) => entry.clientUserMessageId === record.clientUserMessageId,
+    );
+    return {
+      ...record,
+      ...(member
+        ? {
+            body: member.body,
+            sender: member.sender,
+            dispatchMode: member.dispatchMode,
+            requestedDispatchMode: member.requestedDispatchMode,
+            artifactReferences: member.artifactReferences
+              ? [...member.artifactReferences]
+              : undefined,
+            createdAt: member.createdAt,
+          }
+        : {}),
+      requiresRetry: undefined,
+      error: undefined,
+      outcomeUnknown: undefined,
+      acceptedTurnId: undefined,
+    };
   }
 
   async removeQueuedMessage(

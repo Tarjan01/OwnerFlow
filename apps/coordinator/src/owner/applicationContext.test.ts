@@ -2,8 +2,14 @@ import type { Agent, Project, Worker, WorkerPreset } from "@ownerflow/shared";
 import { expect, test } from "vitest";
 import {
   buildOwnerApplicationContext,
+  buildOwnerCycleContext,
   MAX_OWNER_APPLICATION_CONTEXT_CHARACTERS,
+  MAX_OWNER_CONTEXT_VALUE_BYTES,
+  ownerContextEntries,
+  ownerTemporaryDocumentsContextEntry,
+  segmentOwnerContext,
 } from "./applicationContext";
+import { renderOwnerDeveloperInstruction } from "../promptRegistry";
 
 const owner: Agent = {
   id: "owner-a",
@@ -14,6 +20,99 @@ const owner: Agent = {
   origin: "live",
   conversationId: "owner-a-conversation",
 };
+
+function reconstruct(values: string[]): string {
+  return values.map((value) => value.slice(value.indexOf("\n") + 1)).join("");
+}
+
+test.each([3999, 4000, 4001])(
+  "counts segment metadata inside the %i-byte value boundary",
+  (bytes) => {
+    const prefix = "OwnerFlow context cycle=0; segment=1\n";
+    const text = "x".repeat(bytes - Buffer.byteLength(prefix));
+    const values = segmentOwnerContext(text, 0);
+    expect(values).toHaveLength(bytes <= 4000 ? 1 : 2);
+    expect(values.every((value) => Buffer.byteLength(value) <= 4000)).toBe(
+      true,
+    );
+    expect(reconstruct(values)).toBe(text);
+  },
+);
+
+test("preserves Unicode characters and byte bounds across ordered segments", () => {
+  const prefix = "OwnerFlow context cycle=12; segment=1\n";
+  const text =
+    "x".repeat(4000 - Buffer.byteLength(prefix) - 2) + "中😀".repeat(8000);
+  const values = segmentOwnerContext(text, 12);
+  const entries = ownerContextEntries(values);
+  expect(values.length).toBeGreaterThan(9);
+  expect(Buffer.byteLength(values[0])).toBe(3998);
+  expect(
+    values.every(
+      (value) => Buffer.byteLength(value) <= MAX_OWNER_CONTEXT_VALUE_BYTES,
+    ),
+  ).toBe(true);
+  expect(Object.keys(entries)).toEqual(Object.keys(entries).sort());
+  expect(
+    reconstruct(
+      Object.keys(entries)
+        .reverse()
+        .sort()
+        .map((key) => entries[key].value),
+    ),
+  ).toBe(text);
+  expect(values.every((value) => !value.includes("\uFFFD"))).toBe(true);
+});
+
+test("preserves the complete workflow before the bounded application snapshot", () => {
+  const input = {
+    project: project({
+      workers: Array.from({ length: 70 }, (_, index) =>
+        worker({ id: `worker-${index}`, task: "😀".repeat(240) }),
+      ),
+    }),
+    ownerId: owner.id,
+    workerPresets: [preset()],
+  };
+  const snapshot = buildOwnerApplicationContext(input);
+  expect(Array.from(snapshot)).toHaveLength(12000);
+  const workflow = renderOwnerDeveloperInstruction({
+    ownerName: owner.name,
+    resolvedProfilePrompt: owner.prompt,
+  });
+  const values = buildOwnerCycleContext({ ...input, cycle: 0 });
+  const nextCycle = buildOwnerCycleContext({ ...input, cycle: 1 });
+  expect(reconstruct(values)).toBe(workflow + "\n\n" + snapshot);
+  expect(reconstruct(nextCycle)).toBe(reconstruct(values));
+  expect(values.every((value, index) => value !== nextCycle[index])).toBe(true);
+  expect(values.every((value) => Buffer.byteLength(value) <= 4000)).toBe(true);
+});
+
+test("includes Owner scratch guidance in the current cycle and supports a separate legacy entry", () => {
+  const input = {
+    project: project(),
+    ownerId: owner.id,
+    workerPresets: [preset()],
+    temporaryDocumentsPath: "/data/projects/project-a/owners/owner-a/owner",
+  };
+  const values = buildOwnerCycleContext({ ...input, cycle: 3 });
+  const context = reconstruct(values);
+  const legacyEntry = ownerTemporaryDocumentsContextEntry(
+    input.temporaryDocumentsPath,
+    3,
+  );
+
+  expect(context).toContain(
+    `Temporary document directory: ${input.temporaryDocumentsPath}`,
+  );
+  expect(context).toContain("is not committed or merged");
+  expect(Object.keys(legacyEntry)).toEqual([
+    "ownerflow-temporary-documents-cycle-3",
+  ]);
+  expect(Object.values(legacyEntry)[0].value).toContain(
+    "removed when this Owner is deleted",
+  );
+});
 
 function worker(overrides: Partial<Worker> = {}): Worker {
   return {

@@ -168,4 +168,35 @@ describe("WorkerPresetCatalog owner descriptions", () => {
 
     await expect(catalog.list()).rejects.toThrow("at most 600");
   });
+
+  test("keeps app-data seed prompts until the preset is explicitly reset", async () => {
+    const catalog = await createCatalog();
+    const seed = (await readWorkerPresetSeeds("2026-11-08T00:00:00.000Z")).find(
+      (entry) => entry.seedId === "research-worker",
+    );
+    if (!seed?.seedId) throw new Error("Research Worker seed is missing");
+    const storedPreset = {
+      ...seed,
+      prompt: "Legacy profile stores temporary notes in /tmp/codex/workers.",
+      createdAt: "2026-10-01T00:00:00.000Z",
+      updatedAt: "2026-10-02T00:00:00.000Z",
+    };
+    await writeFile(
+      join(dataDir!, "worker-presets.json"),
+      JSON.stringify({
+        version: 1,
+        presets: [storedPreset],
+        pendingPresets: [],
+      }),
+      "utf8",
+    );
+
+    await expect(catalog.get(seed.name)).resolves.toMatchObject({
+      prompt: storedPreset.prompt,
+    });
+    const reset = await catalog.reset(seed.seedId, storedPreset.updatedAt);
+
+    expect(reset.prompt).toContain("Temporary document directory supplied");
+    expect(reset.prompt).not.toContain("/tmp/codex/workers");
+  });
 });

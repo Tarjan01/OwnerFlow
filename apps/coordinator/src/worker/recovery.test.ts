@@ -53,10 +53,13 @@ const project: Project = {
 
 test("cold start resumes Worker metadata without persisting lifecycle status", async () => {
   const updates: WorkerRuntimeUpdate[] = [];
+  let resumedInstructions = "";
+  let resumedRoots: string[] = [];
   const host: WorkerRecoveryControllerHost = {
     getProject: () => project,
     getOwner: () => owner,
     prepareWorkerArtifactStaging: async () => "/data/staging/worker-a",
+    prepareWorkerTemporaryDocuments: async () => "/data/temp/worker-a",
     isShuttingDown: () => false,
     beginProjectOperation: (projectId) => ({
       projectId,
@@ -70,14 +73,22 @@ test("cold start resumes Worker metadata without persisting lifecycle status", a
         register: () => undefined,
         discard: () => undefined,
       }),
-      resumeThread: async ({ threadId }) => ({
+      resumeThread: async ({
         threadId,
-        thread: {
-          id: threadId,
-          status: { type: "idle" },
-          turns: [],
-        },
-      }),
+        developerInstructions,
+        runtimeWorkspaceRoots,
+      }) => {
+        resumedInstructions = developerInstructions;
+        resumedRoots = runtimeWorkspaceRoots;
+        return {
+          threadId,
+          thread: {
+            id: threadId,
+            status: { type: "idle" },
+            turns: [],
+          },
+        };
+      },
     }),
     updateWorkerRuntime: async (_projectId, _workerId, values) => {
       updates.push(values);
@@ -100,6 +111,9 @@ test("cold start resumes Worker metadata without persisting lifecycle status", a
   });
   expect(updates[0]).not.toHaveProperty("status");
   expect(updates[0]).not.toHaveProperty("writeLeaseStatus");
+  expect(resumedInstructions).toContain("/data/temp/worker-a");
+  expect(resumedInstructions).toContain("Do not commit or");
+  expect(resumedRoots).toContain("/data/temp/worker-a");
 });
 
 test("cold start interrupts a restored active turn", async () => {
@@ -109,6 +123,7 @@ test("cold start interrupts a restored active turn", async () => {
     getProject: () => project,
     getOwner: () => owner,
     prepareWorkerArtifactStaging: async () => "/data/staging/worker-a",
+    prepareWorkerTemporaryDocuments: async () => "/data/temp/worker-a",
     isShuttingDown: () => false,
     beginProjectOperation: (projectId) => ({
       projectId,
@@ -159,11 +174,20 @@ test("cold start interrupts a restored active turn", async () => {
 test("cold start uses the idle App Server snapshot without storing status", async () => {
   const updates: WorkerRuntimeUpdate[] = [];
   const snapshots: JsonRecord[] = [];
-  const worker = persistedWorker;
+  const worker: PersistedWorkerV1 = {
+    ...persistedWorker,
+    developerContext: {
+      developerInstructions: "Historical Worker prompt",
+      provenance: "thread-start",
+    },
+  };
+  let resumedInstructions = "";
+  let resumedRoots: string[] = [];
   const host: WorkerRecoveryControllerHost = {
     getProject: () => project,
     getOwner: () => owner,
     prepareWorkerArtifactStaging: async () => "/data/staging/worker-a",
+    prepareWorkerTemporaryDocuments: async () => "/data/temp/worker-a",
     isShuttingDown: () => false,
     beginProjectOperation: (projectId) => ({
       projectId,
@@ -177,10 +201,18 @@ test("cold start uses the idle App Server snapshot without storing status", asyn
         register: () => undefined,
         discard: () => undefined,
       }),
-      resumeThread: async ({ threadId }) => ({
+      resumeThread: async ({
         threadId,
-        thread: { id: threadId, status: { type: "idle" }, turns: [] },
-      }),
+        developerInstructions,
+        runtimeWorkspaceRoots,
+      }) => {
+        resumedInstructions = developerInstructions;
+        resumedRoots = runtimeWorkspaceRoots;
+        return {
+          threadId,
+          thread: { id: threadId, status: { type: "idle" }, turns: [] },
+        };
+      },
     }),
     updateWorkerRuntime: async (_projectId, _workerId, values) => {
       updates.push(values);
@@ -204,4 +236,12 @@ test("cold start uses the idle App Server snapshot without storing status", asyn
   expect(snapshots[0]?.status).toEqual({ type: "idle" });
   expect(updates[0]).not.toHaveProperty("status");
   expect(updates[0]).not.toHaveProperty("writeLeaseStatus");
+  expect(resumedInstructions).toContain("Historical Worker prompt");
+  expect(resumedInstructions).toContain("/data/temp/worker-a");
+  expect(resumedInstructions).toContain("Do not commit or");
+  expect(resumedInstructions).not.toContain(
+    "You are a worker that is assigned",
+  );
+  expect(resumedRoots).toContain("/data/temp/worker-a");
+  expect(updates[0]).not.toHaveProperty("developerContext");
 });

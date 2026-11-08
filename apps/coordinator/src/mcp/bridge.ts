@@ -128,7 +128,7 @@ export interface McpBridgeControllerHost {
     workerId: string,
     request: SendMessageRequest,
     context?: { sender: MessageSource },
-  ): Promise<SendMessageResponse>;
+  ): Promise<Pick<SendMessageResponse, "accepted" | "queued" | "error">>;
   interruptWorker(
     projectId: string,
     workerId: string,

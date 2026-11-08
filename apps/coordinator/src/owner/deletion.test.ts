@@ -43,6 +43,12 @@ describe("owner deletion lifecycle", () => {
       });
       return { promise, resolve, reject };
     };
+    const removeOwnerTemporaryDocuments = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("scratch cleanup failed"))
+      .mockResolvedValue(undefined);
+    const persistOwnerDetach = vi.fn(async () => undefined);
+    const removeWorkerRecordsForOwner = vi.fn();
     const host = {
       getOwnerSnapshot: vi.fn(() => ({ project, owner })),
       getOwnerDeletionSnapshot: vi.fn(() => ({
@@ -86,9 +92,10 @@ describe("owner deletion lifecycle", () => {
       readGitCheckoutStatus: vi.fn(),
       inspectManagedWorktree: vi.fn(),
       removeManagedWorktree: vi.fn(),
-      persistOwnerDetach: vi.fn(async () => undefined),
+      persistOwnerDetach,
+      removeOwnerTemporaryDocuments,
       publishOwnerDetach: vi.fn(),
-      removeWorkerRecordsForOwner: vi.fn(),
+      removeWorkerRecordsForOwner,
       persistOwnerWorktreeRemoved: vi.fn(),
       publishOwnerWorktreeRemoved: vi.fn(),
       persistOwnerDeletionCleanupFailure: vi.fn(),
@@ -97,21 +104,30 @@ describe("owner deletion lifecycle", () => {
     } as unknown as OwnerDeletionControllerHost;
     const controller = new OwnerDeletionController(host);
 
-    const response = await controller.deleteOwner(owner.id, {
+    const request = {
       clientDeleteOwnerId: "delete-owner-1",
       worktreeMode: "keep",
-    });
+    } as const;
+
+    await expect(controller.deleteOwner(owner.id, request)).rejects.toThrow(
+      "scratch cleanup failed",
+    );
+    expect(persistOwnerDetach).not.toHaveBeenCalled();
+    expect(removeWorkerRecordsForOwner).not.toHaveBeenCalled();
+
+    const response = await controller.deleteOwner(owner.id, request);
 
     expect(response.accepted).toBe(true);
-    expect(deleteThread.mock.calls).toEqual([
-      [owner.threadId],
-      [workerAgent.threadId],
-    ]);
+    expect(deleteThread).toHaveBeenCalledTimes(4);
     expect(discardOwnerBindings).toHaveBeenCalledWith(project.id, owner.id);
     expect(discardWorkerBindings).toHaveBeenCalledWith(
       project.id,
       workerAgent.id,
     );
     expect(stop).not.toHaveBeenCalled();
+    expect(removeOwnerTemporaryDocuments).toHaveBeenCalledTimes(2);
+    expect(
+      removeOwnerTemporaryDocuments.mock.invocationCallOrder[1],
+    ).toBeLessThan(persistOwnerDetach.mock.invocationCallOrder[0]);
   });
 });

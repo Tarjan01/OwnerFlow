@@ -46,6 +46,7 @@ export interface ThreadSnapshotInput {
   pendingCompaction: boolean;
   isRejectedCompactionItem: (itemId: string) => boolean;
   attributeMessage: (item: TimelineItem) => TimelineItem;
+  expandMessage?: (item: TimelineItem) => TimelineItem[];
 }
 
 function projectThreadConversation(
@@ -62,6 +63,7 @@ function projectThreadConversation(
       pendingCompaction: input.pendingCompaction,
       isRejectedCompactionItem: input.isRejectedCompactionItem,
       attributeMessage: input.attributeMessage,
+      expandMessage: input.expandMessage,
     }),
   );
   const timelineItems: TimelineItem[] = [];

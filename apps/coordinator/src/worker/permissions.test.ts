@@ -14,13 +14,14 @@ describe("workerPermissionPolicy", () => {
         workspaceAccess: "read-only",
         ownerWorktreePath: "/repo/worktree",
         stagingPath: "/repo/../data/staging",
+        temporaryDocumentsPath: "/data/temp/worker-a",
       }),
     ).toEqual({
       sandbox: "read-only",
-      runtimeWorkspaceRoots: ["/data/staging"],
+      runtimeWorkspaceRoots: ["/data/staging", "/data/temp/worker-a"],
       sandboxPolicy: {
         type: "workspaceWrite",
-        writableRoots: ["/data/staging"],
+        writableRoots: ["/data/staging", "/data/temp/worker-a"],
       },
     });
   });
@@ -31,11 +32,20 @@ describe("workerPermissionPolicy", () => {
         workspaceAccess: "workspace-write",
         ownerWorktreePath: "/repo/worktree",
         stagingPath: "/data/staging",
+        temporaryDocumentsPath: "/data/temp/worker-a",
       }),
     ).toMatchObject({
-      runtimeWorkspaceRoots: ["/repo/worktree", "/data/staging"],
+      runtimeWorkspaceRoots: [
+        "/repo/worktree",
+        "/data/staging",
+        "/data/temp/worker-a",
+      ],
       sandboxPolicy: {
-        writableRoots: ["/repo/worktree", "/data/staging"],
+        writableRoots: [
+          "/repo/worktree",
+          "/data/staging",
+          "/data/temp/worker-a",
+        ],
       },
     });
   });
@@ -46,12 +56,21 @@ describe("workerPermissionPolicy", () => {
         workspaceAccess: "read-only",
         ownerWorktreePath: "/repo/worktree",
         stagingPath: "/data/staging",
+        temporaryDocumentsPath: "/data/temp/worker-a",
         researchRepositoriesPath: "/data/cloned_repositories",
       }),
     ).toMatchObject({
-      runtimeWorkspaceRoots: ["/data/staging", "/data/cloned_repositories"],
+      runtimeWorkspaceRoots: [
+        "/data/staging",
+        "/data/temp/worker-a",
+        "/data/cloned_repositories",
+      ],
       sandboxPolicy: {
-        writableRoots: ["/data/staging", "/data/cloned_repositories"],
+        writableRoots: [
+          "/data/staging",
+          "/data/temp/worker-a",
+          "/data/cloned_repositories",
+        ],
       },
     });
   });
@@ -68,13 +87,17 @@ test("only the research preset creates and allows the research checkout director
     workspaceAccess: "read-only" as const,
     ownerWorktreePath: "/repo/worktree",
     stagingPath: "/data/staging",
+    temporaryDocumentsPath: "/data/temp/worker-a",
   };
   try {
     const regular = await workerPermissionForPreset({
       ...input,
       presetId: "review-worker",
     });
-    expect(regular.runtimeWorkspaceRoots).toEqual(["/data/staging"]);
+    expect(regular.runtimeWorkspaceRoots).toEqual([
+      "/data/staging",
+      "/data/temp/worker-a",
+    ]);
     await expect(access(researchPath)).rejects.toThrow();
 
     const research = await workerPermissionForPreset({
@@ -83,6 +106,7 @@ test("only the research preset creates and allows the research checkout director
     });
     expect(research.runtimeWorkspaceRoots).toEqual([
       "/data/staging",
+      "/data/temp/worker-a",
       researchPath,
     ]);
     await expect(access(researchPath)).resolves.toBeUndefined();

@@ -1190,16 +1190,15 @@ describe("McpBridgeController", () => {
     vi.mocked(host.sendWorkerMessage)
       .mockResolvedValueOnce({
         accepted: true,
-        clientUserMessageId: "queued-message",
-        outcome: "queued",
         queued: true,
       })
       .mockResolvedValueOnce({
         accepted: true,
-        clientUserMessageId: "accepted-message",
-        outcome: "accepted",
+        queued: true,
+      })
+      .mockResolvedValueOnce({
+        accepted: true,
         queued: false,
-        turnId: "turn-accepted",
       });
     const controller = new McpBridgeController(
       host,
@@ -1218,6 +1217,24 @@ describe("McpBridgeController", () => {
       1,
       worker.id,
       expect.objectContaining({ body: "Queue this follow-up." }),
+      { sender: { kind: "owner", name: "Owner A" } },
+    );
+    expect(
+      vi.mocked(host.sendWorkerMessage).mock.calls[0]?.[1],
+    ).not.toHaveProperty("dispatchMode");
+    await controller.handleBridgeRequest(token, {
+      operation: "worker_send",
+      name: worker.name,
+      message: "Wait in FIFO order.",
+      dispatchMode: "queue",
+    });
+    expect(host.sendWorkerMessage).toHaveBeenNthCalledWith(
+      2,
+      worker.id,
+      expect.objectContaining({
+        body: "Wait in FIFO order.",
+        dispatchMode: "queue",
+      }),
       { sender: { kind: "owner", name: "Owner A" } },
     );
 
@@ -1265,7 +1282,7 @@ describe("McpBridgeController", () => {
       isError: false,
     });
     expect(host.sendWorkerMessage).toHaveBeenNthCalledWith(
-      2,
+      3,
       worker.id,
       expect.objectContaining({
         body: "Start this now.",
@@ -1273,7 +1290,7 @@ describe("McpBridgeController", () => {
       }),
       { sender: { kind: "owner", name: "Owner A" } },
     );
-    expect(host.sendWorkerMessage).toHaveBeenCalledTimes(2);
+    expect(host.sendWorkerMessage).toHaveBeenCalledTimes(3);
   });
 
   test("returns dispatch failures, preserves thrown errors, and skips missing Workers", async () => {
@@ -1290,7 +1307,6 @@ describe("McpBridgeController", () => {
     const token = registerOwnerToken(controller);
     vi.mocked(host.sendWorkerMessage).mockResolvedValueOnce({
       accepted: false,
-      clientUserMessageId: "failed-message",
       error: "Worker dispatch failed",
     });
     await expect(

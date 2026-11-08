@@ -205,6 +205,8 @@ export const WORKER_TOOL_SCHEMAS: Record<WorkerToolName, McpToolInputSchema> = {
       dispatchMode: {
         type: "string",
         enum: ["queue", "steer"],
+        description:
+          'Optional: omit to steer an active Worker immediately or queue for an idle Worker. Use "queue" to wait in FIFO order; use "steer" only for an active turn.',
       },
     },
     required: ["name", "message"],
