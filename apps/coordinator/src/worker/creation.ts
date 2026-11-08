@@ -87,6 +87,16 @@ export interface WorkerCreationControllerHost {
     workerId: string,
     workerName: string,
   ): Promise<void>;
+  prepareWorkerTemporaryDocuments(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+  ): Promise<string>;
+  removeWorkerTemporaryDocuments(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+  ): Promise<void>;
 
   beginProjectOperation(projectId: string): ProjectOperationHandle;
   finishProjectOperation(operation: ProjectOperationHandle): void;
@@ -639,6 +649,12 @@ export class WorkerCreationController {
         normalizedRequest.name,
       );
       stagingPath = workerStagingPath;
+      const workerTemporaryDocumentsPath =
+        await this.host.prepareWorkerTemporaryDocuments(
+          project.id,
+          ownerId,
+          createdWorkerId,
+        );
       const workerConversationId = createdWorkerId + "-conversation";
       const developerInstructions = renderWorkerDeveloperInstruction({
         ownerName: owner.name,
@@ -646,6 +662,7 @@ export class WorkerCreationController {
         baseCommit,
         workspaceAccess,
         stagingPath: workerStagingPath,
+        temporaryDocumentsPath: workerTemporaryDocumentsPath,
         researchRepositoriesPath: getOwnerFlowResearchRepositoriesDir(),
         profilePrompt,
       });
@@ -676,6 +693,7 @@ export class WorkerCreationController {
           workspaceAccess,
           ownerWorktreePath: owner.worktreePath!,
           stagingPath: workerStagingPath,
+          temporaryDocumentsPath: workerTemporaryDocumentsPath,
           presetId,
         });
         const threadStart = await lease.startThread({
@@ -842,6 +860,26 @@ export class WorkerCreationController {
                 ),
               });
             }
+            try {
+              await this.host.removeWorkerTemporaryDocuments(
+                projectId,
+                ownerId,
+                createdWorkerId,
+              );
+            } catch (cleanupError) {
+              await this.host.log({
+                severity: "error",
+                component: "runtime",
+                event: "worker.create.temporary-documents.cleanup.failed",
+                requestId: context.requestId,
+                projectId,
+                detail: clipText(
+                  cleanupError instanceof Error
+                    ? cleanupError.message
+                    : "Failed to remove unpersisted Worker temporary documents",
+                ),
+              });
+            }
           }
           if (workerPersisted && !initialMessageDispatchCompleted) {
             const snapshot = this.host.getWorkerSnapshot(
@@ -912,6 +950,28 @@ export class WorkerCreationController {
               cleanupError instanceof Error
                 ? cleanupError.message
                 : "Failed to remove synchronously created Worker staging",
+            ),
+          });
+        }
+      }
+      if (workerId) {
+        try {
+          await this.host.removeWorkerTemporaryDocuments(
+            project.id,
+            ownerId,
+            workerId,
+          );
+        } catch (cleanupError) {
+          await this.host.log({
+            severity: "error",
+            component: "runtime",
+            event: "worker.create.temporary-documents.cleanup.failed",
+            requestId: context.requestId,
+            projectId,
+            detail: clipText(
+              cleanupError instanceof Error
+                ? cleanupError.message
+                : "Failed to remove synchronously created Worker temporary documents",
             ),
           });
         }

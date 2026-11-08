@@ -134,6 +134,19 @@ shared or persistent logs without reviewing the resulting data.
   remains pending until the App Server reports both the completed compaction
   item and its terminal turn state; existing timeline items remain visible and
   only a successful compaction is shown as a `Context Compacted` divider.
+- Each Owner receives its complete workflow followed by a frozen application
+  snapshot on its first actual message dispatch and the first dispatch after
+  each confirmed successful compaction. Ordinary messages, steers, and changes
+  to Workers or presets keep that cycle's snapshot. The complete text is sent
+  as ordered application-context segments of at most 4000 UTF-8 bytes each;
+  the application-state formatter retains its existing 12000-character budget.
+  Context Inspector shows the frozen request values and acceptance or unknown
+  delivery, rather than recomputing a snapshot. Accepted means App Server
+  acceptance, not model consumption. An uncertain request follows the existing
+  explicit retry/remove flow; removing it does not reassign its cycle snapshot.
+  Durable cycle reservations survive restart. Legacy Owners begin their first
+  cycle at the next dispatch; historical static instructions remain in history,
+  and warm-loaded threads may retain their old configuration until cold resume.
 - User messages, agent Markdown, command/file/MCP activity, and Action Required
   requests render in the shared conversation surface with truthful delivery
   states.

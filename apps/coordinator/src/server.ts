@@ -437,7 +437,7 @@ function parseSendMessageRequest(value: unknown): SendMessageRequest {
   return {
     clientUserMessageId: requireNonEmptyString(value, "clientUserMessageId"),
     body: requireNonEmptyString(value, "body"),
-    dispatchMode: dispatchMode === undefined ? "queue" : dispatchMode,
+    ...(dispatchMode === undefined ? {} : { dispatchMode }),
   };
 }
 

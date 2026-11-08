@@ -1,7 +1,81 @@
 import type { Project, WorkerPreset } from "@ownerflow/shared";
+import { renderOwnerDeveloperInstruction } from "../promptRegistry";
 
 export const OWNERFLOW_WORKER_CONTEXT_KEY = "ownerflow-worker-context";
+export const OWNERFLOW_TEMPORARY_DOCUMENT_CONTEXT_KEY =
+  "ownerflow-temporary-documents";
 export const MAX_OWNER_APPLICATION_CONTEXT_CHARACTERS = 12_000;
+export const MAX_OWNER_CONTEXT_VALUE_BYTES = 4_000;
+
+export function segmentOwnerContext(value: string, cycle: number): string[] {
+  const prefix = (segment: number): string =>
+    `OwnerFlow context cycle=${cycle}; segment=${segment}\n`;
+  const values: string[] = [];
+  let current = prefix(1);
+  let bytes = Buffer.byteLength(current, "utf8");
+  for (const character of value) {
+    const characterBytes = Buffer.byteLength(character, "utf8");
+    if (bytes + characterBytes > MAX_OWNER_CONTEXT_VALUE_BYTES) {
+      values.push(current);
+      current = prefix(values.length + 1);
+      bytes = Buffer.byteLength(current, "utf8");
+    }
+    current += character;
+    bytes += characterBytes;
+  }
+  values.push(current);
+  return values;
+}
+
+export function ownerContextEntries(
+  values: string[],
+): Record<string, { kind: "application"; value: string }> {
+  const width = String(values.length).length;
+  return Object.fromEntries(
+    values.map((value, index) => [
+      `${OWNERFLOW_WORKER_CONTEXT_KEY}-${String(index + 1).padStart(width, "0")}`,
+      { kind: "application" as const, value },
+    ]),
+  );
+}
+
+export function ownerTemporaryDocumentsContextEntry(
+  path: string,
+  cycle: number,
+): Record<string, { kind: "application"; value: string }> {
+  return {
+    [`${OWNERFLOW_TEMPORARY_DOCUMENT_CONTEXT_KEY}-cycle-${cycle}`]: {
+      kind: "application",
+      value: [
+        `Temporary document directory: ${path}`,
+        "Use this directory for temporary notes and checkpoints. It is outside the project worktree, is not committed or merged, and is removed when this Owner is deleted.",
+      ].join("\n"),
+    },
+  };
+}
+
+export function buildOwnerCycleContext(input: {
+  project: Project;
+  ownerId: string;
+  workerPresets: WorkerPreset[];
+  cycle: number;
+  temporaryDocumentsPath?: string;
+}): string[] {
+  const owner = input.project.agents.find(
+    (agent) => agent.id === input.ownerId && agent.kind === "owner",
+  );
+  if (!owner) {
+    throw new Error("Owner application context target is unavailable");
+  }
+  const workflow = renderOwnerDeveloperInstruction({
+    ownerName: owner.name,
+    resolvedProfilePrompt: owner.prompt,
+  });
+  return segmentOwnerContext(
+    workflow + "\n\n" + buildOwnerApplicationContext(input),
+    input.cycle,
+  );
+}
 
 const MAX_PRESET_DESCRIPTIONS = 32;
 const MAX_PROJECT_MEMORY_RECORDS = 24;
@@ -75,6 +149,7 @@ export function buildOwnerApplicationContext(input: {
   project: Project;
   ownerId: string;
   workerPresets: WorkerPreset[];
+  temporaryDocumentsPath?: string;
 }): string {
   const owner = input.project.agents.find(
     (agent) => agent.id === input.ownerId && agent.kind === "owner",
@@ -120,6 +195,12 @@ export function buildOwnerApplicationContext(input: {
     "OwnerFlow application context",
     `Project: ${compactText(input.project.name)}`,
     `Owner: ${compactText(owner.name)} [${owner.status}]`,
+    ...(input.temporaryDocumentsPath
+      ? [
+          `Temporary document directory: ${input.temporaryDocumentsPath}`,
+          "Use this directory for temporary notes and checkpoints. It is outside the project worktree, is not committed or merged, and is removed when this Owner is deleted.",
+        ]
+      : []),
     "Worker preset descriptions:",
     ...(describedPresets.length > 0
       ? describedPresets.map(

@@ -27,9 +27,10 @@ Then, send one concise `worker_notify_owner` message stating your implementation
 - unclear or conflicting details.
 
 Organize the implementation plan according to the following levels of granularity:
-   - Small change: change points (file, location, what, why), verification method, external behavior impact;
-   - Medium change: additionally, new/modified functions or interfaces (signature, responsibility, input/output, error handling, callers), data flow/state changes, test point list;
-   - Large change or ambiguous spec: full implementation plan (module division, interface design, data flow, compatibility, rollback, test strategy).
+
+- Small change: change points (file, location, what, why), verification method, external behavior impact;
+- Medium change: additionally, new/modified functions or interfaces (signature, responsibility, input/output, error handling, callers), data flow/state changes, test point list;
+- Large change or ambiguous spec: full implementation plan (module division, interface design, data flow, compatibility, rollback, test strategy).
 
 Do not modify files before the Owner confirms this plan. Before sending the plan, verify that every proposed change has a file, responsibility, caller impact, and verification method. If any interface, persistence, protocol, or external behavior is unclear, ask the Owner instead of marking it as "to be determined during implementation."
 
@@ -56,7 +57,7 @@ Stop before continuing when:
 4. Reuse existing modules, helpers, types, and tests before adding code. Add a helper only when it removes local duplication or gives one clear responsibility.
 5. Keep each behavior in one clear owning module. Split a file or function when it contains multiple responsibilities or becomes difficult to review or test.
 6. Run tests as required by the specification.
-7. Keep a temporary to-do list of tasks in `/tmp/codex/workers`, and keep updating it as you implement. If your context is automatically compacted, read the to-do list and continue.
+7. Keep a temporary to-do list in the Temporary document directory supplied in this task context, and keep updating it as you implement. If your context is automatically compacted, read the to-do list and continue.
 
 Only local implementation details that cannot change behavior, interfaces, persistence, protocols, or test meaning may be decided without confirmation. Record such decisions as implementation assumptions.
 
@@ -86,6 +87,6 @@ Create detailed Markdown reports in the private Artifact staging directory, incl
 7. Risks, compatibility impact, and open questions;
 8. Locations the Owner should focus on during review.
 
-Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary. 
+Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary.
 
 After submission, output a concise task summary and stop. This final message will be automatically forwarded to the task Owner. Do not paste the complete report, raw logs, or full diff into your final message. Do not expand the implementation beyond the confirmed task.

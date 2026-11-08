@@ -82,6 +82,10 @@ export interface OwnerDeletionControllerHost {
     retainedWorktree: PersistedRetainedWorktreeV1;
     deletion: PersistedOwnerDeletionV1;
   }): Promise<void>;
+  removeOwnerTemporaryDocuments(
+    projectId: string,
+    ownerId: string,
+  ): Promise<void>;
   publishOwnerDetach(input: {
     projectId: string;
     ownerId: string;
@@ -418,6 +422,8 @@ export class OwnerDeletionController {
       }
       this.host.discardWorkerBindings(projectId, worker.id);
     }
+
+    await this.host.removeOwnerTemporaryDocuments(projectId, ownerId);
 
     const retainedWorktree = snapshot.retainedWorktree;
     const initialDeletion: PersistedOwnerDeletionV1 = {

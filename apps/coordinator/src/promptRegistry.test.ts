@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
+  appendWorkerTemporaryDocumentsInstruction,
   readMcpToolDescriptions,
   renderOwnerDeveloperInstruction,
   renderWorkerDeveloperInstruction,
@@ -63,6 +64,7 @@ describe("prompt registry", () => {
       baseCommit: "abc1234",
       workspaceAccess: "workspace-write",
       stagingPath: "/tmp/ownerflow/staging/worker-1",
+      temporaryDocumentsPath: "/tmp/ownerflow/temporary/worker-1",
       researchRepositoriesPath: "/tmp/ownerflow/cloned_repositories",
       profilePrompt: "Focus on the bounded implementation task.",
     });
@@ -73,10 +75,54 @@ describe("prompt registry", () => {
     expect(rendered).not.toContain("Update the status badge labels.");
     expect(rendered).toContain("workspace-write");
     expect(rendered).toContain("/tmp/ownerflow/staging/worker-1");
+    expect(rendered).toContain("/tmp/ownerflow/temporary/worker-1");
+    expect(rendered).toContain(
+      "This task-provided path takes precedence over profile instructions",
+    );
+    expect(rendered).toContain(
+      "temporary notes, checkpoints, scripts, and disposable",
+    );
+    expect(rendered).toContain("Do not commit or");
+    expect(rendered).toMatch(/removed when this Worker is\s+closed/);
     expect(rendered).toContain("/tmp/ownerflow/cloned_repositories");
     expect(rendered).toContain("bounded implementation task");
     expect(rendered).not.toContain("research-worker");
     expect(rendered).not.toContain("sync_owner_to_source");
+  });
+
+  test("appends Worker temporary document guidance idempotently", () => {
+    const historical = "Original Worker instructions";
+    const once = appendWorkerTemporaryDocumentsInstruction(
+      historical,
+      "/data/temp/worker-1",
+    );
+
+    expect(once).toContain(historical);
+    expect(
+      appendWorkerTemporaryDocumentsInstruction(once, "/data/temp/worker-1"),
+    ).toBe(once);
+    expect(
+      appendWorkerTemporaryDocumentsInstruction(once, "/data/temp/worker-2"),
+    ).toContain("/data/temp/worker-2");
+  });
+
+  test("routes seeded Worker checkpoints and temporary files to the task scratch path", async () => {
+    const seeds = await readWorkerPresetSeeds("2026-10-24T10:00:00.000Z");
+    const temporaryFileSeeds = seeds.filter((seed) =>
+      [
+        "experiment-worker",
+        "implementation-worker",
+        "research-worker",
+      ].includes(seed.seedId ?? ""),
+    );
+
+    expect(temporaryFileSeeds).toHaveLength(3);
+    for (const seed of temporaryFileSeeds) {
+      expect(seed.prompt).toContain(
+        "Temporary document directory supplied in this task context",
+      );
+      expect(seed.prompt).not.toContain("/tmp/codex/workers");
+    }
   });
 
   test("describes Worker preset discovery and creation separately", () => {

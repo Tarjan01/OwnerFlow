@@ -178,11 +178,13 @@ source-labelled user input. The App Server's accepted response records delivery
 acceptance; `turn/completed` records the end of that individual turn. OwnerFlow
 does not create a separate Owner continuation or impose a result schema.
 
-`worker_send` defaults to queue. An explicit `steer` may enter an active Worker
-turn without consuming messages already waiting in that Worker's FIFO. Failed
-or uncertain delivery pauses the target queue. A connection loss after sending
-may leave the outcome uncertain; the UI retains that state across restart and
-labels explicit resend as potentially duplicating the message.
+`worker_send` without `dispatchMode` steers an active Worker immediately and
+uses the ordinary FIFO queue when no turn is active. Explicit `queue` waits
+behind earlier messages; explicit `steer` may enter an active Worker turn
+without consuming messages already waiting in that Worker's FIFO. Failed or
+uncertain delivery pauses the target queue. A connection loss after sending may
+leave the outcome uncertain; the UI retains that state across restart and labels
+explicit resend as potentially duplicating the message.
 
 Coordinator cold start pauses Owner, Worker, and Temporary Session queues.
 Valid activity or explicit retry resumes only the affected target. Project

@@ -18,6 +18,7 @@ interface CompactionOwnerSnapshot {
   threadId?: string;
   status: Agent["status"];
   activeTurnId?: string;
+  runtimeError?: string;
 }
 
 export interface CompactionTimelineTarget {
@@ -35,11 +36,16 @@ export interface CompactionControllerHost {
   getOwnerSnapshot(ownerId: string): CompactionOwnerSnapshot | undefined;
   getTimelineTarget(threadId: string): CompactionTimelineTarget | undefined;
   hasPendingActionForOwner(ownerId: string): boolean;
+  dispatchOwnerMessages(ownerId: string): void;
   assertProjectLifecycleAllowsMutation(projectId: string): void;
   assertOwnerMutationAvailable(ownerId: string): void;
   beginProjectOperation(projectId: string): ProjectOperationHandle;
   finishProjectOperation(handle: ProjectOperationHandle): void;
-  startOwnerCompaction(projectId: string, threadId: string): Promise<void>;
+  startOwnerCompaction(
+    projectId: string,
+    threadId: string,
+    armRequest: (preRequestTurnId: string | undefined) => void,
+  ): Promise<void>;
   findPersistedCompaction(
     clientCompactionId: string,
   ): PersistedCompactionMarkerV1 | undefined;
@@ -76,9 +82,11 @@ interface PendingCompactionRecord {
   previousStatus: Agent["status"];
   startResolved: boolean;
   itemCompleted: boolean;
-  turnCompleted: boolean;
-  terminalTurnStatus?: string;
-  terminalError?: string;
+  terminalTurns: Map<string, { status?: string; errorMessage?: string }>;
+  requestArmed?: boolean;
+  preRequestTurnId?: string;
+  operationTurnId?: string;
+  provisionalTurnId?: string;
   observedProviderItemId?: string;
   turnId?: string;
   finalizing?: boolean;
@@ -110,6 +118,10 @@ export class CompactionController {
   private readonly rejectedCompactionsByThreadKey = new Map<
     string,
     RejectedCompactionRecord
+  >();
+  private readonly providerMarkerWritesByThreadKey = new Map<
+    string,
+    Promise<void>
   >();
 
   constructor(private readonly host: CompactionControllerHost) {}
@@ -190,7 +202,7 @@ export class CompactionController {
       previousStatus: owner.status,
       startResolved: false,
       itemCompleted: false,
-      turnCompleted: false,
+      terminalTurns: new Map(),
       projectOperation,
     };
     this.pendingCompactionsById.set(request.clientCompactionId, pendingRecord);
@@ -235,7 +247,10 @@ export class CompactionController {
 
   pendingThreadIdForTurn(turnId: string): string | undefined {
     return Array.from(this.pendingCompactionsById.values()).find(
-      (entry) => entry.turnId === turnId,
+      (entry) =>
+        entry.turnId === turnId ||
+        entry.provisionalTurnId === turnId ||
+        entry.terminalTurns.has(turnId),
     )?.threadId;
   }
 
@@ -257,6 +272,7 @@ export class CompactionController {
   findPersistedCompactionMarker(
     projectId: string,
     ownerId: string,
+    threadId: string,
     itemId: string,
   ): PersistedCompactionMarkerV1 | undefined {
     return this.host
@@ -264,6 +280,7 @@ export class CompactionController {
       ?.find(
         (marker) =>
           marker.ownerId === ownerId &&
+          marker.threadId === threadId &&
           (marker.itemId === itemId || marker.providerItemId === itemId),
       );
   }
@@ -273,6 +290,7 @@ export class CompactionController {
     ownerId: string,
     threadId: string,
     providerItemId: string,
+    completed = false,
   ): Promise<PersistedCompactionMarkerV1 | undefined> {
     const markers = this.host.listPersistedCompactionMarkers(projectId);
     if (!markers) {
@@ -282,31 +300,48 @@ export class CompactionController {
     const existing = markers.find(
       (marker) =>
         marker.ownerId === ownerId &&
+        marker.threadId === threadId &&
         (marker.itemId === providerItemId ||
           marker.providerItemId === providerItemId),
     );
-    if (existing) {
+    if (existing && (!completed || existing.completed)) {
       return existing;
     }
 
-    const unboundMarker = markers.find(
-      (marker) =>
-        marker.ownerId === ownerId &&
-        marker.threadId === threadId &&
-        !marker.providerItemId,
-    );
-    const marker: PersistedCompactionMarkerV1 = unboundMarker
-      ? { ...unboundMarker, providerItemId }
-      : {
-          clientCompactionId: "server:" + providerItemId,
-          itemId: providerItemId,
-          providerItemId,
-          ownerId,
-          threadId,
-          createdAt: nowIso(this.host.now),
-        };
-    await this.host.persistCompactionMarker(projectId, marker);
+    const marker: PersistedCompactionMarkerV1 = {
+      ...(existing ?? {
+        clientCompactionId: "server:" + providerItemId,
+        itemId: providerItemId,
+        providerItemId,
+        ownerId,
+        threadId,
+        createdAt: nowIso(this.host.now),
+      }),
+      ...(completed ? { completed: true } : {}),
+    };
+    const key = compactionThreadKey(ownerId, threadId);
+    const write = this.host.persistCompactionMarker(projectId, marker);
+    this.providerMarkerWritesByThreadKey.set(key, write);
+    try {
+      await write;
+    } finally {
+      if (this.providerMarkerWritesByThreadKey.get(key) === write) {
+        this.providerMarkerWritesByThreadKey.delete(key);
+      }
+    }
     return marker;
+  }
+
+  async waitForCompletionWrites(
+    ownerId: string,
+    threadId: string,
+  ): Promise<void> {
+    const key = compactionThreadKey(ownerId, threadId);
+    let write = this.providerMarkerWritesByThreadKey.get(key);
+    while (write) {
+      await write;
+      write = this.providerMarkerWritesByThreadKey.get(key);
+    }
   }
 
   bindTurn(
@@ -318,9 +353,32 @@ export class CompactionController {
       return;
     }
     const pending = this.findPendingCompaction(ownerId, threadId, turnId);
-    if (pending) {
-      pending.turnId ??= turnId;
+    if (!pending || pending.turnId) {
+      return;
     }
+    pending.provisionalTurnId = turnId;
+    if (
+      pending.requestArmed &&
+      !pending.operationTurnId &&
+      turnId !== pending.preRequestTurnId
+    ) {
+      pending.operationTurnId = turnId;
+    }
+  }
+
+  isPendingOperationTurn(
+    ownerId: string,
+    threadId: string,
+    turnId: string | undefined,
+  ): boolean {
+    if (!turnId) {
+      return false;
+    }
+    const pending = this.findPendingCompaction(ownerId, threadId, turnId);
+    return Boolean(
+      pending?.requestArmed &&
+      (pending.operationTurnId === turnId || pending.turnId === turnId),
+    );
   }
 
   async observeTurn(
@@ -331,18 +389,11 @@ export class CompactionController {
     errorMessage?: string,
     context: CompactionRequestContext = {},
   ): Promise<void> {
-    const pending = this.findPendingCompaction(ownerId, threadId, turnId);
-    if (!pending) {
+    const pending = this.findPendingCompaction(ownerId, threadId);
+    if (!pending || !turnId || this.isRejectedIdentity(undefined, turnId)) {
       return;
     }
-    if (turnId) {
-      pending.turnId ??= turnId;
-    }
-    pending.turnCompleted = true;
-    pending.terminalTurnStatus = status;
-    if (status === "failed" || status === "interrupted") {
-      pending.terminalError = errorMessage;
-    }
+    pending.terminalTurns.set(turnId, { status, errorMessage });
     await this.advancePendingCompaction(pending, context);
   }
 
@@ -354,21 +405,89 @@ export class CompactionController {
     completed: boolean,
     context: CompactionRequestContext = {},
   ): Promise<boolean> {
+    const owner = this.host.getOwnerSnapshot(ownerId);
     const pending = this.findPendingCompaction(
       ownerId,
       threadId,
       turnId,
       itemId,
     );
-    if (!pending) {
-      return (
-        this.isRejectedIdentity(itemId, turnId) ||
-        this.hasPendingForOwnerThread(ownerId, threadId)
+    const existingMarker =
+      owner &&
+      this.findPersistedCompactionMarker(
+        owner.projectId,
+        ownerId,
+        threadId,
+        itemId,
       );
+    if (existingMarker?.completed) {
+      if (pending && pending.operationTurnId === turnId) {
+        pending.operationTurnId = undefined;
+        pending.provisionalTurnId = undefined;
+      }
+      return true;
+    }
+    if (
+      pending?.requestArmed &&
+      !pending.turnId &&
+      turnId &&
+      turnId === pending.preRequestTurnId
+    ) {
+      if (completed && owner) {
+        const target = this.host.getTimelineTarget(threadId);
+        if (owner.threadId === threadId && target) {
+          const marker = await this.resolveProviderMarker(
+            target.projectId,
+            ownerId,
+            threadId,
+            itemId,
+            true,
+          );
+          if (marker) {
+            this.host.upsertCompactionActivity(
+              target.projectId,
+              target.conversationId,
+              marker,
+            );
+          }
+          return true;
+        }
+      }
+      return false;
+    }
+    if (!pending) {
+      const consumed =
+        this.isRejectedIdentity(itemId, turnId) ||
+        this.hasPendingForOwnerThread(ownerId, threadId);
+      if (!consumed && completed) {
+        const target = this.host.getTimelineTarget(threadId);
+        if (owner?.threadId === threadId && target) {
+          const marker = await this.resolveProviderMarker(
+            target.projectId,
+            ownerId,
+            threadId,
+            itemId,
+            true,
+          );
+          if (marker) {
+            this.host.upsertCompactionActivity(
+              target.projectId,
+              target.conversationId,
+              marker,
+            );
+          }
+          return true;
+        }
+      }
+      return consumed;
     }
 
     if (turnId) {
       pending.turnId ??= turnId;
+      if (pending.requestArmed && turnId !== pending.preRequestTurnId) {
+        pending.operationTurnId = turnId;
+      }
+      pending.provisionalTurnId = undefined;
     }
     pending.observedProviderItemId ??= itemId;
     if (completed) {
@@ -397,7 +516,17 @@ export class CompactionController {
     requestContext: CompactionRequestContext,
   ): Promise<void> {
     try {
-      await this.host.startOwnerCompaction(pending.projectId, pending.threadId);
+      await this.host.startOwnerCompaction(
+        pending.projectId,
+        pending.threadId,
+        (preRequestTurnId) => {
+          if (pending.settled) {
+            throw new Error("Context compaction is no longer pending");
+          }
+          pending.requestArmed = true;
+          pending.preRequestTurnId = preRequestTurnId;
+        },
+      );
       pending.startResolved = true;
       await this.advancePendingCompaction(pending, requestContext);
     } catch (error) {
@@ -414,24 +543,28 @@ export class CompactionController {
     pending: PendingCompactionRecord,
     requestContext: CompactionRequestContext = {},
   ): Promise<void> {
+    const terminalTurnId = pending.turnId ?? pending.operationTurnId;
+    const terminalTurn = terminalTurnId
+      ? pending.terminalTurns.get(terminalTurnId)
+      : undefined;
     if (
       pending.settled ||
       pending.finalizing ||
       !pending.startResolved ||
-      !pending.turnCompleted
+      !terminalTurn
     ) {
       return;
     }
 
-    if (pending.terminalTurnStatus !== "completed") {
+    if (terminalTurn.status !== "completed") {
       if (
-        pending.terminalTurnStatus === "failed" ||
-        pending.terminalTurnStatus === "interrupted"
+        terminalTurn.status === "failed" ||
+        terminalTurn.status === "interrupted"
       ) {
         await this.rejectPendingCompaction(
           pending,
-          pending.terminalError ??
-            (pending.terminalTurnStatus === "interrupted"
+          terminalTurn.errorMessage ??
+            (terminalTurn.status === "interrupted"
               ? "Context compaction was interrupted"
               : "Context compaction failed"),
           requestContext,
@@ -463,6 +596,7 @@ export class CompactionController {
       ownerId: pending.ownerId,
       threadId: pending.threadId,
       createdAt: nowIso(this.host.now),
+      completed: true,
     };
 
     pending.finalizationPromise = this.finalizeSuccessfulCompaction(
@@ -500,6 +634,7 @@ export class CompactionController {
       pending.settled = true;
       this.pendingCompactionsById.delete(pending.request.clientCompactionId);
       this.host.finishProjectOperation(pending.projectOperation);
+      this.host.dispatchOwnerMessages(pending.ownerId);
       pending.deferred.resolve({
         accepted: true,
         ownerId: pending.ownerId,
@@ -562,19 +697,27 @@ export class CompactionController {
     if (pending.observedProviderItemId) {
       this.rejectedCompactionItemIds.add(pending.observedProviderItemId);
     }
-    if (pending.turnId) {
-      this.rejectedCompactionTurnIds.add(pending.turnId);
+    const rejectedTurnId = pending.turnId ?? pending.operationTurnId;
+    if (rejectedTurnId) {
+      this.rejectedCompactionTurnIds.add(rejectedTurnId);
     }
     const target = this.host.getTimelineTarget(pending.threadId);
     const currentProjectId = target?.projectId ?? projectId;
     let status = pending.previousStatus;
     let runtimeError: string | undefined;
     let preserveOwnerState = false;
-    if (
+    const terminalOwnerState = this.currentOperationTerminalOwnerState(
+      pending,
+      rejectedTurnId,
+    );
+    if (terminalOwnerState) {
+      status = terminalOwnerState.status;
+      runtimeError = terminalOwnerState.runtimeError;
+    } else if (
       ownerMode === "error" ||
       !this.host.restoreOwnerStatusAfterCompaction(
         pending.ownerId,
-        pending.turnId,
+        rejectedTurnId,
         pending.previousStatus,
       )
     ) {
@@ -588,7 +731,7 @@ export class CompactionController {
       {
         ownerId: pending.ownerId,
         threadId: pending.threadId,
-        turnId: pending.turnId,
+        turnId: rejectedTurnId,
         message,
         status,
         runtimeError,
@@ -598,6 +741,7 @@ export class CompactionController {
     pending.settled = true;
     this.pendingCompactionsById.delete(pending.request.clientCompactionId);
     this.host.finishProjectOperation(pending.projectOperation);
+    this.host.dispatchOwnerMessages(pending.ownerId);
     pending.deferred.reject(new Error(message));
     await this.host.log({
       severity: "error",
@@ -609,6 +753,40 @@ export class CompactionController {
       threadId: pending.threadId,
       detail: clipText(message),
     });
+  }
+
+  private currentOperationTerminalOwnerState(
+    pending: PendingCompactionRecord,
+    turnId: string | undefined,
+  ): CompactionOwnerSnapshot | undefined {
+    if (
+      !turnId ||
+      !pending.requestArmed ||
+      pending.operationTurnId !== turnId
+    ) {
+      return undefined;
+    }
+    const terminalStatus = pending.terminalTurns.get(turnId)?.status;
+    const expectedStatus =
+      terminalStatus === "failed"
+        ? "Error"
+        : terminalStatus === "interrupted"
+          ? "Interrupted"
+          : undefined;
+    if (!expectedStatus) {
+      return undefined;
+    }
+    const owner = this.host.getOwnerSnapshot(pending.ownerId);
+    if (!owner || owner.threadId !== pending.threadId) {
+      return undefined;
+    }
+    if (
+      owner.activeTurnId === turnId ||
+      (owner.activeTurnId === undefined && owner.status === expectedStatus)
+    ) {
+      return owner;
+    }
+    return undefined;
   }
 
   private findPendingCompaction(

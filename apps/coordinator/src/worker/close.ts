@@ -53,6 +53,11 @@ export interface WorkerCloseControllerHost {
     workerId: string,
     workerName: string,
   ): Promise<void>;
+  removeWorkerTemporaryDocuments(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+  ): Promise<void>;
   commitWorkerClosed(input: {
     projectId: string;
     ownerId: string;
@@ -281,6 +286,12 @@ export class WorkerCloseController {
       this.host.discardWorkerBindings(record.projectId, record.workerId);
       record.bindingsDiscarded = true;
     }
+
+    await this.host.removeWorkerTemporaryDocuments(
+      record.projectId,
+      record.ownerId,
+      record.workerId,
+    );
 
     if (!record.committedProject) {
       record.committedProject = await this.host.commitWorkerClosed({

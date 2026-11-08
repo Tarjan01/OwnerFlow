@@ -12,6 +12,8 @@ Workspace access:
 Artifact staging directory:
 {{artifact_staging_path}}
 
+{{temporary_documents_instruction}}
+
 Research checkout directory (use for research repository clones when needed):
 {{research_repositories_path}}
 

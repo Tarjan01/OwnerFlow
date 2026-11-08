@@ -9,6 +9,7 @@ export function normalizeSnapshotItems(input: {
   pendingCompaction: boolean;
   isRejectedCompactionItem: (itemId: string) => boolean;
   attributeMessage: (item: TimelineItem) => TimelineItem;
+  expandMessage?: (item: TimelineItem) => TimelineItem[];
 }): TimelineItem[] {
   const turnId = getString(input.turn?.id);
   return normalizeTurnItems(
@@ -16,11 +17,12 @@ export function normalizeSnapshotItems(input: {
     input.agentName,
     input.now,
   )
-    .map((item) =>
-      input.attributeMessage(
+    .flatMap((item) => {
+      const attributed = input.attributeMessage(
         item.kind === "message" && turnId ? { ...item, turnId } : item,
-      ),
-    )
+      );
+      return input.expandMessage?.(attributed) ?? [attributed];
+    })
     .filter((item) => {
       if (item.kind !== "activity" || item.activityType !== "compaction") {
         return true;

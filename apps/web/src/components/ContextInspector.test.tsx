@@ -163,6 +163,14 @@ describe("ContextInspector", () => {
           temporalScope: "current-effective",
           value: "/data/staging/worker-1",
         },
+        {
+          label: "Temporary documents path",
+          source: "ownerflow-runtime",
+          role: "runtime-setting",
+          temporalScope: "current-effective",
+          value: "/data/temp/worker-1",
+          detail: "Removed when this Worker is closed.",
+        },
       ],
     };
     response.applicationContext = {
@@ -170,10 +178,13 @@ describe("ContextInspector", () => {
       records: [
         {
           label: "OwnerFlow application context",
-          source: "ownerflow-runtime",
+          source: "ownerflow-persisted",
           role: "application-context",
-          temporalScope: "current-effective",
-          value: "Project: Example\nWorker: Researcher [Running]",
+          temporalScope: "historical-exact",
+          value:
+            "OwnerFlow context cycle=2; segment=1\nProject: Example\nWorker: Researcher [Running]",
+          detail:
+            "Frozen request values. Accepted means App Server acceptance, not model consumption.",
         },
       ],
     };
@@ -197,13 +208,19 @@ describe("ContextInspector", () => {
       ),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(
+      screen.getAllByText(
         /OwnerFlow runtime · runtime-setting · Current\/effective/,
+      ),
+    ).toHaveLength(2);
+    expect(screen.getByText("/data/temp/worker-1")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /OwnerFlow persisted · application-context · Historical exact/,
       ),
     ).toBeInTheDocument();
     expect(
       screen.getByText(
-        /OwnerFlow runtime · application-context · Current\/effective/,
+        /Accepted means App Server acceptance, not model consumption/,
       ),
     ).toBeInTheDocument();
     await user.click(screen.getAllByText("Show value")[0]);

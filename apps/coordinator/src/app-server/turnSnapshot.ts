@@ -35,6 +35,7 @@ export interface TurnSnapshotInput {
   pendingCompaction: boolean;
   isRejectedCompactionItem: (itemId: string, turnId?: string) => boolean;
   attributeMessage: (item: TimelineItem) => TimelineItem;
+  expandMessage?: (item: TimelineItem) => TimelineItem[];
 }
 
 export function projectTurnSnapshot(input: TurnSnapshotInput): {
@@ -118,6 +119,7 @@ export function projectTurnSnapshot(input: TurnSnapshotInput): {
     isRejectedCompactionItem: (itemId) =>
       input.isRejectedCompactionItem(itemId, turnId),
     attributeMessage: input.attributeMessage,
+    expandMessage: input.expandMessage,
   }).map((item) => {
     if (item.kind !== "activity" || item.activityType !== "compaction") {
       return item;

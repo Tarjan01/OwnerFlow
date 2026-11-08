@@ -131,7 +131,15 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
   const workerSendTool = tools.find((tool) => tool.name === "worker_send");
   expect(workerSendTool?.description).toContain("FIFO");
   expect(workerSendTool?.description).toContain("active Worker turn");
+  expect(workerSendTool?.description).toContain("Worker is idle");
   expect(workerSendTool?.description).toContain('dispatchMode: "steer"');
+  expect(
+    (
+      workerSendTool?.inputSchema as {
+        properties?: Record<string, { description?: string }>;
+      }
+    )?.properties?.dispatchMode?.description,
+  ).toContain("queue for an idle Worker");
   await session.handleLine(
     JSON.stringify({
       jsonrpc: "2.0",
@@ -177,6 +185,27 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
   expect(writes[4]).toMatchObject({
     id: 5,
     error: { message: "Unknown worker_read argument: workerId" },
+  });
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 6,
+      method: "tools/call",
+      params: {
+        name: "worker_send",
+        arguments: {
+          name: "Alice",
+          message: "Reject invalid dispatch mode",
+          dispatchMode: "immediate",
+        },
+      },
+    }),
+  );
+  expect(writes[5]).toMatchObject({
+    id: 6,
+    error: {
+      message: "worker_send argument dispatchMode must be one of: queue, steer",
+    },
   });
 });
 

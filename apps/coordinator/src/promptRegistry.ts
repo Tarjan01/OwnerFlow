@@ -46,6 +46,7 @@ export function renderWorkerDeveloperInstruction(values: {
   baseCommit: string;
   workspaceAccess: string;
   stagingPath: string;
+  temporaryDocumentsPath: string;
   researchRepositoriesPath: string;
   profilePrompt: string;
 }): string {
@@ -60,6 +61,9 @@ export function renderWorkerDeveloperInstruction(values: {
       base_commit: values.baseCommit.trim(),
       workspace_access: values.workspaceAccess.trim(),
       artifact_staging_path: values.stagingPath.trim(),
+      temporary_documents_instruction: workerTemporaryDocumentsInstruction(
+        values.temporaryDocumentsPath,
+      ),
       research_repositories_path: values.researchRepositoriesPath.trim(),
     }).trim(),
     values.profilePrompt.trim(),
@@ -67,6 +71,35 @@ export function renderWorkerDeveloperInstruction(values: {
     .filter(Boolean)
     .join("\n\n")
     .trim();
+}
+
+export function appendWorkerTemporaryDocumentsInstruction(
+  developerInstructions: string,
+  temporaryDocumentsPath: string,
+): string {
+  const instruction = workerTemporaryDocumentsInstruction(
+    temporaryDocumentsPath,
+  );
+  if (developerInstructions.includes(instruction)) {
+    return developerInstructions;
+  }
+  return [developerInstructions.trimEnd(), instruction]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function workerTemporaryDocumentsInstruction(path: string): string {
+  return [
+    "Temporary document directory:",
+    path.trim(),
+    "",
+    "Use this directory for temporary notes, checkpoints, scripts, and disposable",
+    "logs. It is outside the project worktree and is removed when this Worker is",
+    "closed. This task-provided path takes precedence over profile instructions",
+    "that name a different location for temporary task files. Do not commit or",
+    "merge its contents. Submit any report that should be retained as an Artifact.",
+    "Follow confirmed task paths needed to produce external runtime evidence.",
+  ].join("\n");
 }
 
 export function readMcpToolDescriptions(): Record<McpToolName, string> {

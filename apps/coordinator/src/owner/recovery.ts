@@ -1,5 +1,4 @@
 import type { PersistedDeveloperContextV1 } from "@ownerflow/shared";
-import { renderOwnerDeveloperInstruction } from "../promptRegistry";
 import { getRecord, type JsonRecord } from "../support/json";
 
 export interface OwnerRecoveryOwner {
@@ -106,16 +105,10 @@ export class OwnerRecoveryController {
     try {
       const mcpBinding = this.host.createOwnerMcpBinding(projectId, owner.id);
       this.host.discardOwnerBindings(projectId, owner.id);
-      const developerInstructions =
-        owner.developerContext?.developerInstructions ??
-        renderOwnerDeveloperInstruction({
-          ownerName: owner.name,
-          resolvedProfilePrompt: owner.prompt,
-        });
       const response = await appServer.resumeThread({
         threadId: owner.threadId,
         cwd: owner.worktreePath,
-        developerInstructions,
+        developerInstructions: "",
         ...(owner.model ? { model: owner.model } : {}),
         ...(mcpBinding ? { config: mcpBinding.config } : {}),
       });
@@ -140,20 +133,10 @@ export class OwnerRecoveryController {
         return;
       }
 
-      const developerContext = owner.developerContext
-        ? undefined
-        : {
-            developerInstructions,
-            provenance: "legacy-resume" as const,
-          };
-      if (
-        developerContext !== undefined ||
-        this.host.hasPersistedOwnerRecoveryError(projectId, owner.id)
-      ) {
+      if (this.host.hasPersistedOwnerRecoveryError(projectId, owner.id)) {
         await this.host.persistRecoveredOwner({
           projectId,
           ownerId: owner.id,
-          ...(developerContext === undefined ? {} : { developerContext }),
         });
       }
       this.host.publishRecoveredOwner({

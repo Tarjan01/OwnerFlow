@@ -60,6 +60,25 @@ describe("persistence", () => {
               branch: "owner/frontend-owner-1234",
               worktreePath: "/tmp/ownerflow/worktrees/owner-1",
               threadId: "thread-1",
+              contextLifecycle: {
+                cycle: 2,
+                snapshot: {
+                  frozenAt: "2026-11-08T00:00:00.000Z",
+                  values: ["OwnerFlow context cycle=2; segment=1\nFrozen text"],
+                  clientUserMessageId: "message-2",
+                },
+              },
+            },
+          ],
+          compactionMarkers: [
+            {
+              clientCompactionId: "compact-1",
+              itemId: "compaction-compact-1",
+              providerItemId: "provider-1",
+              ownerId: "owner-1",
+              threadId: "thread-1",
+              createdAt: "2026-11-08T00:00:00.000Z",
+              completed: true,
             },
           ],
         },
@@ -71,6 +90,11 @@ describe("persistence", () => {
     await expect(readPersistedState()).resolves.toEqual(state);
     await expect(readdir(tempDataDir)).resolves.toEqual(["state.json"]);
     expect(getStateFilePath()).toBe(join(tempDataDir, "state.json"));
+    const legacyState = structuredClone(state);
+    delete legacyState.projects[0].owners[0].contextLifecycle;
+    delete legacyState.projects[0].compactionMarkers![0].completed;
+    await writePersistedState(legacyState);
+    await expect(readPersistedState()).resolves.toEqual(legacyState);
   });
 
   test("rejects invalid persisted Worker context settings", async () => {

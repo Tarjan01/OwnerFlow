@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import { writePersistedState } from "./storage/persistence";
+import { readPersistedState, writePersistedState } from "./storage/persistence";
 import { createCoordinatorServer } from "./server";
 import type { AppServerTransport } from "./coordinator";
 
@@ -13,6 +13,7 @@ let previousDataDir: string | undefined;
 
 class RouteTransport implements AppServerTransport {
   readonly requestCalls: Array<{ method: string; params: unknown }> = [];
+  private turnNumber = 0;
 
   async initialize(): Promise<unknown> {
     return {};
@@ -48,6 +49,26 @@ class RouteTransport implements AppServerTransport {
       const threadId = (params as { threadId: string }).threadId;
       return {
         thread: { id: threadId, status: { type: "idle" }, turns: [] },
+      } as T;
+    }
+    if (method === "turn/start") {
+      this.turnNumber += 1;
+      return {
+        turn: {
+          id: "http-worker-turn-" + this.turnNumber,
+          status: "inProgress",
+          items: [],
+        },
+      } as T;
+    }
+    if (method === "turn/steer") {
+      const expectedTurnId = (params as { expectedTurnId?: unknown })
+        .expectedTurnId;
+      return {
+        turnId:
+          typeof expectedTurnId === "string"
+            ? expectedTurnId
+            : "http-worker-steer-turn",
       } as T;
     }
     throw new Error("Unexpected request: " + method);
@@ -132,6 +153,21 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
             threadId: "thread-a",
           },
         ],
+        workers: [
+          {
+            id: "worker-a",
+            clientCreateWorkerId: "worker-create-a",
+            ownerId: "owner-a",
+            name: "Worker A",
+            task: "Inspect the API",
+            prompt: "Work carefully.",
+            presetId: "custom-worker",
+            model: "gpt-5",
+            threadId: "thread-worker-a",
+            workspaceAccess: "read-only",
+            createdAt: "2026-11-08T00:00:00.000Z",
+          },
+        ],
       },
     ],
   });
@@ -179,6 +215,108 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
       statusCode: 200,
       body: { status: "succeeded" },
     });
+
+    const workerApiSend = await post(
+      "http://127.0.0.1:" + address.port + "/api/workers/worker-a/messages",
+      undefined,
+      {
+        clientUserMessageId: "http-worker-idle-default",
+        body: "Queue through the Worker API",
+      },
+    );
+    expect(workerApiSend).toMatchObject({
+      statusCode: 200,
+      body: {
+        accepted: true,
+        clientUserMessageId: "http-worker-idle-default",
+        dispatchMode: "steer",
+        outcome: "accepted",
+        queued: false,
+      },
+    });
+    const startCalls = transport.requestCalls.filter(
+      (call) => call.method === "turn/start",
+    );
+    expect(startCalls).toHaveLength(1);
+    const startParams = startCalls[0]?.params as Record<string, unknown>;
+    const wireRequestId = startParams.clientUserMessageId as string;
+    expect(wireRequestId).not.toBe("http-worker-idle-default");
+    expect(
+      ((startParams.input as Array<Record<string, unknown>>)[0]
+        ?.text as string) ?? "",
+    ).toBe("user: Queue through the Worker API");
+    let persisted = await readPersistedState();
+    expect(persisted.userMessageAttempts).toMatchObject([
+      {
+        wireRequestId,
+        targetId: "worker-a",
+        members: [
+          {
+            clientUserMessageId: "http-worker-idle-default",
+            requestedDispatchMode: "steer",
+          },
+        ],
+      },
+    ]);
+
+    await expect(
+      post("http://127.0.0.1:" + address.port + "/api/internal/mcp", token, {
+        operation: "worker_send",
+        name: "Worker A",
+        message: "Steer through MCP while active",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { accepted: true, queued: false },
+    });
+    const steerCalls = transport.requestCalls.filter(
+      (call) => call.method === "turn/steer",
+    );
+    expect(steerCalls).toHaveLength(1);
+    expect(
+      transport.requestCalls.filter((call) => call.method === "turn/start"),
+    ).toHaveLength(1);
+    const steerParams = steerCalls[0]?.params as Record<string, unknown>;
+    expect(steerParams.expectedTurnId).toBe("http-worker-turn-1");
+    expect(
+      ((steerParams.input as Array<Record<string, unknown>>)[0]
+        ?.text as string) ?? "",
+    ).toBe("Owner Owner A: Steer through MCP while active");
+    persisted = await readPersistedState();
+    const mcpOutcome = persisted.userMessageOutcomes?.find(
+      (outcome) => outcome.body === "Steer through MCP while active",
+    );
+    expect(mcpOutcome).toMatchObject({
+      dispatchMode: "steer",
+      requestedDispatchMode: "steer",
+      sender: { kind: "owner", name: "Owner A" },
+    });
+    const workerConversation = handle.runtime
+      .snapshot()
+      .projects[0]?.conversations.find(
+        (conversation) => conversation.id === "worker-a-conversation",
+      );
+    const mcpMessages = workerConversation?.messages.filter(
+      (message) => message.body === "Steer through MCP while active",
+    );
+    expect(mcpMessages).toMatchObject([
+      {
+        id: mcpOutcome?.clientUserMessageId,
+        clientUserMessageId: mcpOutcome?.clientUserMessageId,
+        authorKind: "owner",
+        authorLabel: "Owner Owner A",
+        source: { kind: "owner", name: "Owner A" },
+        body: "Steer through MCP while active",
+        dispatchMode: "steer",
+        deliveryStatus: "sent",
+      },
+    ]);
+    expect(
+      (persisted.queuedMessages ?? []).some(
+        (message) => message.body === "Steer through MCP while active",
+      ),
+    ).toBe(false);
+
     await expect(
       post("http://127.0.0.1:" + address.port + "/api/internal/mcp", "wrong", {
         operation: "list",
