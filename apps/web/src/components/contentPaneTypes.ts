@@ -9,6 +9,12 @@ import type {
   UserDispatchMode,
 } from "../domain";
 
+export interface ConversationDraftState {
+  draft: string;
+  clientUserMessageId: string;
+  dispatchMode: UserDispatchMode;
+}
+
 export interface ContentPaneProps {
   project?: Project;
   temporarySession?: TemporarySession;
@@ -22,6 +28,12 @@ export interface ContentPaneProps {
     clientUserMessageId: string;
     body: string;
   };
+  draftState?: ConversationDraftState;
+  onDraftChange?: (state: ConversationDraftState) => void;
+  onClearDraftIfCurrent?: (input: {
+    clientUserMessageId: string;
+    body: string;
+  }) => void;
   showBackButton: boolean;
   onBack: () => void;
   onOpenRepository: () => void;

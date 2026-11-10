@@ -555,33 +555,77 @@ export async function respondAction(
 }
 
 export interface CoordinatorStreamHandlers {
-  onReady: (revision: number) => void;
-  onEvent: (event: CoordinatorEvent) => void;
+  onReady: (revision: number, generation?: number) => void;
+  onEvent: (event: CoordinatorEvent, generation?: number) => void;
   onError: (detail: string) => void;
 }
 
 export function openCoordinatorEventStream(
   handlers: CoordinatorStreamHandlers,
 ): () => void {
-  const source = new EventSource("/api/events");
+  let source: EventSource | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let closed = false;
+  let reconnectAttempt = 0;
+  let streamGeneration = 0;
 
-  source.addEventListener("ready", (event) => {
-    const detail = JSON.parse((event as MessageEvent<string>).data) as {
-      revision?: number;
+  const connect = () => {
+    if (closed) {
+      return;
+    }
+    const generation = ++streamGeneration;
+    const nextSource = new EventSource("/api/events");
+    source = nextSource;
+
+    nextSource.addEventListener("ready", (event) => {
+      if (closed || source !== nextSource) {
+        return;
+      }
+      reconnectAttempt = 0;
+      const detail = JSON.parse((event as MessageEvent<string>).data) as {
+        revision?: number;
+      };
+      handlers.onReady(
+        typeof detail.revision === "number" ? detail.revision : 0,
+        generation,
+      );
+    });
+
+    nextSource.addEventListener("update", (event) => {
+      if (closed || source !== nextSource) {
+        return;
+      }
+      const detail = JSON.parse(
+        (event as MessageEvent<string>).data,
+      ) as CoordinatorEvent;
+      handlers.onEvent(detail, generation);
+    });
+
+    nextSource.onerror = () => {
+      if (closed || source !== nextSource) {
+        return;
+      }
+      source = null;
+      nextSource.close();
+      handlers.onError("Coordinator event stream disconnected");
+      const delay = Math.min(1000 * 2 ** reconnectAttempt, 10_000);
+      reconnectAttempt += 1;
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        connect();
+      }, delay);
     };
-    handlers.onReady(typeof detail.revision === "number" ? detail.revision : 0);
-  });
-
-  source.addEventListener("update", (event) => {
-    const detail = JSON.parse(
-      (event as MessageEvent<string>).data,
-    ) as CoordinatorEvent;
-    handlers.onEvent(detail);
-  });
-
-  source.onerror = () => {
-    handlers.onError("Coordinator event stream disconnected");
   };
 
-  return () => source.close();
+  connect();
+
+  return () => {
+    closed = true;
+    if (reconnectTimer !== undefined) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+    source?.close();
+    source = null;
+  };
 }

@@ -1,6 +1,7 @@
 import { RefreshCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import type { Message } from "../../../domain";
 import { Badge, type BadgeTone } from "../../Badge";
 
@@ -44,11 +45,13 @@ export function MessageCard({
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
   onResendMessage,
+  presentation = "timeline",
 }: {
   message: Message;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
   onResendMessage?: MessageAction;
+  presentation?: "timeline" | "queue";
 }) {
   const delivery = deliveryStatusMeta(message);
   const [pendingAction, setPendingAction] = useState<
@@ -140,17 +143,29 @@ export function MessageCard({
     (message.authorKind === "user" || message.source !== undefined) &&
     onResendMessage !== undefined;
 
+  const messageClassName =
+    message.kind === "event"
+      ? "message message--event"
+      : presentation === "queue"
+        ? "message message--queue"
+        : "message";
+  const messageLabel =
+    message.kind === "event"
+      ? message.authorLabel + " event"
+      : presentation === "queue"
+        ? message.authorLabel + " queued message"
+        : message.authorLabel + " message";
+
   return message.kind === "event" ? (
-    <article
-      className="message message--event"
-      aria-label={message.authorLabel + " event"}
-    >
+    <article className={messageClassName} aria-label={messageLabel}>
       <div className="message__top">
         <div className="message__author">{message.authorLabel}</div>
         <Badge label={delivery.label} tone={delivery.tone} />
       </div>
       <div className="message__body message__markdown">
-        <ReactMarkdown>{message.body}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+          {message.body}
+        </ReactMarkdown>
       </div>
       {queueControls}
       {canResend ? (
@@ -172,16 +187,18 @@ export function MessageCard({
     </article>
   ) : (
     <article
-      className="message"
+      className={messageClassName}
       data-author={message.authorKind}
-      aria-label={message.authorLabel + " message"}
+      aria-label={messageLabel}
     >
       <div className="message__top">
         <div className="message__author">{message.authorLabel}</div>
         <Badge label={delivery.label} tone={delivery.tone} />
       </div>
       <div className="message__body message__markdown">
-        <ReactMarkdown>{message.body}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>
+          {message.body}
+        </ReactMarkdown>
       </div>
       {queueControls}
       {canResend ? (

@@ -61,10 +61,18 @@ This document records the current Worker behavior in OwnerFlow.
   marked uncertain across restart. The user can explicitly send it again or
   remove it; a resend may duplicate a message that already reached Codex.
 - Coordinator cold start pauses Owner, Worker, and Temporary Session queues.
-  A valid message to that target or an explicit retry resumes only that target.
-  Project reopen, browser refresh, unrelated Agent completion, and message
-  deletion do not resume a paused queue. New Worker initial messages follow the
-  same rule.
+  After an Owner thread recovers successfully to a dispatch-ready state, its
+  recovery pause is released after startup queue reconciliation and Worker
+  progress or terminal notices can wake the Owner FIFO automatically. A notice
+  that arrives during recovery waits for that reconciliation; a notice that
+  arrives while the Owner turn is active waits for the normal turn boundary.
+  Recovery failure, an interrupted recovery snapshot, explicit interruption or
+  turn failure, transport uncertainty, and project or Worker close keep their
+  own queue pause until the corresponding explicit recovery or retry path.
+  A valid user message or explicit retry retains its existing per-target resume
+  behavior. Project reopen, browser refresh, unrelated Agent completion, and
+  message deletion do not resume a paused queue. New Worker initial messages
+  follow the same rule.
 
 ## Status and attention
 

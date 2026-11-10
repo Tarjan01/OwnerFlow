@@ -77,7 +77,7 @@ describe("owner deletion lifecycle", () => {
       getOwnerDeletion: vi.fn(() => undefined),
       getProjectGitRoots: vi.fn(() => undefined),
       assertProjectLifecycleAllowsMutation: vi.fn(),
-      hasPendingActionForOwner: vi.fn(() => false),
+      hasPendingActionForOwnerTree: vi.fn(() => false),
       hasPendingCompactionForOwner: vi.fn(() => false),
       assertOwnerMutationAvailable: vi.fn(),
       beginProjectOperation: vi.fn(() => ({

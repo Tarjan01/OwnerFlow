@@ -61,7 +61,10 @@ import {
 import { getOwnerFlowDataDir } from "../storage/persistence";
 import type { CoordinatorLogRecord } from "../diagnostics/logger";
 import type { DeferredPromise } from "../support/deferred";
-import type { QueuedMessageBatchDispatch } from "../messaging/dispatch";
+import type {
+  QueuePauseSource,
+  QueuedMessageBatchDispatch,
+} from "../messaging/dispatch";
 import { renderSingleMessageInput } from "../messaging/render";
 
 export interface TemporarySessionRequestContext {
@@ -147,7 +150,7 @@ export interface TemporarySessionQueueAdapter {
   persistedOutcomeResponse(
     record: PersistedUserMessageOutcomeV1,
   ): SendTemporarySessionMessageResponse;
-  pauseTarget(sessionId: string): void;
+  pauseTarget(sessionId: string, source?: QueuePauseSource): void;
   resumeTarget(sessionId: string): void;
   enqueueMessage(
     record: PersistedQueuedMessageV1,
@@ -1978,7 +1981,7 @@ export class TemporarySessionController {
           });
           if (!closed)
             throw new Error("Temporary session disappeared after close");
-          this.host.queue.pauseTarget(sessionId);
+          this.host.queue.pauseTarget(sessionId, "closing");
           const result: CloseTemporarySessionResponse = {
             accepted: true,
             session: closed,
@@ -2034,7 +2037,7 @@ export class TemporarySessionController {
         });
         if (!closed)
           throw new Error("Temporary session disappeared during close");
-        this.host.queue.pauseTarget(sessionId);
+        this.host.queue.pauseTarget(sessionId, "closing");
         const result: CloseTemporarySessionResponse = {
           accepted: true,
           session: closed,
@@ -2110,7 +2113,10 @@ export class TemporarySessionController {
       return;
     const turnStatus = getString(turn.status);
     if (matchesActiveTurn && turnStatus !== "completed") {
-      this.host.queue.pauseTarget(sessionId);
+      this.host.queue.pauseTarget(
+        sessionId,
+        turnStatus === "interrupted" ? "user-interruption" : "turn-failure",
+      );
     }
     this.applyTemporaryTurnSnapshot(sessionId, turn, false);
     if (turnStatus === "failed") {
@@ -2141,7 +2147,10 @@ export class TemporarySessionController {
     if (!session) return;
     const normalized = normalizeTemporaryThreadStatus(params.status);
     if (normalized === "Error" || normalized === "Interrupted") {
-      this.host.queue.pauseTarget(sessionId);
+      this.host.queue.pauseTarget(
+        sessionId,
+        normalized === "Interrupted" ? "user-interruption" : "turn-failure",
+      );
     }
     const errorValue = getRecord(params.error);
     if (normalized === "Error" && session.activeTurnId) {
@@ -2220,7 +2229,7 @@ export class TemporarySessionController {
       body: notice.messageText,
     });
     if (notice.method === "error" && !notice.willRetry) {
-      this.host.queue.pauseTarget(sessionId);
+      this.host.queue.pauseTarget(sessionId, "turn-failure");
       const turnId = getString(notice.params.turnId) ?? session.activeTurnId;
       if (turnId) {
         this.terminalErrors.set(sessionId, {
@@ -2305,7 +2314,7 @@ export class TemporarySessionController {
         activeTurnId: null,
         runtimeError: message,
       });
-      this.host.queue.pauseTarget(session.id);
+      this.host.queue.pauseTarget(session.id, "transport-failure");
     }
   }
 }

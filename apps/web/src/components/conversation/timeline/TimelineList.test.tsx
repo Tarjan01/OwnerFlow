@@ -1,0 +1,200 @@
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, test, vi } from "vitest";
+import type { Message } from "../../../domain";
+import { TimelineList } from "./TimelineList";
+
+function messages(count: number, offset = 0): Message[] {
+  return Array.from({ length: count }, (_, index) => ({
+    id: "message-" + (offset + index),
+    authorKind: "owner",
+    authorLabel: "Owner",
+    body: "Timeline message " + (offset + index),
+    kind: "message",
+    createdAt: "2026-11-09T00:00:00.000Z",
+    deliveryStatus: "sent",
+  }));
+}
+
+describe("TimelineList pagination", () => {
+  test("renders the newest 256 entries first and exposes the older page", async () => {
+    const user = userEvent.setup();
+    render(
+      <TimelineList items={messages(257)} onRespondAction={async () => {}} />,
+    );
+
+    expect(screen.getByText("Timeline message 256")).toBeInTheDocument();
+    expect(screen.queryByText("Timeline message 0")).not.toBeInTheDocument();
+    expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
+    expect(screen.getAllByRole("article")).toHaveLength(256);
+
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+
+    expect(screen.getByText("Timeline message 0")).toBeInTheDocument();
+    expect(screen.queryByText("Timeline message 256")).not.toBeInTheDocument();
+    expect(screen.getByText("Page 2 of 2")).toBeInTheDocument();
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    expect(
+      screen.getByRole("button", { name: "Newer messages" }),
+    ).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Newer messages" }));
+    expect(screen.getByText("Timeline message 256")).toBeInTheDocument();
+    expect(screen.queryByText("Timeline message 0")).not.toBeInTheDocument();
+  });
+
+  test("keeps each page at or below the rendering limit for long histories", async () => {
+    const user = userEvent.setup();
+    render(
+      <TimelineList items={messages(513)} onRespondAction={async () => {}} />,
+    );
+
+    expect(screen.getAllByRole("article")).toHaveLength(256);
+    expect(screen.getByText("Timeline message 512")).toBeInTheDocument();
+    expect(screen.queryByText("Timeline message 256")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(screen.getAllByRole("article")).toHaveLength(256);
+    expect(screen.getByText("Timeline message 256")).toBeInTheDocument();
+    expect(screen.queryByText("Timeline message 512")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    expect(screen.getByText("Timeline message 0")).toBeInTheDocument();
+  });
+
+  test("anchors an older page when a newer timeline item is appended", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <TimelineList items={messages(512)} onRespondAction={async () => {}} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(screen.getByText("Timeline message 0")).toBeInTheDocument();
+    expect(screen.getByText("Timeline message 255")).toBeInTheDocument();
+
+    rerender(
+      <TimelineList
+        items={[
+          ...messages(512),
+          {
+            ...messages(1, 512)[0],
+            body: "Timeline message 512",
+          },
+        ]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    expect(screen.getByText("Page 2 of 3")).toBeInTheDocument();
+    expect(screen.getByText("Timeline message 0")).toBeInTheDocument();
+    expect(screen.getByText("Timeline message 255")).toBeInTheDocument();
+    expect(screen.queryByText("Timeline message 256")).not.toBeInTheDocument();
+  });
+
+  test("does not add pagination controls for histories within one page", () => {
+    render(
+      <TimelineList items={messages(256)} onRespondAction={async () => {}} />,
+    );
+
+    expect(
+      screen.queryByRole("navigation", { name: "Conversation pages" }),
+    ).toBeNull();
+    expect(screen.getAllByRole("article")).toHaveLength(256);
+  });
+
+  test("renders GFM message blocks and keeps queued messages in the fixed queue area", () => {
+    render(
+      <TimelineList
+        items={[
+          {
+            id: "gfm",
+            authorKind: "owner",
+            authorLabel: "Owner",
+            body: '~~old~~ new\n\n| Name | State |\n| --- | --- |\n| One \\| A | Ready |\n\n- [x] Done\n\n```ts\nconst source = "| still code |";\n```',
+            kind: "message",
+            createdAt: "2026-11-09T00:00:00.000Z",
+            deliveryStatus: "sent",
+          },
+          {
+            id: "queued",
+            authorKind: "user",
+            authorLabel: "User",
+            body: "Waiting to send",
+            kind: "message",
+            createdAt: "2026-11-09T00:00:00.000Z",
+            deliveryStatus: "queued",
+            dispatchMode: "queue",
+            clientUserMessageId: "queued",
+          },
+        ]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    expect(screen.getByText("old").tagName).toBe("DEL");
+    expect(screen.getByRole("table")).toBeInTheDocument();
+    expect(screen.getByText("One | A")).toBeInTheDocument();
+    expect(screen.getByRole("checkbox")).toBeChecked();
+    const code = screen.getByText('const source = "| still code |";');
+    expect(code.closest("code")).not.toBeNull();
+    expect(
+      screen.getByRole("region", { name: "Queued messages" }),
+    ).toHaveTextContent("Queued");
+    expect(
+      screen.getByRole("region", { name: "Queued messages" }),
+    ).toHaveTextContent("Waiting to send");
+  });
+
+  test("limits mounted queue cards while paginating every FIFO entry", async () => {
+    const user = userEvent.setup();
+    const removeQueuedMessage = vi.fn();
+    const queued = Array.from({ length: 97 }, (_, index) => ({
+      id: "queued-" + index,
+      authorKind: "user" as const,
+      authorLabel: "User",
+      body: "Queued message " + index,
+      kind: "message" as const,
+      createdAt: "2026-11-09T00:00:00.000Z",
+      deliveryStatus: "queued" as const,
+      dispatchMode: "queue" as const,
+      clientUserMessageId: "queued-client-" + index,
+    }));
+
+    render(
+      <TimelineList
+        items={queued}
+        onRespondAction={async () => {}}
+        onRemoveQueuedMessage={removeQueuedMessage}
+      />,
+    );
+
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    expect(queue).toHaveStyle({ maxHeight: "min(42vh, 360px)" });
+    expect(queue.querySelectorAll("article").length).toBe(32);
+    expect(
+      within(queue).getAllByRole("button", { name: "Remove" }),
+    ).toHaveLength(32);
+    expect(queue).toHaveTextContent("Queued message 0");
+    expect(queue).not.toHaveTextContent("Queued message 96");
+
+    await user.click(
+      screen.getByRole("button", { name: "Later queued messages" }),
+    );
+    expect(queue).toHaveTextContent("Queued message 32");
+    expect(queue).not.toHaveTextContent("Queued message 0");
+
+    await user.click(
+      screen.getByRole("button", { name: "Later queued messages" }),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Later queued messages" }),
+    );
+    expect(queue).toHaveTextContent("Queued message 96");
+    expect(queue.querySelectorAll("article").length).toBe(1);
+    const removeTail = within(queue).getByRole("button", { name: "Remove" });
+    expect(removeTail).toBeInTheDocument();
+    await user.click(removeTail);
+    expect(removeQueuedMessage).toHaveBeenCalledWith("queued-client-96");
+  });
+});

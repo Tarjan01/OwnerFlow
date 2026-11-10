@@ -30,9 +30,11 @@ function commandDecisionAvailable(
 export function CommandApprovalCard({
   action,
   onRespondAction,
+  overlay = false,
 }: {
   action: CommandApprovalAction;
   onRespondAction: RespondAction;
+  overlay?: boolean;
 }) {
   const { submitting, setSubmitting, error, setError } = useSubmissionState(
     action.id,
@@ -100,41 +102,96 @@ export function CommandApprovalCard({
   const showsAdvancedDecisions =
     commandDecisionAvailable(action, "acceptWithExecpolicyAmendment") ||
     commandDecisionAvailable(action, "applyNetworkPolicyAmendment");
+  const commandSummary =
+    overlay && action.command
+      ? action.command.split(/\r?\n/, 1)[0] +
+        (action.command.includes("\n") ? " …" : "")
+      : action.command;
 
   return (
     <TimelineCardFrame
       title={action.title}
       summary={
         <span className="timeline-card__inline-summary">
-          {action.command ? <code>{action.command}</code> : null}
+          {commandSummary ? <code>{commandSummary}</code> : null}
           {action.cwd ? <code>{action.cwd}</code> : null}
           {action.reason ? <span>{action.reason}</span> : null}
         </span>
       }
       badge={actionStatusMeta(action.status)}
       ariaLabel={action.title}
-      className="action-card"
+      className={overlay ? "action-card action-card--overlay" : "action-card"}
+      style={
+        overlay
+          ? {
+              height: "100%",
+              flex: "1 1 auto",
+              minHeight: 0,
+              display: "flex",
+              flexDirection: "column",
+              overflow: "hidden",
+            }
+          : undefined
+      }
     >
-      <div className="timeline-card__content">
-        {action.command ? (
-          <pre className="timeline-card__code">{action.command}</pre>
-        ) : null}
-        <div className="timeline-card__meta-grid">
-          {action.cwd ? (
-            <div className="timeline-card__meta-row">
-              <span className="timeline-card__meta-label">Cwd</span>
-              <code className="timeline-card__meta-value">{action.cwd}</code>
-            </div>
+      <div
+        className="timeline-card__content"
+        style={
+          overlay
+            ? {
+                minHeight: 0,
+                flex: "1 1 auto",
+                display: "flex",
+                flexDirection: "column",
+                overflow: "hidden",
+              }
+            : undefined
+        }
+      >
+        <div
+          style={
+            overlay
+              ? {
+                  minHeight: 0,
+                  flex: "1 1 auto",
+                  overflow: "auto",
+                }
+              : undefined
+          }
+        >
+          {action.command ? (
+            <pre className="timeline-card__code">{action.command}</pre>
           ) : null}
-          {action.reason ? (
-            <div className="timeline-card__meta-row">
-              <span className="timeline-card__meta-label">Reason</span>
-              <span className="timeline-card__meta-value">{action.reason}</span>
-            </div>
-          ) : null}
+          <div className="timeline-card__meta-grid">
+            {action.cwd ? (
+              <div className="timeline-card__meta-row">
+                <span className="timeline-card__meta-label">Cwd</span>
+                <code className="timeline-card__meta-value">{action.cwd}</code>
+              </div>
+            ) : null}
+            {action.reason ? (
+              <div className="timeline-card__meta-row">
+                <span className="timeline-card__meta-label">Reason</span>
+                <span className="timeline-card__meta-value">
+                  {action.reason}
+                </span>
+              </div>
+            ) : null}
+          </div>
         </div>
 
-        <div className="action-card__button-row">
+        <div
+          className="action-card__button-row"
+          style={
+            overlay
+              ? {
+                  flex: "0 0 auto",
+                  padding: "8px 0",
+                  background: "var(--surface)",
+                }
+              : undefined
+          }
+        >
           {commandDecisionAvailable(action, "accept") ? (
             <button
               type="button"

@@ -36,6 +36,7 @@ import type {
   TemporaryThreadContext,
 } from "../temporary/controller";
 import type { WorkerTerminalErrorSnapshot } from "../worker/controller";
+import type { QueuePauseSource } from "../messaging/dispatch";
 
 export interface AppServerOwnerContext {
   projectId: string;
@@ -87,6 +88,7 @@ export interface AppServerRouterHost {
   findOwnerContextByTimelineItemId(
     itemId: string,
   ): AppServerOwnerContext | undefined;
+  findOwnerTimelineItemById(itemId: string): TimelineItem | undefined;
   findSoleOwnerContext(): AppServerOwnerContext | undefined;
   findTemporaryContextFromParams(
     params: JsonRecord,
@@ -235,7 +237,11 @@ export interface AppServerRouterHost {
       projectId: string,
       agentId: string,
     ): Promise<void>;
-    pauseAgentTarget(projectId: string, agentId: string): void;
+    pauseAgentTarget(
+      projectId: string,
+      agentId: string,
+      source?: QueuePauseSource,
+    ): void;
     dispatchProjectMessages(projectId: string): void;
   };
   beginProjectOperation(projectId: string): ProjectOperationHandle;
@@ -615,6 +621,9 @@ export class AppServerRouter {
               this.host.queue.pauseAgentTarget(
                 context.projectId,
                 context.ownerId,
+                getString(thread.status) === "interrupted"
+                  ? "user-interruption"
+                  : "turn-failure",
               );
             }
             const projectOperation = this.host.beginProjectOperation(
@@ -652,6 +661,9 @@ export class AppServerRouter {
               this.host.queue.pauseAgentTarget(
                 context.projectId,
                 context.ownerId,
+                turnStatus === "interrupted"
+                  ? "user-interruption"
+                  : "turn-failure",
               );
             }
             if (turnStatus === "failed") {
@@ -710,7 +722,13 @@ export class AppServerRouter {
           normalizedStatus === "Error" ||
           normalizedStatus === "Interrupted"
         ) {
-          this.host.queue.pauseAgentTarget(context.projectId, context.ownerId);
+          this.host.queue.pauseAgentTarget(
+            context.projectId,
+            context.ownerId,
+            normalizedStatus === "Interrupted"
+              ? "user-interruption"
+              : "turn-failure",
+          );
         }
         if (
           context.ownerKind === "worker" &&
@@ -910,6 +928,43 @@ export class AppServerRouter {
           : { message: clipText(getString(params.message) ?? method) };
       const messageText = formatAppServerErrorInfo(safeError);
       const temporaryContext = this.host.findTemporaryContextFromParams(params);
+      const itemId = getString(params.itemId);
+      const existingTemporaryItem = itemId
+        ? temporaryContext?.conversation.timelineItems?.find(
+            (item) => item.id === itemId,
+          )
+        : undefined;
+      const existingOwnerItem = itemId
+        ? this.host.findOwnerTimelineItemById(itemId)
+        : undefined;
+      const knownMcpItem = [existingTemporaryItem, existingOwnerItem].some(
+        (item) => item?.kind === "activity" && item.activityType === "mcpTool",
+      );
+      if (itemId && knownMcpItem) {
+        const mcpErrorItem = normalizeThreadItem(
+          {
+            id: itemId,
+            type: "mcpToolCall",
+            server: getString(params.server) ?? "",
+            tool: getString(params.tool) ?? "",
+            error: params.error ?? { message: messageText },
+          },
+          temporaryContext?.session.title ?? context?.ownerName ?? "Owner",
+          this.host.now,
+        );
+        if (mcpErrorItem && temporaryContext) {
+          this.host.temporary.upsertItem(
+            temporaryContext.session.id,
+            mcpErrorItem,
+          );
+        } else if (mcpErrorItem && context) {
+          this.host.owner.upsertItem(
+            context.projectId,
+            context.conversationId,
+            mcpErrorItem,
+          );
+        }
+      }
       if (temporaryContext) {
         const notice: TemporaryAppServerNotice = {
           method,
@@ -927,7 +982,11 @@ export class AppServerRouter {
       }
       if (context) {
         if (method === "error" && !willRetry) {
-          this.host.queue.pauseAgentTarget(context.projectId, context.ownerId);
+          this.host.queue.pauseAgentTarget(
+            context.projectId,
+            context.ownerId,
+            "app-server-error",
+          );
         }
         const item: TimelineItem = {
           kind: "activity",

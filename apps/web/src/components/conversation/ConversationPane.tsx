@@ -1,5 +1,5 @@
 import { Ban, Minimize2, ScanSearch, Send, Trash2 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef } from "react";
 import { createClientId } from "../../clientIds";
 import { getPresetLabel } from "../../agentCatalog";
 import {
@@ -15,7 +15,6 @@ import type {
   ModelCatalogState,
   Project,
   TemporarySession,
-  UserDispatchMode,
   Worker,
 } from "../../domain";
 import { getOwnerRequestsForOwner, getWorkerAttention } from "../../selectors";
@@ -25,7 +24,6 @@ import type { ContentPaneProps } from "../contentPaneTypes";
 import { AuxiliarySection } from "./panels/AuxiliarySection";
 import { GitStatusPanel } from "./panels/GitStatusPanel";
 import { OwnerQueue } from "./panels/OwnerQueue";
-import { ProjectActivityPanel } from "./panels/ProjectActivityPanel";
 import { timelineItemsForConversation } from "./timeline/selector";
 import { TimelineList } from "./timeline/TimelineList";
 
@@ -126,6 +124,9 @@ export function ConversationPane({
   showBackButton,
   onBack,
   onSendMessage,
+  draftState,
+  onDraftChange,
+  onClearDraftIfCurrent,
   onOpenDeleteOwner,
   deleteOwnerPending,
   projectClosePending,
@@ -150,6 +151,9 @@ export function ConversationPane({
   showBackButton: boolean;
   onBack: () => void;
   onSendMessage: ContentPaneProps["onSendMessage"];
+  draftState?: ContentPaneProps["draftState"];
+  onDraftChange?: ContentPaneProps["onDraftChange"];
+  onClearDraftIfCurrent?: ContentPaneProps["onClearDraftIfCurrent"];
   onOpenDeleteOwner: () => void;
   deleteOwnerPending?: boolean;
   projectClosePending?: boolean;
@@ -165,27 +169,19 @@ export function ConversationPane({
   onRemoveQueuedMessage?: ContentPaneProps["onRemoveQueuedMessage"];
   onResendMessage?: ContentPaneProps["onResendMessage"];
 }) {
-  const [draft, setDraft] = useState("");
-  const [clientUserMessageId, setClientUserMessageId] = useState(() =>
-    createClientId("user-message"),
-  );
-  const [dispatchMode, setDispatchMode] = useState<UserDispatchMode>("queue");
+  const draft = draftState?.draft ?? "";
+  const clientUserMessageId =
+    draftState?.clientUserMessageId ?? createClientId("user-message");
+  const dispatchMode = draftState?.dispatchMode ?? "queue";
   const draftRef = useRef(draft);
   const clientUserMessageIdRef = useRef(clientUserMessageId);
-
-  const clearDraft = () => {
-    const nextClientUserMessageId = createClientId("user-message");
-    draftRef.current = "";
-    clientUserMessageIdRef.current = nextClientUserMessageId;
-    setDraft("");
-    setClientUserMessageId(nextClientUserMessageId);
-    setDispatchMode("queue");
-  };
+  const dispatchModeRef = useRef(dispatchMode);
 
   useEffect(() => {
-    clearDraft();
-    setDispatchMode("queue");
-  }, [conversation.id]);
+    draftRef.current = draft;
+    clientUserMessageIdRef.current = clientUserMessageId;
+    dispatchModeRef.current = dispatchMode;
+  }, [clientUserMessageId, dispatchMode, draft]);
 
   const timelineItems = timelineItemsForConversation(conversation);
   const blockingAction = timelineItems.find(
@@ -330,7 +326,6 @@ export function ConversationPane({
     !draft.trim() ||
     projectClosePending ||
     liveSendPhase?.phase === "requesting" ||
-    compactPending ||
     Boolean(blockingAction) ||
     agent?.status === "Interrupting" ||
     agent?.status === "Recovery failed" ||
@@ -365,27 +360,31 @@ export function ConversationPane({
           <>
             {temporarySession ? (
               <div className="content-header__model-control">
-                <span className="content-header__model-text">
-                  Model: {temporarySession.model}
+                <span
+                  className="content-header__model-text"
+                  aria-label={`Model: ${temporarySession.model}`}
+                  title={`Model: ${temporarySession.model}`}
+                >
+                  {temporarySession.model}
                 </span>
-                <span className="content-header__model-text">
-                  Effort: {temporarySession.effort ?? "Default"}
+                <span
+                  className="content-header__model-text"
+                  aria-label={`Effort: ${temporarySession.effort ?? "Default"}`}
+                  title={`Effort: ${temporarySession.effort ?? "Default"}`}
+                >
+                  {temporarySession.effort ?? "Default"}
                 </span>
               </div>
             ) : isLiveOwner && ownerModelSelection && ownerEffortSelection ? (
               <div className="content-header__model-control">
                 <div className="content-header__model-fields">
                   <div className="content-header__model-field">
-                    <label
-                      className="content-header__model-label"
-                      htmlFor={ownerModelControlId}
-                    >
-                      Model
-                    </label>
                     {ownerModelOptions.length > 0 ? (
                       <select
                         id={ownerModelControlId}
                         className="text-field content-header__model-select"
+                        aria-label="Model"
+                        title={`Model: ${ownerModelSelection.label}`}
                         value={ownerModelSelection.value}
                         disabled={!canChangeModel}
                         onChange={(event) => {
@@ -416,6 +415,8 @@ export function ConversationPane({
                     ) : (
                       <span
                         className="content-header__model-text"
+                        aria-label={`Model: ${modelCatalog?.status === "loading" ? "Loading models..." : modelCatalog?.status === "error" ? (modelCatalog.error ?? "Model catalog unavailable") : "No models available"}`}
+                        title="Model catalog status"
                         data-status={modelCatalog?.status ?? "loading"}
                       >
                         {modelCatalog?.status === "loading"
@@ -428,16 +429,12 @@ export function ConversationPane({
                     )}
                   </div>
                   <div className="content-header__model-field">
-                    <label
-                      className="content-header__model-label"
-                      htmlFor={ownerEffortControlId}
-                    >
-                      Effort
-                    </label>
                     {ownerEffortOptions.length > 0 ? (
                       <select
                         id={ownerEffortControlId}
                         className="text-field content-header__model-select"
+                        aria-label="Effort"
+                        title={`Effort: ${ownerEffortSelection.label}`}
                         value={ownerEffortSelection.value}
                         disabled={!canChangeModel}
                         onChange={(event) => {
@@ -488,8 +485,8 @@ export function ConversationPane({
               <button
                 type="button"
                 className="icon-button"
-                aria-label="Inspect Agent context"
-                title="Inspect Agent context"
+                aria-label="Inspect Agent"
+                title="Inspect Agent"
                 onClick={onInspectContext}
               >
                 <ScanSearch size={18} />
@@ -540,13 +537,6 @@ export function ConversationPane({
               onSelectConversation={onSelectConversation}
             />
           ) : null}
-          {project ? (
-            <ProjectActivityPanel
-              projectId={project.id}
-              memoryRevision={project.memoryRevision}
-              project={project}
-            />
-          ) : null}
           {project && workerAttention.length > 0 ? (
             <AuxiliarySection
               title="Worker attention"
@@ -585,9 +575,11 @@ export function ConversationPane({
           ) : null}
         </div>
         <TimelineList
+          key={conversation.id}
           items={timelineItems}
           onRespondAction={onRespondAction}
           showWorkingIndicator={showWorkingIndicator}
+          approvalOverlay={agent?.kind === "worker"}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
           onResendMessage={onResendMessage}
@@ -609,7 +601,6 @@ export function ConversationPane({
               !nextMessage ||
               projectClosePending ||
               liveSendPhase?.phase === "requesting" ||
-              compactPending ||
               blockingAction ||
               agent?.status === "Interrupting" ||
               agent?.status === "Recovery failed" ||
@@ -630,12 +621,10 @@ export function ConversationPane({
                   dispatchMode,
                 }),
               );
-              if (
-                draftRef.current === submittedDraft &&
-                clientUserMessageIdRef.current === submittedClientUserMessageId
-              ) {
-                clearDraft();
-              }
+              onClearDraftIfCurrent?.({
+                clientUserMessageId: submittedClientUserMessageId,
+                body: submittedDraft,
+              });
             } catch {
               // Keep the draft and client id so the same delivery can be retried.
             }
@@ -657,8 +646,11 @@ export function ConversationPane({
                   : clientUserMessageIdRef.current;
               draftRef.current = nextDraft;
               clientUserMessageIdRef.current = nextClientUserMessageId;
-              setDraft(nextDraft);
-              setClientUserMessageId(nextClientUserMessageId);
+              onDraftChange?.({
+                draft: nextDraft,
+                clientUserMessageId: nextClientUserMessageId,
+                dispatchMode: dispatchModeRef.current,
+              });
             }}
           />
           <div className="composer__actions">
@@ -676,7 +668,14 @@ export function ConversationPane({
                       : "dispatch-mode__button"
                   }
                   aria-pressed={dispatchMode === "queue"}
-                  onClick={() => setDispatchMode("queue")}
+                  onClick={() => {
+                    dispatchModeRef.current = "queue";
+                    onDraftChange?.({
+                      draft: draftRef.current,
+                      clientUserMessageId: clientUserMessageIdRef.current,
+                      dispatchMode: "queue",
+                    });
+                  }}
                   disabled={liveSendPhase?.phase === "requesting"}
                 >
                   Queue
@@ -689,7 +688,14 @@ export function ConversationPane({
                       : "dispatch-mode__button"
                   }
                   aria-pressed={dispatchMode === "steer"}
-                  onClick={() => setDispatchMode("steer")}
+                  onClick={() => {
+                    dispatchModeRef.current = "steer";
+                    onDraftChange?.({
+                      draft: draftRef.current,
+                      clientUserMessageId: clientUserMessageIdRef.current,
+                      dispatchMode: "steer",
+                    });
+                  }}
                   disabled={liveSendPhase?.phase === "requesting"}
                 >
                   Steer

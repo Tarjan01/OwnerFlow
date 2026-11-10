@@ -684,9 +684,21 @@ export async function createCoordinatorServer(
       }
 
       if (request.method === "GET" && url.pathname === "/api/state") {
-        await runtime.start();
-        await runtime.refreshGitStatuses();
-        await runtime.refreshModelCatalog();
+        let recoveryFailed = false;
+        try {
+          await runtime.start();
+        } catch (error) {
+          if (runtime.snapshot().runtime.status !== "recovery-failed") {
+            throw error;
+          }
+          recoveryFailed = true;
+        }
+        recoveryFailed ||=
+          runtime.snapshot().runtime.status === "recovery-failed";
+        if (!recoveryFailed) {
+          await runtime.refreshGitStatuses();
+          await runtime.refreshModelCatalog();
+        }
         const snapshot = runtime.snapshot();
         const state: StateEnvelope = {
           revision: snapshot.revision,
@@ -1465,7 +1477,9 @@ export async function createCoordinatorServer(
   runtime.setMcpEndpoint(
     "http://" + endpointHost + ":" + boundPort + "/api/internal/mcp",
   );
-  void runtime.start();
+  void runtime
+    .start()
+    .catch((error: unknown) => runtime.logBackgroundStartupFailure(error));
 
   let closePromise: Promise<void> | undefined;
 

@@ -1,0 +1,557 @@
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, test, vi } from "vitest";
+import type { ActivityItem } from "../../../domain";
+import { ActivityCard } from "./ActivityCard";
+
+function commandActivity(overrides: Partial<ActivityItem> = {}): ActivityItem {
+  return {
+    kind: "activity",
+    id: "command-1",
+    activityType: "command",
+    title: "Ran command",
+    body: "pnpm test",
+    detail: "PASS src/App.test.tsx",
+    source: "app-server",
+    cwd: "/work/repos/live-repo",
+    durationMs: 1200,
+    exitCode: 0,
+    status: "completed",
+    ...overrides,
+  };
+}
+
+describe("ActivityCard command bubble", () => {
+  test("shows running and finished summaries with their status and chevron", () => {
+    const { rerender, container } = render(
+      <ActivityCard activity={commandActivity({ status: "inProgress" })} />,
+    );
+
+    let control = screen.getByRole("button", {
+      name: "Running pnpm test, Running",
+    });
+    expect(
+      screen.getByRole("article", { name: "Running command" }),
+    ).toBeInTheDocument();
+    expect(control).toHaveAttribute("aria-expanded", "false");
+    expect(control.querySelector(".lucide-chevron-down")).not.toBeNull();
+    expect(
+      control.querySelector(".timeline-command-bubble__verb"),
+    ).toHaveTextContent("Running");
+
+    rerender(<ActivityCard activity={commandActivity()} />);
+    control = screen.getByRole("button", { name: "Ran pnpm test, Completed" });
+    expect(
+      screen.getByRole("article", { name: "Ran command" }),
+    ).toBeInTheDocument();
+    expect(control).toHaveAttribute("aria-expanded", "false");
+    expect(control.querySelector(".lucide-chevron-down")).not.toBeNull();
+    expect(container.querySelectorAll("button")).toHaveLength(0);
+  });
+
+  test("removes only the exact wrapper prefix and preserves all remaining bytes", async () => {
+    const user = userEvent.setup();
+    const wrapped = "/usr/bin/zsh -lc 'printf \"hello world\"'";
+    const { container, rerender } = render(
+      <ActivityCard activity={commandActivity({ body: wrapped })} />,
+    );
+
+    const wrappedControl = screen.getByRole("button", {
+      name: "Ran 'printf \"hello world\"', Completed",
+    });
+    expect(
+      wrappedControl.querySelector(".timeline-command-bubble__command"),
+    ).toBeInTheDocument();
+    expect(
+      wrappedControl.querySelector(".timeline-command-bubble__command")
+        ?.textContent,
+    ).toBe("'printf \"hello world\"'");
+    await user.click(wrappedControl);
+    expect(
+      container.querySelector(".timeline-command-bubble__full-command")
+        ?.textContent,
+    ).toBe("'printf \"hello world\"'");
+
+    rerender(
+      <ActivityCard
+        activity={commandActivity({ body: "/bin/zsh -lc 'printf hello'" })}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "Ran /bin/zsh -lc 'printf hello', Completed",
+      }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <ActivityCard
+        activity={commandActivity({ body: "/usr/bin/zsh -lc\tprintf hello" })}
+      />,
+    );
+    expect(
+      container.querySelector(".timeline-command-bubble__command")?.textContent,
+    ).toBe("/usr/bin/zsh -lc\tprintf hello");
+
+    rerender(
+      <ActivityCard activity={commandActivity({ body: "/usr/bin/zsh -lc" })} />,
+    );
+    expect(
+      container.querySelector(".timeline-command-bubble__command")?.textContent,
+    ).toBe("/usr/bin/zsh -lc");
+  });
+
+  test("toggles the whole bubble immediately and closes delayed body clicks", () => {
+    vi.useFakeTimers();
+    const fullCommand =
+      "pnpm test --run --reporter=verbose --coverage --project web --watch=false";
+    try {
+      const { container } = render(
+        <ActivityCard activity={commandActivity({ body: fullCommand })} />,
+      );
+      const control = screen.getByRole("button", {
+        name: "Ran " + fullCommand + ", Completed",
+      });
+
+      fireEvent.click(
+        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        { detail: 1 },
+      );
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      expect(control).toHaveAttribute(
+        "aria-describedby",
+        control.getAttribute("aria-controls"),
+      );
+      expect(control.querySelector(".lucide-chevron-up")).not.toBeNull();
+      expect(
+        container.querySelector(".timeline-command-bubble__full-command"),
+      ).toHaveTextContent(fullCommand);
+      expect(control).toHaveTextContent("PASS src/App.test.tsx");
+      expect(control).toHaveTextContent("/work/repos/live-repo");
+      expect(control).toHaveTextContent("1.2s");
+      expect(control).toHaveTextContent("0");
+      expect(control).toHaveTextContent("app-server");
+
+      fireEvent.click(screen.getByText("PASS src/App.test.tsx"), { detail: 1 });
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      act(() => vi.advanceTimersByTime(499));
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      act(() => vi.advanceTimersByTime(1));
+      expect(control).toHaveAttribute("aria-expanded", "false");
+      expect(control).not.toHaveAttribute("aria-describedby");
+
+      fireEvent.keyDown(control, { key: "Enter" });
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      fireEvent.click(screen.getByText("PASS src/App.test.tsx"), { detail: 1 });
+      fireEvent.keyDown(control, { key: " " });
+      expect(control).toHaveAttribute("aria-expanded", "false");
+
+      fireEvent.keyDown(control, { key: "Enter" });
+      fireEvent.click(screen.getByText("PASS src/App.test.tsx"), { detail: 0 });
+      expect(control).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("keeps a mouse drag selection mounted beyond the original click timer", () => {
+    vi.useFakeTimers();
+    try {
+      const { container } = render(
+        <ActivityCard activity={commandActivity()} />,
+      );
+      const control = screen.getByRole("button", {
+        name: "Ran pnpm test, Completed",
+      });
+      fireEvent.click(
+        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        { detail: 1 },
+      );
+      const output = screen.getByText("PASS src/App.test.tsx");
+      fireEvent.click(output, { detail: 1 });
+      act(() => vi.advanceTimersByTime(100));
+      fireEvent.pointerDown(output, {
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+      });
+
+      const selectedText = output.firstChild;
+      const selection = {
+        isCollapsed: false,
+        anchorNode: selectedText,
+        focusNode: selectedText,
+        rangeCount: 0,
+      } as Selection;
+      const getSelection = vi
+        .spyOn(window, "getSelection")
+        .mockReturnValue(selection);
+      fireEvent.pointerMove(output, {
+        pointerId: 1,
+        pointerType: "mouse",
+        buttons: 1,
+      });
+      act(() => vi.advanceTimersByTime(700));
+
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      expect(output.isConnected).toBe(true);
+      expect(window.getSelection()?.isCollapsed).toBe(false);
+
+      fireEvent.pointerUp(output, {
+        pointerId: 1,
+        pointerType: "mouse",
+        button: 0,
+      });
+      fireEvent.click(output, { detail: 1 });
+      act(() => vi.advanceTimersByTime(700));
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      expect(container.contains(output)).toBe(true);
+      getSelection.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("does not restore a pending collapse after touch pointercancel", () => {
+    vi.useFakeTimers();
+    try {
+      render(<ActivityCard activity={commandActivity()} />);
+      const control = screen.getByRole("button", {
+        name: "Ran pnpm test, Completed",
+      });
+      fireEvent.click(
+        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        { detail: 1 },
+      );
+      const output = screen.getByText("PASS src/App.test.tsx");
+      fireEvent.click(output, { detail: 1 });
+      act(() => vi.advanceTimersByTime(100));
+      fireEvent.pointerDown(output, {
+        pointerId: 2,
+        pointerType: "touch",
+        button: 0,
+      });
+      act(() => vi.advanceTimersByTime(700));
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      expect(output.isConnected).toBe(true);
+
+      fireEvent.pointerCancel(output, {
+        pointerId: 2,
+        pointerType: "touch",
+      });
+      act(() => vi.advanceTimersByTime(700));
+      expect(control).toHaveAttribute("aria-expanded", "true");
+
+      fireEvent.pointerDown(output, {
+        pointerId: 3,
+        pointerType: "touch",
+        button: 0,
+      });
+      fireEvent.pointerUp(output, {
+        pointerId: 3,
+        pointerType: "touch",
+        button: 0,
+      });
+      fireEvent.click(output, { detail: 1 });
+      act(() => vi.advanceTimersByTime(499));
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      act(() => vi.advanceTimersByTime(1));
+      expect(control).toHaveAttribute("aria-expanded", "false");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("does not handle Space or Enter bubbled from the focused output", () => {
+    render(<ActivityCard activity={commandActivity()} />);
+    const control = screen.getByRole("button", {
+      name: "Ran pnpm test, Completed",
+    });
+    fireEvent.click(
+      control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+      { detail: 1 },
+    );
+    const output = screen.getByText("PASS src/App.test.tsx");
+    output.tabIndex = 0;
+    output.focus();
+    expect(document.activeElement).toBe(output);
+
+    fireEvent.keyDown(output, { key: " " });
+    fireEvent.keyDown(output, { key: "Enter" });
+    expect(control).toHaveAttribute("aria-expanded", "true");
+    expect(document.activeElement).toBe(output);
+
+    fireEvent.keyDown(control, { key: " " });
+    expect(control).toHaveAttribute("aria-expanded", "false");
+  });
+
+  test("cancels a pending body collapse when focus enters output", () => {
+    vi.useFakeTimers();
+    try {
+      render(<ActivityCard activity={commandActivity()} />);
+      const control = screen.getByRole("button", {
+        name: "Ran pnpm test, Completed",
+      });
+      fireEvent.click(
+        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        { detail: 1 },
+      );
+      const output = screen.getByText("PASS src/App.test.tsx");
+      output.tabIndex = 0;
+
+      fireEvent.click(output, { detail: 1 });
+      act(() => vi.advanceTimersByTime(100));
+      fireEvent.keyDown(control, { key: "Tab" });
+      output.focus();
+      expect(document.activeElement).toBe(output);
+
+      act(() => vi.advanceTimersByTime(700));
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      expect(output.isConnected).toBe(true);
+      expect(document.activeElement).toBe(output);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("keeps output focused if it is active when the collapse timer expires", () => {
+    vi.useFakeTimers();
+    try {
+      render(<ActivityCard activity={commandActivity()} />);
+      const control = screen.getByRole("button", {
+        name: "Ran pnpm test, Completed",
+      });
+      fireEvent.click(
+        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        { detail: 1 },
+      );
+      const output = screen.getByText("PASS src/App.test.tsx");
+      output.tabIndex = 0;
+      output.focus();
+
+      fireEvent.click(output, { detail: 1 });
+      act(() => vi.advanceTimersByTime(500));
+
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      expect(output.isConnected).toBe(true);
+      expect(document.activeElement).toBe(output);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("clears a pending body toggle when the activity changes", () => {
+    vi.useFakeTimers();
+    try {
+      const { container, rerender } = render(
+        <ActivityCard activity={commandActivity()} />,
+      );
+      let control = screen.getByRole("button", {
+        name: "Ran pnpm test, Completed",
+      });
+      fireEvent.click(
+        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        { detail: 1 },
+      );
+      fireEvent.click(screen.getByText("PASS src/App.test.tsx"), { detail: 1 });
+
+      rerender(
+        <ActivityCard
+          activity={commandActivity({ id: "command-2", body: "pnpm check" })}
+        />,
+      );
+      control = screen.getByRole("button", {
+        name: "Ran pnpm check, Completed",
+      });
+      expect(control).toHaveAttribute("aria-expanded", "false");
+      act(() => vi.advanceTimersByTime(500));
+      expect(control).toHaveAttribute("aria-expanded", "false");
+      expect(
+        container.querySelectorAll(".timeline-command-bubble"),
+      ).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("keeps expanded text mounted through an initiating double click", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<ActivityCard activity={commandActivity()} />);
+    const control = screen.getByRole("button", {
+      name: "Ran pnpm test, Completed",
+    });
+
+    await user.click(
+      control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+    );
+    const fullCommand = container.querySelector(
+      ".timeline-command-bubble__full-command",
+    ) as HTMLElement;
+    const output = screen.getByText("PASS src/App.test.tsx");
+
+    await user.dblClick(fullCommand);
+    expect(control).toHaveAttribute("aria-expanded", "true");
+    expect(fullCommand.isConnected).toBe(true);
+
+    await user.dblClick(output);
+    expect(control).toHaveAttribute("aria-expanded", "true");
+    expect(output.isConnected).toBe(true);
+  });
+
+  test.each(["command", "output"] as const)(
+    "preserves a %s selection dragged across the summary boundary",
+    (selectedArea) => {
+      vi.useFakeTimers();
+      try {
+        const { container } = render(
+          <ActivityCard activity={commandActivity()} />,
+        );
+        const control = screen.getByRole("button", {
+          name: "Ran pnpm test, Completed",
+        });
+        fireEvent.click(
+          control.querySelector(
+            ".timeline-command-bubble__verb",
+          ) as HTMLElement,
+          { detail: 1 },
+        );
+
+        const selectedElement = container.querySelector(
+          selectedArea === "command"
+            ? ".timeline-command-bubble__full-command"
+            : ".timeline-card__detail",
+        ) as HTMLElement;
+        const summaryText = control.querySelector(
+          ".timeline-command-bubble__verb",
+        )?.firstChild;
+        const selection = {
+          isCollapsed: false,
+          anchorNode: selectedElement.firstChild,
+          focusNode: summaryText,
+          rangeCount: 0,
+        } as Selection;
+        const collapsedSelection = {
+          isCollapsed: true,
+          anchorNode: null,
+          focusNode: null,
+          rangeCount: 0,
+        } as Selection;
+        const getSelection = vi
+          .spyOn(window, "getSelection")
+          .mockReturnValue(selection);
+
+        fireEvent.click(control, { detail: 1 });
+        expect(control).toHaveAttribute("aria-expanded", "true");
+        expect(selectedElement.isConnected).toBe(true);
+        expect(window.getSelection()?.isCollapsed).toBe(false);
+
+        fireEvent.click(control, { detail: 0 });
+        expect(control).toHaveAttribute("aria-expanded", "false");
+
+        getSelection.mockReturnValue(collapsedSelection);
+        fireEvent.click(
+          control.querySelector(
+            ".timeline-command-bubble__verb",
+          ) as HTMLElement,
+          { detail: 1 },
+        );
+        expect(control).toHaveAttribute("aria-expanded", "true");
+        fireEvent.click(screen.getByText("PASS src/App.test.tsx"), {
+          detail: 1,
+        });
+        act(() => vi.advanceTimersByTime(499));
+        expect(control).toHaveAttribute("aria-expanded", "true");
+        act(() => vi.advanceTimersByTime(1));
+        expect(control).toHaveAttribute("aria-expanded", "false");
+        getSelection.mockRestore();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  test("keeps a selection that appears before the pending collapse expires", () => {
+    vi.useFakeTimers();
+    try {
+      const { container } = render(
+        <ActivityCard activity={commandActivity()} />,
+      );
+      const control = screen.getByRole("button", {
+        name: "Ran pnpm test, Completed",
+      });
+      fireEvent.click(
+        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        { detail: 1 },
+      );
+      const output = screen.getByText("PASS src/App.test.tsx");
+      fireEvent.click(output, { detail: 1 });
+      act(() => vi.advanceTimersByTime(100));
+
+      const selectedText = output.firstChild;
+      const selection = {
+        isCollapsed: false,
+        anchorNode: selectedText,
+        focusNode: selectedText,
+        rangeCount: 0,
+      } as Selection;
+      const getSelection = vi
+        .spyOn(window, "getSelection")
+        .mockReturnValue(selection);
+      act(() => vi.advanceTimersByTime(500));
+
+      expect(control).toHaveAttribute("aria-expanded", "true");
+      expect(container.contains(output)).toBe(true);
+      getSelection.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("does not collapse when a text selection is clicked", async () => {
+    const user = userEvent.setup();
+    const { container } = render(<ActivityCard activity={commandActivity()} />);
+    const control = screen.getByRole("button", {
+      name: "Ran pnpm test, Completed",
+    });
+
+    await user.click(control);
+    const output = screen.getByText("PASS src/App.test.tsx");
+    const selectedText = output.firstChild;
+    const selection = {
+      isCollapsed: false,
+      anchorNode: selectedText,
+      focusNode: selectedText,
+    } as Selection;
+    const getSelection = vi
+      .spyOn(window, "getSelection")
+      .mockReturnValue(selection);
+    fireEvent.click(output, { detail: 1 });
+    expect(control).toHaveAttribute("aria-expanded", "true");
+    expect(container.querySelectorAll("button")).toHaveLength(0);
+    getSelection.mockRestore();
+  });
+
+  test("keeps non-command activity disclosure behavior", async () => {
+    const user = userEvent.setup();
+    render(
+      <ActivityCard
+        activity={commandActivity({
+          id: "file-change-1",
+          title: "Edited files",
+          activityType: "fileChange",
+          body: "src/App.tsx",
+          paths: ["src/App.tsx"],
+        })}
+      />,
+    );
+
+    const showDetails = screen.getByRole("button", { name: "Show details" });
+    await user.click(showDetails);
+    expect(
+      screen.getByRole("button", { name: "Hide details" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("PASS src/App.test.tsx")).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Ran|Running/ }),
+    ).not.toBeInTheDocument();
+  });
+});

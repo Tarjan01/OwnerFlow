@@ -1,6 +1,7 @@
 import {
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   FileText,
   Folder,
   FolderOpen,
@@ -13,7 +14,9 @@ import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentMetadata,
   ArtifactStorageMode,
+  PromptCatalogSnapshot,
 } from "../domain";
+import { getPresetLabel } from "../agentCatalog";
 import {
   getOwnerAgents,
   getWorkerAttention,
@@ -22,6 +25,7 @@ import {
 
 interface SidebarProps {
   project: Project;
+  promptCatalog?: PromptCatalogSnapshot | null;
   previewDocumentId?: string;
   onToggleFolder: (folderId: string) => void;
   onSelectDocument: (documentId: string) => void;
@@ -128,6 +132,7 @@ function MemoryTree({
 function AgentRow({
   project,
   agent,
+  promptCatalog,
   depth,
   isSelected,
   onSelectConversation,
@@ -136,12 +141,21 @@ function AgentRow({
 }: {
   project: Project;
   agent: Agent;
+  promptCatalog?: PromptCatalogSnapshot | null;
   depth: number;
   isSelected: boolean;
   onSelectConversation: (conversationId: string) => void;
   expanded?: boolean;
   onToggleArtifacts?: () => void;
 }) {
+  const indicatorStatus = agentIndicatorStatus(project, agent);
+  const workerRecord =
+    agent.kind === "worker"
+      ? project.workers?.find((worker) => worker.id === agent.id)
+      : undefined;
+  const presetId = agent.presetId ?? workerRecord?.presetId;
+  const isWorking =
+    indicatorStatus === "Active" || indicatorStatus === "Running";
   return (
     <div
       className="tree-row"
@@ -166,14 +180,23 @@ function AgentRow({
       >
         <span
           className="status-dot"
-          data-status={agentIndicatorStatus(project, agent)}
+          data-status={indicatorStatus}
           aria-hidden="true"
         />
         <span className="tree-row__content">
           <span className="tree-row__label">{agent.name}</span>
-          <span className="tree-row__meta">
+          <span
+            className={
+              "tree-row__meta" + (isWorking ? " tree-row__meta--working" : "")
+            }
+          >
             {agent.kind === "owner" ? "Owner" : "Worker"} · {agent.status}
           </span>
+          {agent.kind === "worker" ? (
+            <span className="tree-row__meta tree-row__meta--secondary">
+              Preset: {getPresetLabel("worker", presetId, promptCatalog)}
+            </span>
+          ) : null}
         </span>
       </button>
     </div>
@@ -231,6 +254,7 @@ function ArtifactRow({
 
 export function Sidebar({
   project,
+  promptCatalog,
   previewDocumentId,
   onToggleFolder,
   onSelectDocument,
@@ -253,6 +277,10 @@ export function Sidebar({
   const [expandedArchivedOwners, setExpandedArchivedOwners] = useState<
     Set<string>
   >(() => new Set());
+  const [collapsedSections, setCollapsedSections] = useState({
+    memory: false,
+    agents: false,
+  });
   const selectedDocumentId =
     previewDocumentId ??
     (project.selection.kind === "document"
@@ -269,12 +297,35 @@ export function Sidebar({
   const groupConversation = project.conversations.find(
     (conversation) => conversation.kind === "group",
   );
+  const toggleSection = (section: "memory" | "agents") => {
+    setCollapsedSections((current) => ({
+      ...current,
+      [section]: !current[section],
+    }));
+  };
 
   return (
     <aside className="sidebar" aria-label="Project navigation">
-      <section className="sidebar-section">
+      <section
+        className="sidebar-section"
+        data-collapsed={collapsedSections.memory}
+      >
         <header className="section-header">
           <h2>Project Memory</h2>
+          <button
+            type="button"
+            className="icon-button sidebar-section__collapse"
+            aria-expanded={!collapsedSections.memory}
+            aria-label={`${collapsedSections.memory ? "Expand" : "Collapse"} Project Memory`}
+            title={`${collapsedSections.memory ? "Expand" : "Collapse"} Project Memory`}
+            onClick={() => toggleSection("memory")}
+          >
+            {collapsedSections.memory ? (
+              <ChevronDown size={17} />
+            ) : (
+              <ChevronUp size={17} />
+            )}
+          </button>
         </header>
         <div className="section-body" aria-label="Project memory">
           {project.memory.length > 0 ? (
@@ -291,19 +342,38 @@ export function Sidebar({
         </div>
       </section>
 
-      <section className="sidebar-section">
+      <section
+        className="sidebar-section"
+        data-collapsed={collapsedSections.agents}
+      >
         <header className="section-header">
           <h2>Agents</h2>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Add Owner"
-            title="Add Owner"
-            onClick={onOpenAddOwner}
-            disabled={!canAddOwner}
-          >
-            <Plus size={18} />
-          </button>
+          <div className="section-header__actions">
+            <button
+              type="button"
+              className="icon-button"
+              aria-label="Add Owner"
+              title="Add Owner"
+              onClick={onOpenAddOwner}
+              disabled={!canAddOwner}
+            >
+              <Plus size={18} />
+            </button>
+            <button
+              type="button"
+              className="icon-button sidebar-section__collapse"
+              aria-expanded={!collapsedSections.agents}
+              aria-label={`${collapsedSections.agents ? "Expand" : "Collapse"} Agents`}
+              title={`${collapsedSections.agents ? "Expand" : "Collapse"} Agents`}
+              onClick={() => toggleSection("agents")}
+            >
+              {collapsedSections.agents ? (
+                <ChevronDown size={17} />
+              ) : (
+                <ChevronUp size={17} />
+              )}
+            </button>
+          </div>
         </header>
         <div className="section-body" aria-label="Agents">
           {artifactLoading ? (
@@ -341,6 +411,7 @@ export function Sidebar({
                 <AgentRow
                   project={project}
                   agent={owner}
+                  promptCatalog={promptCatalog}
                   depth={0}
                   isSelected={selectedConversationId === owner.conversationId}
                   onSelectConversation={onSelectConversation}
@@ -350,6 +421,7 @@ export function Sidebar({
                     <AgentRow
                       project={project}
                       agent={worker}
+                      promptCatalog={promptCatalog}
                       depth={1}
                       isSelected={
                         selectedConversationId === worker.conversationId

@@ -1,0 +1,59 @@
+.timeline-card.timeline-card--command {
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+}
+
+.timeline-command-bubble {
+  min-width: 0;
+  padding: 12px;
+  cursor: pointer;
+}
+
+.timeline-command-bubble:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.timeline-command-bubble__summary {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.timeline-command-bubble__verb {
+  flex: none;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.timeline-command-bubble__command {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+}
+
+.timeline-command-bubble__summary > svg {
+  flex: none;
+}
+
+.timeline-command-bubble__full-command {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-muted);
+  color: var(--text);
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+  font-size: 0.83rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

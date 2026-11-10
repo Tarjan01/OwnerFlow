@@ -5,6 +5,7 @@ import type {
   ActionResponseRequest,
   ActionResponseResult,
   Agent,
+  ActivityItem,
   ArtifactArchiveMetadata,
   ArtifactDocumentContent,
   ArtifactDocumentMetadata,
@@ -168,8 +169,10 @@ import {
 } from "./project/state";
 import { restorePersistedProjectClose } from "./project/closeState";
 import {
+  appendMcpActivityProgress,
   appendText,
   createMessageDraft,
+  mergeMcpActivityItems,
   rebuildConversationMessages,
   updateTimelineItem,
   upsertTimelineItem,
@@ -494,6 +497,20 @@ export class Coordinator {
   private readonly artifactStorageLock = new ArtifactStorageLock();
   private readonly workerNameReservations = new Set<string>();
   private bootPromise: Promise<void> | null = null;
+  private bootstrappingPersistedProjects = false;
+  private bootstrapDispatchBlocked = false;
+  private readonly deferredOwnerRecoveryDispatches = new Map<
+    string,
+    {
+      target: MessageDispatchTarget;
+      recoveredPauseSources: Set<"recovered-interrupted" | "turn-failure">;
+      isCurrent: () => boolean;
+    }
+  >();
+  private readonly recoveredOwnerQueueStates = new Map<
+    string,
+    { isCurrent: () => boolean }
+  >();
   private readonly listeners = new Set<(event: CoordinatorEvent) => void>();
   private persistedState: PersistedStateV1 = createEmptyPersistedState();
   private state: BrowserState = {
@@ -933,8 +950,8 @@ export class Coordinator {
       },
       assertProjectLifecycleAllowsMutation: (projectId) =>
         this.assertProjectLifecycleAllowsMutation(projectId),
-      hasPendingActionForOwner: (ownerId) =>
-        Boolean(this.findPendingActionForOwner(ownerId)),
+      hasPendingActionForOwnerTree: (ownerId) =>
+        Boolean(this.findPendingActionForOwnerTree(ownerId)),
       hasPendingCompactionForOwner: (ownerId) =>
         this.compactionController.hasPendingForOwner(ownerId),
       assertOwnerMutationAvailable: (ownerId) =>
@@ -1167,12 +1184,32 @@ export class Coordinator {
         };
         this.emitProject(projectId);
       },
-      dispatchNextQueuedMessage: (projectId, ownerId) => {
-        void this.messageDispatchController.maybeDispatchNextQueuedMessage({
+      dispatchNextQueuedMessage: (projectId, ownerId, options) => {
+        const target: MessageDispatchTarget = {
           kind: "agent",
           projectId,
           agentId: ownerId,
-        });
+        };
+        if (this.bootstrappingPersistedProjects) {
+          const key = projectId + "\u0000" + ownerId;
+          const recoveredPauseSources =
+            this.deferredOwnerRecoveryDispatches.get(key)
+              ?.recoveredPauseSources ?? new Set();
+          if (options.recoveredPauseSource) {
+            recoveredPauseSources.add(options.recoveredPauseSource);
+          }
+          this.deferredOwnerRecoveryDispatches.set(key, {
+            target,
+            recoveredPauseSources,
+            isCurrent: options.isCurrent,
+          });
+          return;
+        }
+        this.registerRecoveredOwnerQueue(
+          target,
+          options.recoveredPauseSource ? [options.recoveredPauseSource] : [],
+          options.isCurrent,
+        );
       },
       clearRuntimeRecoveryIfFailed: () => {
         if (this.state.runtime.status === "recovery-failed") {
@@ -1186,6 +1223,55 @@ export class Coordinator {
       },
       formatAppServerError,
     };
+  }
+
+  private recoveredOwnerQueueKey(target: MessageDispatchTarget): string {
+    if (target.kind !== "agent") {
+      throw new Error("Owner queue recovery requires an Agent target");
+    }
+    return target.projectId + "\u0000" + target.agentId;
+  }
+
+  private registerRecoveredOwnerQueue(
+    target: MessageDispatchTarget,
+    recoveredPauseSources: Iterable<"recovered-interrupted" | "turn-failure">,
+    isCurrent: () => boolean,
+  ): void {
+    if (!isCurrent() || this.shuttingDown) {
+      return;
+    }
+    const key = this.recoveredOwnerQueueKey(target);
+    this.recoveredOwnerQueueStates.set(key, { isCurrent });
+    for (const source of recoveredPauseSources) {
+      this.messageDispatchController.pauseTarget(target, source);
+    }
+    if (
+      this.messageDispatchController.hasWorkerMessageForTarget(target) &&
+      this.wakeRecoveredOwnerQueueForWorkerNotice(target)
+    ) {
+      void this.messageDispatchController.maybeDispatchNextQueuedMessage(
+        target,
+      );
+    }
+  }
+
+  private wakeRecoveredOwnerQueueForWorkerNotice(
+    target: MessageDispatchTarget,
+  ): boolean {
+    if (target.kind !== "agent") {
+      return false;
+    }
+    const recovery = this.recoveredOwnerQueueStates.get(
+      this.recoveredOwnerQueueKey(target),
+    );
+    if (!recovery || !recovery.isCurrent() || this.shuttingDown) {
+      return false;
+    }
+    if (!this.messageDispatchController.hasWorkerMessageForTarget(target)) {
+      return false;
+    }
+    this.messageDispatchController.resumeTarget(target, "recovery");
+    return true;
   }
 
   private createAgentInterruptControllerHost(): AgentInterruptControllerHost {
@@ -1511,6 +1597,12 @@ export class Coordinator {
         const context = findThreadContextByItemId(this.state.projects, itemId);
         return context ? ownerContext(context) : undefined;
       },
+      findOwnerTimelineItemById: (itemId) => {
+        const context = findThreadContextByItemId(this.state.projects, itemId);
+        return context?.conversation.timelineItems?.find(
+          (item) => item.id === itemId,
+        );
+      },
       findSoleOwnerContext: () => {
         const context = findSoleThreadContext(this.state.projects);
         return context ? ownerContext(context) : undefined;
@@ -1558,6 +1650,10 @@ export class Coordinator {
             conversationId: pending.conversationId,
             actionId: pending.actionId,
           });
+          this.messageDispatchController.maybeDispatchQueuedMessagesForProject(
+            pending.projectId,
+            this.messageDispatchTargetsForProject(pending.projectId),
+          );
         },
         recordTemporaryAction: (context, action, requestId) =>
           this.temporarySessionController.recordActionRequired(
@@ -1565,11 +1661,16 @@ export class Coordinator {
             action,
             requestId,
           ),
-        resolveTemporaryAction: (sessionId, requestId) =>
+        resolveTemporaryAction: (sessionId, requestId) => {
           this.temporarySessionController.resolveActionForRequest(
             sessionId,
             requestId,
-          ),
+          );
+          void this.messageDispatchController.maybeDispatchNextQueuedMessage({
+            kind: "temporary-session",
+            sessionId,
+          });
+        },
       },
       owner: {
         applyThreadSnapshot: (context, thread) =>
@@ -1604,7 +1705,10 @@ export class Coordinator {
             conversationId,
             itemId,
             (item) => {
-              const appended = appendText(item, delta);
+              const appended =
+                item.kind === "activity" && item.activityType === "mcpTool"
+                  ? appendMcpActivityProgress(item, delta)
+                  : appendText(item, delta);
               return appended.kind === "message" && turnId
                 ? { ...appended, turnId }
                 : appended;
@@ -1689,7 +1793,10 @@ export class Coordinator {
           this.temporarySessionController.updateTimelineItem(
             sessionId,
             itemId,
-            (item) => appendText(item, delta),
+            (item) =>
+              item.kind === "activity" && item.activityType === "mcpTool"
+                ? appendMcpActivityProgress(item, delta)
+                : appendText(item, delta),
           ),
         updateFileChange: (sessionId, itemId, changes) =>
           this.temporarySessionController.updateFileChange(sessionId, {
@@ -1743,12 +1850,15 @@ export class Coordinator {
           this.messageDispatchController.finalizePendingAcceptedMessagesForTarget(
             { kind: "agent", projectId, agentId },
           ),
-        pauseAgentTarget: (projectId, agentId) =>
-          this.messageDispatchController.pauseTarget({
-            kind: "agent",
-            projectId,
-            agentId,
-          }),
+        pauseAgentTarget: (projectId, agentId, source) =>
+          this.messageDispatchController.pauseTarget(
+            {
+              kind: "agent",
+              projectId,
+              agentId,
+            },
+            source,
+          ),
         dispatchProjectMessages: (projectId) =>
           this.messageDispatchController.maybeDispatchQueuedMessagesForProject(
             projectId,
@@ -3033,10 +3143,18 @@ export class Coordinator {
   private getMessageDispatchReadiness(
     target: MessageDispatchTarget,
   ): QueueReadiness {
+    if (this.bootstrapDispatchBlocked) {
+      return {
+        ready: false,
+        gate: "bootstrap-recovery",
+        message: this.bootstrapDispatchError(),
+      };
+    }
     const snapshot = this.getMessageDispatchTargetSnapshot(target);
     if (!snapshot) {
       return {
         ready: false,
+        gate: "target-missing",
         message:
           target.kind === "agent"
             ? "Agent not found"
@@ -3046,6 +3164,7 @@ export class Coordinator {
     if (!snapshot.open) {
       return {
         ready: false,
+        gate: "closed",
         message:
           target.kind === "agent"
             ? "Project is closed"
@@ -3055,6 +3174,7 @@ export class Coordinator {
     if (snapshot.closePending) {
       return {
         ready: false,
+        gate: "closing",
         message:
           target.kind === "agent"
             ? snapshot.workerClosePending
@@ -3064,7 +3184,11 @@ export class Coordinator {
       };
     }
     if (snapshot.activeTurnId !== undefined) {
-      return { ready: false, message: "Target turn is still active" };
+      return {
+        ready: false,
+        gate: "active-turn",
+        message: "Target turn is still active",
+      };
     }
     if (
       snapshot.status === "Active" ||
@@ -3075,6 +3199,14 @@ export class Coordinator {
     ) {
       return {
         ready: false,
+        gate:
+          snapshot.status === "Recovery failed"
+            ? "recovery-failed"
+            : snapshot.status === "Action required"
+              ? "action-required"
+              : snapshot.status === "Interrupting"
+                ? "interrupting"
+                : "running",
         message: "Target is not ready for queued dispatch",
       };
     }
@@ -3086,6 +3218,7 @@ export class Coordinator {
       if (terminalError?.phase !== "final") {
         return {
           ready: false,
+          gate: "error",
           message: "Target is not ready for queued dispatch",
         };
       }
@@ -3093,12 +3226,14 @@ export class Coordinator {
     if (snapshot.pendingAction) {
       return {
         ready: false,
+        gate: "pending-action",
         message: "Resolve the pending action before sending a message",
       };
     }
     if (snapshot.pendingCompaction) {
       return {
         ready: false,
+        gate: "compaction",
         message:
           "Wait for context compaction to finish before sending a message",
       };
@@ -3106,6 +3241,7 @@ export class Coordinator {
     if (snapshot.ownerMutationBusy) {
       return {
         ready: false,
+        gate: "owner-operation",
         message: "Owner operation is already in progress",
       };
     }
@@ -3404,6 +3540,7 @@ export class Coordinator {
       pauseQueuedMessagesForProject: (projectId) =>
         this.messageDispatchController.pausePendingTargets(
           this.messageDispatchTargetsForProject(projectId),
+          "closing",
         ),
       acquireAppServer: async (): Promise<ProjectLifecycleAppServerLease> => {
         const transport = await this.ensureAppServer();
@@ -3916,11 +4053,14 @@ export class Coordinator {
         this.messageDispatchController.queuedMessageResponse(record),
       persistedOutcomeResponse: (record) =>
         this.messageDispatchController.persistedOutcomeResponse(record),
-      pauseTarget: (sessionId) =>
-        this.messageDispatchController.pauseTarget({
-          kind: "temporary-session",
-          sessionId,
-        }),
+      pauseTarget: (sessionId, source) =>
+        this.messageDispatchController.pauseTarget(
+          {
+            kind: "temporary-session",
+            sessionId,
+          },
+          source,
+        ),
       resumeTarget: (sessionId) =>
         this.messageDispatchController.resumeTarget({
           kind: "temporary-session",
@@ -4316,7 +4456,11 @@ export class Coordinator {
     if (!session) {
       return;
     }
-    const items = this.projectTemporaryMessageEcho(sessionId, item);
+    const mergedItem = this.mergeMcpActivityItem(
+      session.conversation.timelineItems ?? session.conversation.messages,
+      item,
+    );
+    const items = this.projectTemporaryMessageEcho(sessionId, mergedItem);
     for (const projected of items) {
       this.updateTemporarySession(
         sessionId,
@@ -4437,6 +4581,7 @@ export class Coordinator {
     request: SendTemporarySessionMessageRequest,
     context: RequestContext = {},
   ): Promise<SendTemporarySessionMessageResponse> {
+    this.assertBootstrapDispatchReady();
     return this.temporarySessionController.sendTemporarySessionMessage(
       sessionId,
       request,
@@ -4483,6 +4628,15 @@ export class Coordinator {
       requestId,
       method,
       detail: clipText(path + ": " + detail),
+    });
+  }
+
+  async logBackgroundStartupFailure(error: unknown): Promise<void> {
+    await this.log({
+      severity: "error",
+      component: "server",
+      event: "coordinator.start.failed",
+      detail: clipText(formatAppServerError(error)),
     });
   }
 
@@ -4581,6 +4735,7 @@ export class Coordinator {
     }
 
     if (!this.bootPromise) {
+      this.bootstrapDispatchBlocked = true;
       this.bootPromise = this.boot();
     }
 
@@ -4601,22 +4756,47 @@ export class Coordinator {
     const pendingCloseCleanup = this.rejectPendingProjectCloses(
       "Coordinator shutdown",
     );
+    const cleanupErrors: unknown[] = [];
     try {
-      appServer?.stop();
-      await this.compactionController.rejectAllPending(
-        "Coordinator shutdown",
-        "restore",
-      );
-      this.temporarySessionController.rejectPendingOperations(
-        "Coordinator shutdown",
-      );
-      await Promise.all([
-        bootPromise,
+      try {
+        appServer?.stop();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      try {
+        await this.compactionController.rejectAllPending(
+          "Coordinator shutdown",
+          "restore",
+        );
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      try {
+        this.temporarySessionController.rejectPendingOperations(
+          "Coordinator shutdown",
+        );
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      const results = await Promise.allSettled([
+        bootPromise?.catch(() => undefined),
         ...pendingCloseCleanup,
         this.waitForAllProjectOperations(),
         this.temporarySessionController.waitForAllOperations(),
       ]);
-      await this.waitForPersistedWrites();
+      for (const result of results) {
+        if (result.status === "rejected") {
+          cleanupErrors.push(result.reason);
+        }
+      }
+      try {
+        await this.waitForPersistedWrites();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      if (cleanupErrors.length > 0) {
+        throw cleanupErrors[0];
+      }
     } finally {
       this.appServer = null;
       this.mcpBridgeController.discardAllBindings();
@@ -4789,6 +4969,7 @@ export class Coordinator {
   }
 
   private async bootstrapPersistedProjects(canResume: boolean): Promise<void> {
+    this.bootstrapDispatchBlocked = true;
     const nextProjects = this.persistedState.projects
       .map(createLiveProjectSkeleton)
       .map(applyInitialLiveSelection);
@@ -4802,57 +4983,89 @@ export class Coordinator {
       ),
     };
 
-    this.messageDispatchController.pausePendingTargets(
-      this.messageDispatchTargetsForCurrentState(),
-    );
+    this.bootstrappingPersistedProjects = true;
+    this.deferredOwnerRecoveryDispatches.clear();
+    this.recoveredOwnerQueueStates.clear();
 
-    await this.refreshGitStatuses();
-    if (this.shuttingDown) {
-      return;
-    }
-
-    if (!canResume) {
+    let bootstrapCompleted = false;
+    try {
       this.messageDispatchController.pausePendingTargets(
         this.messageDispatchTargetsForCurrentState(),
+        "recovery",
+      );
+      await this.refreshGitStatuses();
+      if (this.shuttingDown) {
+        return;
+      }
+
+      if (!canResume) {
+        this.messageDispatchController.restoreQueuedMessageTimeline(
+          this.messageDispatchTargetsForCurrentState(),
+        );
+        return;
+      }
+
+      await this.projectLifecycleController.resumeOpenPersistedProjects(
+        this.persistedState.projects,
+      );
+      if (this.shuttingDown) {
+        return;
+      }
+
+      for (const session of this.persistedState.temporarySessions ?? []) {
+        if (session.open !== false && session.threadId) {
+          const recoveryError =
+            await this.temporarySessionController.resumePersistedSession(
+              session,
+            );
+          if (recoveryError) {
+            this.setRuntime(
+              createRecoveryFailed(
+                "Temporary session recovery failed",
+                recoveryError,
+              ),
+            );
+          }
+          if (this.shuttingDown) {
+            return;
+          }
+        }
+      }
+
+      this.messageDispatchController.pausePendingTargets(
+        this.messageDispatchTargetsForCurrentState(),
+        "recovery",
       );
       this.messageDispatchController.restoreQueuedMessageTimeline(
         this.messageDispatchTargetsForCurrentState(),
       );
-      return;
-    }
-
-    await this.projectLifecycleController.resumeOpenPersistedProjects(
-      this.persistedState.projects,
-    );
-    if (this.shuttingDown) {
-      return;
-    }
-
-    for (const session of this.persistedState.temporarySessions ?? []) {
-      if (session.open !== false && session.threadId) {
-        const recoveryError =
-          await this.temporarySessionController.resumePersistedSession(session);
-        if (recoveryError) {
-          this.setRuntime(
-            createRecoveryFailed(
-              "Temporary session recovery failed",
-              recoveryError,
-            ),
+      await this.messageDispatchController.finalizeRecoveredAcceptedQueuedMessages();
+      bootstrapCompleted = true;
+    } catch (error) {
+      const message = formatAppServerError(error);
+      this.setRuntime(
+        createRecoveryFailed("Persisted project recovery failed", message),
+      );
+      throw error;
+    } finally {
+      this.bootstrappingPersistedProjects = false;
+      if (!bootstrapCompleted || this.shuttingDown) {
+        this.deferredOwnerRecoveryDispatches.clear();
+      } else {
+        this.bootstrapDispatchBlocked = false;
+        const pending = Array.from(
+          this.deferredOwnerRecoveryDispatches.values(),
+        );
+        this.deferredOwnerRecoveryDispatches.clear();
+        for (const entry of pending) {
+          this.registerRecoveredOwnerQueue(
+            entry.target,
+            entry.recoveredPauseSources,
+            entry.isCurrent,
           );
-        }
-        if (this.shuttingDown) {
-          return;
         }
       }
     }
-
-    this.messageDispatchController.pausePendingTargets(
-      this.messageDispatchTargetsForCurrentState(),
-    );
-    this.messageDispatchController.restoreQueuedMessageTimeline(
-      this.messageDispatchTargetsForCurrentState(),
-    );
-    await this.messageDispatchController.finalizeRecoveredAcceptedQueuedMessages();
   }
 
   private createAppServerHandlers(): AppServerHandlers {
@@ -4888,7 +5101,7 @@ export class Coordinator {
       projects: projection.projects,
     };
     for (const target of projection.pausedTargets) {
-      this.messageDispatchController.pauseTarget(target);
+      this.messageDispatchController.pauseTarget(target, "transport-failure");
     }
     for (const projectId of projection.affectedProjectIds) {
       this.state = {
@@ -4946,6 +5159,18 @@ export class Coordinator {
   private assertRuntimeAcceptingRequests(): void {
     if (this.shuttingDown) {
       throw new Error("Coordinator is shutting down");
+    }
+  }
+
+  private bootstrapDispatchError(): string {
+    return this.state.runtime.status === "recovery-failed"
+      ? "Project recovery failed. Resolve the error and restart the Coordinator before sending messages."
+      : "Project recovery is not complete. Try again after recovery or restart the Coordinator.";
+  }
+
+  private assertBootstrapDispatchReady(): void {
+    if (this.bootstrapDispatchBlocked) {
+      throw new Error(this.bootstrapDispatchError());
     }
   }
 
@@ -5727,6 +5952,7 @@ export class Coordinator {
     projectId?: string,
   ): Promise<SendMessageResponse> {
     this.assertRuntimeAcceptingRequests();
+    this.assertBootstrapDispatchReady();
     const target = this.resolveMessageDispatchTarget(
       targetKind,
       targetId,
@@ -5817,6 +6043,7 @@ export class Coordinator {
     projectId?: string,
   ): Promise<RetryQueuedMessageResponse> {
     this.assertRuntimeAcceptingRequests();
+    this.assertBootstrapDispatchReady();
     const target = this.resolveMessageDispatchTarget(
       targetKind,
       targetId,
@@ -6789,11 +7016,17 @@ export class Coordinator {
       return;
     }
     this.messageDispatchController.recordQueuedMessageTimeline(saved);
-    void this.messageDispatchController.maybeDispatchNextQueuedMessage({
+    const target: MessageDispatchTarget = {
       kind: "agent",
       projectId: project.id,
       agentId: owner.id,
-    });
+    };
+    this.wakeRecoveredOwnerQueueForWorkerNotice(target);
+    if (this.messageDispatchController.hasWorkerMessageForTarget(target)) {
+      void this.messageDispatchController.maybeDispatchNextQueuedMessage(
+        target,
+      );
+    }
   }
 
   private messageBodyForAgent(
@@ -6808,6 +7041,7 @@ export class Coordinator {
     request: SendMessageRequest,
     context: RequestContext = {},
   ): Promise<SendMessageResponse> {
+    this.assertBootstrapDispatchReady();
     const dispatchMode = request.dispatchMode ?? "queue";
     const project = findProjectByOwnerId(this.state.projects, ownerId);
     if (!project) {
@@ -6905,7 +7139,9 @@ export class Coordinator {
     if (activeAction) {
       throw new Error("Resolve the pending action before sending a message");
     }
-    if (this.compactionController.hasPendingForOwner(ownerId)) {
+    const pendingCompaction =
+      this.compactionController.hasPendingForOwner(ownerId);
+    if (pendingCompaction && context.dispatchQueued) {
       throw new Error(
         "Wait for context compaction to finish before sending a message",
       );
@@ -6999,7 +7235,7 @@ export class Coordinator {
     const activeAtSubmission = owner.activeTurnId !== undefined;
     if (
       !context.dispatchQueued &&
-      !(dispatchMode === "steer" && activeAtSubmission)
+      (pendingCompaction || !(dispatchMode === "steer" && activeAtSubmission))
     ) {
       const queuedRecord: PersistedQueuedMessageV1 = {
         version: 1,
@@ -8000,13 +8236,44 @@ export class Coordinator {
     conversationId: string,
     item: TimelineItem,
   ): void {
-    const items = this.projectAgentMessageEcho(projectId, conversationId, item);
+    const project = findProjectById(this.state.projects, projectId);
+    const conversation = project
+      ? findConversation(project, conversationId)
+      : undefined;
+    const mergedItem = this.mergeMcpActivityItem(
+      conversation?.timelineItems ?? conversation?.messages ?? [],
+      item,
+    );
+    const items = this.projectAgentMessageEcho(
+      projectId,
+      conversationId,
+      mergedItem,
+    );
     for (const projected of items) {
       this.updateConversation(projectId, conversationId, (conversation) =>
         upsertTimelineItem(conversation, projected),
       );
       this.emitConversationItem(projectId, conversationId, projected);
     }
+  }
+
+  private mergeMcpActivityItem(
+    existingItems: readonly TimelineItem[],
+    incoming: TimelineItem,
+  ): TimelineItem {
+    if (incoming.kind !== "activity" || incoming.activityType !== "mcpTool") {
+      return incoming;
+    }
+    const existing = existingItems.find(
+      (item): item is ActivityItem =>
+        item.kind === "activity" &&
+        item.activityType === "mcpTool" &&
+        item.id === incoming.id,
+    );
+    if (!existing) {
+      return incoming;
+    }
+    return mergeMcpActivityItems(existing, incoming);
   }
 
   private projectAgentMessageEcho(
@@ -8227,16 +8494,40 @@ export class Coordinator {
   private findPendingActionForOwner(
     ownerId: string,
   ): PendingActionRecord | undefined {
-    for (const record of this.pendingActionsByActionId.values()) {
-      const project = findProjectById(this.state.projects, record.projectId);
-      if (!project) {
-        continue;
-      }
-      const owner = project.agents.find((agent) => agent.id === ownerId);
-      if (owner) {
-        return record;
-      }
+    const project = findProjectByAgentId(this.state.projects, ownerId);
+    const agent = project?.agents.find((entry) => entry.id === ownerId);
+    if (!project || !agent) {
+      return undefined;
     }
-    return undefined;
+    return Array.from(this.pendingActionsByActionId.values()).find(
+      (record) =>
+        record.projectId === project.id &&
+        record.conversationId === agent.conversationId,
+    );
+  }
+
+  private findPendingActionForOwnerTree(
+    ownerId: string,
+  ): PendingActionRecord | undefined {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    const owner = project?.agents.find(
+      (agent) => agent.id === ownerId && agent.kind === "owner",
+    );
+    if (!project || !owner) {
+      return undefined;
+    }
+    const conversationIds = new Set([
+      owner.conversationId,
+      ...project.agents
+        .filter(
+          (agent) => agent.kind === "worker" && agent.parentOwnerId === ownerId,
+        )
+        .map((worker) => worker.conversationId),
+    ]);
+    return Array.from(this.pendingActionsByActionId.values()).find(
+      (record) =>
+        record.projectId === project.id &&
+        conversationIds.has(record.conversationId),
+    );
   }
 }

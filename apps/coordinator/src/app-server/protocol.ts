@@ -129,87 +129,66 @@ export function updateFileChangeItem(
   };
 }
 
-function safeMcpActivityArguments(value: unknown): JsonRecord | undefined {
-  if (!isRecord(value)) {
+function cloneMcpActivityValue(
+  value: unknown,
+  ancestors = new Set<object>(),
+): unknown {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean"
+  ) {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : String(value);
+  }
+  if (typeof value !== "object") {
     return undefined;
   }
+  if (ancestors.has(value)) {
+    return "[Circular]";
+  }
+
+  const nextAncestors = new Set(ancestors);
+  nextAncestors.add(value);
+  if (Array.isArray(value)) {
+    return value.map((entry) => cloneMcpActivityValue(entry, nextAncestors));
+  }
+
   const result: JsonRecord = {};
-  for (const key of ["path", "expectedMarkdown", "markdown"]) {
-    if (key in value) {
-      result[key] = value[key];
+  for (const [key, entry] of Object.entries(value)) {
+    const cloned = cloneMcpActivityValue(entry, nextAncestors);
+    if (cloned !== undefined) {
+      result[key] = cloned;
     }
   }
   return result;
 }
 
-function safeMcpActivityResult(value: unknown): JsonRecord | undefined {
-  if (!isRecord(value)) {
-    return undefined;
-  }
-  const result: JsonRecord = {};
-  for (const key of [
-    "status",
-    "operation",
-    "path",
-    "message",
-    "markdown",
-    "currentMarkdown",
-    "documents",
-  ]) {
-    if (key in value) {
-      result[key] = value[key];
-    }
-  }
-  const structured = getRecord(value.structuredContent);
-  if (structured) {
-    for (const key of [
-      "status",
-      "operation",
-      "path",
-      "message",
-      "markdown",
-      "currentMarkdown",
-      "documents",
-    ]) {
-      if (key in structured && !(key in result)) {
-        result[key] = structured[key];
-      }
-    }
-  }
-  const contentText = (getArray(value.content) ?? [])
-    .map((entry) => (isRecord(entry) ? (getString(entry.text) ?? "") : ""))
-    .filter(Boolean)
-    .join("\n");
-  const structuredContentText = structured
-    ? JSON.stringify(structured)
-    : undefined;
-  const duplicatesStructuredResult =
-    contentText === structuredContentText ||
-    contentText === getString(result.markdown) ||
-    contentText === getString(result.currentMarkdown);
-  if (contentText && !duplicatesStructuredResult) {
-    result.contentText = contentText;
-  }
-  if (typeof value.isError === "boolean") {
-    result.isError = value.isError;
-  }
-  return result;
+function safeMcpActivityValue(value: unknown): unknown {
+  return cloneMcpActivityValue(value);
 }
 
 function mcpActivityDetail(
   rawItem: JsonRecord,
   phase: "request" | "result",
 ): string | undefined {
-  const request = safeMcpActivityArguments(
+  const request = safeMcpActivityValue(
     rawItem.arguments ?? rawItem.input ?? rawItem.params,
   );
-  const result = safeMcpActivityResult(rawItem.result);
-  const error = getString(rawItem.error);
+  const hasResult = rawItem.result !== undefined && rawItem.result !== null;
+  const result = hasResult ? safeMcpActivityValue(rawItem.result) : undefined;
+  const rawError = getRecord(rawItem.error);
+  const error =
+    getString(rawItem.error) ??
+    getString(rawError?.message) ??
+    getString(rawError?.detail);
   const detail: JsonRecord = { phase };
-  if (request && Object.keys(request).length > 0) {
+  if (request !== undefined) {
     detail.request = request;
   }
-  if (result && Object.keys(result).length > 0) {
+  if (result !== undefined) {
     detail.result = result;
   }
   if (error) {
@@ -323,14 +302,20 @@ export function normalizeThreadItem(
     case "mcpToolCall": {
       const server = getString(rawItem.server) ?? "";
       const tool = getString(rawItem.tool) ?? "";
-      const args = safeMcpActivityArguments(
-        rawItem.arguments ?? rawItem.input ?? rawItem.params,
+      const args = getRecord(
+        safeMcpActivityValue(
+          rawItem.arguments ?? rawItem.input ?? rawItem.params,
+        ),
       );
-      const result = safeMcpActivityResult(rawItem.result);
+      const hasResult = rawItem.result !== undefined && rawItem.result !== null;
+      const rawResult = hasResult
+        ? safeMcpActivityValue(rawItem.result)
+        : undefined;
+      const result = getRecord(rawResult);
       const path = getString(args?.path) ?? getString(result?.path);
       const providerStatus = getString(rawItem.status);
       const resultStatus = getString(result?.status);
-      const phase = result ? "result" : "request";
+      const phase = rawResult !== undefined ? "result" : "request";
       return {
         kind: "activity",
         id,

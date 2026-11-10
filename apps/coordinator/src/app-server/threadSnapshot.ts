@@ -68,7 +68,23 @@ function projectThreadConversation(
   );
   const timelineItems: TimelineItem[] = [];
   const representedCompactionMarkerIds = new Set<string>();
-  for (const item of snapshotItems) {
+  for (const rawItem of snapshotItems) {
+    const existingItem = conversation?.timelineItems?.find(
+      (entry) => entry.id === rawItem.id,
+    );
+    const item =
+      existingItem?.kind === "activity" &&
+      existingItem.activityType === "mcpTool" &&
+      rawItem.kind === "activity" &&
+      rawItem.activityType === "mcpTool"
+        ? (upsertTimelineItem(
+            {
+              ...conversation!,
+              timelineItems: [existingItem],
+            },
+            rawItem,
+          ).timelineItems?.[0] ?? rawItem)
+        : rawItem;
     if (item.kind === "activity" && item.activityType === "compaction") {
       const marker =
         input.compactionMarkers.find(

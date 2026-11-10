@@ -10,7 +10,6 @@ export function ContentHeader({
   showBackButton,
   onBack,
   sampleOrigin,
-  contextLabel,
   actions,
   subtitle,
   status,
@@ -60,7 +59,6 @@ export function ContentHeader({
             {sampleOrigin === "fixture" ? (
               <Badge label="Sample data" tone="sample" />
             ) : null}
-            {contextLabel ? <Badge label={contextLabel} tone="status" /> : null}
             {status ? (
               <span className="content-header__status" aria-live="polite">
                 <Badge label={status.label} tone={status.tone} />

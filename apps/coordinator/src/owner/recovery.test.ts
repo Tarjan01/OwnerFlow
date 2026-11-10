@@ -74,6 +74,10 @@ test.each([true, false])(
     expect(setup.host.dispatchNextQueuedMessage).toHaveBeenCalledWith(
       "project-a",
       "owner-a",
+      expect.objectContaining({
+        recoveredPauseSource: undefined,
+        isCurrent: expect.any(Function),
+      }),
     );
   },
 );
@@ -91,6 +95,49 @@ test("resume failure retains the existing recovery path without dispatching", as
     "owner-a",
     "resume failed",
   );
+  expect(setup.host.dispatchNextQueuedMessage).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["interrupted", "recovered-interrupted"],
+  ["failed", "turn-failure"],
+] as const)(
+  "a recovered %s Owner retains a safety pause",
+  async (status, source) => {
+    const setup = fixture();
+    setup.resumeThread.mockImplementation(
+      async () =>
+        ({
+          thread: {
+            id: "thread-a",
+            status: { type: "idle" },
+            turns: [{ id: "turn-a", status, items: [] }],
+          },
+        }) as never,
+    );
+
+    await setup.controller.resumeOwner("project-a", setup.owner);
+
+    expect(setup.host.dispatchNextQueuedMessage).toHaveBeenCalledWith(
+      "project-a",
+      "owner-a",
+      expect.objectContaining({
+        recoveredPauseSource: source,
+        isCurrent: expect.any(Function),
+      }),
+    );
+  },
+);
+
+test("a stale App Server lease does not release a recovered Owner queue", async () => {
+  const setup = fixture();
+  setup.host.acquireAppServer = async () => ({
+    resumeThread: setup.resumeThread,
+    isCurrent: () => false,
+  });
+
+  await setup.controller.resumeOwner("project-a", setup.owner);
+
   expect(setup.host.dispatchNextQueuedMessage).not.toHaveBeenCalled();
 });
 

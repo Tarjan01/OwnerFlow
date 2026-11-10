@@ -23,6 +23,19 @@ export type MessageDispatchTarget =
   | { kind: "agent"; projectId: string; agentId: string }
   | { kind: "temporary-session"; sessionId: string };
 
+export type QueuePauseSource =
+  | "recovery"
+  | "recovered-interrupted"
+  | "user-interruption"
+  | "turn-failure"
+  | "transport-failure"
+  | "send-uncertain"
+  | "closing"
+  | "app-server-error"
+  | "pending-action"
+  | "compaction"
+  | "other";
+
 export interface MessageDispatchMessageTarget {
   target: MessageDispatchTarget;
   body: string;
@@ -45,7 +58,7 @@ export interface QueueTargetSnapshot {
 }
 
 export type QueueReadiness =
-  { ready: true } | { ready: false; message: string };
+  { ready: true } | { ready: false; message: string; gate?: string };
 
 export interface QueueTerminalErrorSnapshot {
   runtimeError: string;
@@ -199,7 +212,11 @@ export class MessageDispatchController {
     string,
     PersistedUserMessageOutcomeV1
   >();
-  private readonly pausedTargets = new Set<string>();
+  private readonly pausedTargets = new Map<string, Set<QueuePauseSource>>();
+  private readonly lastDispatchSkipDiagnosticByTarget = new Map<
+    string,
+    string
+  >();
   private readonly inFlightQueuedMemberIds = new Set<string>();
 
   constructor(private readonly host: MessageDispatchControllerHost) {}
@@ -237,11 +254,14 @@ export class MessageDispatchController {
         },
         input.error,
       );
-      this.pauseTarget({
-        kind: "agent",
-        projectId: input.project.id,
-        agentId: input.owner.id,
-      });
+      this.pauseTarget(
+        {
+          kind: "agent",
+          projectId: input.project.id,
+          agentId: input.owner.id,
+        },
+        "send-uncertain",
+      );
       return;
     }
     const record: PersistedQueuedMessageV1 = {
@@ -266,29 +286,75 @@ export class MessageDispatchController {
     if (!saved) return;
     this.recordQueuedMessageTimeline(saved);
     this.restoreQueuedAgentMessage(saved, input.error);
-    this.pauseTarget({
-      kind: "agent",
-      projectId: input.project.id,
-      agentId: input.owner.id,
-    });
+    this.pauseTarget(
+      {
+        kind: "agent",
+        projectId: input.project.id,
+        agentId: input.owner.id,
+      },
+      "send-uncertain",
+    );
   }
 
-  pausePendingTargets(targets: readonly MessageDispatchTarget[]): void {
+  pausePendingTargets(
+    targets: readonly MessageDispatchTarget[],
+    source: QueuePauseSource = "other",
+  ): void {
     for (const target of targets) {
-      this.pauseTarget(target);
+      this.pauseTarget(target, source);
     }
   }
 
-  pauseTarget(target: MessageDispatchTarget): void {
-    this.pausedTargets.add(this.queuedMessageTargetKey(target));
+  pauseTarget(
+    target: MessageDispatchTarget,
+    source: QueuePauseSource = "other",
+  ): void {
+    const key = this.queuedMessageTargetKey(target);
+    const reasons = this.pausedTargets.get(key) ?? new Set<QueuePauseSource>();
+    if (reasons.has(source)) {
+      return;
+    }
+    reasons.add(source);
+    this.pausedTargets.set(key, reasons);
+    this.logQueuePauseDecision(target, "message.queue.paused", source);
   }
 
-  resumeTarget(target: MessageDispatchTarget): void {
-    this.pausedTargets.delete(this.queuedMessageTargetKey(target));
+  resumeTarget(
+    target: MessageDispatchTarget,
+    source?: Extract<QueuePauseSource, "recovery">,
+  ): void {
+    const key = this.queuedMessageTargetKey(target);
+    const reasons = this.pausedTargets.get(key);
+    if (!reasons || reasons.size === 0) {
+      return;
+    }
+    const removed = source
+      ? reasons.delete(source)
+        ? [source]
+        : []
+      : Array.from(reasons);
+    if (!source) {
+      reasons.clear();
+    }
+    if (reasons.size === 0) {
+      this.pausedTargets.delete(key);
+    }
+    this.lastDispatchSkipDiagnosticByTarget.delete(key);
+    if (removed.length > 0) {
+      this.logQueuePauseDecision(
+        target,
+        "message.queue.resumed",
+        source ?? "other",
+        removed.join(","),
+      );
+    }
   }
 
   isTargetPaused(target: MessageDispatchTarget): boolean {
-    return this.pausedTargets.has(this.queuedMessageTargetKey(target));
+    return (
+      (this.pausedTargets.get(this.queuedMessageTargetKey(target))?.size ?? 0) >
+      0
+    );
   }
 
   findPersistedQueuedMessage(
@@ -370,6 +436,12 @@ export class MessageDispatchController {
 
   hasQueuedMessageForTarget(target: MessageDispatchTarget): boolean {
     return this.queuedMessagesForTarget(target).length > 0;
+  }
+
+  hasWorkerMessageForTarget(target: MessageDispatchTarget): boolean {
+    return this.queuedMessagesForTarget(target).some(
+      (record) => record.sender?.kind === "worker",
+    );
   }
 
   hasQueueOperation(target: MessageDispatchTarget): boolean {
@@ -483,29 +555,30 @@ export class MessageDispatchController {
     try {
       await this.host.persistAcceptedUserMessageOutcomes(records);
     } catch (error) {
-      await this.host
-        .persistAcceptedQueuedMessageMarkers(records)
-        .catch(async (markerError: unknown) => {
-          await this.host.log({
-            severity: "error",
-            component: "runtime",
-            event: "message.queue.accepted-marker.persist.failed",
-            projectId: records[0]?.projectId,
-            ownerId:
-              records[0]?.targetKind === "agent"
-                ? records[0].targetId
-                : undefined,
-            sessionId:
-              records[0]?.targetKind === "temporary-session"
-                ? records[0].targetId
-                : undefined,
-            itemId: records[0]?.clientUserMessageId,
-            detail:
-              markerError instanceof Error
-                ? markerError.message
-                : "Failed to persist accepted queued message marker",
-          });
+      try {
+        await this.host.persistAcceptedQueuedMessageMarkers(records);
+      } catch (markerError) {
+        await this.host.log({
+          severity: "error",
+          component: "runtime",
+          event: "message.queue.accepted-marker.persist.failed",
+          projectId: records[0]?.projectId,
+          ownerId:
+            records[0]?.targetKind === "agent"
+              ? records[0].targetId
+              : undefined,
+          sessionId:
+            records[0]?.targetKind === "temporary-session"
+              ? records[0].targetId
+              : undefined,
+          itemId: records[0]?.clientUserMessageId,
+          detail:
+            markerError instanceof Error
+              ? markerError.message
+              : "Failed to persist accepted queued message marker",
         });
+        throw markerError;
+      }
       throw error;
     }
     for (const record of records) {
@@ -765,6 +838,7 @@ export class MessageDispatchController {
             itemId: first.clientUserMessageId,
             detail: formatAppServerError(error),
           });
+          throw error;
         }
       }
     }
@@ -908,12 +982,107 @@ export class MessageDispatchController {
       : target.kind + "::" + target.sessionId;
   }
 
+  private queuedMessageHeadStatus(
+    record: PersistedQueuedMessageV1 | undefined,
+  ): string {
+    if (!record) {
+      return "empty";
+    }
+    if (record.outcomeUnknown) {
+      return "outcome-unknown";
+    }
+    if (record.requiresRetry) {
+      return "requires-retry";
+    }
+    if (record.acceptedTurnId) {
+      return "accepted";
+    }
+    return "queued";
+  }
+
+  private logQueuePauseDecision(
+    target: MessageDispatchTarget,
+    event: "message.queue.paused" | "message.queue.resumed",
+    source: QueuePauseSource,
+    removedSources?: string,
+  ): void {
+    const head = this.queuedMessageForTarget(target);
+    const detail = [
+      "headStatus=" + this.queuedMessageHeadStatus(head),
+      ...(removedSources ? ["removed=" + removedSources] : []),
+    ].join(" ");
+    void this.host
+      .log({
+        severity: "info",
+        component: "runtime",
+        event,
+        projectId: target.kind === "agent" ? target.projectId : undefined,
+        ownerId: target.kind === "agent" ? target.agentId : undefined,
+        sessionId:
+          target.kind === "temporary-session" ? target.sessionId : undefined,
+        itemId: head?.clientUserMessageId,
+        category: source,
+        detail,
+      })
+      .catch(() => undefined);
+  }
+
+  private logDispatchSkipped(
+    target: MessageDispatchTarget,
+    head: PersistedQueuedMessageV1,
+    gate: string,
+  ): void {
+    const targetKey = this.queuedMessageTargetKey(target);
+    const diagnosticKey = head.clientUserMessageId + "\u0000" + gate;
+    if (
+      this.lastDispatchSkipDiagnosticByTarget.get(targetKey) === diagnosticKey
+    ) {
+      return;
+    }
+    this.lastDispatchSkipDiagnosticByTarget.set(targetKey, diagnosticKey);
+    while (this.lastDispatchSkipDiagnosticByTarget.size > 256) {
+      const oldest = this.lastDispatchSkipDiagnosticByTarget
+        .keys()
+        .next().value;
+      if (typeof oldest !== "string") {
+        break;
+      }
+      this.lastDispatchSkipDiagnosticByTarget.delete(oldest);
+    }
+    void this.host
+      .log({
+        severity: "info",
+        component: "runtime",
+        event: "message.queue.dispatch.skipped",
+        projectId: target.kind === "agent" ? target.projectId : undefined,
+        ownerId: target.kind === "agent" ? target.agentId : undefined,
+        sessionId:
+          target.kind === "temporary-session" ? target.sessionId : undefined,
+        itemId: head.clientUserMessageId,
+        category: gate,
+        detail: "headStatus=" + this.queuedMessageHeadStatus(head),
+      })
+      .catch(() => undefined);
+  }
+
+  private dispatchBlock(
+    target: MessageDispatchTarget,
+  ): { gate: string } | undefined {
+    if (this.host.isShuttingDown()) {
+      return { gate: "shutting-down" };
+    }
+    const reasons = this.pausedTargets.get(this.queuedMessageTargetKey(target));
+    if (reasons && reasons.size > 0) {
+      return { gate: "paused:" + Array.from(reasons).join(",") };
+    }
+    const readiness = this.host.getDispatchReadiness(target);
+    return readiness.ready
+      ? undefined
+      : { gate: "readiness:" + (readiness.gate ?? "not-ready") };
+  }
+
   private isDispatchAllowed(target: MessageDispatchTarget): boolean {
-    return (
-      !this.host.isShuttingDown() &&
-      !this.isTargetPaused(target) &&
-      this.host.getDispatchReadiness(target).ready
-    );
+    return this.dispatchBlock(target) === undefined;
   }
 
   private beginQueuedMessageTargetOperation<T>(
@@ -957,20 +1126,25 @@ export class MessageDispatchController {
   async maybeDispatchNextQueuedMessage(
     target: MessageDispatchTarget,
   ): Promise<void> {
-    if (!this.isDispatchAllowed(target)) {
+    const head = this.queuedMessageForTarget(target);
+    if (!head) {
+      this.lastDispatchSkipDiagnosticByTarget.delete(
+        this.queuedMessageTargetKey(target),
+      );
+      return;
+    }
+    const block = this.dispatchBlock(target);
+    if (block) {
+      this.logDispatchSkipped(target, head, block.gate);
       return;
     }
     if (this.hasQueueOperation(target)) {
       return;
     }
-    const record = this.queuedMessageForTarget(target);
-    if (!record) {
-      return;
-    }
     const operation = this.beginQueuedMessageTargetOperation(
       target,
       "dispatch",
-      record.clientUserMessageId,
+      head.clientUserMessageId,
       () => this.dispatchNextQueuedMessageUnderTargetLock(target),
     );
     if (operation.status !== "busy" && operation.promise) {
@@ -1006,14 +1180,27 @@ export class MessageDispatchController {
     target: MessageDispatchTarget,
     forcedMembers?: readonly PersistedQueuedMessageV1[],
   ): Promise<void> {
-    if (!this.isDispatchAllowed(target)) {
+    const initialHead =
+      forcedMembers?.[0] ?? this.queuedMessageForTarget(target);
+    await this.reconcileAcceptedMessagesUnderTargetLock(target);
+    const initialBlock = this.dispatchBlock(target);
+    if (initialBlock) {
+      if (initialHead) {
+        this.logDispatchSkipped(target, initialHead, initialBlock.gate);
+      }
       return;
     }
 
-    await this.reconcileAcceptedMessagesUnderTargetLock(target);
     const queued = forcedMembers ?? this.queuedMessagesForTarget(target);
     const head = queued[0];
-    if (!head || this.isQueueBlocked(head)) {
+    if (!head) {
+      this.lastDispatchSkipDiagnosticByTarget.delete(
+        this.queuedMessageTargetKey(target),
+      );
+      return;
+    }
+    if (this.isQueueBlocked(head)) {
+      this.logDispatchSkipped(target, head, "fifo-barrier");
       return;
     }
     const members: PersistedQueuedMessageV1[] = [];
@@ -1024,9 +1211,13 @@ export class MessageDispatchController {
       members.push(record);
     }
     if (members.length === 0) {
+      this.logDispatchSkipped(target, head, "fifo-barrier");
       return;
     }
 
+    this.lastDispatchSkipDiagnosticByTarget.delete(
+      this.queuedMessageTargetKey(target),
+    );
     for (const record of members) {
       this.inFlightQueuedMemberIds.add(record.clientUserMessageId);
     }
@@ -1073,6 +1264,10 @@ export class MessageDispatchController {
         this.pendingAcceptedUserMessagesByClientId.has(
           record.clientUserMessageId,
         ),
+      );
+      this.pauseTarget(
+        target,
+        outcomeUnknown || pendingAcceptance ? "send-uncertain" : "turn-failure",
       );
       if (!pendingAcceptance) {
         await this.host

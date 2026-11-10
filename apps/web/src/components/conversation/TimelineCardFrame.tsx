@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { Badge, type BadgeTone } from "../Badge";
 
 export function TimelineCardFrame({
@@ -7,6 +7,7 @@ export function TimelineCardFrame({
   badge,
   ariaLabel,
   className,
+  style,
   headerControl,
   children,
 }: {
@@ -15,6 +16,7 @@ export function TimelineCardFrame({
   badge?: { label: string; tone: BadgeTone };
   ariaLabel: string;
   className?: string;
+  style?: CSSProperties;
   headerControl?: ReactNode;
   children: ReactNode;
 }) {
@@ -22,6 +24,7 @@ export function TimelineCardFrame({
     <article
       className={className ? "timeline-card " + className : "timeline-card"}
       aria-label={ariaLabel}
+      style={style}
     >
       <div className="timeline-card__header">
         <div className="timeline-card__header-main">

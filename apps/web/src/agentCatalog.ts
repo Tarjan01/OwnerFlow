@@ -101,9 +101,21 @@ export function getPresetById(
   );
 }
 
-export function getPresetLabel(kind: AgentKind, presetId?: string): string {
+export function getPresetLabel(
+  kind: AgentKind,
+  presetId?: string,
+  catalog?: PromptCatalogSnapshot | null,
+): string {
+  const livePreset = presetId
+    ? getPresetById(kind, presetId, catalog)
+    : undefined;
+  const bundledPreset =
+    catalog === null || livePreset || !presetId
+      ? undefined
+      : getPresetById(kind, presetId);
   return presetId
-    ? (getPresetById(kind, presetId)?.name ??
+    ? (livePreset?.name ??
+        bundledPreset?.name ??
         (kind === "worker" && presetId !== "custom" ? presetId : "Custom"))
     : "Custom";
 }

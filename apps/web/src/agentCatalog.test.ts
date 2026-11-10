@@ -1,5 +1,6 @@
 import {
   getPresetById,
+  getPresetLabel,
   getPromptPresetCatalog,
   ownerPresetCatalog,
   resolveAgentDraft,
@@ -52,5 +53,28 @@ describe("agent preset catalog", () => {
   test("does not use bundled prompts when the live catalog is unavailable", () => {
     expect(getPromptPresetCatalog("owner", null)).toEqual([]);
     expect(getPresetById("owner", "frontend-owner", null)).toBeUndefined();
+  });
+
+  test("uses live preset names and stable fallbacks for Worker labels", () => {
+    const liveCatalog = {
+      entries: [],
+      ownerPresets: [],
+      workerPresets: [
+        {
+          id: "custom-worker-id",
+          kind: "worker" as const,
+          name: "Release Worker",
+          prompt: "Release safely.",
+        },
+      ],
+    };
+
+    expect(getPresetLabel("worker", "custom-worker-id", liveCatalog)).toBe(
+      "Release Worker",
+    );
+    expect(getPresetLabel("worker", "missing-worker", liveCatalog)).toBe(
+      "missing-worker",
+    );
+    expect(getPresetLabel("worker", "custom", liveCatalog)).toBe("Custom");
   });
 });

@@ -2,12 +2,17 @@ import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
+  ActionResponseRequest,
   Agent,
   BrowserState,
   Conversation,
+  DiagnosticsRecord,
+  DeleteOwnerRequest,
   PersistedStateV1,
   PersistedOwnerV1,
+  PersistedQueuedMessageV1,
   PersistedWorkerV1,
+  PersistedUserMessageAttemptV1,
   PersistedTemporarySessionV1,
   Project,
   TemporarySession,
@@ -17,6 +22,7 @@ import type {
 import { afterEach, expect, test, vi } from "vitest";
 import { Coordinator, type AppServerTransport } from "../coordinator";
 import { AppServerRequestError } from "../app-server/client";
+import { CoordinatorLogger } from "../diagnostics/logger";
 import { removePersistedWorker } from "../worker/closeState";
 import { TemporaryDocumentStore } from "../storage/temporaryDocuments";
 import type { MessageDispatchController } from "../messaging/dispatch";
@@ -100,6 +106,25 @@ function createWorker(ownerId: string, id: string, name: string): Worker {
     workspaceAccess: "read-only",
     status: "Idle",
     createdAt: "2026-10-24T10:00:00.000Z",
+  };
+}
+
+function createPersistedWorker(
+  ownerId = "owner-a",
+  id = "worker-a",
+): PersistedWorkerV1 {
+  return {
+    id,
+    clientCreateWorkerId: `create-${id}`,
+    ownerId,
+    name: "Research Worker",
+    task: "Research the request",
+    prompt: "Report scoped findings.",
+    presetId: "research-worker",
+    model: "gpt-5",
+    threadId: `thread-${id}`,
+    workspaceAccess: "read-only",
+    createdAt: "2026-11-08T00:00:00.000Z",
   };
 }
 
@@ -215,6 +240,7 @@ async function harness(
     persistedState?: PersistedStateV1;
     write?: (state: PersistedStateV1) => Promise<void>;
     additionalOwners?: Agent[];
+    logRecords?: DiagnosticsRecord[];
   } = {},
 ) {
   if (!dataDir) {
@@ -279,6 +305,11 @@ async function harness(
   }
   const transport = new TestTransport();
   const coordinator = new Coordinator({
+    logger: new CoordinatorLogger({
+      writeLine: async (_path, line) => {
+        options.logRecords?.push(JSON.parse(line) as DiagnosticsRecord);
+      },
+    }),
     persistedStateReader: async () => structuredClone(durableState),
     persistedStateWriter: async (state) => {
       await options.write?.(state);
@@ -292,6 +323,7 @@ async function harness(
     appServer: AppServerTransport;
     appServerRouter: {
       handleNotification(message: Record<string, unknown>): Promise<void>;
+      handleRequest(message: Record<string, unknown>): Promise<void>;
       createHandlers(): {
         onNotification(message: Record<string, unknown>): void;
         onProtocolError(detail: string): void;
@@ -328,6 +360,10 @@ async function harness(
       projectId: string,
       marker: Record<string, unknown>,
     ): Promise<void>;
+    bootstrapPersistedProjects(canResume: boolean): Promise<void>;
+    ownerRecoveryController: {
+      resumeOwner(projectId: string, owner: PersistedOwnerV1): Promise<void>;
+    };
   };
   internals.state = {
     revision: 0,
@@ -341,6 +377,12 @@ async function harness(
   internals.refreshProjectGitStatus = vi.fn(
     async () => internals.state.projects[0],
   );
+  const bootstrapPersistedProjects = (
+    coordinator as unknown as {
+      bootstrapPersistedProjects(value: boolean): Promise<void>;
+    }
+  ).bootstrapPersistedProjects.bind(coordinator);
+  internals.bootstrapPersistedProjects = bootstrapPersistedProjects;
   const owner = (): PersistedOwnerV1 =>
     internals.persistedState.projects[0].owners[0];
   const liveOwner = (): Agent => internals.state.projects[0].agents[0];
@@ -432,6 +474,1591 @@ afterEach(async () => {
   }
   dataDir = undefined;
   previousDataDir = undefined;
+});
+
+test("bootstrap releases an Owner recovery pause only after queued reconciliation", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const acceptedAttemptId = "startup-accepted-attempt";
+  const acceptedId = "startup-accepted-marker";
+  const acceptedMember = {
+    clientUserMessageId: acceptedId,
+    body: "Accepted before restart",
+    dispatchMode: "queue" as const,
+    createdAt: "2026-11-08T00:00:01.000Z",
+  };
+  const acceptedAttempt: PersistedUserMessageAttemptV1 = {
+    version: 1,
+    wireRequestId: acceptedAttemptId,
+    targetKind: "agent",
+    targetId: "owner-a",
+    projectId: "project-a",
+    conversationId: "owner-a-conversation",
+    threadId: "thread-owner-a",
+    inputText: "user: Accepted before restart",
+    members: [acceptedMember],
+    createdAt: acceptedMember.createdAt,
+  };
+  const acceptedQueuedMessage: PersistedQueuedMessageV1 = {
+    version: 1,
+    ...acceptedMember,
+    targetKind: "agent",
+    targetId: "owner-a",
+    projectId: "project-a",
+    conversationId: "owner-a-conversation",
+    threadId: "thread-owner-a",
+    latestAttemptId: acceptedAttemptId,
+    acceptedTurnId: "accepted-before-restart-turn",
+  };
+  persistedState.userMessageAttempts = [acceptedAttempt];
+  const workerQueuedMessage: PersistedQueuedMessageV1 = {
+    version: 1,
+    clientUserMessageId: "worker-cold-start-queue",
+    targetKind: "agent",
+    targetId: "worker-a",
+    projectId: "project-a",
+    conversationId: "worker-a-conversation",
+    threadId: "thread-worker-a",
+    body: "Queued Worker input",
+    dispatchMode: "queue",
+    createdAt: "2026-11-08T00:00:02.000Z",
+  };
+  persistedState.queuedMessages = [acceptedQueuedMessage, workerQueuedMessage];
+
+  const acceptedMarkerWriteStarted = deferred<void>();
+  const finishAcceptedMarkerWrite = deferred<void>();
+  const setup = await harness({
+    persistedState,
+    write: async (state) => {
+      if (
+        state.userMessageOutcomes?.some(
+          (entry) => entry.clientUserMessageId === acceptedId,
+        )
+      ) {
+        acceptedMarkerWriteStarted.resolve();
+        await finishAcceptedMarkerWrite.promise;
+      }
+    },
+  });
+  const recovery = deferred<unknown>();
+  let resumeCalls = 0;
+  setup.transport.response = async (method) => {
+    if (method === "thread/resume") {
+      resumeCalls += 1;
+      if (resumeCalls === 1) {
+        return recovery.promise;
+      }
+      return {
+        thread: {
+          id: "thread-worker-a",
+          status: { type: "idle" },
+          turns: [],
+        },
+      };
+    }
+    if (method === "turn/start") {
+      return {
+        turn: { id: "owner-notice-turn", status: "inProgress", items: [] },
+      };
+    }
+    return {};
+  };
+
+  const bootstrap = setup.internals.bootstrapPersistedProjects(true);
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "thread/resume",
+      ),
+    ).toHaveLength(1),
+  );
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-during-recovery",
+    body: "Progress during recovery",
+  });
+  const expectPublicDispatchBlocked = async () => {
+    const error = "Project recovery is not complete";
+    await expect(
+      setup.coordinator.sendMessage("owner-a", {
+        clientUserMessageId: "blocked-owner-send",
+        body: "Keep the draft",
+      }),
+    ).rejects.toThrow(error);
+    await expect(
+      setup.coordinator.sendMessage("owner-a", {
+        clientUserMessageId: "blocked-owner-steer",
+        body: "Keep the draft",
+        dispatchMode: "steer",
+      }),
+    ).rejects.toThrow(error);
+    await expect(
+      setup.coordinator.sendWorkerMessage("worker-a", {
+        clientUserMessageId: "blocked-worker-send",
+        body: "Keep the draft",
+      }),
+    ).rejects.toThrow(error);
+    await expect(
+      setup.coordinator.sendTemporarySessionMessage("session-a", {
+        clientUserMessageId: "blocked-session-send",
+        body: "Keep the draft",
+      }),
+    ).rejects.toThrow(error);
+    await expect(
+      setup.coordinator.retryQueuedMessage("agent", "owner-a", acceptedId),
+    ).rejects.toThrow(error);
+    await expect(
+      setup.coordinator.resendAcceptedMessage("agent", "owner-a", acceptedId),
+    ).rejects.toThrow(error);
+    expect(
+      setup.durableState.queuedMessages?.some((record) =>
+        record.clientUserMessageId.startsWith("blocked-"),
+      ),
+    ).toBe(false);
+  };
+  await expectPublicDispatchBlocked();
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+
+  recovery.resolve({
+    thread: {
+      id: "thread-owner-a",
+      status: { type: "idle" },
+      turns: [],
+    },
+  });
+  await acceptedMarkerWriteStarted.promise;
+  await expectPublicDispatchBlocked();
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  expect(
+    setup.durableState.queuedMessages?.some(
+      (record) => record.clientUserMessageId === "notice-during-recovery",
+    ),
+  ).toBe(true);
+  finishAcceptedMarkerWrite.resolve();
+  await bootstrap;
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(1),
+  );
+  const start = setup.transport.requestCalls.find(
+    (call) => call.method === "turn/start",
+  );
+  expect(start?.params).toMatchObject({
+    input: [
+      expect.objectContaining({
+        text: "Worker Research Worker: Progress during recovery",
+      }),
+    ],
+  });
+  expect(setup.durableState.userMessageOutcomes).toContainEqual(
+    expect.objectContaining({
+      clientUserMessageId: acceptedId,
+      turnId: "accepted-before-restart-turn",
+    }),
+  );
+  expect(
+    setup.durableState.queuedMessages?.some(
+      (record) => record.clientUserMessageId === "worker-cold-start-queue",
+    ),
+  ).toBe(true);
+});
+
+test("bootstrap batches notices that wait for Owner recovery, while a later notice follows FIFO", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const setup = await harness({ persistedState });
+  const recovery = deferred<unknown>();
+  let resumeCalls = 0;
+  setup.transport.response = async (method, params) => {
+    if (method === "thread/resume") {
+      resumeCalls += 1;
+      if (resumeCalls === 1) return recovery.promise;
+      return {
+        thread: {
+          id: (params as { threadId?: string }).threadId,
+          status: { type: "idle" },
+          turns: [],
+        },
+      };
+    }
+    if (method === "turn/start") {
+      return {
+        turn: { id: "owner-notice-turn", status: "inProgress", items: [] },
+      };
+    }
+    return {};
+  };
+
+  const bootstrap = setup.internals.bootstrapPersistedProjects(true);
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "thread/resume",
+      ),
+    ).toHaveLength(1),
+  );
+  await Promise.all([
+    setup.internals.enqueueWorkerMessageToOwner({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      workerId: "worker-a",
+      messageId: "notice-batch-first",
+      body: "First progress",
+    }),
+    setup.internals.enqueueWorkerMessageToOwner({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      workerId: "worker-a",
+      messageId: "notice-batch-second",
+      body: "Second progress",
+    }),
+  ]);
+  recovery.resolve({
+    thread: {
+      id: "thread-owner-a",
+      status: { type: "idle" },
+      turns: [],
+    },
+  });
+  await bootstrap;
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(1),
+  );
+  const start = setup.transport.requestCalls.find(
+    (call) => call.method === "turn/start",
+  );
+  expect(start?.params).toMatchObject({
+    input: [
+      expect.objectContaining({
+        text: "Worker Research Worker: First progress\nWorker Research Worker: Second progress",
+      }),
+    ],
+  });
+});
+
+test("a Worker notice queued during an active Owner turn dispatches after its terminal event", async () => {
+  const setup = await harness();
+  Object.assign(setup.liveOwner(), {
+    status: "Running",
+    activeTurnId: "owner-active-turn",
+  });
+  setup.transport.response = async (method) => {
+    if (method === "turn/start") {
+      return {
+        turn: {
+          id: "notice-after-owner-turn",
+          status: "inProgress",
+          items: [],
+        },
+      };
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-during-owner-turn",
+    body: "Wait for the active Owner turn",
+  });
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+
+  await setup.turn("owner-active-turn", true);
+
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(1),
+  );
+});
+
+test.each(["interrupted", "failed"])(
+  "a Worker notice does not release a recovered %s Owner",
+  async (status) => {
+    const source = await harness();
+    const persistedState = source.durableState;
+    persistedState.projects[0].workers = [createPersistedWorker()];
+    const setup = await harness({ persistedState });
+    setup.transport.response = async (method, params) => {
+      if (method === "thread/resume") {
+        const threadId = (params as { threadId?: string }).threadId;
+        return {
+          thread: {
+            id: threadId,
+            status: { type: "idle" },
+            turns:
+              threadId === "thread-owner-a"
+                ? [
+                    {
+                      id: "interrupted-owner-turn",
+                      status,
+                      items: [],
+                    },
+                  ]
+                : [],
+          },
+        };
+      }
+      throw new Error(`Unexpected App Server request: ${method}`);
+    };
+
+    const bootstrap = setup.internals.bootstrapPersistedProjects(true);
+    await bootstrap;
+    await setup.internals.enqueueWorkerMessageToOwner({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      workerId: "worker-a",
+      messageId: "notice-after-interrupted-recovery",
+      body: "Must not override interrupted recovery",
+    });
+    await flush();
+
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(0);
+    expect(
+      setup.durableState.queuedMessages?.some(
+        (record) =>
+          record.clientUserMessageId === "notice-after-interrupted-recovery",
+      ),
+    ).toBe(true);
+  },
+);
+
+test("an explicitly resumed interruption is not restored by a later completed snapshot", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const setup = await harness({ persistedState });
+  let ownerResumeCount = 0;
+  let turnCount = 0;
+  setup.transport.response = async (method, params) => {
+    if (method === "thread/resume") {
+      const threadId = (params as { threadId?: string }).threadId;
+      if (threadId === "thread-owner-a") ownerResumeCount += 1;
+      return {
+        thread: {
+          id: threadId,
+          status: { type: "idle" },
+          turns:
+            threadId === "thread-owner-a"
+              ? [
+                  {
+                    id:
+                      ownerResumeCount === 1
+                        ? "old-interrupted"
+                        : "user-resumed",
+                    status:
+                      ownerResumeCount === 1 ? "interrupted" : "completed",
+                    items: [],
+                  },
+                ]
+              : [],
+        },
+      };
+    }
+    if (method === "turn/start") {
+      turnCount += 1;
+      return {
+        turn: {
+          id: turnCount === 1 ? "user-resumed" : "worker-notice",
+          status: "inProgress",
+          items: [],
+        },
+      };
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+  await setup.internals.bootstrapPersistedProjects(true);
+  await setup.coordinator.sendMessage("owner-a", {
+    clientUserMessageId: "explicitly-resume-interrupted",
+    body: "Continue",
+  });
+  await setup.turn("user-resumed", true);
+  await setup.internals.ownerRecoveryController.resumeOwner(
+    "project-a",
+    setup.owner(),
+  );
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-after-completed-recovery",
+    body: "Continue after the new completed turn",
+  });
+  await vi.waitFor(() => expect(turnCount).toBe(2));
+});
+
+test("a later Owner recovery preserves an independent safety pause", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const logRecords: DiagnosticsRecord[] = [];
+  const setup = await harness({ persistedState, logRecords });
+  let ownerResumeCount = 0;
+  let turnCount = 0;
+  setup.transport.response = async (method, params) => {
+    if (method === "thread/resume") {
+      const threadId = (params as { threadId?: string }).threadId;
+      if (threadId === "thread-owner-a") ownerResumeCount += 1;
+      return {
+        thread: {
+          id: threadId,
+          status: { type: "idle" },
+          turns:
+            threadId === "thread-owner-a" && ownerResumeCount === 1
+              ? [
+                  {
+                    id: "interrupted-before-user-resume",
+                    status: "interrupted",
+                    items: [],
+                  },
+                ]
+              : [
+                  {
+                    id: "completed-after-user-resume",
+                    status: "completed",
+                    items: [],
+                  },
+                ],
+        },
+      };
+    }
+    if (method === "turn/start") {
+      turnCount += 1;
+      return {
+        turn: { id: "explicit-user-resume", status: "inProgress", items: [] },
+      };
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+
+  await setup.internals.bootstrapPersistedProjects(true);
+  await setup.coordinator.sendMessage("owner-a", {
+    clientUserMessageId: "explicitly-resume-before-safety-pause",
+    body: "Continue after the interrupted turn",
+  });
+  await setup.turn("explicit-user-resume", true);
+  setup.internals.messageDispatchController.pauseTarget(
+    { kind: "agent", projectId: "project-a", agentId: "owner-a" },
+    "send-uncertain",
+  );
+  await setup.internals.ownerRecoveryController.resumeOwner(
+    "project-a",
+    setup.owner(),
+  );
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-after-safe-recovery",
+    body: "Must stay behind the independent safety pause",
+  });
+  await flush();
+
+  expect(ownerResumeCount).toBe(2);
+  expect(turnCount).toBe(1);
+  expect(
+    setup.durableState.queuedMessages?.some(
+      (record) => record.clientUserMessageId === "notice-after-safe-recovery",
+    ),
+  ).toBe(true);
+  const skipped = logRecords.find(
+    (record) => record.event === "message.queue.dispatch.skipped",
+  );
+  expect(skipped).toMatchObject({
+    category: "paused:send-uncertain",
+    itemId: "notice-after-safe-recovery",
+    detail: "headStatus=queued",
+  });
+  expect(JSON.stringify(skipped)).not.toContain(
+    "Must stay behind the independent safety pause",
+  );
+});
+
+test("a Worker notice does not release a failed Owner recovery pause", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const setup = await harness({ persistedState });
+  const recovery = deferred<unknown>();
+  let resumeCalls = 0;
+  setup.transport.response = async (method, params) => {
+    if (method === "thread/resume") {
+      resumeCalls += 1;
+      if (resumeCalls === 1) return recovery.promise;
+      return {
+        thread: {
+          id: (params as { threadId?: string }).threadId,
+          status: { type: "idle" },
+          turns: [],
+        },
+      };
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+
+  const bootstrap = setup.internals.bootstrapPersistedProjects(true);
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "thread/resume",
+      ),
+    ).toHaveLength(1),
+  );
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-after-failed-recovery",
+    body: "Must wait for recovery",
+  });
+  recovery.reject(new Error("Owner resume failed"));
+  await bootstrap;
+  await flush();
+
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  expect(
+    setup.durableState.queuedMessages?.some(
+      (record) => record.clientUserMessageId === "notice-after-failed-recovery",
+    ),
+  ).toBe(true);
+});
+
+test("bootstrap does not auto-dispatch a preexisting user queue without a Worker notice", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  persistedState.queuedMessages = [
+    {
+      version: 1,
+      clientUserMessageId: "old-user-queue",
+      targetKind: "agent",
+      targetId: "owner-a",
+      projectId: "project-a",
+      conversationId: "owner-a-conversation",
+      threadId: "thread-owner-a",
+      body: "Do not auto-send after cold start",
+      dispatchMode: "queue",
+      createdAt: "2026-11-08T00:00:03.000Z",
+    },
+  ];
+  const logRecords: DiagnosticsRecord[] = [];
+  const setup = await harness({ persistedState, logRecords });
+  setup.transport.response = async (method, params) => {
+    if (method === "thread/resume") {
+      return {
+        thread: {
+          id: (params as { threadId?: string }).threadId,
+          status: { type: "idle" },
+          turns: [],
+        },
+      };
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+
+  await setup.internals.bootstrapPersistedProjects(true);
+  await flush();
+
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  expect(
+    setup.internals.messageDispatchController.isTargetPaused({
+      kind: "agent",
+      projectId: "project-a",
+      agentId: "owner-a",
+    }),
+  ).toBe(true);
+  expect(setup.durableState.queuedMessages).toMatchObject([
+    { clientUserMessageId: "old-user-queue" },
+  ]);
+});
+
+test("a Worker notice does not bypass an unknown FIFO head after bootstrap", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  persistedState.queuedMessages = [
+    {
+      version: 1,
+      clientUserMessageId: "unknown-old-head",
+      targetKind: "agent",
+      targetId: "owner-a",
+      projectId: "project-a",
+      conversationId: "owner-a-conversation",
+      threadId: "thread-owner-a",
+      body: "May have been delivered before restart",
+      dispatchMode: "queue",
+      createdAt: "2026-11-08T00:00:04.000Z",
+      requiresRetry: true,
+      outcomeUnknown: true,
+      error: "Previous send outcome is unknown",
+    },
+  ];
+  const setup = await harness({ persistedState });
+  setup.transport.response = async (method, params) => {
+    if (method === "thread/resume") {
+      return {
+        thread: {
+          id: (params as { threadId?: string }).threadId,
+          status: { type: "idle" },
+          turns: [],
+        },
+      };
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+
+  await setup.internals.bootstrapPersistedProjects(true);
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-behind-unknown-head",
+    body: "Must not bypass uncertain earlier send",
+  });
+  await flush();
+
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  expect(
+    setup.durableState.queuedMessages?.map(
+      (record) => record.clientUserMessageId,
+    ),
+  ).toEqual(["unknown-old-head", "notice-behind-unknown-head"]);
+  expect(setup.durableState.queuedMessages?.[0]?.outcomeUnknown).toBe(true);
+});
+
+test("Owner resume persistence failure propagates and leaves its notice paused", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const setup = await harness({ persistedState });
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-before-owner-resume-write-failure",
+    body: "Remain paused on failed recovery",
+  });
+  const internals = setup.internals as typeof setup.internals & {
+    appServerFailed: boolean;
+  };
+  internals.appServerFailed = true;
+  setup.transport.response = async (method) => {
+    if (method === "thread/resume") {
+      throw new Error("Owner recovery transport failed");
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+  const bootstrapOutcome = setup.internals
+    .bootstrapPersistedProjects(true)
+    .then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+
+  const bootstrapError = await bootstrapOutcome;
+  expect(bootstrapError).toBeInstanceOf(Error);
+  expect((bootstrapError as Error).message).toBe(
+    "Owner recovery transport failed",
+  );
+  expect(setup.internals.state.runtime).toMatchObject({
+    status: "recovery-failed",
+    detail: "Owner recovery transport failed",
+  });
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "send-after-bootstrap-failure",
+      body: "Keep this draft",
+    }),
+  ).rejects.toThrow("Project recovery failed");
+  await expect(
+    setup.coordinator.retryQueuedMessage(
+      "agent",
+      "owner-a",
+      "notice-before-owner-resume-write-failure",
+    ),
+  ).rejects.toThrow("Project recovery failed");
+  expect(
+    setup.durableState.queuedMessages?.some(
+      (record) => record.clientUserMessageId === "send-after-bootstrap-failure",
+    ),
+  ).toBe(false);
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  expect(
+    setup.internals.messageDispatchController.isTargetPaused({
+      kind: "agent",
+      projectId: "project-a",
+      agentId: "owner-a",
+    }),
+  ).toBe(true);
+});
+
+test("accepted-marker persistence failure propagates from bootstrap and keeps Owner FIFO paused", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const attemptId = "failed-marker-write-attempt";
+  const member = {
+    clientUserMessageId: "failed-marker-write-message",
+    body: "Accepted before restart",
+    dispatchMode: "queue" as const,
+    createdAt: "2026-11-08T00:00:05.000Z",
+  };
+  persistedState.userMessageAttempts = [
+    {
+      version: 1,
+      wireRequestId: attemptId,
+      targetKind: "agent",
+      targetId: "owner-a",
+      projectId: "project-a",
+      conversationId: "owner-a-conversation",
+      threadId: "thread-owner-a",
+      inputText: "user: Accepted before restart",
+      members: [member],
+      createdAt: member.createdAt,
+    },
+  ];
+  const unknownHead: PersistedQueuedMessageV1 = {
+    version: 1,
+    clientUserMessageId: "unknown-head-before-marker",
+    targetKind: "agent",
+    targetId: "owner-a",
+    projectId: "project-a",
+    conversationId: "owner-a-conversation",
+    threadId: "thread-owner-a",
+    body: "Unknown before restart",
+    dispatchMode: "queue",
+    createdAt: "2026-11-08T00:00:04.000Z",
+    requiresRetry: true,
+    outcomeUnknown: true,
+    error: "Previous send outcome is unknown",
+  };
+  const acceptedMarker: PersistedQueuedMessageV1 = {
+    version: 1,
+    ...member,
+    targetKind: "agent",
+    targetId: "owner-a",
+    projectId: "project-a",
+    conversationId: "owner-a-conversation",
+    threadId: "thread-owner-a",
+    latestAttemptId: attemptId,
+    acceptedTurnId: "accepted-marker-turn",
+  };
+  persistedState.queuedMessages = [unknownHead, acceptedMarker];
+  const setup = await harness({
+    persistedState,
+    write: async (state) => {
+      if (
+        state.userMessageOutcomes?.some(
+          (entry) => entry.clientUserMessageId === member.clientUserMessageId,
+        )
+      ) {
+        throw new Error("Accepted outcome persistence failed");
+      }
+      if (
+        state.queuedMessages?.some(
+          (entry) => entry.clientUserMessageId === member.clientUserMessageId,
+        ) &&
+        !state.queuedMessages.some(
+          (entry) =>
+            entry.clientUserMessageId === "notice-after-marker-failure",
+        )
+      ) {
+        throw new Error("Accepted marker persistence failed");
+      }
+    },
+  });
+  let resumeCalls = 0;
+  setup.transport.response = async (method, params) => {
+    if (method === "thread/resume") {
+      resumeCalls += 1;
+      return {
+        thread: {
+          id: (params as { threadId?: string }).threadId,
+          status: { type: "idle" },
+          turns: [],
+        },
+      };
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+
+  const bootstrapOutcome = setup.internals
+    .bootstrapPersistedProjects(true)
+    .then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+  await vi.waitFor(() => expect(resumeCalls).toBe(2));
+  const bootstrapError = await bootstrapOutcome;
+  expect(bootstrapError).toBeInstanceOf(Error);
+  expect((bootstrapError as Error).message).toBe(
+    "Accepted marker persistence failed",
+  );
+  expect(setup.internals.state.runtime).toMatchObject({
+    status: "recovery-failed",
+    detail: "Accepted marker persistence failed",
+  });
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  expect(
+    setup.internals.messageDispatchController.isTargetPaused({
+      kind: "agent",
+      projectId: "project-a",
+      agentId: "owner-a",
+    }),
+  ).toBe(true);
+
+  expect(
+    setup.durableState.queuedMessages?.map(
+      (record) => record.clientUserMessageId,
+    ),
+  ).toEqual([unknownHead.clientUserMessageId, member.clientUserMessageId]);
+
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "send-after-marker-failure",
+      body: "Must remain a draft",
+    }),
+  ).rejects.toThrow("Project recovery failed");
+  await expect(
+    setup.coordinator.retryQueuedMessage(
+      "agent",
+      "owner-a",
+      unknownHead.clientUserMessageId,
+    ),
+  ).rejects.toThrow("Project recovery failed");
+  await expect(
+    setup.coordinator.resendAcceptedMessage(
+      "agent",
+      "owner-a",
+      member.clientUserMessageId,
+    ),
+  ).rejects.toThrow("Project recovery failed");
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-after-marker-failure",
+    body: "Still allowed to queue",
+  });
+  await flush();
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  expect(
+    setup.durableState.queuedMessages?.map(
+      (record) => record.clientUserMessageId,
+    ),
+  ).toEqual([
+    unknownHead.clientUserMessageId,
+    member.clientUserMessageId,
+    "notice-after-marker-failure",
+  ]);
+  expect(setup.durableState.queuedMessages?.[0]?.outcomeUnknown).toBe(true);
+});
+
+test("a later Owner recovery failure keeps earlier Owner queues behind bootstrap", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  const owner = persistedState.projects[0].owners[0];
+  persistedState.projects[0].owners.push({
+    ...owner,
+    id: "owner-b",
+    clientCreateOwnerId: "create-owner-b",
+    name: "Second Owner",
+    branch: "owner/second",
+    worktreePath: "/work/owner-b",
+    threadId: "thread-owner-b",
+  });
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const notice: PersistedQueuedMessageV1 = {
+    version: 1,
+    clientUserMessageId: "owner-a-notice-before-owner-b-failure",
+    targetKind: "agent",
+    targetId: "owner-a",
+    projectId: "project-a",
+    conversationId: "owner-a-conversation",
+    threadId: "thread-owner-a",
+    body: "Keep queued through Owner B recovery failure",
+    sender: { kind: "worker", workerId: "worker-a", name: "Research Worker" },
+    dispatchMode: "queue",
+    createdAt: "2026-11-08T00:00:06.000Z",
+    requiresRetry: true,
+    error: "Previous send failed",
+  };
+  persistedState.queuedMessages = [notice];
+  const setup = await harness({ persistedState });
+  const ownerRecoveryError = new Error("Owner B thread resume failed");
+  const internals = setup.internals as typeof setup.internals & {
+    appServerFailed: boolean;
+  };
+  setup.transport.response = async (method, params) => {
+    if (method === "thread/resume") {
+      const threadId = (params as { threadId?: string }).threadId;
+      if (threadId === "thread-owner-b") {
+        internals.appServerFailed = true;
+        throw ownerRecoveryError;
+      }
+      return {
+        thread: {
+          id: threadId,
+          status: { type: "idle" },
+          turns: [],
+        },
+      };
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+
+  await expect(setup.internals.bootstrapPersistedProjects(true)).rejects.toBe(
+    ownerRecoveryError,
+  );
+  expect(
+    setup.transport.requestCalls
+      .filter((call) => call.method === "thread/resume")
+      .map((call) => (call.params as { threadId?: string }).threadId),
+  ).toEqual(["thread-owner-a", "thread-owner-b"]);
+  expect(setup.internals.state.runtime).toMatchObject({
+    status: "recovery-failed",
+    detail: ownerRecoveryError.message,
+  });
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "owner-a-send-after-owner-b-failure",
+      body: "Keep as an unsent draft",
+    }),
+  ).rejects.toThrow("Project recovery failed");
+  await expect(
+    setup.coordinator.retryQueuedMessage(
+      "agent",
+      "owner-a",
+      notice.clientUserMessageId,
+    ),
+  ).rejects.toThrow("Project recovery failed");
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  expect(setup.durableState.queuedMessages).toMatchObject([
+    { clientUserMessageId: notice.clientUserMessageId, requiresRetry: true },
+  ]);
+});
+
+test("Owner safety pause survives recovery wake and keeps a Worker notice queued", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const setup = await harness({ persistedState });
+  const recovery = deferred<unknown>();
+  let resumeCalls = 0;
+  setup.transport.response = async (method) => {
+    if (method === "thread/resume") {
+      resumeCalls += 1;
+      if (resumeCalls === 1) return recovery.promise;
+      return {
+        thread: {
+          id: "thread-worker-a",
+          status: { type: "idle" },
+          turns: [],
+        },
+      };
+    }
+    return {
+      turn: { id: "unexpected-turn", status: "inProgress", items: [] },
+    };
+  };
+
+  const bootstrap = setup.internals.bootstrapPersistedProjects(true);
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "thread/resume",
+      ),
+    ).toHaveLength(1),
+  );
+  setup.internals.messageDispatchController.pauseTarget(
+    { kind: "agent", projectId: "project-a", agentId: "owner-a" },
+    "user-interruption",
+  );
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-safety-paused",
+    body: "Must remain queued",
+  });
+  recovery.resolve({
+    thread: {
+      id: "thread-owner-a",
+      status: { type: "idle" },
+      turns: [],
+    },
+  });
+  await bootstrap;
+  await flush();
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  expect(
+    setup.durableState.queuedMessages?.some(
+      (record) => record.clientUserMessageId === "notice-safety-paused",
+    ),
+  ).toBe(true);
+});
+
+test("pending-action readiness stays blocking and logs gate metadata without message bodies", async () => {
+  const logRecords: DiagnosticsRecord[] = [];
+  const setup = await harness({ logRecords });
+  Object.assign(setup.liveOwner(), { status: "Idle", activeTurnId: undefined });
+  const internals = setup.internals as typeof setup.internals & {
+    pendingActionsByActionId: Map<
+      string,
+      { projectId: string; conversationId: string }
+    >;
+  };
+  internals.pendingActionsByActionId.set("action-pending", {
+    projectId: "project-a",
+    conversationId: "owner-a-conversation",
+  });
+
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-blocked-by-action",
+    body: "Private progress body must not enter diagnostics",
+  });
+  await flush();
+
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(0);
+  const skipped = logRecords.find(
+    (record) => record.event === "message.queue.dispatch.skipped",
+  );
+  expect(skipped).toMatchObject({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    itemId: "notice-blocked-by-action",
+    category: "readiness:pending-action",
+    detail: "headStatus=queued",
+  });
+  expect(JSON.stringify(logRecords)).not.toContain(
+    "Private progress body must not enter diagnostics",
+  );
+});
+
+test("non-retryable error pauses the target with an explicit diagnostic source", async () => {
+  const logRecords: DiagnosticsRecord[] = [];
+  const setup = await harness({ logRecords });
+  const privateBody = "Private error detail must not enter queue diagnostics";
+  const noticeBody = "Private Worker progress must not enter queue diagnostics";
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-before-router-error",
+    body: noticeBody,
+  });
+  await setup.internals.appServerRouter.handleNotification({
+    method: "error",
+    params: {
+      threadId: "thread-owner-a",
+      turnId: "active-owner-turn",
+      willRetry: false,
+      error: { message: privateBody },
+    },
+  });
+  await vi.waitFor(() =>
+    expect(logRecords).toContainEqual(
+      expect.objectContaining({
+        event: "message.queue.paused",
+        category: "app-server-error",
+        ownerId: "owner-a",
+        itemId: "notice-before-router-error",
+        detail: "headStatus=queued",
+      }),
+    ),
+  );
+  const queueLogs = logRecords.filter(
+    (record) =>
+      record.event === "message.queue.paused" ||
+      record.event === "message.queue.dispatch.skipped",
+  );
+  expect(JSON.stringify(queueLogs)).not.toContain(privateBody);
+  expect(JSON.stringify(queueLogs)).not.toContain(noticeBody);
+});
+
+test("real router actions block only their owning Owner or Worker conversation", async () => {
+  const setup = await harness();
+  const project = setup.internals.state.projects[0];
+  const owner = project.agents.find((agent) => agent.id === "owner-a")!;
+  const workerA = project.agents.find((agent) => agent.id === "worker-a")!;
+  const workerBRecord = createWorker("owner-a", "worker-b", "Worker B");
+  const workerB = createWorkerAgent(workerBRecord, owner);
+  project.workers!.push(workerBRecord);
+  project.agents.push(workerB);
+  project.conversations.push({
+    id: workerB.conversationId,
+    kind: "worker",
+    title: workerB.name,
+    origin: "live",
+    agentId: workerB.id,
+    messages: [],
+    timelineItems: [],
+  });
+  for (const agent of [owner, workerA, workerB]) {
+    Object.assign(agent, { status: "Idle", activeTurnId: undefined });
+  }
+
+  let turnNumber = 0;
+  setup.transport.response = async (method) => {
+    expect(method).toBe("turn/start");
+    turnNumber += 1;
+    return {
+      turn: {
+        id: `action-isolation-turn-${turnNumber}`,
+        status: "inProgress",
+        items: [],
+      },
+    };
+  };
+
+  const requestApproval = async (id: string, threadId: string) =>
+    setup.internals.appServerRouter.handleRequest({
+      id,
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId,
+        turnId: `turn-${id}`,
+        itemId: `item-${id}`,
+        command: "pnpm test",
+        cwd: "/work/owner-a",
+        availableDecisions: ["accept", "decline"],
+      },
+    });
+
+  await requestApproval("worker-a-approval", "thread-worker-a");
+  await requestApproval("owner-approval", "thread-owner-a");
+
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "owner-blocked-by-own-approval",
+      body: "Owner is blocked by its own approval",
+    }),
+  ).rejects.toThrow("Resolve the pending action before sending a message");
+  await expect(
+    setup.coordinator.sendMessage("worker-a", {
+      clientUserMessageId: "worker-a-blocked-by-own-approval",
+      body: "Worker A is blocked by its own approval",
+    }),
+  ).rejects.toThrow("Resolve the pending action before sending a message");
+
+  const workerBResult = await setup.coordinator.sendMessage("worker-b", {
+    clientUserMessageId: "worker-b-independent-of-other-approvals",
+    body: "Worker B is independent",
+  });
+  expect(workerBResult.outcome).toBe("accepted");
+
+  const workerApprovalResponse: ActionResponseRequest = {
+    actionKind: "item/commandExecution/requestApproval",
+    response: { decision: "accept" },
+  };
+  await setup.coordinator.respondAction(
+    "worker-a-approval",
+    workerApprovalResponse,
+  );
+  await expect(
+    setup.coordinator.sendMessage("worker-a", {
+      clientUserMessageId: "worker-a-still-blocked-while-responding",
+      body: "A responding approval remains blocking",
+    }),
+  ).rejects.toThrow("Resolve the pending action before sending a message");
+  await setup.coordinator.respondAction("owner-approval", {
+    actionKind: "item/commandExecution/requestApproval",
+    response: { decision: "accept" },
+  });
+  await setup.internals.appServerRouter.handleNotification({
+    method: "serverRequest/resolved",
+    params: { threadId: "thread-owner-a", requestId: "owner-approval" },
+  });
+  Object.assign(
+    setup.internals.state.projects[0].agents.find(
+      (agent) => agent.id === owner.id,
+    )!,
+    {
+      status: "Idle",
+      activeTurnId: undefined,
+      branch: "owner/backend",
+    },
+  );
+  const ownerResult = await setup.coordinator.sendMessage("owner-a", {
+    clientUserMessageId: "owner-released-after-resolution",
+    body: "Owner is released after its own action resolves",
+  });
+  expect(ownerResult.outcome).toBe("accepted");
+
+  Object.assign(
+    setup.internals.state.projects[0].agents.find(
+      (agent) => agent.id === workerB.id,
+    )!,
+    { status: "Idle", activeTurnId: undefined },
+  );
+  Object.assign(
+    setup.internals.state.projects[0].agents.find(
+      (agent) => agent.id === owner.id,
+    )!,
+    { status: "Idle", activeTurnId: undefined },
+  );
+  await expect(
+    setup.coordinator.deleteOwner("owner-a", {
+      clientDeleteOwnerId: "delete-owner-with-worker-action",
+      worktreeMode: "keep",
+    } satisfies DeleteOwnerRequest),
+  ).rejects.toThrow(
+    "Resolve the pending Action Required before deleting the Owner",
+  );
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "serverRequest/resolved",
+    params: { threadId: "thread-worker-a", requestId: "worker-a-approval" },
+  });
+  Object.assign(
+    setup.internals.state.projects[0].agents.find(
+      (agent) => agent.id === workerA.id,
+    )!,
+    { status: "Idle", activeTurnId: undefined },
+  );
+  const workerAResult = await setup.coordinator.sendMessage("worker-a", {
+    clientUserMessageId: "worker-a-released-after-resolution",
+    body: "Worker A is released after resolution",
+  });
+  expect(workerAResult.outcome).toBe("accepted");
+
+  Object.assign(
+    setup.internals.state.projects[0].agents.find(
+      (agent) => agent.id === owner.id,
+    )!,
+    { status: "Idle", activeTurnId: undefined },
+  );
+  const otherProject = structuredClone(setup.internals.state.projects[0]);
+  const otherProjectOwner = {
+    ...owner,
+    id: "owner-other-project",
+    name: "Other Project Owner",
+    conversationId: "other-project-owner-conversation",
+    threadId: "thread-other-project-owner",
+  };
+  otherProject.id = "project-other";
+  otherProject.name = "Other project";
+  otherProject.agents = [otherProjectOwner];
+  otherProject.workers = [];
+  otherProject.ownerRequests = [];
+  otherProject.conversations = [
+    {
+      ...project.conversations.find(
+        (conversation) => conversation.kind === "owner",
+      )!,
+      id: otherProjectOwner.conversationId,
+      agentId: otherProjectOwner.id,
+    },
+  ];
+  setup.internals.state.projects.push(otherProject);
+  await requestApproval("other-project-approval", "thread-other-project-owner");
+  Object.assign(owner, { status: "Idle", activeTurnId: undefined });
+  const projectIsolatedResult = await setup.coordinator.sendMessage("owner-a", {
+    clientUserMessageId: "owner-independent-of-other-project-action",
+    body: "Another project's approval must not block this Owner",
+  });
+  expect(projectIsolatedResult.outcome).toBe("accepted");
+});
+
+test.each([
+  ["owner", "resolution-before-completion"],
+  ["owner", "completion-before-resolution"],
+  ["worker", "completion-before-resolution"],
+] as const)(
+  "a resolved approval wakes one queued %s message in either event order (%s)",
+  async (targetKind, order) => {
+    const setup = await harness();
+    const targetAgentId = targetKind === "worker" ? "worker-a" : "owner-a";
+    const targetThreadId =
+      targetKind === "worker" ? "thread-worker-a" : "thread-owner-a";
+    const targetConversationId =
+      targetKind === "worker"
+        ? "worker-a-conversation"
+        : "owner-a-conversation";
+    const targetAgent = setup.internals.state.projects[0].agents.find(
+      (agent) => agent.id === targetAgentId,
+    )!;
+    Object.assign(targetAgent, {
+      status: "Running",
+      activeTurnId: "approval-turn",
+    });
+    setup.transport.response = async (method) => {
+      if (method === "turn/start") {
+        return {
+          turn: { id: "queued-turn", status: "inProgress", items: [] },
+        };
+      }
+      return {};
+    };
+
+    await setup.internals.appServerRouter.handleRequest({
+      id: "approval-request",
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: targetThreadId,
+        turnId: "approval-turn",
+        itemId: "approval-item",
+        command: "pnpm test",
+        cwd: "/work/owner-a",
+        availableDecisions: ["accept"],
+      },
+    });
+
+    const queued: PersistedQueuedMessageV1 = {
+      version: 1,
+      clientUserMessageId: "queued-behind-approval",
+      targetKind: "agent",
+      targetId: targetAgentId,
+      projectId: "project-a",
+      conversationId: targetConversationId,
+      threadId: targetThreadId,
+      body: "queued behind approval",
+      dispatchMode: "queue",
+      createdAt: "2026-11-10T00:00:00.000Z",
+    };
+    await setup.internals.messageDispatchController.persistQueuedMessage(
+      queued,
+    );
+    setup.internals.messageDispatchController.recordQueuedMessageTimeline(
+      queued,
+    );
+    await setup.internals.messageDispatchController.maybeDispatchNextQueuedMessage(
+      { kind: "agent", projectId: "project-a", agentId: targetAgentId },
+    );
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(0);
+
+    await expect(
+      setup.coordinator.respondAction("approval-request", {
+        actionKind: "item/commandExecution/requestApproval",
+        response: { decision: "accept" },
+      }),
+    ).resolves.toMatchObject({ actionId: "approval-request", accepted: true });
+
+    if (order === "resolution-before-completion") {
+      await setup.internals.appServerRouter.handleNotification({
+        method: "serverRequest/resolved",
+        params: { threadId: targetThreadId, requestId: "approval-request" },
+      });
+    }
+    await setup.internals.appServerRouter.handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: targetThreadId,
+        turn: { id: "approval-turn", status: "completed", items: [] },
+      },
+    });
+    if (order === "completion-before-resolution") {
+      await setup.internals.appServerRouter.handleNotification({
+        method: "serverRequest/resolved",
+        params: { threadId: targetThreadId, requestId: "approval-request" },
+      });
+    }
+
+    await vi.waitFor(() =>
+      expect(
+        setup.transport.requestCalls.filter(
+          (call) => call.method === "turn/start",
+        ),
+      ).toHaveLength(1),
+    );
+  },
+);
+
+test("a Worker notice enqueued after bootstrap dispatches immediately to a healthy idle Owner", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const setup = await harness({ persistedState });
+  let resumeCalls = 0;
+  setup.transport.response = async (method, params) => {
+    if (method === "thread/resume") {
+      resumeCalls += 1;
+      return {
+        thread: {
+          id: (params as { threadId?: string }).threadId,
+          status: { type: "idle" },
+          turns: [],
+        },
+      };
+    }
+    if (method === "turn/start") {
+      return {
+        turn: { id: "notice-after-bootstrap", status: "inProgress", items: [] },
+      };
+    }
+    return {};
+  };
+
+  await setup.internals.bootstrapPersistedProjects(true);
+  expect(resumeCalls).toBe(2);
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "notice-after-bootstrap",
+    body: "Progress after recovery completed",
+  });
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(1),
+  );
+});
+
+test("a later user message queues behind an active Worker notice attempt", async () => {
+  const setup = await harness();
+  const target = {
+    kind: "agent" as const,
+    projectId: "project-a",
+    agentId: "owner-a",
+  };
+  setup.liveOwner().activeTurnId = "prior-turn";
+  await setup.internals.enqueueWorkerMessageToOwner({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    messageId: "first-worker-notice",
+    body: "First notice",
+  });
+  const response = deferred<unknown>();
+  setup.transport.response = async () => response.promise;
+  setup.idle();
+  const dispatch =
+    setup.internals.messageDispatchController.maybeDispatchNextQueuedMessage(
+      target,
+    );
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(1),
+  );
+
+  const later = await setup.coordinator.sendMessage("owner-a", {
+    clientUserMessageId: "later-user-message",
+    body: "Later user message",
+  });
+  expect(later.outcome).toBe("queued");
+  response.resolve({
+    turn: { id: "first-notice-turn", status: "inProgress", items: [] },
+  });
+  await dispatch;
+
+  expect(setup.durableState.queuedMessages).toMatchObject([
+    { clientUserMessageId: "later-user-message", body: "Later user message" },
+  ]);
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(1);
+});
+
+test("a real Worker terminal event enqueues and dispatches its report to an idle Owner", async () => {
+  const setup = await harness();
+  setup.idle();
+  const worker = setup.internals.state.projects[0].agents.find(
+    (agent) => agent.id === "worker-a",
+  )!;
+  Object.assign(worker, {
+    status: "Running",
+    activeTurnId: "worker-final-turn",
+  });
+  setup.transport.response = async (method) => {
+    expect(method).toBe("turn/start");
+    return {
+      turn: {
+        id: "owner-terminal-report-turn",
+        status: "inProgress",
+        items: [],
+      },
+    };
+  };
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "turn/completed",
+    params: {
+      threadId: "thread-worker-a",
+      turn: {
+        id: "worker-final-turn",
+        status: "completed",
+        items: [
+          {
+            id: "worker-final-answer",
+            type: "agentMessage",
+            phase: "final_answer",
+            text: "Worker completed its task.",
+          },
+        ],
+      },
+    },
+  });
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(1),
+  );
+
+  expect(setup.durableState.userMessageAttempts?.[0]).toMatchObject({
+    targetKind: "agent",
+    targetId: "owner-a",
+    members: [
+      expect.objectContaining({
+        clientUserMessageId: "worker-turn:worker-a:worker-final-turn",
+      }),
+    ],
+  });
 });
 
 test("freezes the workflow and state once, with no ordinary steer or start refresh", async () => {
@@ -2263,6 +3890,9 @@ test("batch ACK markers recover all members atomically after restart", async () 
     body: "after marker",
   });
   await flush();
+  await vi.waitFor(() =>
+    expect(restarted.durableState.userMessageOutcomes ?? []).toHaveLength(3),
+  );
   expect(restarted.durableState.queuedMessages ?? []).toHaveLength(0);
   expect(restarted.durableState.userMessageOutcomes).toMatchObject([
     { clientUserMessageId: "marker-first", turnId: "marker-turn" },
@@ -2989,6 +4619,70 @@ test("direct Owner send reservation excludes manual compaction in both entry ord
   await compact;
 });
 
+test("queues a user message submitted during background compaction and resumes it", async () => {
+  const setup = await harness();
+  setup.idle();
+  const compactAck = deferred<unknown>();
+  setup.transport.response = async (method) => {
+    if (method === "thread/compact/start") {
+      return compactAck.promise;
+    }
+    return {
+      turn: {
+        id: "queued-after-background-compact",
+        status: "inProgress",
+        items: [],
+      },
+    };
+  };
+
+  const compact = setup.coordinator.compactOwner("owner-a", {
+    clientCompactionId: "background-compact-queue",
+  });
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.some(
+        (call) => call.method === "thread/compact/start",
+      ),
+    ).toBe(true),
+  );
+
+  const queued = await setup.coordinator.sendMessage("owner-a", {
+    clientUserMessageId: "queued-during-background-compact",
+    body: "send after compaction",
+  });
+  expect(queued).toMatchObject({ outcome: "queued", queued: true });
+  expect(
+    setup.transport.requestCalls.some((call) => call.method === "turn/start"),
+  ).toBe(false);
+
+  compactAck.resolve({});
+  await setup.turn("background-compact-turn");
+  await setup.compactItem(
+    "background-compact-item",
+    false,
+    "thread-owner-a",
+    "background-compact-turn",
+  );
+  await setup.compactItem(
+    "background-compact-item",
+    true,
+    "thread-owner-a",
+    "background-compact-turn",
+  );
+  await setup.turn("background-compact-turn", true);
+  await compact;
+
+  await vi.waitFor(() =>
+    expect(
+      setup.durableState.userMessageOutcomes?.some(
+        (entry) =>
+          entry.clientUserMessageId === "queued-during-background-compact",
+      ),
+    ).toBe(true),
+  );
+});
+
 test.each([true, false])(
   "manual compaction excludes an active FIFO operation and resumes one queued send after compaction (ACK first=%s)",
   async (ackBeforeTerminal) => {
@@ -3597,4 +5291,256 @@ test("after compaction an explicitly retried unknown input carries the current c
   expect(setup.owner().contextLifecycle!.snapshot!.clientUserMessageId).toBe(
     "unknown-before-compaction",
   );
+});
+
+test("real router preserves MCP request, progress, error, result, and snapshot data", async () => {
+  const setup = await harness();
+  const threadId = "thread-owner-a";
+  const turnId = "mcp-progress-turn";
+  const notify = (method: string, params: Record<string, unknown>) =>
+    setup.internals.appServerRouter.handleNotification({
+      method,
+      params: { threadId, ...params },
+    });
+  const readItem = (itemId: string) =>
+    setup.internals.state.projects[0].conversations
+      .find((entry) => entry.id === "owner-a-conversation")
+      ?.timelineItems?.find((entry) => entry.id === itemId);
+
+  await notify("item/started", {
+    turnId,
+    item: {
+      id: "mcp-call-a",
+      type: "mcpToolCall",
+      server: "custom",
+      tool: "nested_tool",
+      arguments: { request: { branch: ["a", "b"] } },
+      status: "inProgress",
+    },
+  });
+  await notify("item/started", {
+    turnId,
+    item: {
+      id: "mcp-call-b",
+      type: "mcpToolCall",
+      server: "custom",
+      tool: "other_tool",
+      arguments: { request: { branch: ["b"] } },
+      status: "inProgress",
+    },
+  });
+  await notify("item/mcpToolCall/progress", {
+    turnId,
+    itemId: "mcp-call-a",
+    delta: "a1",
+  });
+  await notify("item/mcpToolCall/progress", {
+    turnId,
+    itemId: "mcp-call-b",
+    delta: "b1",
+  });
+  await notify("item/mcpToolCall/progress", {
+    turnId,
+    itemId: "mcp-call-a",
+    delta: "a2",
+  });
+  await notify("item/mcpToolCall/progress", {
+    turnId,
+    itemId: "mcp-call-a",
+    delta: "",
+  });
+
+  const beforeResult = readItem("mcp-call-a");
+  expect(beforeResult?.kind).toBe("activity");
+  const beforeDetail = JSON.parse(
+    beforeResult?.kind === "activity" ? (beforeResult.detail ?? "{}") : "{}",
+  ) as { request?: unknown; progress?: string; result?: unknown };
+  expect(beforeDetail.request).toEqual({ request: { branch: ["a", "b"] } });
+  expect(beforeDetail.progress).toBe("a1a2");
+  expect(beforeDetail.result).toBeUndefined();
+  const interleaved = readItem("mcp-call-b");
+  expect(
+    interleaved?.kind === "activity" ? interleaved.detail : undefined,
+  ).toContain('"progress": "b1"');
+
+  await notify("item/completed", {
+    turnId,
+    item: {
+      id: "mcp-call-a",
+      type: "mcpToolCall",
+      server: "custom",
+      tool: "nested_tool",
+      result: { status: "succeeded", response: { accepted: true } },
+    },
+  });
+  const completed = readItem("mcp-call-a");
+  const completedDetail = JSON.parse(
+    completed?.kind === "activity" ? (completed.detail ?? "{}") : "{}",
+  ) as { request?: unknown; progress?: string; result?: unknown };
+  expect(completedDetail.request).toEqual({ request: { branch: ["a", "b"] } });
+  expect(completedDetail.progress).toBe("a1a2");
+  expect(completedDetail.result).toEqual({
+    status: "succeeded",
+    response: { accepted: true },
+  });
+
+  await notify("error", {
+    itemId: "mcp-call-b",
+    error: { message: "MCP call failed" },
+  });
+  const failed = readItem("mcp-call-b");
+  expect(failed?.kind === "activity" ? failed.body : undefined).toBe(
+    "custom/other_tool",
+  );
+  const failedDetail = JSON.parse(
+    failed?.kind === "activity" ? (failed.detail ?? "{}") : "{}",
+  ) as { request?: unknown; progress?: string; error?: string };
+  expect(failedDetail.request).toEqual({ request: { branch: ["b"] } });
+  expect(failedDetail.progress).toBe("b1");
+  expect(failedDetail.error).toBe("MCP call failed");
+
+  setup.internals.applyThreadSnapshot(
+    "project-a",
+    "owner-a",
+    {
+      id: threadId,
+      status: { type: "idle" },
+      turns: [
+        {
+          id: turnId,
+          status: "completed",
+          items: [
+            {
+              id: "mcp-call-a",
+              type: "mcpToolCall",
+              server: "custom",
+              tool: "nested_tool",
+              result: { status: "succeeded", response: { accepted: true } },
+            },
+          ],
+        },
+      ],
+    },
+    false,
+  );
+  const afterSnapshot = readItem("mcp-call-a");
+  const snapshotDetail = JSON.parse(
+    afterSnapshot?.kind === "activity" ? (afterSnapshot.detail ?? "{}") : "{}",
+  ) as { request?: unknown; progress?: string; result?: unknown };
+  expect(snapshotDetail.request).toEqual({ request: { branch: ["a", "b"] } });
+  expect(snapshotDetail.progress).toBe("a1a2");
+  expect(snapshotDetail.result).toEqual({
+    status: "succeeded",
+    response: { accepted: true },
+  });
+
+  await notify("item/started", {
+    turnId,
+    item: {
+      id: "command-call",
+      type: "commandExecution",
+      command: "pnpm test",
+      cwd: "/work/owner-a",
+      status: "inProgress",
+    },
+  });
+  await notify("warning", {
+    itemId: "command-call",
+    message: "command warning",
+  });
+  const command = readItem("command-call");
+  expect(command?.kind === "activity" ? command.activityType : undefined).toBe(
+    "command",
+  );
+  await notify("error", {
+    itemId: "unknown-item",
+    error: { message: "unknown item error" },
+  });
+  expect(readItem("unknown-item")).toBeUndefined();
+});
+
+test("real router only merges MCP notices for known MCP items in temporary sessions", async () => {
+  const setup = await harness();
+  const sessionId = "temporary-mcp-router";
+  const session: TemporarySession = {
+    id: sessionId,
+    title: "Temporary MCP",
+    threadId: "thread-temporary-mcp-router",
+    scratchPath: "/tmp/ownerflow-temporary-mcp-router",
+    presetKind: "owner",
+    presetId: "frontend-owner",
+    model: "gpt-5",
+    permissions: { network: false, localRead: true, localWrite: false },
+    createdAt: "2026-11-10T00:00:00.000Z",
+    updatedAt: "2026-11-10T00:00:00.000Z",
+    open: true,
+    status: "Running",
+    activeTurnId: "temporary-mcp-turn",
+    conversation: {
+      id: sessionId + "-conversation",
+      kind: "temporary",
+      title: "Temporary MCP",
+      origin: "live",
+      agentId: sessionId,
+      messages: [],
+      timelineItems: [],
+    },
+  };
+  setup.internals.state.temporarySessions = [session];
+  const notify = (method: string, params: Record<string, unknown>) =>
+    setup.internals.appServerRouter.handleNotification({
+      method,
+      params: { threadId: session.threadId, ...params },
+    });
+  const readItem = (itemId: string) =>
+    setup.internals.state.temporarySessions?.[0]?.conversation.timelineItems?.find(
+      (item) => item.id === itemId,
+    );
+
+  await notify("item/started", {
+    turnId: session.activeTurnId,
+    item: {
+      id: "temporary-known-mcp",
+      type: "mcpToolCall",
+      server: "custom",
+      tool: "temporary_tool",
+      arguments: { nested: { value: true } },
+      status: "inProgress",
+    },
+  });
+  await notify("error", {
+    itemId: "temporary-known-mcp",
+    error: { message: "temporary MCP failed" },
+  });
+  const known = readItem("temporary-known-mcp");
+  expect(known?.kind === "activity" ? known.activityType : undefined).toBe(
+    "mcpTool",
+  );
+  expect(known?.kind === "activity" ? known.detail : undefined).toContain(
+    "temporary MCP failed",
+  );
+
+  await notify("item/started", {
+    turnId: session.activeTurnId,
+    item: {
+      id: "temporary-command",
+      type: "commandExecution",
+      command: "pnpm test",
+      cwd: "/work/temporary",
+      status: "inProgress",
+    },
+  });
+  await notify("warning", {
+    itemId: "temporary-command",
+    message: "ordinary temporary warning",
+  });
+  const command = readItem("temporary-command");
+  expect(command?.kind === "activity" ? command.activityType : undefined).toBe(
+    "command",
+  );
+  await notify("error", {
+    itemId: "temporary-unknown",
+    error: { message: "unknown temporary item" },
+  });
+  expect(readItem("temporary-unknown")).toBeUndefined();
 });

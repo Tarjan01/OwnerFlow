@@ -1,5 +1,10 @@
 import type { PersistedDeveloperContextV1 } from "@ownerflow/shared";
-import { getRecord, type JsonRecord } from "../support/json";
+import {
+  getArray,
+  getRecord,
+  getString,
+  type JsonRecord,
+} from "../support/json";
 
 export interface OwnerRecoveryOwner {
   id: string;
@@ -76,7 +81,14 @@ export interface OwnerRecoveryControllerHost {
     message: string,
   ): void;
 
-  dispatchNextQueuedMessage(projectId: string, ownerId: string): void;
+  dispatchNextQueuedMessage(
+    projectId: string,
+    ownerId: string,
+    options: {
+      recoveredPauseSource?: "recovered-interrupted" | "turn-failure";
+      isCurrent: () => boolean;
+    },
+  ): void;
   clearRuntimeRecoveryIfFailed(): void;
   formatAppServerError(error: unknown): string;
 }
@@ -146,7 +158,17 @@ export class OwnerRecoveryController {
         worktreePath: owner.worktreePath,
         threadId: owner.threadId,
       });
-      this.host.dispatchNextQueuedMessage(projectId, owner.id);
+      const latestTurn = getRecord(getArray(threadRecord.turns)?.at(-1));
+      const latestStatus = getString(latestTurn?.status);
+      this.host.dispatchNextQueuedMessage(projectId, owner.id, {
+        recoveredPauseSource:
+          latestStatus === "interrupted"
+            ? "recovered-interrupted"
+            : latestStatus === "failed"
+              ? "turn-failure"
+              : undefined,
+        isCurrent: () => !this.host.isShuttingDown() && appServer.isCurrent(),
+      });
       if (this.host.isShuttingDown() || !appServer.isCurrent()) {
         return;
       }
