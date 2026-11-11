@@ -6,6 +6,7 @@ import type {
 } from "@ownerflow/shared";
 import { expect, test, vi } from "vitest";
 import type { AppServerTransport } from "./coordinator";
+import { AppServerRequestError } from "./app-server/client";
 import { CoordinatorLogger } from "./diagnostics/logger";
 import { createCoordinatorServer } from "./server";
 
@@ -33,6 +34,28 @@ class RecoveryTransport implements AppServerTransport {
   async reject(): Promise<void> {}
   stop(): void {
     this.stopped = true;
+  }
+}
+
+class SendErrorTransport extends RecoveryTransport {
+  constructor(private readonly sendError: Error) {
+    super();
+  }
+
+  override async request<T = unknown>(method: string): Promise<T> {
+    if (method === "thread/resume") {
+      return {
+        thread: {
+          id: "thread-a",
+          status: { type: "active" },
+          turns: [{ id: "active-turn", status: "inProgress", items: [] }],
+        },
+      } as T;
+    }
+    if (method === "turn/start" || method === "turn/steer") {
+      throw this.sendError;
+    }
+    return super.request<T>(method);
   }
 }
 
@@ -239,6 +262,7 @@ test("state read failures remain HTTP errors rather than valid recovery snapshot
     const state = await request(server.url + "/api/state");
     expect(state.status).toBe(500);
     expect(state.body.detail).toBe(readError.message);
+    expect(state.body.requestOutcome).toBeUndefined();
     await vi.waitFor(() =>
       expect(logRecords).toContainEqual(
         expect.objectContaining({
@@ -247,6 +271,121 @@ test("state read failures remain HTTP errors rather than valid recovery snapshot
         }),
       ),
     );
+  } finally {
+    await server.close();
+  }
+});
+
+test("HTTP send errors preserve uncertain outcome metadata", async () => {
+  const transport = new SendErrorTransport(
+    new AppServerRequestError(
+      { message: "Connection closed before response" },
+      "uncertain",
+    ),
+  );
+  const state = acceptedState();
+  // Leave the recovered FIFO empty so this request exercises turn/steer and
+  // reaches the AppServerRequestError HTTP path instead of being queued.
+  state.queuedMessages = [];
+  state.userMessageAttempts = [];
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    persistedStateReader: async () => state,
+    persistedStateWriter: async () => undefined,
+  });
+  try {
+    await server.runtime.start();
+    const send = await request(
+      server.url + "/api/owners/owner-a/messages",
+      "POST",
+      {
+        clientUserMessageId: "uncertain-http-send",
+        body: "May have been sent",
+        dispatchMode: "steer",
+      },
+    );
+    expect(send.status).toBe(500);
+    expect(send.body).toMatchObject({
+      error: "Coordinator request failed",
+      requestOutcome: "uncertain",
+    });
+    expect(send.body.detail).toContain("Connection closed before response");
+  } finally {
+    await server.close();
+  }
+});
+
+test("HTTP send errors omit request outcome for an ordinary Error", async () => {
+  const transport = new RecoveryTransport();
+  const plainError = new Error("Provider request failed");
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    persistedStateReader: async () => acceptedState(),
+    persistedStateWriter: async () => undefined,
+  });
+  try {
+    await server.runtime.start();
+    const sendMessage = vi
+      .spyOn(server.runtime, "sendMessage")
+      .mockRejectedValueOnce(plainError);
+    const send = await request(
+      server.url + "/api/owners/owner-a/messages",
+      "POST",
+      {
+        clientUserMessageId: "plain-http-send",
+        body: "Provider error",
+      },
+    );
+    expect(send.status).toBe(500);
+    expect(send.body).toMatchObject({
+      error: "Coordinator request failed",
+      detail: plainError.message,
+    });
+    expect(send.body.requestOutcome).toBeUndefined();
+    sendMessage.mockRestore();
+  } finally {
+    await server.close();
+  }
+});
+
+test("HTTP send errors preserve a rejected App Server outcome", async () => {
+  const transport = new SendErrorTransport(
+    new AppServerRequestError(
+      { message: "Provider rejected the request" },
+      "rejected",
+    ),
+  );
+  const state = acceptedState();
+  state.queuedMessages = [];
+  state.userMessageAttempts = [];
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    persistedStateReader: async () => state,
+    persistedStateWriter: async () => undefined,
+  });
+  try {
+    await server.runtime.start();
+    const send = await request(
+      server.url + "/api/owners/owner-a/messages",
+      "POST",
+      {
+        clientUserMessageId: "rejected-http-send",
+        body: "Rejected by provider",
+        dispatchMode: "steer",
+      },
+    );
+    expect(send.status).toBe(500);
+    expect(send.body).toMatchObject({
+      error: "Coordinator request failed",
+      requestOutcome: "rejected",
+    });
+    expect(send.body.detail).toContain("Provider rejected the request");
   } finally {
     await server.close();
   }

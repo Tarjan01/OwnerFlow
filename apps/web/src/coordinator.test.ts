@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
+  CoordinatorApiError,
   fetchCoordinatorState,
   openCoordinatorEventStream,
+  sendMessage,
 } from "./coordinator";
 
 afterEach(() => {
@@ -24,6 +26,31 @@ describe("Coordinator HTTP client", () => {
     await expect(fetchCoordinatorState()).rejects.toThrow(
       "Coordinator request failed: Provider rejected the request",
     );
+  });
+
+  test("preserves request outcome metadata in typed API errors", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        json: async () => ({
+          error: "Coordinator request failed",
+          detail: "Connection closed before response",
+          requestOutcome: "uncertain",
+        }),
+      }),
+    );
+
+    await expect(
+      sendMessage("owner-1", {
+        clientUserMessageId: "uncertain-message",
+        body: "May have been sent",
+      }),
+    ).rejects.toMatchObject({
+      name: "CoordinatorApiError",
+      message: "Coordinator request failed: Connection closed before response",
+      requestOutcome: "uncertain",
+    } satisfies Partial<CoordinatorApiError>);
   });
 
   test("reconnects with backoff and closes the prior stream without duplicate listeners", async () => {

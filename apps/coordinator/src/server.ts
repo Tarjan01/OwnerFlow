@@ -603,10 +603,13 @@ function errorResponse(
   statusCode: number,
   message: string,
   detail?: string,
+  requestOutcome?: ApiErrorResponse["requestOutcome"],
 ): void {
-  const body: ApiErrorResponse = detail
-    ? { error: message, detail }
-    : { error: message };
+  const body: ApiErrorResponse = {
+    error: message,
+    ...(detail ? { detail } : {}),
+    ...(requestOutcome ? { requestOutcome } : {}),
+  };
   jsonResponse(response, statusCode, body);
 }
 
@@ -1454,7 +1457,15 @@ export async function createCoordinatorServer(
       } else if (error instanceof McpUnauthorizedError) {
         errorResponse(response, 401, "MCP session is not authorized");
       } else {
-        errorResponse(response, 500, "Coordinator request failed", message);
+        errorResponse(
+          response,
+          500,
+          "Coordinator request failed",
+          message,
+          error instanceof AppServerRequestError
+            ? error.requestOutcome
+            : undefined,
+        );
       }
     }
   });

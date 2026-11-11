@@ -177,6 +177,7 @@ export interface ApiErrorResponse {
   error: string;
   detail?: string;
   code?: string;
+  requestOutcome?: "rejected" | "uncertain";
 }
 
 export interface RepositoryInspectionRequest {

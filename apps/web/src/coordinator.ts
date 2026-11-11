@@ -54,9 +54,23 @@ import type {
   ArtifactReadResponse,
   ArtifactStorageConfigResponse,
   ArtifactStorageMode,
+  ApiErrorResponse,
 } from "./domain";
 
 type ApiResult<T> = Promise<T>;
+
+export class CoordinatorApiError extends Error {
+  readonly requestOutcome?: ApiErrorResponse["requestOutcome"];
+
+  constructor(
+    message: string,
+    requestOutcome?: ApiErrorResponse["requestOutcome"],
+  ) {
+    super(message);
+    this.name = "CoordinatorApiError";
+    this.requestOutcome = requestOutcome;
+  }
+}
 
 async function parseJsonResponse<T>(
   response: Response,
@@ -64,21 +78,24 @@ async function parseJsonResponse<T>(
 ): Promise<T> {
   if (!response.ok) {
     let message = fallbackMessage;
+    let requestOutcome: ApiErrorResponse["requestOutcome"];
     try {
-      const error = (await response.json()) as {
-        error?: string;
-        detail?: string;
-      };
+      const error = (await response.json()) as ApiErrorResponse;
       message = error.detail
         ? [error.error, error.detail].filter(Boolean).join(": ")
         : (error.error ?? message);
+      requestOutcome =
+        error.requestOutcome === "rejected" ||
+        error.requestOutcome === "uncertain"
+          ? error.requestOutcome
+          : undefined;
     } catch {
       const text = await response.text();
       if (text) {
         message = text;
       }
     }
-    throw new Error(message);
+    throw new CoordinatorApiError(message, requestOutcome);
   }
   return (await response.json()) as T;
 }
