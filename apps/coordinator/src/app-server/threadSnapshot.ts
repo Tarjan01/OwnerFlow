@@ -114,8 +114,10 @@ function projectThreadConversation(
     timelineItems.push(
       ...(conversation.timelineItems ?? conversation.messages).filter(
         (item) =>
-          item.kind === "activity" &&
-          (item.activityType === "warning" || item.activityType === "error") &&
+          (item.kind === "action" ||
+            (item.kind === "activity" &&
+              (item.activityType === "warning" ||
+                item.activityType === "error"))) &&
           !snapshotItemIds.has(item.id),
       ),
     );
