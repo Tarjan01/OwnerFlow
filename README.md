@@ -215,8 +215,10 @@ shared or persistent logs without reviewing the resulting data.
 
 - One live Owner per project.
 - One retained worktree per project is supported for automatic adoption; a
-  missing, unavailable, or multiple retained-worktree record blocks creation
-  until it is repaired or cleaned up.
+  missing, unavailable, or multiple active retained-worktree record blocks
+  creation until it is repaired or cleaned up. Records for worktrees removed
+  through the explicit deletion flow retain their branch history and do not
+  block creating a new Owner worktree.
 - No user-facing Worker creation command. Live Workers are Owner-created
   through MCP, and Worker changes are reported to the Owner rather than
   integrated by the Worker. Project Memory writes do not

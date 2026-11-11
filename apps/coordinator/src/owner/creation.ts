@@ -192,7 +192,9 @@ export class OwnerCreationController {
     if (!persistedProject) {
       throw new Error("Persisted project missing");
     }
-    const retainedWorktrees = persistedProject.retainedWorktrees ?? [];
+    const retainedWorktrees = (persistedProject.retainedWorktrees ?? []).filter(
+      (worktree) => !worktree.removed,
+    );
     if (retainedWorktrees.length > 1) {
       throw new Error(
         "Multiple retained Owner worktrees require explicit cleanup before creating a new Owner",
