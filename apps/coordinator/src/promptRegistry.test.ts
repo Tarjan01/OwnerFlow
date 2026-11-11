@@ -118,10 +118,7 @@ describe("prompt registry", () => {
 
     expect(temporaryFileSeeds).toHaveLength(3);
     for (const seed of temporaryFileSeeds) {
-      expect(seed.prompt).toContain(
-        "Temporary document directory supplied in this task context",
-      );
-      expect(seed.prompt).not.toContain("/tmp/codex/workers");
+      expect(seed.prompt).toContain("/tmp/codex/workers");
     }
   });
 

@@ -25,9 +25,9 @@ If the requirements are complete and the Owner confirms the plan, do not send an
 - Keep raw data immutable. Never overwrite, delete, or manually edit raw data. Store derived or cleaned data separately.
 - If the requirements do not specify a durable location for raw data, stop and ask the Owner. Do not silently choose a location.
 - If a retry is approved, create a separate attempt output and record its command, seed, and reason. Do not overwrite the previous attempt.
-- Store temporary scripts and disposable logs in the Temporary document directory supplied in this task context. Never store important reports or irreplaceable data in `/tmp`.
+- Store temporary scripts and disposable logs in a private `/tmp/codex/workers` directory. Never store important reports or irreplacable data in `/tmp`.
 - Do not fabricate data, logs, metrics, or conclusions. If execution fails, report the actual failure.
-- Keep a temporary to-do list in the Temporary document directory supplied in this task context, and keep updating it as you implement. If your context is automatically compacted, read the to-do list and continue.
+- Keep a temporary to-do list of tasks in `/tmp/codex/workers`, and keep updating it as you implement. If your context is automatically compacted, read the to-do list and continue.
 
 ## Stop and Ask the Owner
 

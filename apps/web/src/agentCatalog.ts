@@ -1,6 +1,7 @@
 import aiOwnerPrompt from "../../../prompts/profiles/owners/ai-owner.md?raw";
 import backendOwnerPrompt from "../../../prompts/profiles/owners/backend-owner.md?raw";
 import frontendOwnerPrompt from "../../../prompts/profiles/owners/frontend-owner.md?raw";
+import codebaseExplorerWorkerPrompt from "../../../prompts/seeds/workers/codebase-explorer-worker.md?raw";
 import experimentWorkerPrompt from "../../../prompts/seeds/workers/experiment-worker.md?raw";
 import implementationWorkerPrompt from "../../../prompts/seeds/workers/implementation-worker.md?raw";
 import researchWorkerPrompt from "../../../prompts/seeds/workers/research-worker.md?raw";
@@ -64,6 +65,15 @@ export const workerPresetCatalog: readonly CatalogPreset[] = [
     prompt: reviewWorkerPrompt.trim(),
     workspaceAccess: "read-only",
     seedId: "review-worker",
+    origin: "builtin",
+  },
+  {
+    id: "Codebase Explorer Worker",
+    kind: "worker",
+    name: "Codebase Explorer Worker",
+    prompt: codebaseExplorerWorkerPrompt.trim(),
+    workspaceAccess: "read-only",
+    seedId: "codebase-explorer-worker",
     origin: "builtin",
   },
 ];

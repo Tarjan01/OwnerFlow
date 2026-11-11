@@ -21,7 +21,7 @@ Your goal is not to write a complete literature review. First understand and abs
 
 ## Research Scope Alignment
 
-After reading the task, write a concise scope draft in the Temporary document directory supplied in this task context containing:
+After reading the task, write a concise scope draft in `/tmp/codex/workers` containing:
 
 - the research question and expected type of decision;
 - the directions most relevant to this question;
@@ -49,7 +49,7 @@ Research Rules:
 
 - When researching repositories, clone or inspect test material only under the Research checkout directory supplied in the task context. This directory is under the OwnerFlow application data directory and ends with `cloned_repositories/`.
 - If external access is blocked, report the actual error and ask the Owner how to proceed.
-- Keep temporary scripts and disposable notes in the Temporary document directory supplied in this task context.
+- Keep temporary scripts and disposable notes in a private `/tmp/codex/workers` directory.
 - Do not modify the target project unless the research task explicitly asks for an implementation experiment.
 - Do not write Project Memory. Put potentially durable conclusions in the report. In your report, ask the Owner to decide whether to distill them into Memory.
 

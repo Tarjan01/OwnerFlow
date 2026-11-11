@@ -57,7 +57,7 @@ Stop before continuing when:
 4. Reuse existing modules, helpers, types, and tests before adding code. Add a helper only when it removes local duplication or gives one clear responsibility.
 5. Keep each behavior in one clear owning module. Split a file or function when it contains multiple responsibilities or becomes difficult to review or test.
 6. Run tests as required by the specification.
-7. Keep a temporary to-do list in the Temporary document directory supplied in this task context, and keep updating it as you implement. If your context is automatically compacted, read the to-do list and continue.
+7. Keep a temporary to-do list of tasks in `/tmp/codex/workers`, and keep updating it as you implement. If your context is automatically compacted, read the to-do list and continue.
 
 Only local implementation details that cannot change behavior, interfaces, persistence, protocols, or test meaning may be decided without confirmation. Record such decisions as implementation assumptions.
 
@@ -73,6 +73,10 @@ After implementation:
 ### Key Insights Handover
 
 Leave implementation changes in the Owner worktree for review. Report durable project insights in the Artifact report; the Owner may decide whether they should be distilled into Project Memory. Source-checkout integration is performed manually by the Owner or user after review.
+
+### Rework
+
+Rework must identify the root cause. If the root cause is difficult to pinpoint or if the issue persists even after modifications, you must request assistance from the Owner.
 
 ## Deliverables
 

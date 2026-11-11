@@ -21,6 +21,7 @@ prompts/
 ├── seeds/
 │   └── workers/
 │       ├── experiment-worker.md
+│       ├── codebase-explorer-worker.md
 │       ├── implementation-worker.md
 │       ├── research-worker.md
 │       └── review-worker.md
@@ -52,9 +53,11 @@ thread binding before executing a tool call.
 ## Editing
 
 System Settings exposes the same runtime catalog through `/api/prompts`, with
-expected-text conflict checks. Direct edits to the files above are also
-loaded for new threads. Worker preset records are stored in the OwnerFlow
-application data directory; `seeds/workers/` provides their reset sources.
+expected-text conflict checks. Repository files are shipped defaults; edits
+made in System Settings are stored as local overrides in the OwnerFlow
+application data directory's `prompt.json` and are loaded for new threads.
+Worker preset records are stored in the OwnerFlow application data directory;
+`seeds/workers/` provides their reset sources.
 
 Project Memory is separate from this prompt registry. It lives in the imported
 source repository's `FlowMemory/` and is changed only through the Owner's

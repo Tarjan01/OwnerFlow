@@ -19,12 +19,14 @@ describe("agent preset catalog", () => {
       "Research Worker",
       "Experiment Worker",
       "Review Worker",
+      "Codebase Explorer Worker",
     ]);
     expect(workerPresetCatalog.map((preset) => preset.id)).toEqual([
       "Implementation Worker",
       "Research Worker",
       "Experiment Worker",
       "Review Worker",
+      "Codebase Explorer Worker",
     ]);
   });
 

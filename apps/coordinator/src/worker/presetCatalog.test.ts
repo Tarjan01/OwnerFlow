@@ -32,7 +32,19 @@ describe("WorkerPresetCatalog owner descriptions", () => {
   test("shipped Worker presets have concise owner descriptions", async () => {
     const seeds = await readWorkerPresetSeeds("2026-10-24T10:00:00.000Z");
 
-    expect(seeds).toHaveLength(4);
+    expect(seeds).toHaveLength(5);
+    expect(seeds.map((preset) => preset.seedId)).toContain(
+      "codebase-explorer-worker",
+    );
+    expect(
+      seeds.find((preset) => preset.seedId === "codebase-explorer-worker"),
+    ).toMatchObject({
+      model: "gpt-6-luna",
+      effort: "max",
+      workspaceAccess: "read-only",
+      modelContextWindow: 600000,
+      modelAutoCompactTokenLimit: 550000,
+    });
     expect(
       seeds.every(
         (preset) =>
@@ -177,7 +189,8 @@ describe("WorkerPresetCatalog owner descriptions", () => {
     if (!seed?.seedId) throw new Error("Research Worker seed is missing");
     const storedPreset = {
       ...seed,
-      prompt: "Legacy profile stores temporary notes in /tmp/codex/workers.",
+      prompt:
+        "Legacy profile stores temporary notes in /tmp/legacy-worker-notes.",
       createdAt: "2026-10-01T00:00:00.000Z",
       updatedAt: "2026-10-02T00:00:00.000Z",
     };
@@ -196,7 +209,7 @@ describe("WorkerPresetCatalog owner descriptions", () => {
     });
     const reset = await catalog.reset(seed.seedId, storedPreset.updatedAt);
 
-    expect(reset.prompt).toContain("Temporary document directory supplied");
-    expect(reset.prompt).not.toContain("/tmp/codex/workers");
+    expect(reset.prompt).toContain("/tmp/codex/workers");
+    expect(reset.prompt).not.toContain("/tmp/legacy-worker-notes");
   });
 });
