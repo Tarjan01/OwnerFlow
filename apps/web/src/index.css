@@ -507,14 +507,14 @@ p {
   font-size: 0.83rem;
 }
 
-.tree-row__label--worker {
+.tree-row__meta--worker {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.tree-row__label--working {
+.tree-row__meta--working {
   color: var(--success);
 }
 

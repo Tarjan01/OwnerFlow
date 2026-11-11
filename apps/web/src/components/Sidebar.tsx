@@ -165,12 +165,13 @@ function AgentRow({
     agent.kind === "worker"
       ? getPresetLabel("worker", presetId, promptCatalog)
       : undefined;
-  const workerSummary =
+  const workerMetadata =
     agent.kind === "worker"
-      ? [agent.name, workerPresetLabel, displayStatus]
-          .filter(Boolean)
-          .join(" · ")
+      ? ["Worker", workerPresetLabel, displayStatus].filter(Boolean).join(" · ")
       : undefined;
+  const workerSummary = workerMetadata
+    ? `${agent.name} · ${workerMetadata}`
+    : undefined;
   return (
     <div
       className="tree-row"
@@ -202,14 +203,17 @@ function AgentRow({
         />
         <span className="tree-row__content">
           {workerSummary ? (
-            <span
-              className={
-                "tree-row__label tree-row__label--worker" +
-                (isWorking ? " tree-row__label--working" : "")
-              }
-            >
-              {workerSummary}
-            </span>
+            <>
+              <span className="tree-row__label">{agent.name}</span>
+              <span
+                className={
+                  "tree-row__meta tree-row__meta--worker" +
+                  (isWorking ? " tree-row__meta--working" : "")
+                }
+              >
+                {workerMetadata}
+              </span>
+            </>
           ) : (
             <>
               <span className="tree-row__label">{agent.name}</span>

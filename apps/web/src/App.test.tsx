@@ -1321,7 +1321,9 @@ describe("OwnerFlow live shell", () => {
       ).toHaveAttribute("data-tone", expectedTone);
       const workerRow = within(screen.getByLabelText("Agents")).getByRole(
         "button",
-        { name: /Implementation Worker · .* · (?:Action required|Error)/ },
+        {
+          name: /Implementation Worker · Worker · .* · (?:Action required|Error)/,
+        },
       );
       expect(workerRow.querySelector(".status-dot")).toHaveAttribute(
         "data-status",
@@ -1370,7 +1372,7 @@ describe("OwnerFlow live shell", () => {
 
     const agents = screen.getByLabelText("Agents");
     const workerRow = within(agents).getByRole("button", {
-      name: /Interrupted Worker · .* · Interrupted/,
+      name: /Interrupted Worker · Worker · .* · Interrupted/,
     });
     expect(workerRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
@@ -1460,18 +1462,21 @@ describe("OwnerFlow live shell", () => {
     ).not.toBeInTheDocument();
 
     const workerRow = within(agents).getByRole("button", {
-      name: /Test Worker · Implementation Worker · Working/,
+      name: /Test Worker · Worker · Implementation Worker · Working/,
     });
-    expect(workerRow).toHaveTextContent(
-      "Test Worker · Implementation Worker · Working",
+    expect(workerRow.querySelector(".tree-row__label")).toHaveTextContent(
+      "Test Worker",
     );
+    expect(
+      workerRow.querySelector(".tree-row__meta--worker"),
+    ).toHaveTextContent("Worker · Implementation Worker · Working");
     expect(workerRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Running",
     );
     expect(
-      workerRow.querySelector(".tree-row__label--working"),
-    ).toHaveTextContent("Test Worker · Implementation Worker · Working");
+      workerRow.querySelector(".tree-row__meta--working"),
+    ).toHaveTextContent("Worker · Implementation Worker · Working");
     expect(workerRow).not.toHaveTextContent("Compact preset");
     expect(workerRow).not.toHaveTextContent("workspace-write");
     expect(workerRow).not.toHaveTextContent("released");
@@ -1616,66 +1621,83 @@ describe("OwnerFlow live shell", () => {
     expect(ownerRow).not.toHaveTextContent("Preset:");
 
     const activeRow = within(agents).getByRole("button", {
-      name: /Active Release · Release Worker · Working/,
+      name: /Active Release · Worker · Release Worker · Working/,
     });
-    expect(activeRow).toHaveTextContent(
-      "Active Release · Release Worker · Working",
+    expect(activeRow.querySelector(".tree-row__label")).toHaveTextContent(
+      "Active Release",
     );
+    expect(
+      activeRow.querySelector(".tree-row__meta--worker"),
+    ).toHaveTextContent("Worker · Release Worker · Working");
     expect(activeRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Active",
     );
     expect(
-      activeRow.querySelector(".tree-row__label--working"),
-    ).toHaveTextContent("Active Release · Release Worker · Working");
+      activeRow.querySelector(".tree-row__meta--working"),
+    ).toHaveTextContent("Worker · Release Worker · Working");
 
     const runningRow = within(agents).getByRole("button", {
-      name: /Running Missing · missing-worker · Working/,
+      name: /Running Missing · Worker · missing-worker · Working/,
     });
-    expect(runningRow).toHaveTextContent(
-      "Running Missing · missing-worker · Working",
+    expect(runningRow.querySelector(".tree-row__label")).toHaveTextContent(
+      "Running Missing",
     );
+    expect(
+      runningRow.querySelector(".tree-row__meta--worker"),
+    ).toHaveTextContent("Worker · missing-worker · Working");
     expect(runningRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Running",
     );
     expect(
-      runningRow.querySelector(".tree-row__label--working"),
-    ).toHaveTextContent("Running Missing · missing-worker · Working");
+      runningRow.querySelector(".tree-row__meta--working"),
+    ).toHaveTextContent("Worker · missing-worker · Working");
 
     const idleRow = within(agents).getByRole("button", {
-      name: /Idle Custom · Custom · Idle/,
+      name: /Idle Custom · Worker · Custom · Idle/,
     });
-    expect(idleRow).toHaveTextContent("Idle Custom · Custom · Idle");
+    expect(idleRow.querySelector(".tree-row__label")).toHaveTextContent(
+      "Idle Custom",
+    );
+    expect(idleRow.querySelector(".tree-row__meta--worker")).toHaveTextContent(
+      "Worker · Custom · Idle",
+    );
     expect(idleRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Idle",
     );
-    expect(idleRow.querySelector(".tree-row__label--working")).toBeNull();
+    expect(idleRow.querySelector(".tree-row__meta--working")).toBeNull();
 
     const attentionRow = within(agents).getByRole("button", {
-      name: /Attention Worker · Release Worker · Action required/,
+      name: /Attention Worker · Worker · Release Worker · Action required/,
     });
-    expect(attentionRow).toHaveTextContent(
-      "Attention Worker · Release Worker · Action required",
+    expect(attentionRow.querySelector(".tree-row__label")).toHaveTextContent(
+      "Attention Worker",
     );
+    expect(
+      attentionRow.querySelector(".tree-row__meta--worker"),
+    ).toHaveTextContent("Worker · Release Worker · Action required");
     expect(attentionRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Needs Owner",
     );
-    expect(attentionRow.querySelector(".tree-row__label--working")).toBeNull();
+    expect(attentionRow.querySelector(".tree-row__meta--working")).toBeNull();
 
     const errorRow = within(agents).getByRole("button", {
-      name: /Error Worker · missing-error-worker · Error/,
+      name: /Error Worker · Worker · missing-error-worker · Error/,
     });
-    expect(errorRow).toHaveTextContent(
-      "Error Worker · missing-error-worker · Error",
+    expect(errorRow.querySelector(".tree-row__label")).toHaveTextContent(
+      "Error Worker",
+    );
+    expect(errorRow.querySelector(".tree-row__meta--worker")).toHaveTextContent(
+      "Worker · missing-error-worker · Error",
     );
     expect(errorRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Error",
     );
-    expect(errorRow.querySelector(".tree-row__label--working")).toBeNull();
+    expect(errorRow.querySelector(".tree-row__meta--working")).toBeNull();
 
     for (const [row, expectedLabel, expectedTone] of [
       [activeRow, "Active Release", "working"],
@@ -1765,16 +1787,22 @@ describe("OwnerFlow live shell", () => {
 
     const agents = screen.getByLabelText("Agents");
     const alpha = within(agents).getByRole("button", {
-      name: /Worker Alpha · Implementation Worker · Idle/,
+      name: /Worker Alpha · Worker · Implementation Worker · Idle/,
     });
     const beta = within(agents).getByRole("button", {
-      name: /Worker Beta · Implementation Worker · Idle/,
+      name: /Worker Beta · Worker · Implementation Worker · Idle/,
     });
-    expect(alpha).toHaveTextContent(
-      "Worker Alpha · Implementation Worker · Idle",
+    expect(alpha.querySelector(".tree-row__label")).toHaveTextContent(
+      "Worker Alpha",
     );
-    expect(beta).toHaveTextContent(
-      "Worker Beta · Implementation Worker · Idle",
+    expect(alpha.querySelector(".tree-row__meta--worker")).toHaveTextContent(
+      "Worker · Implementation Worker · Idle",
+    );
+    expect(beta.querySelector(".tree-row__label")).toHaveTextContent(
+      "Worker Beta",
+    );
+    expect(beta.querySelector(".tree-row__meta--worker")).toHaveTextContent(
+      "Worker · Implementation Worker · Idle",
     );
   });
 
@@ -2820,7 +2848,7 @@ describe("OwnerFlow live shell", () => {
     await user.click(screen.getByRole("button", { name: "Send" }));
     await user.click(
       within(screen.getByLabelText("Agents")).getByRole("button", {
-        name: /Draft Worker · .* · Completed/,
+        name: /Draft Worker · Worker · .* · Completed/,
       }),
     );
     await user.click(
@@ -2900,7 +2928,7 @@ describe("OwnerFlow live shell", () => {
 
     await user.click(
       within(screen.getByLabelText("Agents")).getByRole("button", {
-        name: /Draft Mode Worker · .* · Working/,
+        name: /Draft Mode Worker · Worker · .* · Working/,
       }),
     );
     const workerComposer = screen.getByRole("textbox", { name: "Message" });
@@ -2925,7 +2953,7 @@ describe("OwnerFlow live shell", () => {
 
     await user.click(
       within(screen.getByLabelText("Agents")).getByRole("button", {
-        name: /Draft Mode Worker · .* · Working/,
+        name: /Draft Mode Worker · Worker · .* · Working/,
       }),
     );
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
