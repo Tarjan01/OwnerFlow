@@ -156,6 +156,21 @@ function AgentRow({
   const presetId = agent.presetId ?? workerRecord?.presetId;
   const isWorking =
     indicatorStatus === "Active" || indicatorStatus === "Running";
+  const displayStatus = isWorking
+    ? "Working"
+    : indicatorStatus === "Needs Owner"
+      ? "Action required"
+      : indicatorStatus;
+  const workerPresetLabel =
+    agent.kind === "worker"
+      ? getPresetLabel("worker", presetId, promptCatalog)
+      : undefined;
+  const workerSummary =
+    agent.kind === "worker"
+      ? [agent.name, workerPresetLabel, displayStatus]
+          .filter(Boolean)
+          .join(" · ")
+      : undefined;
   return (
     <div
       className="tree-row"
@@ -176,6 +191,8 @@ function AgentRow({
         className="tree-row__button tree-row__button--agent"
         data-selected={isSelected}
         aria-current={isSelected ? "true" : undefined}
+        aria-label={workerSummary}
+        title={workerSummary ?? agent.name}
         onClick={() => onSelectConversation(agent.conversationId)}
       >
         <span
@@ -184,19 +201,21 @@ function AgentRow({
           aria-hidden="true"
         />
         <span className="tree-row__content">
-          <span className="tree-row__label">{agent.name}</span>
-          <span
-            className={
-              "tree-row__meta" + (isWorking ? " tree-row__meta--working" : "")
-            }
-          >
-            {agent.kind === "owner" ? "Owner" : "Worker"} · {agent.status}
-          </span>
-          {agent.kind === "worker" ? (
-            <span className="tree-row__meta tree-row__meta--secondary">
-              Preset: {getPresetLabel("worker", presetId, promptCatalog)}
+          {workerSummary ? (
+            <span
+              className={
+                "tree-row__label tree-row__label--worker" +
+                (isWorking ? " tree-row__label--working" : "")
+              }
+            >
+              {workerSummary}
             </span>
-          ) : null}
+          ) : (
+            <>
+              <span className="tree-row__label">{agent.name}</span>
+              <span className="tree-row__meta">Owner · {agent.status}</span>
+            </>
+          )}
         </span>
       </button>
     </div>

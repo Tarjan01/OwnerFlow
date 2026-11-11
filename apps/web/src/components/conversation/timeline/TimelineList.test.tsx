@@ -25,6 +25,11 @@ describe("TimelineList pagination", () => {
 
     expect(screen.getByText("Timeline message 256")).toBeInTheDocument();
     expect(screen.queryByText("Timeline message 0")).not.toBeInTheDocument();
+    const timeline = screen.getByLabelText("Conversation timeline");
+    const pagination = screen.getByRole("navigation", {
+      name: "Conversation pages",
+    });
+    expect(timeline.firstElementChild).toBe(pagination);
     expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
     expect(screen.getAllByRole("article")).toHaveLength(256);
 
@@ -41,6 +46,30 @@ describe("TimelineList pagination", () => {
     await user.click(screen.getByRole("button", { name: "Newer messages" }));
     expect(screen.getByText("Timeline message 256")).toBeInTheDocument();
     expect(screen.queryByText("Timeline message 0")).not.toBeInTheDocument();
+  });
+
+  test("starts every explicitly selected page at its top", async () => {
+    const user = userEvent.setup();
+    render(
+      <TimelineList items={messages(257)} onRespondAction={async () => {}} />,
+    );
+
+    const timeline = screen.getByLabelText("Conversation timeline");
+    Object.defineProperties(timeline, {
+      scrollHeight: { configurable: true, value: 800 },
+      scrollTop: { configurable: true, writable: true, value: 800 },
+    });
+
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(timeline.scrollTop).toBe(0);
+
+    Object.defineProperty(timeline, "scrollTop", {
+      configurable: true,
+      writable: true,
+      value: 520,
+    });
+    await user.click(screen.getByRole("button", { name: "Newer messages" }));
+    expect(timeline.scrollTop).toBe(0);
   });
 
   test("keeps each page at or below the rendering limit for long histories", async () => {

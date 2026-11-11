@@ -614,17 +614,19 @@ export function ConversationPane({
             }
 
             try {
-              await Promise.resolve(
+              const sendOutcome = await Promise.resolve(
                 onSendMessage({
                   body: nextMessage,
                   clientUserMessageId: submittedClientUserMessageId,
                   dispatchMode,
                 }),
               );
-              onClearDraftIfCurrent?.({
-                clientUserMessageId: submittedClientUserMessageId,
-                body: submittedDraft,
-              });
+              if (sendOutcome === "accepted" || sendOutcome === "queued") {
+                onClearDraftIfCurrent?.({
+                  clientUserMessageId: submittedClientUserMessageId,
+                  body: submittedDraft,
+                });
+              }
             } catch {
               // Keep the draft and client id so the same delivery can be retried.
             }

@@ -176,12 +176,8 @@ export function TimelineList({
 
     if (previousPageRef.current !== currentPageIndex) {
       previousPageRef.current = currentPageIndex;
-      stickToBottomRef.current = currentPageIndex === 0;
-      if (currentPageIndex === 0) {
-        element.scrollTop = element.scrollHeight;
-      } else {
-        element.scrollTop = 0;
-      }
+      stickToBottomRef.current = false;
+      element.scrollTop = 0;
       return;
     }
 

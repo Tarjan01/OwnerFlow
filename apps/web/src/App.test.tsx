@@ -1321,7 +1321,7 @@ describe("OwnerFlow live shell", () => {
       ).toHaveAttribute("data-tone", expectedTone);
       const workerRow = within(screen.getByLabelText("Agents")).getByRole(
         "button",
-        { name: /Implementation Worker Worker · Error/ },
+        { name: /Implementation Worker · .* · (?:Action required|Error)/ },
       );
       expect(workerRow.querySelector(".status-dot")).toHaveAttribute(
         "data-status",
@@ -1370,7 +1370,7 @@ describe("OwnerFlow live shell", () => {
 
     const agents = screen.getByLabelText("Agents");
     const workerRow = within(agents).getByRole("button", {
-      name: /Interrupted Worker Worker · Interrupted/,
+      name: /Interrupted Worker · .* · Interrupted/,
     });
     expect(workerRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
@@ -1460,16 +1460,18 @@ describe("OwnerFlow live shell", () => {
     ).not.toBeInTheDocument();
 
     const workerRow = within(agents).getByRole("button", {
-      name: /Test Worker Worker · Running/,
+      name: /Test Worker · Implementation Worker · Working/,
     });
-    expect(workerRow).toHaveTextContent("Preset: Implementation Worker");
+    expect(workerRow).toHaveTextContent(
+      "Test Worker · Implementation Worker · Working",
+    );
     expect(workerRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Running",
     );
     expect(
-      workerRow.querySelector(".tree-row__meta--working"),
-    ).toHaveTextContent("Worker · Running");
+      workerRow.querySelector(".tree-row__label--working"),
+    ).toHaveTextContent("Test Worker · Implementation Worker · Working");
     expect(workerRow).not.toHaveTextContent("Compact preset");
     expect(workerRow).not.toHaveTextContent("workspace-write");
     expect(workerRow).not.toHaveTextContent("released");
@@ -1614,58 +1616,66 @@ describe("OwnerFlow live shell", () => {
     expect(ownerRow).not.toHaveTextContent("Preset:");
 
     const activeRow = within(agents).getByRole("button", {
-      name: /Active Release Worker · Active/,
+      name: /Active Release · Release Worker · Working/,
     });
-    expect(activeRow).toHaveTextContent("Preset: Release Worker");
+    expect(activeRow).toHaveTextContent(
+      "Active Release · Release Worker · Working",
+    );
     expect(activeRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Active",
     );
     expect(
-      activeRow.querySelector(".tree-row__meta--working"),
-    ).toHaveTextContent("Worker · Active");
+      activeRow.querySelector(".tree-row__label--working"),
+    ).toHaveTextContent("Active Release · Release Worker · Working");
 
     const runningRow = within(agents).getByRole("button", {
-      name: /Running Missing Worker · Running/,
+      name: /Running Missing · missing-worker · Working/,
     });
-    expect(runningRow).toHaveTextContent("Preset: missing-worker");
+    expect(runningRow).toHaveTextContent(
+      "Running Missing · missing-worker · Working",
+    );
     expect(runningRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Running",
     );
     expect(
-      runningRow.querySelector(".tree-row__meta--working"),
-    ).toHaveTextContent("Worker · Running");
+      runningRow.querySelector(".tree-row__label--working"),
+    ).toHaveTextContent("Running Missing · missing-worker · Working");
 
     const idleRow = within(agents).getByRole("button", {
-      name: /Idle Custom Worker · Idle/,
+      name: /Idle Custom · Custom · Idle/,
     });
-    expect(idleRow).toHaveTextContent("Preset: Custom");
+    expect(idleRow).toHaveTextContent("Idle Custom · Custom · Idle");
     expect(idleRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Idle",
     );
-    expect(idleRow.querySelector(".tree-row__meta--working")).toBeNull();
+    expect(idleRow.querySelector(".tree-row__label--working")).toBeNull();
 
     const attentionRow = within(agents).getByRole("button", {
-      name: /Attention Worker Worker · Action required/,
+      name: /Attention Worker · Release Worker · Action required/,
     });
-    expect(attentionRow).toHaveTextContent("Preset: Release Worker");
+    expect(attentionRow).toHaveTextContent(
+      "Attention Worker · Release Worker · Action required",
+    );
     expect(attentionRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Needs Owner",
     );
-    expect(attentionRow.querySelector(".tree-row__meta--working")).toBeNull();
+    expect(attentionRow.querySelector(".tree-row__label--working")).toBeNull();
 
     const errorRow = within(agents).getByRole("button", {
-      name: /Error Worker Worker · Error/,
+      name: /Error Worker · missing-error-worker · Error/,
     });
-    expect(errorRow).toHaveTextContent("Preset: missing-error-worker");
+    expect(errorRow).toHaveTextContent(
+      "Error Worker · missing-error-worker · Error",
+    );
     expect(errorRow.querySelector(".status-dot")).toHaveAttribute(
       "data-status",
       "Error",
     );
-    expect(errorRow.querySelector(".tree-row__meta--working")).toBeNull();
+    expect(errorRow.querySelector(".tree-row__label--working")).toBeNull();
 
     for (const [row, expectedLabel, expectedTone] of [
       [activeRow, "Active Release", "working"],
@@ -1691,6 +1701,81 @@ describe("OwnerFlow live shell", () => {
         ),
       ).toHaveAttribute("data-tone", expectedTone);
     }
+  });
+
+  test("keeps same-preset Workers visible and distinguishable in one line", async () => {
+    const owner = createOwnerAgent({ id: "same-preset-owner" });
+    const ownerConversation = createOwnerConversation({
+      id: owner.conversationId,
+      agentId: owner.id,
+      title: owner.name,
+    });
+    const workers = [
+      createWorkerAgent({
+        id: "same-preset-one",
+        name: "Worker Alpha",
+        parentOwnerId: owner.id,
+        presetId: "implementation-worker",
+        status: "Idle",
+        conversationId: "same-preset-one-conversation",
+      }),
+      createWorkerAgent({
+        id: "same-preset-two",
+        name: "Worker Beta",
+        parentOwnerId: owner.id,
+        presetId: "implementation-worker",
+        status: "Idle",
+        conversationId: "same-preset-two-conversation",
+      }),
+    ];
+    const conversations = workers.map((worker) =>
+      createOwnerConversation({
+        id: worker.conversationId,
+        title: worker.name,
+        agentId: worker.id,
+        kind: "worker",
+      }),
+    );
+    const workerRecords = workers.map((worker) => ({
+      id: worker.id,
+      ownerId: owner.id,
+      clientCreateWorkerId: worker.id + "-create",
+      name: worker.name,
+      task: worker.task ?? "Apply the requested change",
+      prompt: worker.prompt,
+      presetId: "implementation-worker",
+      model: worker.model ?? "gpt-5",
+      threadId: worker.threadId ?? worker.id + "-thread",
+      workspaceAccess: "workspace-write" as const,
+      status:
+        worker.status === "Idle" ? ("Idle" as const) : ("Running" as const),
+      createdAt: "2026-08-22T00:00:00.000Z",
+    }));
+    const project = createLiveProjectWithOwner({
+      owner,
+      conversation: ownerConversation,
+      agents: [owner, ...workers],
+      conversations: [ownerConversation, ...conversations],
+      workers: workerRecords,
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+
+    const agents = screen.getByLabelText("Agents");
+    const alpha = within(agents).getByRole("button", {
+      name: /Worker Alpha · Implementation Worker · Idle/,
+    });
+    const beta = within(agents).getByRole("button", {
+      name: /Worker Beta · Implementation Worker · Idle/,
+    });
+    expect(alpha).toHaveTextContent(
+      "Worker Alpha · Implementation Worker · Idle",
+    );
+    expect(beta).toHaveTextContent(
+      "Worker Beta · Implementation Worker · Idle",
+    );
   });
 
   test("loads Project Activity inside Inspect Agent and refreshes it", async () => {
@@ -2735,7 +2820,7 @@ describe("OwnerFlow live shell", () => {
     await user.click(screen.getByRole("button", { name: "Send" }));
     await user.click(
       within(screen.getByLabelText("Agents")).getByRole("button", {
-        name: /Draft Worker Worker/,
+        name: /Draft Worker · .* · Completed/,
       }),
     );
     await user.click(
@@ -2815,7 +2900,7 @@ describe("OwnerFlow live shell", () => {
 
     await user.click(
       within(screen.getByLabelText("Agents")).getByRole("button", {
-        name: /Draft Mode Worker Worker/,
+        name: /Draft Mode Worker · .* · Working/,
       }),
     );
     const workerComposer = screen.getByRole("textbox", { name: "Message" });
@@ -2840,7 +2925,7 @@ describe("OwnerFlow live shell", () => {
 
     await user.click(
       within(screen.getByLabelText("Agents")).getByRole("button", {
-        name: /Draft Mode Worker Worker/,
+        name: /Draft Mode Worker · .* · Working/,
       }),
     );
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
@@ -4107,7 +4192,13 @@ describe("OwnerFlow live shell", () => {
     const modelControl = header?.querySelector(
       ".content-header__model-control",
     );
+    const actionStrip = header?.querySelector(".content-header__actions");
     expect(modelControl).not.toBeNull();
+    expect(actionStrip).not.toBeNull();
+    expect(actionStrip?.contains(modelControl ?? null)).toBe(true);
+    expect(
+      actionStrip?.querySelectorAll(".icon-button").length,
+    ).toBeGreaterThan(0);
     expect(modelControl).toContainElement(modelSelect);
     expect(modelControl).toContainElement(effortSelect);
     expect(
@@ -4408,6 +4499,252 @@ describe("OwnerFlow live shell", () => {
 
     expect(await screen.findByText("Sent")).toBeInTheDocument();
     expect(sendMessageMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("shows accepted send feedback without waiting for an SSE timeline event", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner();
+    const body = "Accepted without stream feedback";
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockResolvedValueOnce({
+      accepted: true,
+      turnId: "accepted-without-sse",
+      clientUserMessageId: "accepted-without-sse-id",
+      outcome: "accepted",
+    });
+
+    render(<App />);
+    await user.type(
+      await screen.findByRole("textbox", { name: "Message" }),
+      body,
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    const timeline = screen.getByLabelText("Conversation timeline");
+    expect(await within(timeline).findByText(body)).toBeInTheDocument();
+    expect(within(timeline).getByText("Sent")).toBeInTheDocument();
+  });
+
+  test.each(["accepted", "queued"] as const)(
+    "clears the composer after a %s send outcome",
+    async (outcome) => {
+      const user = userEvent.setup();
+      const project = createLiveProjectWithOwner({
+        owner: createOwnerAgent({
+          status: outcome === "queued" ? "Running" : "Idle",
+          activeTurnId: outcome === "queued" ? "existing-turn" : undefined,
+        }),
+      });
+      const body = "Clear this confirmed message";
+      currentEnvelope = createEnvelope([project], project.id);
+      sendMessageMock.mockResolvedValueOnce({
+        accepted: true,
+        clientUserMessageId: "confirmed-message-id",
+        dispatchMode: "queue",
+        outcome,
+        queued: outcome === "queued",
+        ...(outcome === "accepted" ? { turnId: "confirmed-turn" } : {}),
+      });
+
+      render(<App />);
+      const composer = await screen.findByRole("textbox", { name: "Message" });
+      await user.type(composer, body);
+      await user.click(screen.getByRole("button", { name: "Send" }));
+
+      await waitFor(() => expect(composer).toHaveValue(""));
+    },
+  );
+
+  test("shows failed send feedback without waiting for an SSE timeline event", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner();
+    const body = "Rejected without stream feedback";
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockResolvedValueOnce({
+      accepted: false,
+      clientUserMessageId: "rejected-without-sse-id",
+      error: "Coordinator rejected the request",
+    });
+
+    render(<App />);
+    await user.type(
+      await screen.findByRole("textbox", { name: "Message" }),
+      body,
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    const timeline = screen.getByLabelText("Conversation timeline");
+    expect(
+      await within(timeline).findByText(
+        "Failed: Coordinator rejected the request",
+      ),
+    ).toBeInTheDocument();
+    expect(within(timeline).getByText(body)).toBeInTheDocument();
+  });
+
+  test("keeps an authoritative uncertain send warning through rejection and refresh", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner();
+    const body = "May have been sent before the connection closed";
+    const uncertainMessage: Message = {
+      ...createUserMessage(body, "uncertain"),
+      id: "uncertain-message-id",
+      clientUserMessageId: "uncertain-message-id",
+      requiresRetry: true,
+      deliveryError: "Connection closed before response",
+    };
+    const uncertainConversation = createOwnerConversation({
+      ...project.conversations[0],
+      timelineItems: [uncertainMessage],
+    });
+    const uncertainProject = withConversation(project, uncertainConversation, {
+      status: "Idle",
+    });
+    const rejection = createDeferred<never>();
+    sendMessageMock.mockImplementationOnce(async () => rejection.promise);
+    currentEnvelope = createEnvelope([project], project.id);
+
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: "Message" });
+    await user.type(composer, body);
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    currentEnvelope = createEnvelope([uncertainProject], project.id, 2);
+    await emitEvent({
+      revision: 2,
+      type: "timeline.upserted",
+      projectId: project.id,
+      conversationId: uncertainConversation.id,
+      item: uncertainMessage,
+    });
+    // The authoritative SSE item must win even if the late HTTP failure does
+    // not carry outcome metadata and would otherwise create a failed overlay.
+    rejection.reject(new Error("Connection closed before response"));
+
+    const timeline = screen.getByLabelText("Conversation timeline");
+    await waitFor(() => {
+      expect(
+        within(timeline).getByText("Delivery uncertain"),
+      ).toBeInTheDocument();
+      expect(
+        within(timeline).getByRole("button", {
+          name: "Send again (may duplicate)",
+        }),
+      ).toBeInTheDocument();
+      expect(
+        within(timeline).queryByRole("button", { name: /^Retry$/ }),
+      ).not.toBeInTheDocument();
+    });
+    await waitFor(() =>
+      expect(fetchCoordinatorStateMock).toHaveBeenCalledTimes(2),
+    );
+  });
+
+  test("shows uncertain metadata directly when no SSE timeline event arrives", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner();
+    const body = "Uncertain without an event";
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockRejectedValueOnce(
+      Object.assign(new Error("Connection closed before response"), {
+        requestOutcome: "uncertain" as const,
+      }),
+    );
+
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: "Message" });
+    await user.type(composer, body);
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    const timeline = screen.getByLabelText("Conversation timeline");
+    await waitFor(() => {
+      expect(
+        within(timeline).getByText("Delivery uncertain"),
+      ).toBeInTheDocument();
+      expect(
+        within(timeline).getByRole("button", {
+          name: "Send again (may duplicate)",
+        }),
+      ).toBeInTheDocument();
+    });
+    expect(composer).toHaveValue(body);
+  });
+
+  test("keeps the composer after an explicitly rejected send outcome", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner();
+    const body = "Keep this rejected message";
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockResolvedValueOnce({
+      accepted: false,
+      clientUserMessageId: "rejected-message-id",
+      error: "Coordinator rejected the request",
+    });
+
+    render(<App />);
+    const composer = await screen.findByRole("textbox", { name: "Message" });
+    await user.type(composer, body);
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(composer).toHaveValue(body));
+  });
+
+  test("does not let a send finally refresh replace a newer reconnect snapshot", async () => {
+    const user = userEvent.setup();
+    const initial = createLiveProjectWithOwner({
+      id: "project-send-refresh-initial",
+      name: "Send Refresh Initial",
+      repoPath: "/work/repos/send-refresh-initial",
+      gitCommonDir: "/work/repos/send-refresh-initial/.git",
+    });
+    currentEnvelope = createEnvelope([initial], initial.id, 1);
+    render(<App />);
+    await screen.findByRole("tab", { name: /Send Refresh Initial/ });
+
+    const staleRefresh = createDeferred<StateEnvelope>();
+    const reconnected = createLiveProjectWithOwner({
+      id: "project-send-refresh-new",
+      name: "Send Refresh New",
+      repoPath: "/work/repos/send-refresh-new",
+      gitCommonDir: "/work/repos/send-refresh-new/.git",
+    });
+    fetchCoordinatorStateMock
+      .mockImplementationOnce(() => staleRefresh.promise)
+      .mockResolvedValueOnce(createEnvelope([reconnected], reconnected.id, 2));
+    sendMessageMock.mockResolvedValueOnce({
+      accepted: true,
+      turnId: "send-refresh-turn",
+      clientUserMessageId: "send-refresh-message",
+      outcome: "accepted",
+    });
+
+    await user.type(
+      await screen.findByRole("textbox", { name: "Message" }),
+      "Refresh race",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() =>
+      expect(fetchCoordinatorStateMock).toHaveBeenCalledTimes(2),
+    );
+
+    const reconnectReady = streamHandlers?.onReady(1);
+    await act(async () => {
+      await reconnectReady;
+    });
+    expect(
+      await screen.findByRole("tab", { name: /Send Refresh New/ }),
+    ).toBeInTheDocument();
+
+    staleRefresh.resolve(createEnvelope([initial], initial.id, 999));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByRole("tab", { name: /Send Refresh New/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("tab", { name: /Send Refresh Initial/ }),
+    ).not.toBeInTheDocument();
   });
 
   test("resends a delivered user message with a new request id", async () => {

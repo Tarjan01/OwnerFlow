@@ -19,7 +19,10 @@ import {
   TemporarySessionDialog,
 } from "./components/dialogs/TemporarySessionDialogs";
 import { ContentPane } from "./components/ContentPane";
-import type { ConversationDraftState } from "./components/contentPaneTypes";
+import type {
+  ConversationDraftState,
+  MessageSendOutcome,
+} from "./components/contentPaneTypes";
 import { ArtifactPreview } from "./components/preview/ArtifactPreview";
 import { MemoryPreview } from "./components/preview/MemoryPreview";
 import { ContextInspector } from "./components/ContextInspector";
@@ -79,6 +82,8 @@ import {
   type ArtifactStorageMode,
   type MemoryDocument,
   type ModelCatalogState,
+  type Message,
+  type Conversation,
   type PromptCatalogEntry,
   type PromptCatalogSnapshot,
   type SystemSettingsSnapshot,
@@ -122,6 +127,149 @@ type LiveSendPhase =
       clientUserMessageId: string;
       body: string;
     };
+
+interface LocalSendTarget {
+  projectId?: string;
+  sessionId?: string;
+  conversationId: string;
+}
+
+interface LocalSendResult {
+  accepted: boolean;
+  clientUserMessageId?: string;
+  turnId?: string;
+  outcome?: "queued" | "accepted";
+  queued?: boolean;
+  error?: string;
+  requestOutcome?: "rejected" | "uncertain";
+}
+
+interface LocalSendOverlay {
+  target: LocalSendTarget;
+  message: Message;
+}
+
+function localSendKey(target: LocalSendTarget, messageId: string): string {
+  return [
+    target.projectId ?? "",
+    target.sessionId ?? "",
+    target.conversationId,
+    messageId,
+  ].join("\u0000");
+}
+
+function messageMatchesLocalSend(message: Message, messageId: string): boolean {
+  return message.id === messageId || message.clientUserMessageId === messageId;
+}
+
+function shouldKeepAuthoritativeMessage(
+  existing: Message,
+  overlay: Message,
+): boolean {
+  if (
+    existing.deliveryStatus === "uncertain" &&
+    overlay.deliveryStatus === "failed"
+  ) {
+    return true;
+  }
+  if (existing.deliveryStatus === "sent") {
+    return true;
+  }
+  return (
+    existing.deliveryStatus === overlay.deliveryStatus &&
+    existing.deliveryError === overlay.deliveryError
+  );
+}
+
+function mergeLocalSendOverlays(
+  state: BrowserState,
+  overlays: Map<string, LocalSendOverlay>,
+): BrowserState {
+  let nextState = state;
+
+  for (const [key, overlay] of overlays) {
+    const applyToConversation = (conversation: Conversation): Conversation => {
+      const timelineItems = conversation.timelineItems ?? [];
+      const index = timelineItems.findIndex(
+        (item) =>
+          item.kind === "message" &&
+          messageMatchesLocalSend(item, overlay.message.clientUserMessageId!),
+      );
+      const existing =
+        index >= 0 && timelineItems[index]?.kind === "message"
+          ? timelineItems[index]
+          : undefined;
+      if (
+        existing &&
+        shouldKeepAuthoritativeMessage(existing, overlay.message)
+      ) {
+        overlays.delete(key);
+        return conversation;
+      }
+      const nextItems = timelineItems.slice();
+      if (index >= 0) {
+        const mergedMessage: Message = {
+          ...(existing as Message),
+          ...overlay.message,
+        };
+        nextItems[index] = mergedMessage;
+      } else {
+        nextItems.push(overlay.message);
+      }
+      return { ...conversation, timelineItems: nextItems };
+    };
+
+    if (overlay.target.sessionId) {
+      const sessions = nextState.temporarySessions ?? [];
+      const nextSessions = sessions.map((session) =>
+        session.id === overlay.target.sessionId &&
+        session.conversation.id === overlay.target.conversationId
+          ? {
+              ...session,
+              conversation: applyToConversation(session.conversation),
+            }
+          : session,
+      );
+      if (nextSessions !== sessions) {
+        nextState = { ...nextState, temporarySessions: nextSessions };
+      }
+      continue;
+    }
+
+    if (!overlay.target.projectId) {
+      continue;
+    }
+    nextState = {
+      ...nextState,
+      projects: nextState.projects.map((project) =>
+        project.id === overlay.target.projectId
+          ? {
+              ...project,
+              conversations: project.conversations.map((conversation) =>
+                conversation.id === overlay.target.conversationId
+                  ? applyToConversation(conversation)
+                  : conversation,
+              ),
+            }
+          : project,
+      ),
+    };
+  }
+
+  return nextState;
+}
+
+function requestOutcomeFromError(
+  error: unknown,
+): LocalSendResult["requestOutcome"] {
+  if (typeof error !== "object" || error === null) {
+    return undefined;
+  }
+  const outcome = (error as { requestOutcome?: unknown }).requestOutcome;
+  return outcome === "rejected" || outcome === "uncertain"
+    ? outcome
+    : undefined;
+}
 
 function mergeProjects(
   fixtureProjects: Project[],
@@ -182,6 +330,7 @@ function App({ demoMode = false }: AppProps) {
     null,
   );
   const [coordinatorError, setCoordinatorError] = useState<string | null>(null);
+  const [, setSendError] = useState<string | null>(null);
   const [conversationDrafts, setConversationDrafts] = useState<
     Record<string, ConversationDraftState>
   >({});
@@ -314,6 +463,9 @@ function App({ demoMode = false }: AppProps) {
     string | null
   >(null);
   const hasUserSelectedProject = useRef(false);
+  const streamGenerationRef = useRef(0);
+  const stateRefreshRequestId = useRef(0);
+  const localSendOverlays = useRef(new Map<string, LocalSendOverlay>());
   const systemSettingsRequestId = useRef(0);
   const workerPresetCatalogRequestId = useRef(0);
   const memoryRevisionByProjectId = useRef<Record<string, number>>({});
@@ -324,7 +476,7 @@ function App({ demoMode = false }: AppProps) {
         clientUserMessageId: string;
         body: string;
         dispatchMode: UserDispatchMode;
-        promise: Promise<void>;
+        promise: Promise<MessageSendOutcome | undefined>;
       }
     >(),
   );
@@ -412,7 +564,9 @@ function App({ demoMode = false }: AppProps) {
 
         // A ready event identifies a new stream generation. Its snapshot is
         // authoritative even when Coordinator revisions restarted lower.
-        setCoordinatorState(nextState);
+        setCoordinatorState(
+          mergeLocalSendOverlays(nextState, localSendOverlays.current),
+        );
         setMemoryDocumentCache({});
         setCoordinatorError(null);
       } catch (error) {
@@ -442,6 +596,7 @@ function App({ demoMode = false }: AppProps) {
           return;
         }
         activeGeneration = nextGeneration;
+        streamGenerationRef.current = nextGeneration;
         snapshotLoaded = false;
         snapshotRetryAttempt = 0;
         clearSnapshotRetry();
@@ -464,12 +619,21 @@ function App({ demoMode = false }: AppProps) {
         }
 
         setCoordinatorState((current) =>
-          current ? applyCoordinatorEvent(current, event) : current,
+          current
+            ? mergeLocalSendOverlays(
+                applyCoordinatorEvent(current, event),
+                localSendOverlays.current,
+              )
+            : current,
         );
       },
       onError: (detail) => {
         if (!cancelled) {
           snapshotLoaded = false;
+          streamGenerationRef.current = Math.max(
+            streamGenerationRef.current + 1,
+            activeGeneration + 1,
+          );
           // Do not let a snapshot from the disconnected stream replace the
           // state that the next stream will reconcile.
           snapshotRequestId += 1;
@@ -490,6 +654,7 @@ function App({ demoMode = false }: AppProps) {
     status: "starting",
     message: coordinatorError ?? "Connecting to Coordinator",
   };
+
   const liveModelCatalog: ModelCatalogState | undefined =
     coordinatorState?.runtime.modelCatalog;
 
@@ -844,6 +1009,54 @@ function App({ demoMode = false }: AppProps) {
       ? getAgentByConversation(activeProject, selectedConversation.id)
       : undefined;
 
+  const applyLocalSendResult = (
+    target: LocalSendTarget,
+    request: {
+      body: string;
+      clientUserMessageId: string;
+      dispatchMode: UserDispatchMode;
+    },
+    result?: LocalSendResult,
+    error?: string,
+    requestOutcome?: LocalSendResult["requestOutcome"],
+  ) => {
+    const deliveryError = error ?? result?.error;
+    const messageId =
+      result?.clientUserMessageId ?? request.clientUserMessageId;
+    const uncertain =
+      requestOutcome === "uncertain" || result?.requestOutcome === "uncertain";
+    const deliveryStatus = uncertain
+      ? ("uncertain" as const)
+      : deliveryError
+        ? ("failed" as const)
+        : result?.outcome === "queued" || result?.queued
+          ? ("queued" as const)
+          : ("sent" as const);
+    const message: Message = {
+      id: messageId,
+      authorKind: "user",
+      authorLabel: "User",
+      kind: "message",
+      body: request.body,
+      createdAt: new Date().toISOString(),
+      deliveryStatus,
+      ...(deliveryError ? { deliveryError } : {}),
+      ...(uncertain ? { requiresRetry: true } : {}),
+      clientUserMessageId: messageId,
+      dispatchMode: request.dispatchMode,
+      ...(result?.turnId ? { turnId: result.turnId } : {}),
+    };
+    localSendOverlays.current.set(localSendKey(target, messageId), {
+      target,
+      message,
+    });
+    setCoordinatorState((current) =>
+      current
+        ? mergeLocalSendOverlays(current, localSendOverlays.current)
+        : current,
+    );
+  };
+
   useEffect(() => {
     if (!activeProject || activeProject.origin !== "live") {
       setMemoryPreviewDocumentId(null);
@@ -965,15 +1178,33 @@ function App({ demoMode = false }: AppProps) {
   }, [coordinatorState]);
 
   const refreshCoordinatorState = async () => {
+    const requestId = ++stateRefreshRequestId.current;
+    const generation = streamGenerationRef.current;
     try {
       const envelope = await fetchCoordinatorState();
-      setCoordinatorState((current) =>
-        current && current.revision >= envelope.state.revision
-          ? current
-          : envelope.state,
-      );
+      if (
+        requestId !== stateRefreshRequestId.current ||
+        generation !== streamGenerationRef.current
+      ) {
+        return;
+      }
+      setCoordinatorState((current) => {
+        if (current && current.revision > envelope.state.revision) {
+          return current;
+        }
+        return mergeLocalSendOverlays(
+          envelope.state,
+          localSendOverlays.current,
+        );
+      });
       setCoordinatorError(null);
     } catch (error) {
+      if (
+        requestId !== stateRefreshRequestId.current ||
+        generation !== streamGenerationRef.current
+      ) {
+        return;
+      }
       setCoordinatorError(
         error instanceof Error
           ? error.message
@@ -1536,6 +1767,10 @@ function App({ demoMode = false }: AppProps) {
   }) => {
     if (activeTemporarySession && activeConversation) {
       const sessionId = activeTemporarySession.id;
+      const sendTarget: LocalSendTarget = {
+        sessionId,
+        conversationId: activeConversation.id,
+      };
       const existingPending = pendingSendPromises.current.get(sessionId);
       if (existingPending) {
         if (
@@ -1558,8 +1793,15 @@ function App({ demoMode = false }: AppProps) {
         },
       }));
       const promise = (async () => {
+        let resultForError: LocalSendResult | undefined;
         try {
-          await sendTemporarySessionMessage(sessionId, request);
+          const result = await sendTemporarySessionMessage(sessionId, request);
+          resultForError = result;
+          if (!result.accepted) {
+            const message = result.error ?? "Message was not accepted";
+            throw new Error(message);
+          }
+          applyLocalSendResult(sendTarget, request, result);
           setSendError(null);
           setLiveSendPhases((current) => ({
             ...current,
@@ -1569,7 +1811,15 @@ function App({ demoMode = false }: AppProps) {
               body: request.body,
             },
           }));
+          return result.outcome ?? (result.queued ? "queued" : "accepted");
         } catch (error) {
+          applyLocalSendResult(
+            sendTarget,
+            request,
+            resultForError,
+            error instanceof Error ? error.message : "Send message failed",
+            requestOutcomeFromError(error),
+          );
           setLiveSendPhases((current) => {
             const next = { ...current };
             delete next[sessionId];
@@ -1608,7 +1858,7 @@ function App({ demoMode = false }: AppProps) {
         conversationId: selectedConversation.id,
         body: request.body,
       });
-      return;
+      return "accepted";
     }
 
     if (!selectedAgent) {
@@ -1640,13 +1890,23 @@ function App({ demoMode = false }: AppProps) {
     }));
 
     const agentId = selectedAgent.id;
+    const sendTarget: LocalSendTarget = {
+      projectId: activeProject.id,
+      conversationId: selectedConversation.id,
+    };
     const promise = (async () => {
+      let resultForError: LocalSendResult | undefined;
       try {
-        if (selectedAgent.kind === "worker") {
-          await sendWorkerMessage(agentId, request);
-        } else {
-          await sendMessage(agentId, request);
+        const result =
+          selectedAgent.kind === "worker"
+            ? await sendWorkerMessage(agentId, request)
+            : await sendMessage(agentId, request);
+        resultForError = result;
+        if (!result.accepted) {
+          const message = result.error ?? "Message was not accepted";
+          throw new Error(message);
         }
+        applyLocalSendResult(sendTarget, request, result);
         setSendError(null);
         setLiveSendPhases((current) => ({
           ...current,
@@ -1656,7 +1916,15 @@ function App({ demoMode = false }: AppProps) {
             body: request.body,
           },
         }));
+        return result.outcome ?? (result.queued ? "queued" : "accepted");
       } catch (error) {
+        applyLocalSendResult(
+          sendTarget,
+          request,
+          resultForError,
+          error instanceof Error ? error.message : "Send message failed",
+          requestOutcomeFromError(error),
+        );
         setLiveSendPhases((current) => {
           const next = { ...current };
           delete next[agentId];

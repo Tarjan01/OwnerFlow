@@ -15,6 +15,8 @@ export interface ConversationDraftState {
   dispatchMode: UserDispatchMode;
 }
 
+export type MessageSendOutcome = "accepted" | "queued";
+
 export interface ContentPaneProps {
   project?: Project;
   temporarySession?: TemporarySession;
@@ -49,7 +51,7 @@ export interface ContentPaneProps {
     body: string;
     clientUserMessageId: string;
     dispatchMode: UserDispatchMode;
-  }) => Promise<void> | void;
+  }) => Promise<MessageSendOutcome | undefined> | void;
   onInterruptAgent: () => void;
   onRespondAction: (
     actionId: string,
