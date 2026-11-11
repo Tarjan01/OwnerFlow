@@ -167,7 +167,7 @@ function AgentRow({
       : undefined;
   const workerMetadata =
     agent.kind === "worker"
-      ? ["Worker", workerPresetLabel, displayStatus].filter(Boolean).join(" · ")
+      ? [workerPresetLabel, displayStatus].filter(Boolean).join(" · ")
       : undefined;
   const workerSummary = workerMetadata
     ? `${agent.name} · ${workerMetadata}`
