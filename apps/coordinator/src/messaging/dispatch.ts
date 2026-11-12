@@ -1,3 +1,7 @@
+import {
+  acceptedOutcomeFromQueuedMessage,
+  samePersistedMessageIdentity,
+} from "./identity";
 import { randomUUID } from "node:crypto";
 import type {
   AgentStatus,
@@ -851,38 +855,17 @@ export class MessageDispatchController {
   private acceptedOutcomeFromQueuedMessage(
     record: PersistedQueuedMessageV1,
   ): PersistedUserMessageOutcomeV1 | undefined {
-    if (!record.acceptedTurnId) {
-      return undefined;
-    }
-    const attempt = record.latestAttemptId
-      ? this.host.findUserMessageAttempt(record.latestAttemptId)
-      : undefined;
-    const member = attempt?.members.find(
-      (entry) => entry.clientUserMessageId === record.clientUserMessageId,
+    return acceptedOutcomeFromQueuedMessage(
+      record,
+      record.latestAttemptId
+        ? this.host.findUserMessageAttempt(record.latestAttemptId)
+        : undefined,
     );
-    const evidence = member ?? record;
-    return {
-      version: 1,
-      clientUserMessageId: record.clientUserMessageId,
-      targetKind: record.targetKind,
-      targetId: record.targetId,
-      ...(record.projectId ? { projectId: record.projectId } : {}),
-      body: evidence.body,
-      ...(evidence.sender ? { sender: evidence.sender } : {}),
-      dispatchMode: "queue",
-      ...(evidence.requestedDispatchMode
-        ? { requestedDispatchMode: evidence.requestedDispatchMode }
-        : {}),
-      ...(evidence.artifactReferences
-        ? { artifactReferences: [...evidence.artifactReferences] }
-        : {}),
-      outcome: "accepted",
-      turnId: record.acceptedTurnId,
-      createdAt: evidence.createdAt,
-      ...(record.latestAttemptId
-        ? { latestAttemptId: record.latestAttemptId }
-        : {}),
-    };
+  }
+
+  forgetRecoveredAcceptedMessages(clientIds: readonly string[]): void {
+    for (const clientId of clientIds)
+      this.pendingAcceptedUserMessagesByClientId.delete(clientId);
   }
 
   private acceptedOutcomeForClient(
@@ -944,28 +927,7 @@ export class MessageDispatchController {
     record: PersistedQueuedMessageV1 | PersistedUserMessageOutcomeV1,
     other: PersistedQueuedMessageV1 | PersistedUserMessageOutcomeV1,
   ): boolean {
-    const recordTarget = this.targetFromPersistedRecord(record);
-    const otherTarget = this.targetFromPersistedRecord(other);
-    return Boolean(
-      recordTarget &&
-      otherTarget &&
-      this.sameTarget(recordTarget, otherTarget) &&
-      record.body === other.body &&
-      this.sameSender(record.sender, other.sender) &&
-      (record.requestedDispatchMode ?? record.dispatchMode) ===
-        (other.requestedDispatchMode ?? other.dispatchMode) &&
-      this.sameStringArray(record.artifactReferences, other.artifactReferences),
-    );
-  }
-
-  private sameStringArray(
-    left: readonly string[] | undefined,
-    right: readonly string[] | undefined,
-  ): boolean {
-    return (
-      (left?.length ?? 0) === (right?.length ?? 0) &&
-      (left ?? []).every((value, index) => value === right?.[index])
-    );
+    return samePersistedMessageIdentity(record, other);
   }
 
   private sameSender(

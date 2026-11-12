@@ -178,6 +178,12 @@ import {
   updateTimelineItem,
   upsertTimelineItem,
 } from "./messaging/conversation";
+import { samePersistedMessageIdentity } from "./messaging/identity";
+import {
+  detectInitialMessageRepairs,
+  repairInitialMessageIdentities,
+  type InitialMessageRepair,
+} from "./messaging/recovery";
 import {
   artifactStorageConfigForProject,
   lockArtifactStorage,
@@ -500,6 +506,8 @@ export class Coordinator {
   private readonly artifactStorageLock = new ArtifactStorageLock();
   private readonly workerNameReservations = new Set<string>();
   private bootPromise: Promise<void> | null = null;
+  private recoveryRepairPromise: Promise<void> | null = null;
+  private initialMessageRepairCheckpoint = false;
   private bootstrappingPersistedProjects = false;
   private bootstrapDispatchBlocked = false;
   private readonly deferredOwnerRecoveryDispatches = new Map<
@@ -2219,20 +2227,48 @@ export class Coordinator {
         this.persistWorkerArchive(projectId, archivedArtifacts),
       commitWorkerClosed: (input) => this.commitWorkerClosed(input),
       persistCreatedWorker: (projectId, worker, initialMessage) =>
-        this.persistStateUpdate((state) => ({
-          ...state,
-          activeProjectId: projectId,
-          projects: state.projects.map((entry) =>
-            entry.id === projectId
-              ? {
-                  ...entry,
-                  artifactStorage: lockArtifactStorage(entry, worker.createdAt),
-                  workers: [...(entry.workers ?? []), worker],
-                }
-              : entry,
-          ),
-          queuedMessages: [...(state.queuedMessages ?? []), initialMessage],
-        })),
+        this.persistStateUpdate((state) => {
+          if (
+            (state.queuedMessages ?? []).some(
+              (entry) =>
+                entry.clientUserMessageId ===
+                initialMessage.clientUserMessageId,
+            ) ||
+            (state.userMessageOutcomes ?? []).some(
+              (entry) =>
+                entry.clientUserMessageId ===
+                initialMessage.clientUserMessageId,
+            ) ||
+            (state.userMessageAttempts ?? []).some((entry) =>
+              entry.members.some(
+                (member) =>
+                  member.clientUserMessageId ===
+                  initialMessage.clientUserMessageId,
+              ),
+            )
+          ) {
+            throw new Error(
+              "clientUserMessageId conflicts with an existing message",
+            );
+          }
+          return {
+            ...state,
+            activeProjectId: projectId,
+            projects: state.projects.map((entry) =>
+              entry.id === projectId
+                ? {
+                    ...entry,
+                    artifactStorage: lockArtifactStorage(
+                      entry,
+                      worker.createdAt,
+                    ),
+                    workers: [...(entry.workers ?? []), worker],
+                  }
+                : entry,
+            ),
+            queuedMessages: [...(state.queuedMessages ?? []), initialMessage],
+          };
+        }),
       dispatchCreatedWorkerMessage: async (projectId, workerId, record) => {
         const target: MessageDispatchTarget = {
           kind: "agent",
@@ -2367,54 +2403,7 @@ export class Coordinator {
           : undefined
         : { kind: "temporary-session", sessionId: record.targetId };
 
-    const messageTargetMatches = (
-      record: {
-        targetKind: "agent" | "temporary-session";
-        targetId: string;
-        projectId?: string;
-        body: string;
-        sender?: PersistedMessageSenderV1;
-        dispatchMode: UserDispatchMode;
-        requestedDispatchMode?: UserDispatchMode;
-        artifactReferences?: string[];
-      },
-      other: {
-        targetKind: "agent" | "temporary-session";
-        targetId: string;
-        projectId?: string;
-        body: string;
-        sender?: PersistedMessageSenderV1;
-        dispatchMode?: UserDispatchMode;
-        requestedDispatchMode?: UserDispatchMode;
-        artifactReferences?: string[];
-      },
-    ): boolean => {
-      const recordTarget = targetFromRecord(record);
-      const otherTarget = targetFromRecord(other);
-      return Boolean(
-        recordTarget &&
-        otherTarget &&
-        recordTarget.kind === otherTarget.kind &&
-        (recordTarget.kind === "agent"
-          ? otherTarget.kind === "agent" &&
-            recordTarget.projectId === otherTarget.projectId &&
-            recordTarget.agentId === otherTarget.agentId
-          : otherTarget.kind === "temporary-session" &&
-            recordTarget.sessionId === otherTarget.sessionId) &&
-        record.body === other.body &&
-        record.sender?.kind === other.sender?.kind &&
-        record.sender?.name === other.sender?.name &&
-        record.sender?.workerId === other.sender?.workerId &&
-        record.sender?.workerError === other.sender?.workerError &&
-        (record.requestedDispatchMode ?? record.dispatchMode) ===
-          (other.requestedDispatchMode ?? other.dispatchMode ?? "queue") &&
-        (record.artifactReferences?.length ?? 0) ===
-          (other.artifactReferences?.length ?? 0) &&
-        (record.artifactReferences ?? []).every(
-          (reference, index) => reference === other.artifactReferences?.[index],
-        ),
-      );
-    };
+    const messageTargetMatches = samePersistedMessageIdentity;
     const sameQueuedTarget = (
       left: {
         targetKind: "agent" | "temporary-session";
@@ -4808,12 +4797,142 @@ export class Coordinator {
       return this.shutdownPromise ?? Promise.resolve();
     }
 
+    if (this.recoveryRepairPromise) return this.recoveryRepairPromise;
+
     if (!this.bootPromise) {
       this.bootstrapDispatchBlocked = true;
       this.bootPromise = this.boot();
     }
 
     return this.bootPromise;
+  }
+
+  async repairRecovery(): Promise<void> {
+    this.assertRuntimeAcceptingRequests();
+    if (this.recoveryRepairPromise) return this.recoveryRepairPromise;
+    if (
+      this.state.runtime.status !== "recovery-failed" ||
+      !this.recoveryRepairCapability()
+    ) {
+      throw new Error("Coordinator recovery has no supported repair");
+    }
+    const operation = this.performRecoveryRepair();
+    this.recoveryRepairPromise = operation;
+    try {
+      await operation;
+    } finally {
+      this.recoveryRepairPromise = null;
+    }
+  }
+
+  private recoveryRepairCapability(): RuntimeState["repair"] {
+    if (
+      !this.initialMessageRepairCheckpoint ||
+      !this.appServer ||
+      this.appServerFailed ||
+      this.shuttingDown
+    )
+      return undefined;
+    const repairs = detectInitialMessageRepairs(this.persistedState);
+    return repairs.length
+      ? {
+          kind: "worker-initial-message-conflict",
+          messageCount: repairs.length,
+        }
+      : undefined;
+  }
+
+  private async performRecoveryRepair(): Promise<void> {
+    await this.bootPromise?.catch(() => undefined);
+    if (this.shuttingDown) return;
+    this.setRuntime({
+      status: "starting",
+      message: "Repairing accepted message records",
+    });
+    try {
+      let repairs: InitialMessageRepair[] = [];
+      await this.persistStateUpdate((state) => {
+        repairs = detectInitialMessageRepairs(state);
+        if (!repairs.length)
+          throw new Error("Coordinator recovery has no supported repair");
+        return repairInitialMessageIdentities(state, repairs);
+      });
+      if (this.shuttingDown) return;
+      this.messageDispatchController.forgetRecoveredAcceptedMessages(
+        repairs.map((repair) => repair.record.clientUserMessageId),
+      );
+      for (const repair of repairs) {
+        const { record } = repair;
+        this.updateConversationItem(
+          record.projectId!,
+          record.conversationId,
+          record.clientUserMessageId,
+          (item) =>
+            item.kind === "message"
+              ? {
+                  ...item,
+                  id: repair.outcome.clientUserMessageId,
+                  clientUserMessageId: repair.outcome.clientUserMessageId,
+                  deliveryStatus: "sent",
+                  deliveryError: undefined,
+                  requiresRetry: undefined,
+                }
+              : item,
+        );
+        const project = findProjectById(this.state.projects, record.projectId!);
+        if (project) {
+          this.state = {
+            ...this.state,
+            revision: this.nextRevision(),
+            projects: updateProject(
+              this.state.projects,
+              project.id,
+              (entry) => ({
+                ...entry,
+                workers: entry.workers?.map((worker) =>
+                  worker.id === record.targetId
+                    ? {
+                        ...worker,
+                        clientCreateWorkerId: repair.clientCreateWorkerId,
+                      }
+                    : worker,
+                ),
+              }),
+            ),
+          };
+          this.emitProject(project.id);
+        }
+      }
+      await this.messageDispatchController.finalizeRecoveredAcceptedQueuedMessages();
+      this.finishBootstrapRecovery();
+      this.bootPromise = Promise.resolve();
+      this.setRuntime(createReadyRuntime());
+      await this.refreshModelCatalog();
+    } catch (error) {
+      const repair = this.recoveryRepairCapability();
+      this.setRuntime({
+        ...createRecoveryFailed(
+          "Persisted project recovery failed",
+          formatAppServerError(error),
+        ),
+        ...(repair ? { repair } : {}),
+      });
+      throw error;
+    }
+  }
+
+  private finishBootstrapRecovery(): void {
+    this.initialMessageRepairCheckpoint = false;
+    this.bootstrapDispatchBlocked = false;
+    const pending = Array.from(this.deferredOwnerRecoveryDispatches.values());
+    this.deferredOwnerRecoveryDispatches.clear();
+    for (const entry of pending) {
+      this.registerRecoveredOwnerQueue(
+        entry.target,
+        entry.recoveredPauseSources,
+        entry.isCurrent,
+      );
+    }
   }
 
   async shutdown(): Promise<void> {
@@ -4854,6 +4973,7 @@ export class Coordinator {
       }
       const results = await Promise.allSettled([
         bootPromise?.catch(() => undefined),
+        this.recoveryRepairPromise?.catch(() => undefined),
         ...pendingCloseCleanup,
         this.waitForAllProjectOperations(),
         this.temporarySessionController.waitForAllOperations(),
@@ -5062,6 +5182,7 @@ export class Coordinator {
     this.recoveredOwnerQueueStates.clear();
 
     let bootstrapCompleted = false;
+    let finalizingAcceptedMessages = false;
     try {
       this.messageDispatchController.pausePendingTargets(
         this.messageDispatchTargetsForCurrentState(),
@@ -5113,31 +5234,30 @@ export class Coordinator {
       this.messageDispatchController.restoreQueuedMessageTimeline(
         this.messageDispatchTargetsForCurrentState(),
       );
+      finalizingAcceptedMessages = true;
       await this.messageDispatchController.finalizeRecoveredAcceptedQueuedMessages();
       bootstrapCompleted = true;
     } catch (error) {
       const message = formatAppServerError(error);
-      this.setRuntime(
-        createRecoveryFailed("Persisted project recovery failed", message),
-      );
+      this.initialMessageRepairCheckpoint =
+        finalizingAcceptedMessages &&
+        message ===
+          "clientUserMessageId conflicts with an existing message outcome";
+      const repair = this.recoveryRepairCapability();
+      this.setRuntime({
+        ...createRecoveryFailed("Persisted project recovery failed", message),
+        ...(repair ? { repair } : {}),
+      });
       throw error;
     } finally {
       this.bootstrappingPersistedProjects = false;
-      if (!bootstrapCompleted || this.shuttingDown) {
+      if (
+        this.shuttingDown ||
+        (!bootstrapCompleted && !this.state.runtime.repair)
+      ) {
         this.deferredOwnerRecoveryDispatches.clear();
-      } else {
-        this.bootstrapDispatchBlocked = false;
-        const pending = Array.from(
-          this.deferredOwnerRecoveryDispatches.values(),
-        );
-        this.deferredOwnerRecoveryDispatches.clear();
-        for (const entry of pending) {
-          this.registerRecoveredOwnerQueue(
-            entry.target,
-            entry.recoveredPauseSources,
-            entry.isCurrent,
-          );
-        }
+      } else if (bootstrapCompleted) {
+        this.finishBootstrapRecovery();
       }
     }
   }

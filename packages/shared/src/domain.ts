@@ -785,6 +785,7 @@ export interface RuntimeState {
   message: string;
   detail?: string;
   modelCatalog?: ModelCatalogState;
+  repair?: { kind: "worker-initial-message-conflict"; messageCount: number };
 }
 
 export interface SystemSettingsSnapshot {

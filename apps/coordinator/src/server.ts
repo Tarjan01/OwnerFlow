@@ -718,6 +718,21 @@ export async function createCoordinatorServer(
         return;
       }
 
+      if (
+        request.method === "POST" &&
+        url.pathname === "/api/recovery/repair"
+      ) {
+        parseNoQuery(url);
+        parseEmptyObjectRequest(await readJsonBody(request));
+        await runtime.repairRecovery();
+        const state = runtime.snapshot();
+        jsonResponse(response, 200, {
+          revision: state.revision,
+          state,
+        } satisfies StateEnvelope);
+        return;
+      }
+
       const artifactConfigMatch = url.pathname.match(
         /^\/api\/projects\/([^/]+)\/artifacts\/config$/,
       );
