@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   CoordinatorApiError,
   fetchCoordinatorState,
+  repairCoordinatorRecovery,
   openCoordinatorEventStream,
   sendMessage,
 } from "./coordinator";
@@ -11,6 +12,22 @@ afterEach(() => {
 });
 
 describe("Coordinator HTTP client", () => {
+  test("posts an empty request to the recovery endpoint independently of state loading", async () => {
+    const result = {
+      revision: 2,
+      state: { revision: 2, runtime: { status: "ready" } },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => result });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(repairCoordinatorRecovery()).resolves.toEqual(result);
+    expect(fetchMock).toHaveBeenCalledWith("/api/recovery/repair", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+  });
   test("preserves an API error detail in the rejected request", async () => {
     vi.stubGlobal(
       "fetch",

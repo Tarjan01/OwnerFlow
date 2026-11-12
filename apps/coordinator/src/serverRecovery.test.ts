@@ -9,6 +9,7 @@ import type { AppServerTransport } from "./coordinator";
 import { AppServerRequestError } from "./app-server/client";
 import { CoordinatorLogger } from "./diagnostics/logger";
 import { createCoordinatorServer } from "./server";
+import { initialMessageConflictState } from "./messaging/recoveryTestFixture";
 
 class RecoveryTransport implements AppServerTransport {
   readonly calls: string[] = [];
@@ -166,6 +167,189 @@ function acceptedState(): PersistedStateV1 {
   };
 }
 
+test("HTTP repair recovers proven initial-message collisions without restarting or resending", async () => {
+  const state = initialMessageConflictState();
+  const historical = structuredClone(state.userMessageOutcomes![0]);
+  const transport = new RecoveryTransport();
+  const originalRequest = transport.request.bind(transport);
+  transport.request = async <T = unknown>(
+    method: string,
+    params?: unknown,
+  ): Promise<T> => {
+    if (method === "model/list") return { data: [] } as T;
+    if (method === "turn/start") {
+      transport.calls.push(method);
+      return {
+        turn: { id: "new-message-turn", status: "inProgress", items: [] },
+      } as T;
+    }
+    if (method === "thread/resume") {
+      transport.calls.push(method);
+      return {
+        thread: {
+          id: (params as { threadId: string }).threadId,
+          status: { type: "idle" },
+          turns: [],
+        },
+      } as T;
+    }
+    return originalRequest<T>(method);
+  };
+  const writes: PersistedStateV1[] = [];
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    logger: new CoordinatorLogger({ writeLine: async () => {} }),
+    persistedStateReader: async () => state,
+    persistedStateWriter: async (next) => {
+      writes.push(structuredClone(next));
+    },
+  });
+  try {
+    await expect(server.runtime.start()).rejects.toThrow(
+      "clientUserMessageId conflicts",
+    );
+    const before = await request(server.url + "/api/state");
+    expect(before.body.state.runtime).toMatchObject({
+      status: "recovery-failed",
+      repair: { kind: "worker-initial-message-conflict", messageCount: 1 },
+    });
+    const resumeCount = transport.calls.filter(
+      (method) => method === "thread/resume",
+    ).length;
+    const repaired = await request(
+      server.url + "/api/recovery/repair",
+      "POST",
+      {},
+    );
+    expect(repaired.status).toBe(200);
+    expect(repaired.body.state.runtime.status).toBe("ready");
+    expect(repaired.body.state.runtime.repair).toBeUndefined();
+    await expect(server.runtime.start()).resolves.toBeUndefined();
+    expect(
+      transport.calls.filter((method) => method === "thread/resume"),
+    ).toHaveLength(resumeCount);
+    expect(transport.calls).not.toContain("turn/start");
+    expect(transport.calls).not.toContain("turn/steer");
+    const persisted = writes.at(-1)!;
+    expect(persisted.queuedMessages).toBeUndefined();
+    expect(persisted.userMessageOutcomes).toHaveLength(2);
+    expect(persisted.userMessageOutcomes![0]).toEqual(historical);
+    expect(persisted.userMessageOutcomes![1]).toMatchObject({
+      targetId: "worker-new",
+      turnId: "current-turn",
+    });
+    const second = await request(
+      server.url + "/api/recovery/repair",
+      "POST",
+      {},
+    );
+    expect(second.status).toBe(500);
+    expect(second.body.detail).toContain("no supported repair");
+    expect(
+      (await request(server.url + "/api/state")).body.state.runtime.status,
+    ).toBe("ready");
+    const send = await request(
+      server.url + "/api/workers/worker-new/messages",
+      "POST",
+      {
+        clientUserMessageId: "new-message-after-repair",
+        body: "Continue work",
+        dispatchMode: "queue",
+      },
+    );
+    expect(send.status).toBe(200);
+    expect(send.body.accepted).toBe(true);
+    expect(
+      transport.calls.filter((method) => method === "turn/start"),
+    ).toHaveLength(1);
+  } finally {
+    await server.close();
+  }
+});
+
+test("repair storage failure preserves original identities and remains retryable", async () => {
+  const state = initialMessageConflictState();
+  const transport = new RecoveryTransport();
+  let failRepairWrite = false;
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    logger: new CoordinatorLogger({ writeLine: async () => {} }),
+    persistedStateReader: async () => state,
+    persistedStateWriter: async () => {
+      if (failRepairWrite) throw new Error("Repair disk write failed");
+    },
+  });
+  try {
+    await expect(server.runtime.start()).rejects.toThrow(
+      "clientUserMessageId conflicts",
+    );
+    const internals = server.runtime as unknown as {
+      persistedState: PersistedStateV1;
+    };
+    const before = structuredClone(internals.persistedState);
+    failRepairWrite = true;
+    const result = await request(
+      server.url + "/api/recovery/repair",
+      "POST",
+      {},
+    );
+    expect(result.status).toBe(500);
+    expect(internals.persistedState).toEqual(before);
+    expect(server.runtime.snapshot().runtime).toMatchObject({
+      status: "recovery-failed",
+      repair: { messageCount: 1 },
+    });
+    failRepairWrite = false;
+    const retry = await request(
+      server.url + "/api/recovery/repair",
+      "POST",
+      {},
+    );
+    expect(retry.status).toBe(200);
+    expect(internals.persistedState.queuedMessages).toBeUndefined();
+    expect(transport.calls).not.toContain("turn/start");
+    expect(transport.calls).not.toContain("turn/steer");
+  } finally {
+    await server.close();
+  }
+});
+
+test("does not advertise or execute repairs with incomplete acceptance evidence", async () => {
+  const state = initialMessageConflictState();
+  state.userMessageAttempts![0]!.members[0]!.body = "Mismatched evidence";
+  const writer = vi.fn(async () => {});
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => new RecoveryTransport(),
+    logger: new CoordinatorLogger({ writeLine: async () => {} }),
+    persistedStateReader: async () => state,
+    persistedStateWriter: writer,
+  });
+  try {
+    await expect(server.runtime.start()).rejects.toThrow(
+      "clientUserMessageId conflicts",
+    );
+    const snapshot = await request(server.url + "/api/state");
+    expect(snapshot.body.state.runtime.status).toBe("recovery-failed");
+    expect(snapshot.body.state.runtime.repair).toBeUndefined();
+    const before = writer.mock.calls.length;
+    const repair = await request(
+      server.url + "/api/recovery/repair",
+      "POST",
+      {},
+    );
+    expect(repair.status).toBe(500);
+    expect(writer.mock.calls).toHaveLength(before);
+  } finally {
+    await server.close();
+  }
+});
+
 test("server exposes recovery failure and closes after bootstrap persistence rejects", async () => {
   const transport = new RecoveryTransport();
   const markerError = new Error("Accepted marker persistence failed");
@@ -201,6 +385,14 @@ test("server exposes recovery failure and closes after bootstrap persistence rej
         },
       },
     });
+    expect(state.body.state.runtime.repair).toBeUndefined();
+    const unsupportedRepair = await request(
+      server.url + "/api/recovery/repair",
+      "POST",
+      {},
+    );
+    expect(unsupportedRepair.status).toBe(500);
+    expect(unsupportedRepair.body.detail).toContain("no supported repair");
     const send = await request(
       server.url + "/api/owners/owner-a/messages",
       "POST",

@@ -40,6 +40,7 @@ import {
   closeTemporarySession,
   createTemporarySession,
   fetchCoordinatorState,
+  repairCoordinatorRecovery,
   fetchCoordinatorSettings,
   fetchPromptCatalog,
   fetchWorkerPresetCatalog,
@@ -394,6 +395,8 @@ function App({ demoMode = false }: AppProps) {
   const [notificationPermission, setNotificationPermission] =
     useState<BrowserNotificationPermission>(readBrowserNotificationPermission);
   const [coordinatorError, setCoordinatorError] = useState<string | null>(null);
+  const [repairingRecovery, setRepairingRecovery] = useState(false);
+  const recoveryRepairInFlight = useRef(false);
   const [, setSendError] = useState<string | null>(null);
   const [conversationDrafts, setConversationDrafts] = useState<
     Record<string, ConversationDraftState>
@@ -1279,6 +1282,31 @@ function App({ demoMode = false }: AppProps) {
           ? error.message
           : "Coordinator state load failed",
       );
+    }
+  };
+
+  const handleRepairRecovery = async () => {
+    if (recoveryRepairInFlight.current) return;
+    recoveryRepairInFlight.current = true;
+    setRepairingRecovery(true);
+    try {
+      const envelope = await repairCoordinatorRecovery();
+      setCoordinatorState((current) =>
+        current && current.revision > envelope.state.revision
+          ? current
+          : mergeLocalSendOverlays(envelope.state, localSendOverlays.current),
+      );
+      setCoordinatorError(null);
+    } catch (error) {
+      await refreshCoordinatorState();
+      setCoordinatorError(
+        error instanceof Error
+          ? error.message
+          : "Coordinator recovery repair failed",
+      );
+    } finally {
+      recoveryRepairInFlight.current = false;
+      setRepairingRecovery(false);
     }
   };
 
@@ -2476,6 +2504,17 @@ function App({ demoMode = false }: AppProps) {
           <span className="demo-banner__label">Coordinator</span>
           <Badge label={runtime.status} tone={runtimeBadgeTone} />
           <span className="demo-banner__text">{runtimeLabel}</span>
+          {runtime.status === "recovery-failed" &&
+          runtime.repair?.kind === "worker-initial-message-conflict" ? (
+            <button
+              type="button"
+              className="command-button"
+              disabled={repairingRecovery}
+              onClick={() => void handleRepairRecovery()}
+            >
+              {repairingRecovery ? "Repairing…" : "Repair"}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
