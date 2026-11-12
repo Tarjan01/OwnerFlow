@@ -16,7 +16,6 @@ import {
   inspectManagedWorktree,
   removeManagedWorktree,
 } from "../git/repository";
-import { renderOwnerDeveloperInstruction } from "../promptRegistry";
 import { clipText, type JsonRecord } from "../support/json";
 import type { StartedThreadResponse } from "../app-server/protocol";
 import { sameCreateOwnerRequest, shortId } from "../support/identity";
@@ -193,7 +192,9 @@ export class OwnerCreationController {
     if (!persistedProject) {
       throw new Error("Persisted project missing");
     }
-    const retainedWorktrees = persistedProject.retainedWorktrees ?? [];
+    const retainedWorktrees = (persistedProject.retainedWorktrees ?? []).filter(
+      (worktree) => !worktree.removed,
+    );
     if (retainedWorktrees.length > 1) {
       throw new Error(
         "Multiple retained Owner worktrees require explicit cleanup before creating a new Owner",
@@ -276,16 +277,11 @@ export class OwnerCreationController {
         throw new Error("Worktree trust verification failed");
       }
 
-      const ownerPrompt = renderOwnerDeveloperInstruction({
-        ownerName: request.name,
-        resolvedProfilePrompt: request.prompt,
-      });
-
       this.host.assertProjectLifecycleAllowsMutation(projectId);
       mcpBindingLease = this.host.createOwnerMcpBinding(projectId, ownerId);
       const threadStart = await appServer.startThread({
         cwd: worktreePath,
-        developerInstructions: ownerPrompt,
+        developerInstructions: "",
         model: request.model,
         ...(mcpBindingLease ? { config: mcpBindingLease.config } : {}),
       });
@@ -307,7 +303,7 @@ export class OwnerCreationController {
         threadId,
         worktreeOrigin,
         developerContext: {
-          developerInstructions: ownerPrompt,
+          developerInstructions: "",
           provenance: "thread-start",
         },
       };

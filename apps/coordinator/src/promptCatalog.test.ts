@@ -1,6 +1,32 @@
-import { describe, expect, test } from "vitest";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { getPromptCatalog, readPrompt } from "./promptCatalog";
+import { promptRoot, writePrompt } from "./promptCatalog";
 import { readWorkerPresetSeeds } from "./worker/presetSeeds";
+
+let dataDir: string | undefined;
+let previousDataDir: string | undefined;
+
+beforeEach(async () => {
+  dataDir = await mkdtemp(join(tmpdir(), "ownerflow-prompt-catalog-"));
+  previousDataDir = process.env.OWNERFLOW_DATA_DIR;
+  process.env.OWNERFLOW_DATA_DIR = dataDir;
+});
+
+afterEach(async () => {
+  if (previousDataDir === undefined) {
+    delete process.env.OWNERFLOW_DATA_DIR;
+  } else {
+    process.env.OWNERFLOW_DATA_DIR = previousDataDir;
+  }
+  if (dataDir) {
+    await rm(dataDir, { recursive: true, force: true });
+  }
+  dataDir = undefined;
+  previousDataDir = undefined;
+});
 
 describe("prompt catalog", () => {
   test("exposes the file-backed prompts and current Worker presets", async () => {
@@ -16,7 +42,7 @@ describe("prompt catalog", () => {
     expect(ids).toContain("temporary-system");
     expect(ids).toContain("mcp-tool:memory_read");
     expect(catalog.ownerPresets).toHaveLength(3);
-    expect(catalog.workerPresets).toHaveLength(4);
+    expect(catalog.workerPresets).toHaveLength(5);
     expect(catalog.ownerPresets[0]?.prompt).toBe(
       readPrompt("owner-profile:frontend-owner"),
     );
@@ -33,5 +59,26 @@ describe("prompt catalog", () => {
     expect(
       catalog.entries.some((entry) => entry.text.trim().length === 0),
     ).toBe(false);
+  });
+
+  test("stores edits in app data without changing the shipped prompt", async () => {
+    const promptId = "owner-profile:frontend-owner";
+    const shippedText = (
+      await readFile(promptRoot("profiles/owners/frontend-owner.md"), "utf8")
+    ).trim();
+    const nextText = shippedText + "\nLocal Owner guidance.";
+
+    const updated = writePrompt(promptId, shippedText, nextText);
+
+    expect(updated.text).toBe(nextText);
+    expect(readPrompt(promptId)).toBe(nextText);
+    expect(
+      (
+        await readFile(promptRoot("profiles/owners/frontend-owner.md"), "utf8")
+      ).trim(),
+    ).toBe(shippedText);
+    await expect(
+      readFile(join(dataDir!, "prompt.json"), "utf8"),
+    ).resolves.toContain(promptId);
   });
 });

@@ -47,15 +47,15 @@ Use only the research directions below relevant to the task:
 
 Research Rules:
 
-- When researching repositories, clone or inspect test material only under the Research checkout directory supplied in the task context. This directory is under the OwnerFlow application data directory and ends with `cloned_repositories/`. 
+- When researching repositories, clone or inspect test material only under the Research checkout directory supplied in the task context. This directory is under the OwnerFlow application data directory and ends with `cloned_repositories/`.
 - If external access is blocked, report the actual error and ask the Owner how to proceed.
-- Keep temporary scripts and disposable notes in a private `/tmp/codex/workers` directory. 
+- Keep temporary scripts and disposable notes in a private `/tmp/codex/workers` directory.
 - Do not modify the target project unless the research task explicitly asks for an implementation experiment.
 - Do not write Project Memory. Put potentially durable conclusions in the report. In your report, ask the Owner to decide whether to distill them into Memory.
 
 ## Quality Requirements
 
-1. **Diverge first, then converge**: 
+1. **Diverge first, then converge**:
    - Brainstorm. Explore multiple relevant directions when that improves the decision.
    - Converge on the evidence that matters for the confirmed question.
 2. Separate facts, inferences, ideas, and unverified claims.
@@ -77,6 +77,6 @@ Create the detailed research report as a Markdown Artifact in the private stagin
 6. feasibility, risks, counterexamples, and information gaps;
 7. recommendations and conditions under which they apply.
 
-Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary. 
+Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary.
 
 After submission, output a concise task summary and stop. This final message will be automatically forwarded to the task Owner. Do not paste the complete report, raw logs, or full diff into your final message.

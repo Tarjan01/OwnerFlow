@@ -6,6 +6,8 @@ import {
   useRef,
   useState,
 } from "react";
+import type { CSSProperties } from "react";
+import { PanelLeftOpen } from "lucide-react";
 import { AddOwnerDialog } from "./components/dialogs/AddOwnerDialog";
 import { CloseWorkerDialog } from "./components/dialogs/CloseWorkerDialog";
 import { CloseProjectDialog } from "./components/dialogs/CloseProjectDialog";
@@ -17,6 +19,10 @@ import {
   TemporarySessionDialog,
 } from "./components/dialogs/TemporarySessionDialogs";
 import { ContentPane } from "./components/ContentPane";
+import type {
+  ConversationDraftState,
+  MessageSendOutcome,
+} from "./components/contentPaneTypes";
 import { ArtifactPreview } from "./components/preview/ArtifactPreview";
 import { MemoryPreview } from "./components/preview/MemoryPreview";
 import { ContextInspector } from "./components/ContextInspector";
@@ -76,6 +82,8 @@ import {
   type ArtifactStorageMode,
   type MemoryDocument,
   type ModelCatalogState,
+  type Message,
+  type Conversation,
   type PromptCatalogEntry,
   type PromptCatalogSnapshot,
   type SystemSettingsSnapshot,
@@ -100,6 +108,10 @@ import {
 import { appReducer, createInitialState } from "./state";
 
 type MobileScreen = "navigation" | "content";
+
+export function isMobileViewport(width: number, height: number): boolean {
+  return height > width;
+}
 
 interface AppProps {
   demoMode?: boolean;
@@ -178,6 +190,149 @@ function pendingApprovalNotices(
   return notices;
 }
 
+interface LocalSendTarget {
+  projectId?: string;
+  sessionId?: string;
+  conversationId: string;
+}
+
+interface LocalSendResult {
+  accepted: boolean;
+  clientUserMessageId?: string;
+  turnId?: string;
+  outcome?: "queued" | "accepted";
+  queued?: boolean;
+  error?: string;
+  requestOutcome?: "rejected" | "uncertain";
+}
+
+interface LocalSendOverlay {
+  target: LocalSendTarget;
+  message: Message;
+}
+
+function localSendKey(target: LocalSendTarget, messageId: string): string {
+  return [
+    target.projectId ?? "",
+    target.sessionId ?? "",
+    target.conversationId,
+    messageId,
+  ].join("\u0000");
+}
+
+function messageMatchesLocalSend(message: Message, messageId: string): boolean {
+  return message.id === messageId || message.clientUserMessageId === messageId;
+}
+
+function shouldKeepAuthoritativeMessage(
+  existing: Message,
+  overlay: Message,
+): boolean {
+  if (
+    existing.deliveryStatus === "uncertain" &&
+    overlay.deliveryStatus === "failed"
+  ) {
+    return true;
+  }
+  if (existing.deliveryStatus === "sent") {
+    return true;
+  }
+  return (
+    existing.deliveryStatus === overlay.deliveryStatus &&
+    existing.deliveryError === overlay.deliveryError
+  );
+}
+
+function mergeLocalSendOverlays(
+  state: BrowserState,
+  overlays: Map<string, LocalSendOverlay>,
+): BrowserState {
+  let nextState = state;
+
+  for (const [key, overlay] of overlays) {
+    const applyToConversation = (conversation: Conversation): Conversation => {
+      const timelineItems = conversation.timelineItems ?? [];
+      const index = timelineItems.findIndex(
+        (item) =>
+          item.kind === "message" &&
+          messageMatchesLocalSend(item, overlay.message.clientUserMessageId!),
+      );
+      const existing =
+        index >= 0 && timelineItems[index]?.kind === "message"
+          ? timelineItems[index]
+          : undefined;
+      if (
+        existing &&
+        shouldKeepAuthoritativeMessage(existing, overlay.message)
+      ) {
+        overlays.delete(key);
+        return conversation;
+      }
+      const nextItems = timelineItems.slice();
+      if (index >= 0) {
+        const mergedMessage: Message = {
+          ...(existing as Message),
+          ...overlay.message,
+        };
+        nextItems[index] = mergedMessage;
+      } else {
+        nextItems.push(overlay.message);
+      }
+      return { ...conversation, timelineItems: nextItems };
+    };
+
+    if (overlay.target.sessionId) {
+      const sessions = nextState.temporarySessions ?? [];
+      const nextSessions = sessions.map((session) =>
+        session.id === overlay.target.sessionId &&
+        session.conversation.id === overlay.target.conversationId
+          ? {
+              ...session,
+              conversation: applyToConversation(session.conversation),
+            }
+          : session,
+      );
+      if (nextSessions !== sessions) {
+        nextState = { ...nextState, temporarySessions: nextSessions };
+      }
+      continue;
+    }
+
+    if (!overlay.target.projectId) {
+      continue;
+    }
+    nextState = {
+      ...nextState,
+      projects: nextState.projects.map((project) =>
+        project.id === overlay.target.projectId
+          ? {
+              ...project,
+              conversations: project.conversations.map((conversation) =>
+                conversation.id === overlay.target.conversationId
+                  ? applyToConversation(conversation)
+                  : conversation,
+              ),
+            }
+          : project,
+      ),
+    };
+  }
+
+  return nextState;
+}
+
+function requestOutcomeFromError(
+  error: unknown,
+): LocalSendResult["requestOutcome"] {
+  if (typeof error !== "object" || error === null) {
+    return undefined;
+  }
+  const outcome = (error as { requestOutcome?: unknown }).requestOutcome;
+  return outcome === "rejected" || outcome === "uncertain"
+    ? outcome
+    : undefined;
+}
+
 function mergeProjects(
   fixtureProjects: Project[],
   liveProjects: Project[],
@@ -239,6 +394,10 @@ function App({ demoMode = false }: AppProps) {
   const [notificationPermission, setNotificationPermission] =
     useState<BrowserNotificationPermission>(readBrowserNotificationPermission);
   const [coordinatorError, setCoordinatorError] = useState<string | null>(null);
+  const [, setSendError] = useState<string | null>(null);
+  const [conversationDrafts, setConversationDrafts] = useState<
+    Record<string, ConversationDraftState>
+  >({});
   const [systemSettingsState, setSystemSettingsState] = useState<{
     status: "loading" | "ready" | "error";
     snapshot: SystemSettingsSnapshot | null;
@@ -347,6 +506,17 @@ function App({ demoMode = false }: AppProps) {
     Record<string, LiveSendPhase>
   >({});
   const [mobileScreen, setMobileScreen] = useState<MobileScreen>("navigation");
+  const [viewportSize, setViewportSize] = useState(() => ({
+    width: typeof window === "undefined" ? 1200 : window.innerWidth,
+    height: typeof window === "undefined" ? 800 : window.innerHeight,
+  }));
+  const [desktopPanelWidth, setDesktopPanelWidth] = useState(420);
+  const [mobilePanelHeight, setMobilePanelHeight] = useState(640);
+  const [mobileViewport, setMobileViewport] = useState(() =>
+    typeof window !== "undefined"
+      ? isMobileViewport(window.innerWidth, window.innerHeight)
+      : false,
+  );
   const [selectedProjectId, setSelectedProjectId] = useState(
     fixtureState.activeProjectId,
   );
@@ -357,6 +527,9 @@ function App({ demoMode = false }: AppProps) {
     string | null
   >(null);
   const hasUserSelectedProject = useRef(false);
+  const streamGenerationRef = useRef(0);
+  const stateRefreshRequestId = useRef(0);
+  const localSendOverlays = useRef(new Map<string, LocalSendOverlay>());
   const systemSettingsRequestId = useRef(0);
   const workerPresetCatalogRequestId = useRef(0);
   const memoryRevisionByProjectId = useRef<Record<string, number>>({});
@@ -367,7 +540,7 @@ function App({ demoMode = false }: AppProps) {
         clientUserMessageId: string;
         body: string;
         dispatchMode: UserDispatchMode;
-        promise: Promise<void>;
+        promise: Promise<MessageSendOutcome | undefined>;
       }
     >(),
   );
@@ -378,69 +551,162 @@ function App({ demoMode = false }: AppProps) {
   const notificationNavigationRef = useRef<
     (notice: PendingApprovalNotice) => void
   >(() => undefined);
+  useEffect(() => {
+    const updateViewportMode = () => {
+      setMobileViewport(
+        isMobileViewport(window.innerWidth, window.innerHeight),
+      );
+      setViewportSize({ width: window.innerWidth, height: window.innerHeight });
+    };
+    updateViewportMode();
+    window.addEventListener("resize", updateViewportMode);
+    return () => window.removeEventListener("resize", updateViewportMode);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     let snapshotLoaded = false;
+    let activeGeneration = 0;
     let snapshotRequestId = 0;
-    const bufferedEvents: CoordinatorEvent[] = [];
+    let snapshotRetryAttempt = 0;
+    let snapshotRetryTimer: ReturnType<typeof setTimeout> | undefined;
+    let bufferedEvents: Array<{
+      event: CoordinatorEvent;
+      generation: number;
+    }> = [];
+
+    const clearSnapshotRetry = () => {
+      if (snapshotRetryTimer !== undefined) {
+        clearTimeout(snapshotRetryTimer);
+        snapshotRetryTimer = undefined;
+      }
+    };
+
+    const scheduleSnapshotRetry = (generation: number) => {
+      if (cancelled || generation !== activeGeneration) {
+        return;
+      }
+      clearSnapshotRetry();
+      const delay = Math.min(500 * 2 ** snapshotRetryAttempt, 5000);
+      snapshotRetryAttempt += 1;
+      snapshotRetryTimer = setTimeout(() => {
+        snapshotRetryTimer = undefined;
+        void loadSnapshot(generation);
+      }, delay);
+    };
+
+    const loadSnapshot = async (generation: number): Promise<void> => {
+      if (cancelled || generation !== activeGeneration) {
+        return;
+      }
+      const requestId = ++snapshotRequestId;
+
+      try {
+        const envelope = await fetchCoordinatorState();
+        if (
+          cancelled ||
+          generation !== activeGeneration ||
+          requestId !== snapshotRequestId
+        ) {
+          return;
+        }
+
+        snapshotLoaded = true;
+        snapshotRetryAttempt = 0;
+        clearSnapshotRetry();
+        let nextState = envelope.state;
+        const pendingEvents = bufferedEvents
+          .filter(
+            (entry) =>
+              entry.generation === generation &&
+              entry.event.revision > envelope.revision,
+          )
+          .map((entry) => entry.event)
+          .sort((left, right) => left.revision - right.revision);
+
+        for (const event of pendingEvents) {
+          nextState = applyCoordinatorEvent(nextState, event);
+        }
+        bufferedEvents = bufferedEvents.filter(
+          (entry) => entry.generation !== generation,
+        );
+
+        // A ready event identifies a new stream generation. Its snapshot is
+        // authoritative even when Coordinator revisions restarted lower.
+        setCoordinatorState(
+          mergeLocalSendOverlays(nextState, localSendOverlays.current),
+        );
+        setMemoryDocumentCache({});
+        setCoordinatorError(null);
+      } catch (error) {
+        if (
+          !cancelled &&
+          generation === activeGeneration &&
+          requestId === snapshotRequestId
+        ) {
+          setCoordinatorError(
+            error instanceof Error
+              ? error.message
+              : "Coordinator state load failed",
+          );
+          scheduleSnapshotRetry(generation);
+        }
+      }
+    };
 
     const closeStream = openCoordinatorEventStream({
-      onReady: async () => {
+      onReady: async (_revision, generation) => {
         if (cancelled) {
           return;
         }
 
-        snapshotLoaded = false;
-        const requestId = ++snapshotRequestId;
-
-        try {
-          const envelope = await fetchCoordinatorState();
-          if (cancelled || requestId !== snapshotRequestId) {
-            return;
-          }
-
-          snapshotLoaded = true;
-          let nextState = envelope.state;
-
-          const pendingEvents = bufferedEvents
-            .filter((event) => event.revision > envelope.revision)
-            .sort((left, right) => left.revision - right.revision);
-
-          for (const event of pendingEvents) {
-            nextState = applyCoordinatorEvent(nextState, event);
-          }
-          bufferedEvents.length = 0;
-
-          setCoordinatorState((current) =>
-            current && current.revision >= nextState.revision
-              ? current
-              : nextState,
-          );
-          setMemoryDocumentCache({});
-          setCoordinatorError(null);
-        } catch (error) {
-          if (!cancelled) {
-            setCoordinatorError(
-              error instanceof Error
-                ? error.message
-                : "Coordinator state load failed",
-            );
-          }
+        const nextGeneration = generation ?? activeGeneration + 1;
+        if (nextGeneration < activeGeneration) {
+          return;
         }
+        activeGeneration = nextGeneration;
+        streamGenerationRef.current = nextGeneration;
+        snapshotLoaded = false;
+        snapshotRetryAttempt = 0;
+        clearSnapshotRetry();
+        bufferedEvents =
+          generation === undefined
+            ? bufferedEvents.map((entry) => ({
+                ...entry,
+                generation: nextGeneration,
+              }))
+            : [];
+        await loadSnapshot(activeGeneration);
       },
-      onEvent: (event) => {
+      onEvent: (event, generation = activeGeneration) => {
+        if (generation !== activeGeneration) {
+          return;
+        }
         if (!snapshotLoaded) {
-          bufferedEvents.push(event);
+          bufferedEvents.push({ event, generation });
           return;
         }
 
         setCoordinatorState((current) =>
-          current ? applyCoordinatorEvent(current, event) : current,
+          current
+            ? mergeLocalSendOverlays(
+                applyCoordinatorEvent(current, event),
+                localSendOverlays.current,
+              )
+            : current,
         );
       },
       onError: (detail) => {
         if (!cancelled) {
+          snapshotLoaded = false;
+          streamGenerationRef.current = Math.max(
+            streamGenerationRef.current + 1,
+            activeGeneration + 1,
+          );
+          // Do not let a snapshot from the disconnected stream replace the
+          // state that the next stream will reconcile.
+          snapshotRequestId += 1;
+          clearSnapshotRetry();
           setCoordinatorError(detail);
         }
       },
@@ -448,6 +714,7 @@ function App({ demoMode = false }: AppProps) {
 
     return () => {
       cancelled = true;
+      clearSnapshotRetry();
       closeStream();
     };
   }, []);
@@ -765,10 +1032,99 @@ function App({ demoMode = false }: AppProps) {
     selectedView === "temporary"
       ? activeTemporarySession?.conversation
       : selectedConversation;
+  const emptyConversationDraft = useMemo<ConversationDraftState>(
+    () => ({
+      draft: "",
+      clientUserMessageId: createClientId("user-message"),
+      dispatchMode: "queue",
+    }),
+    [activeConversation?.id],
+  );
+  const activeDraftState = activeConversation
+    ? (conversationDrafts[activeConversation.id] ?? emptyConversationDraft)
+    : undefined;
+  const updateActiveDraft = (next: ConversationDraftState) => {
+    if (!activeConversation) {
+      return;
+    }
+    setConversationDrafts((current) => ({
+      ...current,
+      [activeConversation.id]: next,
+    }));
+  };
+  const clearActiveDraftIfCurrent = (input: {
+    clientUserMessageId: string;
+    body: string;
+  }) => {
+    if (!activeConversation) {
+      return;
+    }
+    setConversationDrafts((current) => {
+      const existing = current[activeConversation.id];
+      if (
+        !existing ||
+        existing.clientUserMessageId !== input.clientUserMessageId ||
+        existing.draft !== input.body
+      ) {
+        return current;
+      }
+      const next = { ...current };
+      delete next[activeConversation.id];
+      return next;
+    });
+  };
   const selectedAgent =
     activeProject && selectedConversation
       ? getAgentByConversation(activeProject, selectedConversation.id)
       : undefined;
+
+  const applyLocalSendResult = (
+    target: LocalSendTarget,
+    request: {
+      body: string;
+      clientUserMessageId: string;
+      dispatchMode: UserDispatchMode;
+    },
+    result?: LocalSendResult,
+    error?: string,
+    requestOutcome?: LocalSendResult["requestOutcome"],
+  ) => {
+    const deliveryError = error ?? result?.error;
+    const messageId =
+      result?.clientUserMessageId ?? request.clientUserMessageId;
+    const uncertain =
+      requestOutcome === "uncertain" || result?.requestOutcome === "uncertain";
+    const deliveryStatus = uncertain
+      ? ("uncertain" as const)
+      : deliveryError
+        ? ("failed" as const)
+        : result?.outcome === "queued" || result?.queued
+          ? ("queued" as const)
+          : ("sent" as const);
+    const message: Message = {
+      id: messageId,
+      authorKind: "user",
+      authorLabel: "User",
+      kind: "message",
+      body: request.body,
+      createdAt: new Date().toISOString(),
+      deliveryStatus,
+      ...(deliveryError ? { deliveryError } : {}),
+      ...(uncertain ? { requiresRetry: true } : {}),
+      clientUserMessageId: messageId,
+      dispatchMode: request.dispatchMode,
+      ...(result?.turnId ? { turnId: result.turnId } : {}),
+    };
+    localSendOverlays.current.set(localSendKey(target, messageId), {
+      target,
+      message,
+    });
+    setCoordinatorState((current) =>
+      current
+        ? mergeLocalSendOverlays(current, localSendOverlays.current)
+        : current,
+    );
+  };
 
   useEffect(() => {
     if (!activeProject || activeProject.origin !== "live") {
@@ -891,15 +1247,33 @@ function App({ demoMode = false }: AppProps) {
   }, [coordinatorState]);
 
   const refreshCoordinatorState = async () => {
+    const requestId = ++stateRefreshRequestId.current;
+    const generation = streamGenerationRef.current;
     try {
       const envelope = await fetchCoordinatorState();
-      setCoordinatorState((current) =>
-        current && current.revision >= envelope.state.revision
-          ? current
-          : envelope.state,
-      );
+      if (
+        requestId !== stateRefreshRequestId.current ||
+        generation !== streamGenerationRef.current
+      ) {
+        return;
+      }
+      setCoordinatorState((current) => {
+        if (current && current.revision > envelope.state.revision) {
+          return current;
+        }
+        return mergeLocalSendOverlays(
+          envelope.state,
+          localSendOverlays.current,
+        );
+      });
       setCoordinatorError(null);
     } catch (error) {
+      if (
+        requestId !== stateRefreshRequestId.current ||
+        generation !== streamGenerationRef.current
+      ) {
+        return;
+      }
       setCoordinatorError(
         error instanceof Error
           ? error.message
@@ -1343,6 +1717,9 @@ function App({ demoMode = false }: AppProps) {
     }
 
     if (project.origin === "live") {
+      const expandedFolderIds = project.expandedFolderIds.includes(folderId)
+        ? project.expandedFolderIds.filter((id) => id !== folderId)
+        : [...project.expandedFolderIds, folderId];
       setCoordinatorState((current) =>
         current
           ? {
@@ -1351,13 +1728,7 @@ function App({ demoMode = false }: AppProps) {
                 entry.id === projectId
                   ? {
                       ...entry,
-                      expandedFolderIds: entry.expandedFolderIds.includes(
-                        folderId,
-                      )
-                        ? entry.expandedFolderIds.filter(
-                            (id) => id !== folderId,
-                          )
-                        : [...entry.expandedFolderIds, folderId],
+                      expandedFolderIds,
                     }
                   : entry,
               ),
@@ -1536,6 +1907,10 @@ function App({ demoMode = false }: AppProps) {
   }) => {
     if (activeTemporarySession && activeConversation) {
       const sessionId = activeTemporarySession.id;
+      const sendTarget: LocalSendTarget = {
+        sessionId,
+        conversationId: activeConversation.id,
+      };
       const existingPending = pendingSendPromises.current.get(sessionId);
       if (existingPending) {
         if (
@@ -1558,8 +1933,16 @@ function App({ demoMode = false }: AppProps) {
         },
       }));
       const promise = (async () => {
+        let resultForError: LocalSendResult | undefined;
         try {
-          await sendTemporarySessionMessage(sessionId, request);
+          const result = await sendTemporarySessionMessage(sessionId, request);
+          resultForError = result;
+          if (!result.accepted) {
+            const message = result.error ?? "Message was not accepted";
+            throw new Error(message);
+          }
+          applyLocalSendResult(sendTarget, request, result);
+          setSendError(null);
           setLiveSendPhases((current) => ({
             ...current,
             [sessionId]: {
@@ -1568,13 +1951,21 @@ function App({ demoMode = false }: AppProps) {
               body: request.body,
             },
           }));
+          return result.outcome ?? (result.queued ? "queued" : "accepted");
         } catch (error) {
+          applyLocalSendResult(
+            sendTarget,
+            request,
+            resultForError,
+            error instanceof Error ? error.message : "Send message failed",
+            requestOutcomeFromError(error),
+          );
           setLiveSendPhases((current) => {
             const next = { ...current };
             delete next[sessionId];
             return next;
           });
-          setCoordinatorError(
+          setSendError(
             error instanceof Error ? error.message : "Send message failed",
           );
           throw error;
@@ -1607,7 +1998,7 @@ function App({ demoMode = false }: AppProps) {
         conversationId: selectedConversation.id,
         body: request.body,
       });
-      return;
+      return "accepted";
     }
 
     if (!selectedAgent) {
@@ -1639,13 +2030,24 @@ function App({ demoMode = false }: AppProps) {
     }));
 
     const agentId = selectedAgent.id;
+    const sendTarget: LocalSendTarget = {
+      projectId: activeProject.id,
+      conversationId: selectedConversation.id,
+    };
     const promise = (async () => {
+      let resultForError: LocalSendResult | undefined;
       try {
-        if (selectedAgent.kind === "worker") {
-          await sendWorkerMessage(agentId, request);
-        } else {
-          await sendMessage(agentId, request);
+        const result =
+          selectedAgent.kind === "worker"
+            ? await sendWorkerMessage(agentId, request)
+            : await sendMessage(agentId, request);
+        resultForError = result;
+        if (!result.accepted) {
+          const message = result.error ?? "Message was not accepted";
+          throw new Error(message);
         }
+        applyLocalSendResult(sendTarget, request, result);
+        setSendError(null);
         setLiveSendPhases((current) => ({
           ...current,
           [agentId]: {
@@ -1654,13 +2056,21 @@ function App({ demoMode = false }: AppProps) {
             body: request.body,
           },
         }));
+        return result.outcome ?? (result.queued ? "queued" : "accepted");
       } catch (error) {
+        applyLocalSendResult(
+          sendTarget,
+          request,
+          resultForError,
+          error instanceof Error ? error.message : "Send message failed",
+          requestOutcomeFromError(error),
+        );
         setLiveSendPhases((current) => {
           const next = { ...current };
           delete next[agentId];
           return next;
         });
-        setCoordinatorError(
+        setSendError(
           error instanceof Error ? error.message : "Send message failed",
         );
         throw error;
@@ -1703,6 +2113,7 @@ function App({ demoMode = false }: AppProps) {
     }
     try {
       await retryQueuedMessage(target, clientUserMessageId);
+      setSendError(null);
       await refreshCoordinatorState();
     } catch (error) {
       setCoordinatorError(
@@ -1719,6 +2130,7 @@ function App({ demoMode = false }: AppProps) {
     }
     try {
       await removeQueuedMessage(target, clientUserMessageId);
+      setSendError(null);
       await refreshCoordinatorState();
     } catch (error) {
       setCoordinatorError(
@@ -1731,20 +2143,23 @@ function App({ demoMode = false }: AppProps) {
   const handleSteerQueuedMessage = async (_clientUserMessageId: string) => {
     const target = selectedQueueTarget();
     if (!target) {
+      setCoordinatorError("Queue steer failed: No active queue target");
       return;
     }
     try {
       const results = await steerQueuedMessages(target);
       const failure = results.find((result) => !result.accepted);
-      if (failure) {
-        throw new Error(failure.error ?? "Queued steer failed");
-      }
       await refreshCoordinatorState();
+      if (failure) {
+        setCoordinatorError(
+          "Queue steer failed: " + (failure.error ?? "queued steer rejected"),
+        );
+      }
     } catch (error) {
       setCoordinatorError(
-        error instanceof Error ? error.message : "Steer queued messages failed",
+        "Queue steer failed: " +
+          (error instanceof Error ? error.message : "request failed"),
       );
-      throw error;
     }
   };
 
@@ -2036,6 +2451,23 @@ function App({ demoMode = false }: AppProps) {
     selectedArtifact.projectId === activeProject?.id,
   );
   const hasContextInspector = Boolean(contextInspectorTarget);
+  const effectiveDesktopPanelMaxWidth = Math.min(
+    640,
+    Math.max(180, Math.min(640, viewportSize.width * 0.5)),
+    Math.max(180, viewportSize.width - (hasSidebar ? 304 : 0) - 280),
+  );
+  const effectiveDesktopPanelWidth = Math.min(
+    desktopPanelWidth,
+    effectiveDesktopPanelMaxWidth,
+  );
+  const effectiveDesktopPanelMinWidth = Math.min(
+    260,
+    effectiveDesktopPanelMaxWidth,
+  );
+  const workspaceStyle = {
+    "--panel-width": `${effectiveDesktopPanelWidth}px`,
+    "--panel-min-width": `${effectiveDesktopPanelMinWidth}px`,
+  } as CSSProperties;
 
   return (
     <div className="app-shell">
@@ -2068,15 +2500,33 @@ function App({ demoMode = false }: AppProps) {
 
       <div
         className="workspace"
+        style={workspaceStyle}
         data-mobile-screen={mobileScreen}
+        data-viewport-mode={mobileViewport ? "mobile" : "desktop"}
+        data-selected-view={selectedView}
         data-has-sidebar={hasSidebar}
         data-has-memory-preview={hasMemoryPreview}
         data-has-artifact-preview={hasArtifactPreview}
         data-has-context-inspector={hasContextInspector}
       >
+        {mobileViewport &&
+        mobileScreen === "content" &&
+        selectedView === "project" &&
+        hasSidebar ? (
+          <button
+            type="button"
+            className="mobile-navigation-edge-control"
+            aria-label="Open project navigation"
+            title="Open project navigation"
+            onClick={() => setMobileScreen("navigation")}
+          >
+            <PanelLeftOpen size={18} />
+          </button>
+        ) : null}
         {selectedView === "project" && activeProject ? (
           <Sidebar
             project={activeProject}
+            promptCatalog={promptCatalogState.snapshot}
             previewDocumentId={
               activeProject.origin === "live"
                 ? (memoryPreviewDocumentId ?? undefined)
@@ -2167,6 +2617,9 @@ function App({ demoMode = false }: AppProps) {
               memoryDocumentLoadingKey === selectedDocumentCacheKey
             }
             conversation={activeConversation}
+            draftState={activeDraftState}
+            onDraftChange={updateActiveDraft}
+            onClearDraftIfCurrent={clearActiveDraftIfCurrent}
             agent={selectedView === "project" ? selectedAgent : undefined}
             modelCatalog={liveModelCatalog}
             liveSendPhase={
@@ -2176,7 +2629,10 @@ function App({ demoMode = false }: AppProps) {
                   ? liveSendPhases[selectedAgent.id]
                   : undefined
             }
-            showBackButton={mobileScreen === "content"}
+            showBackButton={
+              mobileScreen === "content" &&
+              (!mobileViewport || selectedView !== "project")
+            }
             onBack={() => setMobileScreen("navigation")}
             onOpenRepository={() => setRepositoryDialogOpen(true)}
             onOpenAddOwner={() => setOwnerDialogOpen(true)}
@@ -2244,6 +2700,7 @@ function App({ demoMode = false }: AppProps) {
             onInspectContext={() => {
               if (selectedView === "temporary" && activeTemporarySession) {
                 setMemoryPreviewDocumentId(null);
+                setSelectedArtifact(null);
                 setContextInspectorTarget({
                   kind: "temporary-session",
                   id: activeTemporarySession.id,
@@ -2251,6 +2708,7 @@ function App({ demoMode = false }: AppProps) {
                 });
               } else if (selectedAgent?.kind === "owner" && activeProject) {
                 setMemoryPreviewDocumentId(null);
+                setSelectedArtifact(null);
                 setContextInspectorTarget({
                   kind: "owner",
                   id: selectedAgent.id,
@@ -2259,6 +2717,7 @@ function App({ demoMode = false }: AppProps) {
                 });
               } else if (selectedAgent?.kind === "worker" && activeProject) {
                 setMemoryPreviewDocumentId(null);
+                setSelectedArtifact(null);
                 setContextInspectorTarget({
                   kind: "worker",
                   id: selectedAgent.id,
@@ -2284,6 +2743,13 @@ function App({ demoMode = false }: AppProps) {
                 : undefined
             }
             onClose={() => setSelectedArtifact(null)}
+            viewportMode={mobileViewport ? "mobile" : "desktop"}
+            desktopWidth={effectiveDesktopPanelWidth}
+            desktopMinWidth={effectiveDesktopPanelMinWidth}
+            desktopMaxWidth={effectiveDesktopPanelMaxWidth}
+            onDesktopWidthChange={setDesktopPanelWidth}
+            mobileHeight={mobilePanelHeight}
+            onMobileHeightChange={setMobilePanelHeight}
             onRetry={() => {
               if (!selectedArtifactCacheKey) return;
               setArtifactContentCache((current) => {
@@ -2299,6 +2765,13 @@ function App({ demoMode = false }: AppProps) {
             documentPath={previewDocument.path ?? previewDocument.name}
             loading={memoryDocumentLoadingKey === previewDocumentCacheKey}
             onClose={() => setMemoryPreviewDocumentId(null)}
+            viewportMode={mobileViewport ? "mobile" : "desktop"}
+            desktopWidth={effectiveDesktopPanelWidth}
+            desktopMinWidth={effectiveDesktopPanelMinWidth}
+            desktopMaxWidth={effectiveDesktopPanelMaxWidth}
+            onDesktopWidthChange={setDesktopPanelWidth}
+            mobileHeight={mobilePanelHeight}
+            onMobileHeightChange={setMobilePanelHeight}
           />
         ) : null}
         {contextInspectorTarget ? (
@@ -2312,9 +2785,17 @@ function App({ demoMode = false }: AppProps) {
             }
             target={contextInspectorTarget}
             onClose={() => setContextInspectorTarget(null)}
+            viewportMode={mobileViewport ? "mobile" : "desktop"}
+            desktopWidth={effectiveDesktopPanelWidth}
+            desktopMinWidth={effectiveDesktopPanelMinWidth}
+            desktopMaxWidth={effectiveDesktopPanelMaxWidth}
+            onDesktopWidthChange={setDesktopPanelWidth}
+            mobileHeight={mobilePanelHeight}
+            onMobileHeightChange={setMobilePanelHeight}
             onPreviewMemory={(documentId) => {
               if (activeProject) {
                 setContextInspectorTarget(null);
+                setSelectedArtifact(null);
                 setMemoryPreviewDocumentId(documentId);
               }
             }}

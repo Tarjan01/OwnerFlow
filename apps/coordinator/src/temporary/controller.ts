@@ -11,6 +11,7 @@ import type {
   Message,
   PersistedQueuedMessageV1,
   PersistedTemporarySessionV1,
+  PersistedUserMessageAttemptV1,
   PersistedUserMessageOutcomeV1,
   SendTemporarySessionMessageRequest,
   SendTemporarySessionMessageResponse,
@@ -60,6 +61,11 @@ import {
 import { getOwnerFlowDataDir } from "../storage/persistence";
 import type { CoordinatorLogRecord } from "../diagnostics/logger";
 import type { DeferredPromise } from "../support/deferred";
+import type {
+  QueuePauseSource,
+  QueuedMessageBatchDispatch,
+} from "../messaging/dispatch";
+import { renderSingleMessageInput } from "../messaging/render";
 
 export interface TemporarySessionRequestContext {
   requestId?: string;
@@ -67,6 +73,7 @@ export interface TemporarySessionRequestContext {
   sender?: PersistedMessageSenderV1;
   artifactReferences?: string[];
   expectedSteerTurnId?: string;
+  queuedBatch?: QueuedMessageBatchDispatch;
 }
 
 export interface TemporaryThreadContext {
@@ -145,7 +152,7 @@ export interface TemporarySessionQueueAdapter {
   persistedOutcomeResponse(
     record: PersistedUserMessageOutcomeV1,
   ): SendTemporarySessionMessageResponse;
-  pauseTarget(sessionId: string): void;
+  pauseTarget(sessionId: string, source?: QueuePauseSource): void;
   resumeTarget(sessionId: string): void;
   enqueueMessage(
     record: PersistedQueuedMessageV1,
@@ -176,6 +183,7 @@ export interface TemporarySessionControllerHost {
     emit?: boolean,
   ): TemporarySession | undefined;
   upsertTemporaryConversationItem(sessionId: string, item: TimelineItem): void;
+  projectUserMessageEcho(sessionId: string, item: TimelineItem): TimelineItem[];
   updateTemporaryConversationItem(
     sessionId: string,
     itemId: string,
@@ -572,19 +580,163 @@ export class TemporarySessionController {
     });
   }
 
+  private sendQueuedTemporaryBatch(
+    sessionId: string,
+    batch: QueuedMessageBatchDispatch,
+    inputText: string,
+    requestId?: string,
+  ): Promise<SendTemporarySessionMessageResponse> {
+    const session = this.host.getTemporarySessionById(sessionId);
+    if (!session || !session.open) {
+      return Promise.reject(new Error("Temporary session is unavailable"));
+    }
+    if (this.isClosePending(sessionId)) {
+      return Promise.reject(new Error("Temporary session is closing"));
+    }
+    if (this.hasPendingAction(sessionId)) {
+      return Promise.reject(
+        new Error("Resolve the pending action before sending a message"),
+      );
+    }
+    this.host.assertAppServerAvailable();
+    const busy = this.busySessions.get(sessionId);
+    if (busy && busy !== batch.wireRequestId) {
+      return Promise.reject(
+        new Error("Temporary session operation is already in progress"),
+      );
+    }
+
+    return this.track(
+      (async () => {
+        this.busySessions.set(sessionId, batch.wireRequestId);
+        try {
+          const lease = await this.host.acquireAppServer();
+          let threadId = session.threadId;
+          if (!threadId) {
+            const persisted =
+              this.host.getPersistedTemporarySessionById(sessionId);
+            if (!persisted) {
+              throw new Error("Persisted temporary session is missing");
+            }
+            threadId = (
+              await this.bootstrapThread(
+                sessionId,
+                session,
+                persisted,
+                lease,
+                requestId,
+              )
+            ).threadId;
+          }
+          const policy = resolveTemporarySessionPolicy(
+            session.permissions,
+            session.scratchPath,
+          );
+          const first = batch.members[0];
+          if (!first) {
+            throw new Error("Queued message batch is empty");
+          }
+          const attempt: PersistedUserMessageAttemptV1 = {
+            version: 1,
+            wireRequestId: batch.wireRequestId,
+            targetKind: "temporary-session",
+            targetId: sessionId,
+            conversationId: session.conversation.id,
+            threadId,
+            inputText,
+            members: batch.members.map((member) => ({
+              clientUserMessageId: member.clientUserMessageId,
+              body: member.body,
+              ...(member.sender ? { sender: member.sender } : {}),
+              dispatchMode: member.dispatchMode,
+              ...(member.requestedDispatchMode
+                ? { requestedDispatchMode: member.requestedDispatchMode }
+                : {}),
+              ...(member.artifactReferences
+                ? { artifactReferences: [...member.artifactReferences] }
+                : {}),
+              createdAt: member.createdAt,
+            })),
+            createdAt: nowIso(this.host.now),
+          };
+          const persisted = await batch.persistPreparedAttempt(attempt);
+          if (!persisted) {
+            throw new Error("Queued message batch changed before dispatch");
+          }
+          const result = await lease.request("turn/start", {
+            threadId,
+            clientUserMessageId: batch.wireRequestId,
+            input: [{ type: "text", text: inputText, text_elements: [] }],
+            model: session.model,
+            ...(session.effort ? { effort: session.effort } : {}),
+            sandboxPolicy: policy.sandboxPolicy,
+          });
+          const turnRecord = getRecord(getRecord(result)?.turn);
+          const turnId = getString(turnRecord?.id);
+          if (!turnId) {
+            throw new Error("Temporary turn request did not return a turn id");
+          }
+          if (turnRecord) {
+            this.applyTemporaryTurnSnapshot(sessionId, turnRecord, false);
+          }
+          this.updateSession(sessionId, {
+            status: "Running",
+            activeTurnId: turnId,
+            runtimeError: null,
+            ...(threadId !== session.threadId ? { threadId } : {}),
+          });
+          return {
+            accepted: true,
+            turnId,
+            clientUserMessageId: batch.wireRequestId,
+            dispatchMode: "queue",
+            outcome: "accepted",
+            queued: false,
+          };
+        } catch (error) {
+          const visibleMessage = formatAppServerError(error);
+          const currentSession = this.host.getTemporarySessionById(sessionId);
+          this.setStatus(
+            sessionId,
+            "Error",
+            visibleMessage,
+            currentSession?.activeTurnId,
+          );
+          if (currentSession?.activeTurnId) {
+            this.terminalErrors.set(sessionId, {
+              turnId: currentSession.activeTurnId,
+              message: visibleMessage,
+              phase: "pending",
+            });
+          }
+          await this.host.log({
+            severity: "error",
+            component: "runtime",
+            event: "temporary-session.message.failed",
+            requestId,
+            threadId: session.threadId,
+            itemId: batch.wireRequestId,
+            detail: visibleMessage,
+          });
+          if (error instanceof AppServerRequestError) {
+            throw new AppServerRequestError(
+              { ...error.info, message: visibleMessage },
+              error.requestOutcome,
+            );
+          }
+          throw new Error(visibleMessage);
+        } finally {
+          this.busySessions.delete(sessionId);
+        }
+      })(),
+    );
+  }
+
   private messageBodyForAgent(
     body: string,
     sender?: PersistedMessageSenderV1,
   ): string {
-    if (!sender) {
-      return body;
-    }
-    return (
-      (sender.kind === "owner" ? "Owner " : "Worker ") +
-      sender.name +
-      ": " +
-      body
-    );
+    return renderSingleMessageInput(body, sender);
   }
 
   private track<T>(promise: Promise<T>): Promise<T> {
@@ -790,7 +942,7 @@ export class TemporarySessionController {
         getArray(getRecord(turn)?.items),
         session.title,
         this.host.now,
-      ),
+      ).flatMap((item) => this.host.projectUserMessageEcho(sessionId, item)),
     );
     const queuedClientIds = new Set(
       this.host.queue
@@ -830,21 +982,7 @@ export class TemporarySessionController {
       getArray(turn.items),
       session.title,
       this.host.now,
-    );
-    const queuedClientIds = new Set(
-      this.host.queue
-        .listQueuedMessages(sessionId)
-        .map((record) => record.clientUserMessageId),
-    );
-    for (const item of session.conversation.timelineItems ?? []) {
-      if (
-        item.kind === "message" &&
-        item.deliveryStatus === "queued" &&
-        !queuedClientIds.has(item.clientUserMessageId ?? item.id)
-      ) {
-        this.host.removeTemporaryConversationItem(sessionId, item.id);
-      }
-    }
+    ).flatMap((item) => this.host.projectUserMessageEcho(sessionId, item));
     let nextStatus: TemporarySessionStatus;
     if (turnStatus === "inProgress") {
       nextStatus = "Running";
@@ -1385,6 +1523,14 @@ export class TemporarySessionController {
     if (!session) throw new Error("Temporary session not found");
     if (!session.open) throw new Error("Temporary session is closed");
     assertTemporarySessionScratchPath(session.scratchPath);
+    if (context.queuedBatch) {
+      return this.sendQueuedTemporaryBatch(
+        sessionId,
+        context.queuedBatch,
+        request.body,
+        context.requestId,
+      );
+    }
 
     const target = {
       sessionId,
@@ -1870,7 +2016,7 @@ export class TemporarySessionController {
           });
           if (!closed)
             throw new Error("Temporary session disappeared after close");
-          this.host.queue.pauseTarget(sessionId);
+          this.host.queue.pauseTarget(sessionId, "closing");
           const result: CloseTemporarySessionResponse = {
             accepted: true,
             session: closed,
@@ -1926,7 +2072,7 @@ export class TemporarySessionController {
         });
         if (!closed)
           throw new Error("Temporary session disappeared during close");
-        this.host.queue.pauseTarget(sessionId);
+        this.host.queue.pauseTarget(sessionId, "closing");
         const result: CloseTemporarySessionResponse = {
           accepted: true,
           session: closed,
@@ -2002,7 +2148,10 @@ export class TemporarySessionController {
       return;
     const turnStatus = getString(turn.status);
     if (matchesActiveTurn && turnStatus !== "completed") {
-      this.host.queue.pauseTarget(sessionId);
+      this.host.queue.pauseTarget(
+        sessionId,
+        turnStatus === "interrupted" ? "user-interruption" : "turn-failure",
+      );
     }
     this.applyTemporaryTurnSnapshot(sessionId, turn, false);
     if (turnStatus === "failed") {
@@ -2033,7 +2182,10 @@ export class TemporarySessionController {
     if (!session) return;
     const normalized = normalizeTemporaryThreadStatus(params.status);
     if (normalized === "Error" || normalized === "Interrupted") {
-      this.host.queue.pauseTarget(sessionId);
+      this.host.queue.pauseTarget(
+        sessionId,
+        normalized === "Interrupted" ? "user-interruption" : "turn-failure",
+      );
     }
     const errorValue = getRecord(params.error);
     if (normalized === "Error" && session.activeTurnId) {
@@ -2112,7 +2264,7 @@ export class TemporarySessionController {
       body: notice.messageText,
     });
     if (notice.method === "error" && !notice.willRetry) {
-      this.host.queue.pauseTarget(sessionId);
+      this.host.queue.pauseTarget(sessionId, "turn-failure");
       const turnId = getString(notice.params.turnId) ?? session.activeTurnId;
       if (turnId) {
         this.terminalErrors.set(sessionId, {
@@ -2197,7 +2349,7 @@ export class TemporarySessionController {
         activeTurnId: null,
         runtimeError: message,
       });
-      this.host.queue.pauseTarget(session.id);
+      this.host.queue.pauseTarget(session.id, "transport-failure");
     }
   }
 }

@@ -59,9 +59,10 @@ projects.
 Removing a retained worktree is a separate explicit operation. It verifies the
 checkout belongs to the imported repository, requires confirmation for clean
 worktrees, and requires a second confirmation before discarding dirty files.
-The branch is retained even when its worktree is removed. Automatic branch
-deletion, multi-retained-worktree selection, and multi-Owner integration are
-deferred.
+The branch is retained even when its worktree is removed. A removed worktree
+record remains audit-visible but is not adopted by a later Owner; that Owner
+gets a new managed worktree. Automatic branch deletion, multi-retained-worktree
+selection, and multi-Owner integration are deferred.
 
 ## Owner audit and source synchronization
 

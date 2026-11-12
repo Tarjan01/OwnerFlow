@@ -6,7 +6,10 @@ import type {
 } from "../project/lifecycle";
 import { getOwnerFlowResearchRepositoriesDir } from "../storage/persistence";
 import { workerPermissionForPreset } from "./permissions";
-import { renderWorkerDeveloperInstruction } from "../promptRegistry";
+import {
+  appendWorkerTemporaryDocumentsInstruction,
+  renderWorkerDeveloperInstruction,
+} from "../promptRegistry";
 import { getActiveTurnId } from "../app-server/threadContext";
 import type { JsonRecord } from "../support/json";
 import type {
@@ -23,6 +26,11 @@ export interface WorkerRecoveryControllerHost {
     ownerId: string,
     workerId: string,
     workerName: string,
+  ): Promise<string>;
+  prepareWorkerTemporaryDocuments(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
   ): Promise<string>;
   isShuttingDown(): boolean;
   beginProjectOperation(projectId: string): ProjectOperationHandle;
@@ -83,25 +91,36 @@ export class WorkerRecoveryController {
         worker.id,
         worker.name,
       );
+      const temporaryDocumentsPath =
+        await this.host.prepareWorkerTemporaryDocuments(
+          projectId,
+          worker.ownerId,
+          worker.id,
+        );
       const ownerProfile = [
         "Owner: " + owner.name,
         "Prompt: " + owner.prompt,
       ].join(String.fromCharCode(10));
-      const developerInstructions =
-        worker.developerContext?.developerInstructions ??
-        renderWorkerDeveloperInstruction({
-          ownerName: owner.name,
-          ownerProfile,
-          baseCommit: project.baseCommit ?? "unborn repository",
-          workspaceAccess: worker.workspaceAccess,
-          stagingPath,
-          researchRepositoriesPath: getOwnerFlowResearchRepositoriesDir(),
-          profilePrompt: worker.prompt,
-        });
+      const developerInstructions = worker.developerContext
+        ? appendWorkerTemporaryDocumentsInstruction(
+            worker.developerContext.developerInstructions,
+            temporaryDocumentsPath,
+          )
+        : renderWorkerDeveloperInstruction({
+            ownerName: owner.name,
+            ownerProfile,
+            baseCommit: project.baseCommit ?? "unborn repository",
+            workspaceAccess: worker.workspaceAccess,
+            stagingPath,
+            temporaryDocumentsPath,
+            researchRepositoriesPath: getOwnerFlowResearchRepositoriesDir(),
+            profilePrompt: worker.prompt,
+          });
       const permission = await workerPermissionForPreset({
         workspaceAccess: worker.workspaceAccess,
         ownerWorktreePath: owner.worktreePath,
         stagingPath,
+        temporaryDocumentsPath,
         presetId: worker.presetId,
       });
       const response = await lease.resumeThread({

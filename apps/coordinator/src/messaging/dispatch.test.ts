@@ -66,9 +66,20 @@ describe("MessageDispatchController queue visibility", () => {
       findQueuedMessage: (id: string) =>
         records.find((record) => record.clientUserMessageId === id),
       findUserMessageOutcome: () => undefined,
+      findUserMessageAttempt: () => undefined,
       listQueuedMessages: () => records,
       persistQueuedMessage: async (record: PersistedQueuedMessageV1) => {
         records.push(record);
+      },
+      persistAcceptedUserMessageOutcomes: async () => {
+        if (acceptedPersistenceFailures) {
+          throw new Error("accepted outcome persistence failed");
+        }
+      },
+      persistAcceptedQueuedMessageMarkers: async () => {
+        if (acceptedPersistenceFailures) {
+          throw new Error("accepted marker persistence failed");
+        }
       },
       persistAcceptedUserMessageOutcome: async () => {
         if (acceptedPersistenceFailures) {
@@ -81,6 +92,7 @@ describe("MessageDispatchController queue visibility", () => {
         }
       },
       updateQueuedMessageRetryState: async () => undefined,
+      updateQueuedMessagesRetryState: async () => undefined,
       removeQueuedMessage: async () => undefined,
       restoreQueuedAgentMessage: vi.fn(),
       restoreQueuedTemporaryMessage: vi.fn(),
@@ -92,6 +104,9 @@ describe("MessageDispatchController queue visibility", () => {
       recordQueuedTemporaryMessageTimeline: vi.fn(),
       removeQueuedAgentMessageTimeline: vi.fn(),
       removeQueuedTemporaryMessageTimeline: vi.fn(),
+      markQueuedMessagesSending: vi.fn(),
+      markQueuedMessagesAccepted: vi.fn(),
+      dispatchQueuedMessages: async () => ({ turnId: "turn" }),
       dispatchQueuedMessage: async () => undefined,
       dispatchSteeredQueuedMessage: async (
         record: PersistedQueuedMessageV1,
@@ -189,10 +204,10 @@ describe("MessageDispatchController queue visibility", () => {
     };
     await expect(
       controller.persistAcceptedUserMessage(acceptedOutcome),
-    ).rejects.toThrow("accepted outcome persistence failed");
+    ).rejects.toThrow("accepted marker persistence failed");
     await expect(
       controller.persistAcceptedUserMessage(acceptedOutcome),
-    ).rejects.toThrow("accepted outcome persistence failed");
+    ).rejects.toThrow("accepted marker persistence failed");
     steeredIds.length = 0;
     await expect(controller.steerQueuedMessages(target)).resolves.toMatchObject(
       [

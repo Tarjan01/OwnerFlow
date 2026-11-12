@@ -1,37 +1,46 @@
 import { X } from "lucide-react";
-import { useEffect } from "react";
 import ReactMarkdown from "react-markdown";
 import type { MemoryDocument } from "../../domain";
 import { Badge } from "../Badge";
+import { PanelHost } from "./PanelHost";
 
 export function MemoryPreview({
   memoryDocument,
   documentPath,
   loading,
   onClose,
+  viewportMode,
+  desktopWidth,
+  desktopMinWidth,
+  desktopMaxWidth,
+  onDesktopWidthChange,
+  mobileHeight,
+  onMobileHeightChange,
 }: {
   memoryDocument: MemoryDocument;
   documentPath: string;
   loading: boolean;
   onClose: () => void;
+  viewportMode?: "mobile" | "desktop";
+  desktopWidth?: number;
+  desktopMinWidth?: number;
+  desktopMaxWidth?: number;
+  onDesktopWidthChange?: (width: number) => void;
+  mobileHeight?: number;
+  onMobileHeightChange?: (height: number) => void;
 }) {
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
-      }
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose]);
-
   return (
-    <aside
+    <PanelHost
       className="memory-preview"
-      role="dialog"
-      aria-modal="false"
-      aria-label="Project Memory preview"
+      ariaLabel="Project Memory preview"
+      onClose={onClose}
+      viewportMode={viewportMode}
+      desktopWidth={desktopWidth}
+      desktopMinWidth={desktopMinWidth}
+      desktopMaxWidth={desktopMaxWidth}
+      onDesktopWidthChange={onDesktopWidthChange}
+      mobileHeight={mobileHeight}
+      onMobileHeightChange={onMobileHeightChange}
     >
       <header className="memory-preview__header">
         <div className="memory-preview__heading">
@@ -70,6 +79,6 @@ export function MemoryPreview({
           <p className="memory-preview__empty">This document is empty.</p>
         )}
       </div>
-    </aside>
+    </PanelHost>
   );
 }

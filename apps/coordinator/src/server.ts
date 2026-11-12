@@ -321,11 +321,24 @@ function parseWorkerPresetFields(value: unknown): WorkerPresetFields {
     value,
     "modelAutoCompactTokenLimit",
   );
+  const ownerDescription = value.ownerDescription;
+  if (
+    ownerDescription !== undefined &&
+    (typeof ownerDescription !== "string" ||
+      Array.from(ownerDescription.trim()).length > 600)
+  ) {
+    throw new RequestValidationError(
+      "ownerDescription must be at most 600 characters",
+    );
+  }
   return {
     name: requireNonEmptyString(value, "name"),
     model: requireNonEmptyString(value, "model"),
     effort: requireNonEmptyString(value, "effort"),
     prompt: requireNonEmptyString(value, "prompt"),
+    ...(ownerDescription === undefined
+      ? {}
+      : { ownerDescription: ownerDescription.trim() }),
     workspaceAccess,
     ...(modelContextWindow === undefined ? {} : { modelContextWindow }),
     ...(modelAutoCompactTokenLimit === undefined
@@ -431,7 +444,7 @@ function parseSendMessageRequest(value: unknown): SendMessageRequest {
   return {
     clientUserMessageId: requireNonEmptyString(value, "clientUserMessageId"),
     body: requireNonEmptyString(value, "body"),
-    dispatchMode: dispatchMode === undefined ? "queue" : dispatchMode,
+    ...(dispatchMode === undefined ? {} : { dispatchMode }),
   };
 }
 
@@ -597,10 +610,13 @@ function errorResponse(
   statusCode: number,
   message: string,
   detail?: string,
+  requestOutcome?: ApiErrorResponse["requestOutcome"],
 ): void {
-  const body: ApiErrorResponse = detail
-    ? { error: message, detail }
-    : { error: message };
+  const body: ApiErrorResponse = {
+    error: message,
+    ...(detail ? { detail } : {}),
+    ...(requestOutcome ? { requestOutcome } : {}),
+  };
   jsonResponse(response, statusCode, body);
 }
 
@@ -678,9 +694,21 @@ export async function createCoordinatorServer(
       }
 
       if (request.method === "GET" && url.pathname === "/api/state") {
-        await runtime.start();
-        await runtime.refreshGitStatuses();
-        await runtime.refreshModelCatalog();
+        let recoveryFailed = false;
+        try {
+          await runtime.start();
+        } catch (error) {
+          if (runtime.snapshot().runtime.status !== "recovery-failed") {
+            throw error;
+          }
+          recoveryFailed = true;
+        }
+        recoveryFailed ||=
+          runtime.snapshot().runtime.status === "recovery-failed";
+        if (!recoveryFailed) {
+          await runtime.refreshGitStatuses();
+          await runtime.refreshModelCatalog();
+        }
         const snapshot = runtime.snapshot();
         const state: StateEnvelope = {
           revision: snapshot.revision,
@@ -1478,7 +1506,15 @@ export async function createCoordinatorServer(
       } else if (error instanceof McpUnauthorizedError) {
         errorResponse(response, 401, "MCP session is not authorized");
       } else {
-        errorResponse(response, 500, "Coordinator request failed", message);
+        errorResponse(
+          response,
+          500,
+          "Coordinator request failed",
+          message,
+          error instanceof AppServerRequestError
+            ? error.requestOutcome
+            : undefined,
+        );
       }
     }
   });
@@ -1501,7 +1537,9 @@ export async function createCoordinatorServer(
   runtime.setMcpEndpoint(
     "http://" + endpointHost + ":" + boundPort + "/api/internal/mcp",
   );
-  void runtime.start();
+  void runtime
+    .start()
+    .catch((error: unknown) => runtime.logBackgroundStartupFailure(error));
 
   let closePromise: Promise<void> | undefined;
 

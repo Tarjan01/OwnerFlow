@@ -1,5 +1,10 @@
 import { describe, expect, test } from "vitest";
-import type { Agent, Project, TimelineItem } from "@ownerflow/shared";
+import type {
+  Agent,
+  Project,
+  TimelineActionItem,
+  TimelineItem,
+} from "@ownerflow/shared";
 import { createWorkerConversation } from "../project/state";
 import {
   projectThreadSnapshot,
@@ -46,6 +51,71 @@ function snapshotInput(): ThreadSnapshotInput {
 }
 
 describe("projectThreadSnapshot", () => {
+  test("preserves approval actions omitted from the provider thread snapshot", () => {
+    const input = snapshotInput();
+    const agent: Agent = {
+      ...input.agent,
+      kind: "worker",
+      status: "Action required",
+      activeTurnId: "turn",
+    };
+    const conversation = createWorkerConversation(
+      agent.conversationId,
+      agent.name,
+      agent.id,
+    );
+    const approval: TimelineActionItem = {
+      kind: "action",
+      actionKind: "item/commandExecution/requestApproval",
+      id: "1",
+      status: "pending",
+      title: "Command approval",
+      threadId: agent.threadId ?? "",
+      turnId: "turn",
+      itemId: "command-item",
+      startedAtMs: 1,
+      reason: null,
+      command: "pnpm test",
+      cwd: "/project",
+    };
+    input.agent = agent;
+    input.project = {
+      ...input.project,
+      agents: [agent],
+      conversations: [
+        { ...conversation, timelineItems: [approval], messages: [] },
+      ],
+    };
+    input.thread = {
+      status: { type: "active", activeFlags: ["waitingOnApproval"] },
+      turns: [
+        {
+          id: "turn",
+          status: "inProgress",
+          items: [
+            {
+              id: "command-item",
+              type: "commandExecution",
+              command: "pnpm test",
+              cwd: "/project",
+              status: "inProgress",
+            },
+          ],
+        },
+      ],
+    };
+
+    const result = projectThreadSnapshot(input);
+    const timelineItems = result.project.conversations[0]?.timelineItems ?? [];
+
+    expect(timelineItems).toContainEqual(approval);
+    expect(timelineItems.map((item) => item.id)).toEqual(["command-item", "1"]);
+    expect(result.project.agents[0]).toMatchObject({
+      status: "Action required",
+      activeTurnId: "turn",
+    });
+  });
+
   test("keeps an error for the current active turn", () => {
     const input = snapshotInput();
     input.thread = {

@@ -17,6 +17,8 @@ import type {
   DiagnosticsResponse,
 } from "../domain";
 import { Badge } from "./Badge";
+import { ProjectActivityPanel } from "./conversation/panels/ProjectActivityPanel";
+import { PanelHost } from "./preview/PanelHost";
 
 type InspectorTarget = {
   kind: "owner" | "worker" | "temporary-session";
@@ -155,6 +157,7 @@ function ContextSectionView({
             {record.value !== undefined ? (
               record.role === "developer-instruction" ||
               record.role === "profile-prompt" ||
+              record.role === "application-context" ||
               typeof record.value === "object" ? (
                 <details>
                   <summary>Show value</summary>
@@ -370,14 +373,26 @@ export function ContextInspector({
   target,
   onClose,
   onPreviewMemory,
+  viewportMode,
+  desktopWidth,
+  desktopMinWidth,
+  desktopMaxWidth,
+  onDesktopWidthChange,
+  mobileHeight,
+  onMobileHeightChange,
 }: {
   target: InspectorTarget;
   onClose: () => void;
   onPreviewMemory?: (documentId: string) => void;
+  viewportMode?: "mobile" | "desktop";
+  desktopWidth?: number;
+  desktopMinWidth?: number;
+  desktopMaxWidth?: number;
+  onDesktopWidthChange?: (width: number) => void;
+  mobileHeight?: number;
+  onMobileHeightChange?: (height: number) => void;
 }) {
-  const [tab, setTab] = useState<"context" | "history" | "diagnostics">(
-    "context",
-  );
+  const [tab, setTab] = useState<"context" | "diagnostics">("context");
   const [context, setContext] = useState<LoadState<ContextSnapshotResponse>>({
     loading: true,
     data: null,
@@ -453,20 +468,11 @@ export function ContextInspector({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [target.kind, target.id, target.threadId]);
 
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
   const sections = context.data
     ? ([
         ["Developer instruction", context.data.developerInstructions],
         ["Profile prompt", context.data.profilePrompt],
+        ["OwnerFlow application context", context.data.applicationContext],
         ["OwnerFlow inputs", context.data.runtimeInputs],
         ["Project Memory", context.data.projectMemory],
         ["Skills", context.data.skills],
@@ -493,11 +499,17 @@ export function ContextInspector({
         : { sessionId: target.id, threadId: target.threadId };
 
   return (
-    <aside
+    <PanelHost
       className="context-inspector"
-      role="dialog"
-      aria-modal="false"
-      aria-label="Agent context inspector"
+      ariaLabel="Agent context inspector"
+      onClose={onClose}
+      viewportMode={viewportMode}
+      desktopWidth={desktopWidth}
+      desktopMinWidth={desktopMinWidth}
+      desktopMaxWidth={desktopMaxWidth}
+      onDesktopWidthChange={onDesktopWidthChange}
+      mobileHeight={mobileHeight}
+      onMobileHeightChange={onMobileHeightChange}
     >
       <header className="context-inspector__header">
         <div>
@@ -516,7 +528,7 @@ export function ContextInspector({
         </button>
       </header>
       <div className="context-inspector__tabs" role="tablist">
-        {(["context", "history", "diagnostics"] as const).map((value) => (
+        {(["context", "diagnostics"] as const).map((value) => (
           <button
             type="button"
             role="tab"
@@ -524,17 +536,61 @@ export function ContextInspector({
             key={value}
             onClick={() => setTab(value)}
           >
-            {value === "context"
-              ? "Context"
-              : value === "history"
-                ? "Stored history"
-                : "Diagnostics"}
+            {value === "context" ? "Context" : "Diagnostics"}
           </button>
         ))}
       </div>
       <div className="context-inspector__body">
         {tab === "context" ? (
           <>
+            <section className="stored-history inspector-section">
+              <header className="inspector-section__header">
+                <h3>Stored history</h3>
+                {!history.data ? (
+                  <button
+                    type="button"
+                    className="command-button"
+                    disabled={history.loading}
+                    onClick={() => void loadHistory()}
+                  >
+                    {history.loading
+                      ? "Loading stored history..."
+                      : "Load stored history"}
+                  </button>
+                ) : null}
+              </header>
+              {history.error ? (
+                <>
+                  <p role="alert">{history.error}</p>
+                  <button
+                    type="button"
+                    className="command-button"
+                    onClick={() => void loadHistory()}
+                  >
+                    Retry
+                  </button>
+                </>
+              ) : null}
+              {history.data ? (
+                <>
+                  <p>Thread: {history.data.threadId ?? "Not started"}</p>
+                  <Badge
+                    label={history.data.status}
+                    tone={history.data.status === "error" ? "failed" : "status"}
+                  />
+                  {history.data.message ? <p>{history.data.message}</p> : null}
+                  {history.data.data !== undefined ? (
+                    <details>
+                      <summary>Stored history JSON</summary>
+                      <pre>{JSON.stringify(history.data.data, null, 2)}</pre>
+                    </details>
+                  ) : null}
+                </>
+              ) : null}
+            </section>
+            {target.projectId && target.kind !== "temporary-session" ? (
+              <ProjectActivityPanel projectId={target.projectId} />
+            ) : null}
             <div className="inspector-toolbar">
               <p>Persisted facts and current observations</p>
               <button
@@ -561,53 +617,10 @@ export function ContextInspector({
               />
             ))}
           </>
-        ) : tab === "history" ? (
-          <div className="stored-history">
-            {!history.data ? (
-              <button
-                type="button"
-                className="command-button"
-                disabled={history.loading}
-                onClick={() => void loadHistory()}
-              >
-                {history.loading
-                  ? "Loading stored history..."
-                  : "Load stored history"}
-              </button>
-            ) : null}
-            {history.error ? (
-              <>
-                <p role="alert">{history.error}</p>
-                <button
-                  type="button"
-                  className="command-button"
-                  onClick={() => void loadHistory()}
-                >
-                  Retry
-                </button>
-              </>
-            ) : null}
-            {history.data ? (
-              <>
-                <p>Thread: {history.data.threadId ?? "Not started"}</p>
-                <Badge
-                  label={history.data.status}
-                  tone={history.data.status === "error" ? "failed" : "status"}
-                />
-                {history.data.message ? <p>{history.data.message}</p> : null}
-                {history.data.data !== undefined ? (
-                  <details>
-                    <summary>Stored history JSON</summary>
-                    <pre>{JSON.stringify(history.data.data, null, 2)}</pre>
-                  </details>
-                ) : null}
-              </>
-            ) : null}
-          </div>
         ) : (
           <DiagnosticsPanel filters={diagnosticsFilters} />
         )}
       </div>
-    </aside>
+    </PanelHost>
   );
 }

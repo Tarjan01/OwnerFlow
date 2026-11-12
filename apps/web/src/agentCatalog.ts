@@ -1,6 +1,7 @@
 import aiOwnerPrompt from "../../../prompts/profiles/owners/ai-owner.md?raw";
 import backendOwnerPrompt from "../../../prompts/profiles/owners/backend-owner.md?raw";
 import frontendOwnerPrompt from "../../../prompts/profiles/owners/frontend-owner.md?raw";
+import codebaseExplorerWorkerPrompt from "../../../prompts/seeds/workers/codebase-explorer-worker.md?raw";
 import experimentWorkerPrompt from "../../../prompts/seeds/workers/experiment-worker.md?raw";
 import implementationWorkerPrompt from "../../../prompts/seeds/workers/implementation-worker.md?raw";
 import researchWorkerPrompt from "../../../prompts/seeds/workers/research-worker.md?raw";
@@ -66,6 +67,15 @@ export const workerPresetCatalog: readonly CatalogPreset[] = [
     seedId: "review-worker",
     origin: "builtin",
   },
+  {
+    id: "Codebase Explorer Worker",
+    kind: "worker",
+    name: "Codebase Explorer Worker",
+    prompt: codebaseExplorerWorkerPrompt.trim(),
+    workspaceAccess: "read-only",
+    seedId: "codebase-explorer-worker",
+    origin: "builtin",
+  },
 ];
 
 export function getPresetCatalog(kind: AgentKind): readonly CatalogPreset[] {
@@ -101,9 +111,21 @@ export function getPresetById(
   );
 }
 
-export function getPresetLabel(kind: AgentKind, presetId?: string): string {
+export function getPresetLabel(
+  kind: AgentKind,
+  presetId?: string,
+  catalog?: PromptCatalogSnapshot | null,
+): string {
+  const livePreset = presetId
+    ? getPresetById(kind, presetId, catalog)
+    : undefined;
+  const bundledPreset =
+    catalog === null || livePreset || !presetId
+      ? undefined
+      : getPresetById(kind, presetId);
   return presetId
-    ? (getPresetById(kind, presetId)?.name ??
+    ? (livePreset?.name ??
+        bundledPreset?.name ??
         (kind === "worker" && presetId !== "custom" ? presetId : "Custom"))
     : "Custom";
 }

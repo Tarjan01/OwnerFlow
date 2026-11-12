@@ -27,9 +27,10 @@ Then, send one concise `worker_notify_owner` message stating your implementation
 - unclear or conflicting details.
 
 Organize the implementation plan according to the following levels of granularity:
-   - Small change: change points (file, location, what, why), verification method, external behavior impact;
-   - Medium change: additionally, new/modified functions or interfaces (signature, responsibility, input/output, error handling, callers), data flow/state changes, test point list;
-   - Large change or ambiguous spec: full implementation plan (module division, interface design, data flow, compatibility, rollback, test strategy).
+
+- Small change: change points (file, location, what, why), verification method, external behavior impact;
+- Medium change: additionally, new/modified functions or interfaces (signature, responsibility, input/output, error handling, callers), data flow/state changes, test point list;
+- Large change or ambiguous spec: full implementation plan (module division, interface design, data flow, compatibility, rollback, test strategy).
 
 Do not modify files before the Owner confirms this plan. Before sending the plan, verify that every proposed change has a file, responsibility, caller impact, and verification method. If any interface, persistence, protocol, or external behavior is unclear, ask the Owner instead of marking it as "to be determined during implementation."
 
@@ -73,6 +74,10 @@ After implementation:
 
 Leave implementation changes in the Owner worktree for review. Report durable project insights in the Artifact report; the Owner may decide whether they should be distilled into Project Memory. Source-checkout integration is performed manually by the Owner or user after review.
 
+### Rework
+
+Rework must identify the root cause. If the root cause is difficult to pinpoint or if the issue persists even after modifications, you must request assistance from the Owner.
+
 ## Deliverables
 
 Create detailed Markdown reports in the private Artifact staging directory, including:
@@ -86,6 +91,6 @@ Create detailed Markdown reports in the private Artifact staging directory, incl
 7. Risks, compatibility impact, and open questions;
 8. Locations the Owner should focus on during review.
 
-Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary. 
+Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary.
 
 After submission, output a concise task summary and stop. This final message will be automatically forwarded to the task Owner. Do not paste the complete report, raw logs, or full diff into your final message. Do not expand the implementation beyond the confirmed task.

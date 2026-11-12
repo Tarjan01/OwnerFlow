@@ -168,6 +168,7 @@ function createRouterFixture() {
     },
     compaction: {
       bindTurn: () => undefined,
+      isPendingOperationTurn: () => false,
       observeTurn: async () => undefined,
       observeItem: async () => false,
       resolveProviderMarker: async () => undefined,
@@ -401,5 +402,50 @@ describe("AppServerRouter token usage notifications", () => {
       "owner-thread:snapshot-compaction-turn",
     );
     expect(fixture.values.ownerSample).toMatchObject({ freshness: "stale" });
+  });
+
+  test("serializes exact Owner token usage behind the lifecycle lane", async () => {
+    const fixture = createRouterFixture();
+    const notify = fixture.handlers.onNotification;
+    notify({
+      method: "item/completed",
+      params: {
+        threadId: "owner-thread",
+        turnId: "compact-turn",
+        item: { id: "compact-item", type: "contextCompaction" },
+      },
+    });
+    await flushNotification();
+    expect(fixture.values.invalidated).toContain("owner-thread:compact-turn");
+
+    let releaseLane!: () => void;
+    const laneBlocker = new Promise<void>((resolve) => {
+      releaseLane = resolve;
+    });
+    fixture.router.afterOwnerThreadLifecycle("owner-thread", () => laneBlocker);
+    notify({
+      method: "turn/started",
+      params: {
+        threadId: "owner-thread",
+        turn: { id: "ordinary-turn", status: "inProgress", items: [] },
+      },
+    });
+    notify({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "owner-thread",
+        turnId: "ordinary-turn",
+        tokenUsage: usage(50, 100),
+      },
+    });
+    await flushNotification();
+    expect(fixture.values.ownerSample).toBeUndefined();
+
+    releaseLane();
+    await flushNotification();
+    expect(fixture.values.ownerSample).toMatchObject({
+      turnId: "ordinary-turn",
+      freshness: "fresh",
+    });
   });
 });

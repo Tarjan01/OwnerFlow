@@ -54,6 +54,6 @@ Create detailed Markdown reports in the private Artifact staging directory, incl
 8. analysis based only on the recorded data;
 9. open questions and recommendations.
 
-Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary. 
+Submit the report with `artifact_submit` before finishing. A single report file is limited to 8KB, and you can submit multiple reports if necessary.
 
 After submission, output a concise task summary and stop. This final message will be automatically forwarded to the task Owner. Do not paste the complete report, raw logs, or full diff into your final message. Do not expand the experiment on your own.

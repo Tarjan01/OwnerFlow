@@ -206,6 +206,7 @@ function AccountSection({
       <SettingsCollapsibleSection
         title="Account and Authentication"
         status={loading ? "loading" : "error"}
+        headingLevel={3}
         message={
           loading ? "Loading account state..." : "Account state is unavailable."
         }
@@ -219,6 +220,7 @@ function AccountSection({
     <SettingsCollapsibleSection
       title="Account and Authentication"
       status={section.status}
+      headingLevel={3}
       message={section.message}
     >
       <FieldList items={section.items} />
@@ -245,6 +247,7 @@ function ModelsSection({ models }: { models: ModelCatalogState | undefined }) {
     <SettingsCollapsibleSection
       title="Models"
       status={status}
+      headingLevel={3}
       message={message}
     >
       {status === "ready" ? (
@@ -402,6 +405,7 @@ function ConfigSection({
       <SettingsCollapsibleSection
         title="Effective Configuration"
         status={loading ? "loading" : "error"}
+        headingLevel={3}
         message={
           loading
             ? "Loading effective configuration..."
@@ -417,6 +421,7 @@ function ConfigSection({
     <SettingsCollapsibleSection
       title="Effective Configuration"
       status={section.status}
+      headingLevel={3}
       message={section.message}
     >
       {section.items.length > 0 ? (
@@ -702,14 +707,19 @@ export function SystemSettingsPane({
       ) : null}
 
       <div className="settings-sections">
-        <AccountSection section={account} loading={isLoading && !snapshot} />
-        <ModelsSection models={models} />
+        <SettingsCollapsibleSection
+          title="Codex Configurations"
+          status="Read-only"
+        >
+          <AccountSection section={account} loading={isLoading && !snapshot} />
+          <ModelsSection models={models} />
+          <ConfigSection
+            section={effectiveConfig}
+            loading={isLoading && !snapshot}
+          />
+        </SettingsCollapsibleSection>
         <SkillsSection section={skills} loading={isLoading && !snapshot} />
         <McpSection section={mcpServers} loading={isLoading && !snapshot} />
-        <ConfigSection
-          section={effectiveConfig}
-          loading={isLoading && !snapshot}
-        />
         <WorkerPresetsSection
           status={workerPresetCatalogState.status}
           snapshot={workerPresetCatalogState.snapshot}

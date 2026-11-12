@@ -1,4 +1,5 @@
 import type {
+  ActivityItem,
   Conversation,
   DeliveryStatus,
   Message,
@@ -10,6 +11,73 @@ import {
   rebuildTimelineConversation,
   upsertTimelineItem as upsertSharedTimelineItem,
 } from "@ownerflow/shared";
+import { getRecord, getString, type JsonRecord } from "../support/json";
+
+function mergeMcpValues(previous: unknown, next: unknown): unknown {
+  const previousRecord =
+    getRecord(previous) && !Array.isArray(previous)
+      ? getRecord(previous)
+      : undefined;
+  const nextRecord =
+    getRecord(next) && !Array.isArray(next) ? getRecord(next) : undefined;
+  if (!previousRecord || !nextRecord) {
+    return next;
+  }
+  const merged: JsonRecord = { ...previousRecord };
+  for (const [key, value] of Object.entries(nextRecord)) {
+    merged[key] =
+      key in previousRecord
+        ? mergeMcpValues(previousRecord[key], value)
+        : value;
+  }
+  return merged;
+}
+
+function parseMcpDetail(detail: string | undefined): JsonRecord {
+  if (!detail) {
+    return { phase: "request" };
+  }
+  try {
+    const parsed = getRecord(JSON.parse(detail));
+    return parsed ?? { phase: "request", progress: detail };
+  } catch {
+    return { phase: "request", progress: detail };
+  }
+}
+
+export function mergeMcpActivityItems(
+  existing: ActivityItem,
+  incoming: ActivityItem,
+): ActivityItem {
+  const previousDetail = parseMcpDetail(existing.detail);
+  const nextDetail = parseMcpDetail(incoming.detail);
+  const mergedDetail = mergeMcpValues(previousDetail, nextDetail) as JsonRecord;
+  const hasResult = "result" in nextDetail || "result" in previousDetail;
+  mergedDetail.phase = hasResult ? "result" : (nextDetail.phase ?? "request");
+  return {
+    ...incoming,
+    body:
+      incoming.body && incoming.body !== "/" ? incoming.body : existing.body,
+    status: incoming.status ?? existing.status,
+    detail: JSON.stringify(mergedDetail, null, 2),
+  };
+}
+
+export function appendMcpActivityProgress(
+  item: ActivityItem,
+  text: string,
+): ActivityItem {
+  if (!text) {
+    return item;
+  }
+  const detail = parseMcpDetail(item.detail);
+  const previousProgress = getString(detail.progress) ?? "";
+  detail.progress = previousProgress + text;
+  return {
+    ...item,
+    detail: JSON.stringify(detail, null, 2),
+  };
+}
 
 export function rebuildConversationMessages(
   conversation: Conversation,
@@ -25,7 +93,17 @@ export function upsertTimelineItem(
   conversation: Conversation,
   item: TimelineItem,
 ): Conversation {
-  return upsertSharedTimelineItem(conversation, item);
+  const existing = (conversation.timelineItems ?? conversation.messages).find(
+    (entry) => entry.id === item.id,
+  );
+  const nextItem =
+    item.kind === "activity" &&
+    item.activityType === "mcpTool" &&
+    existing?.kind === "activity" &&
+    existing.activityType === "mcpTool"
+      ? mergeMcpActivityItems(existing, item)
+      : item;
+  return upsertSharedTimelineItem(conversation, nextItem);
 }
 
 export function updateTimelineItem(

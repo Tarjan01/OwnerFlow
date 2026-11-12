@@ -40,6 +40,7 @@ import type {
   TemporaryThreadContext,
 } from "../temporary/controller";
 import type { WorkerTerminalErrorSnapshot } from "../worker/controller";
+import type { QueuePauseSource } from "../messaging/dispatch";
 
 export interface AppServerOwnerContext {
   projectId: string;
@@ -169,6 +170,7 @@ export interface AppServerRouterHost {
   findOwnerContextByTimelineItemId(
     itemId: string,
   ): AppServerOwnerContext | undefined;
+  findOwnerTimelineItemById(itemId: string): TimelineItem | undefined;
   findSoleOwnerContext(): AppServerOwnerContext | undefined;
   findTemporaryContextFromParams(
     params: JsonRecord,
@@ -297,6 +299,11 @@ export interface AppServerRouterHost {
       threadId: string,
       turnId: string | undefined,
     ): void;
+    isPendingOperationTurn(
+      ownerId: string,
+      threadId: string,
+      turnId: string | undefined,
+    ): boolean;
     observeTurn(
       ownerId: string,
       threadId: string,
@@ -324,13 +331,22 @@ export interface AppServerRouterHost {
       projectId: string,
       agentId: string,
     ): Promise<void>;
-    pauseAgentTarget(projectId: string, agentId: string): void;
+    pauseAgentTarget(
+      projectId: string,
+      agentId: string,
+      source?: QueuePauseSource,
+    ): void;
     dispatchProjectMessages(projectId: string): void;
   };
   beginProjectOperation(projectId: string): ProjectOperationHandle;
   finishProjectOperation(operation: ProjectOperationHandle): void;
   rejectPendingProjectCloses(message: string): void;
   rejectPendingOwnerTurns(message: string): void;
+}
+
+interface OwnerThreadLifecycleLane {
+  tail: Promise<void>;
+  lastObservedTurnId?: string;
 }
 
 export class AppServerRouter {
@@ -340,6 +356,10 @@ export class AppServerRouter {
       invalidatingTurnId?: string;
       observedOrdinaryTurnId?: string;
     }
+  >();
+  private readonly ownerThreadLifecycleLanes = new Map<
+    string,
+    OwnerThreadLifecycleLane
   >();
 
   constructor(private readonly host: AppServerRouterHost) {}
@@ -402,6 +422,30 @@ export class AppServerRouter {
       return state.invalidatingTurnId === turnId;
     }
     return state.observedOrdinaryTurnId === undefined;
+  }
+
+  runOwnerThreadRequestBarrier(
+    threadId: string,
+    operation: (lastObservedTurnId: string | undefined) => void,
+  ): Promise<void> {
+    const lane = this.ownerThreadLifecycleLane(threadId);
+    return this.enqueueOwnerThreadLifecycle(lane, () => {
+      if (!this.host.isAcceptingAppServerEvents()) {
+        throw new Error("App Server is not accepting events");
+      }
+      operation(lane.lastObservedTurnId);
+    });
+  }
+
+  afterOwnerThreadLifecycle(threadId: string, operation: () => void): void {
+    const lane = this.ownerThreadLifecycleLane(threadId);
+    void this.enqueueOwnerThreadLifecycle(lane, operation).catch(
+      (error: unknown) =>
+        this.host.reportHandlerFailure(
+          "notification",
+          formatAppServerError(error),
+        ),
+    );
   }
 
   createHandlers(): AppServerHandlers {
@@ -587,12 +631,36 @@ export class AppServerRouter {
     }
   }
 
-  private async handleNotification(message: JsonRecord): Promise<void> {
+  private handleNotification(message: JsonRecord): Promise<void> {
     if (!this.host.isAcceptingAppServerEvents()) {
-      return;
+      return Promise.resolve();
     }
     const method = getString(message.method);
     const params = getRecord(message.params) ?? {};
+    const threadId = this.ownerThreadLifecycleThreadId(method, params);
+    if (threadId) {
+      const lane = this.ownerThreadLifecycleLane(threadId);
+      return this.enqueueOwnerThreadLifecycle(lane, async () => {
+        if (!this.host.isAcceptingAppServerEvents()) {
+          return;
+        }
+        const turnId = this.notificationTurnId(method, params);
+        if (turnId) {
+          lane.lastObservedTurnId = turnId;
+        }
+        await this.processNotification(method, params);
+      });
+    }
+    return this.processNotification(method, params);
+  }
+
+  private async processNotification(
+    method: string | undefined,
+    params: JsonRecord,
+  ): Promise<void> {
+    if (!this.host.isAcceptingAppServerEvents()) {
+      return;
+    }
 
     if (method === "serverRequest/resolved") {
       const requestId = normalizeRequestId(params.requestId);
@@ -696,6 +764,37 @@ export class AppServerRouter {
             getString(params.turnId) ??
             context.activeTurnId;
           const threadId = context.threadId;
+          const turnStatus = getString(thread.status);
+          const isPendingCompactionTurn =
+            method === "turn/completed" &&
+            context.ownerKind === "owner" &&
+            this.host.compaction.isPendingOperationTurn(
+              context.ownerId,
+              context.threadId ?? "",
+              turnId,
+            );
+          let terminalMessage: string | undefined;
+          if (method === "turn/completed" && context.ownerKind === "owner") {
+            if (turnStatus === "failed") {
+              const turnError = getRecord(thread.error);
+              const pendingTerminalError = this.host.owner.getTerminalError(
+                context.ownerId,
+              );
+              const safeError = turnError
+                ? getAppServerErrorInfo(turnError, "Turn failed")
+                : pendingTerminalError?.turnId === turnId
+                  ? { message: pendingTerminalError?.message ?? "Turn failed" }
+                  : { message: "Turn failed" };
+              terminalMessage = formatAppServerErrorInfo(safeError);
+            }
+            await this.host.compaction.observeTurn(
+              context.ownerId,
+              context.threadId ?? "",
+              turnId,
+              turnStatus,
+              terminalMessage,
+            );
+          }
           if (
             method === "turn/completed" &&
             context.activeTurnId !== undefined &&
@@ -703,34 +802,28 @@ export class AppServerRouter {
           ) {
             return;
           }
-          this.host.compaction.bindTurn(
-            context.ownerId,
-            threadId ?? "",
-            turnId,
-          );
-          const isPendingCompactionTurn = Boolean(
-            threadId &&
-            turnId &&
-            this.host.pendingCompactionThreadIdForTurn(turnId) === threadId,
-          );
+          const isCompactionTurn =
+            recordHasCompactionItem(thread) || isPendingCompactionTurn;
           if (
             threadId &&
             turnId &&
-            (recordHasCompactionItem(thread) || isPendingCompactionTurn) &&
+            isCompactionTurn &&
             this.rememberCompactionTurn(threadId, turnId)
           ) {
             this.host.tokenUsage.invalidateOwner(context, turnId);
           }
-          if (
-            threadId &&
-            turnId &&
-            !recordHasCompactionItem(thread) &&
-            !isPendingCompactionTurn
-          ) {
+          if (threadId && turnId && !isCompactionTurn) {
             this.rememberOrdinaryTurn(threadId, turnId);
           }
           const matchesActiveTurn =
             turnId !== undefined && context.activeTurnId === turnId;
+          if (method === "turn/started") {
+            this.host.compaction.bindTurn(
+              context.ownerId,
+              context.threadId ?? "",
+              turnId,
+            );
+          }
           if (method === "turn/completed" && context.ownerKind === "worker") {
             if (!this.host.isAcceptingAppServerEvents()) {
               return;
@@ -739,6 +832,9 @@ export class AppServerRouter {
               this.host.queue.pauseAgentTarget(
                 context.projectId,
                 context.ownerId,
+                getString(thread.status) === "interrupted"
+                  ? "user-interruption"
+                  : "turn-failure",
               );
             }
             const projectOperation = this.host.beginProjectOperation(
@@ -768,32 +864,31 @@ export class AppServerRouter {
 
           this.applyAgentTurnSnapshot(context, thread);
           if (method === "turn/completed") {
-            const turnStatus = getString(thread.status);
-            if (matchesActiveTurn && turnStatus !== "completed") {
+            if (
+              matchesActiveTurn &&
+              turnStatus !== "completed" &&
+              !isPendingCompactionTurn
+            ) {
               this.host.queue.pauseAgentTarget(
                 context.projectId,
                 context.ownerId,
+                turnStatus === "interrupted"
+                  ? "user-interruption"
+                  : "turn-failure",
               );
             }
-            let terminalMessage: string | undefined;
             if (turnStatus === "failed") {
-              const turnError = getRecord(thread.error);
-              const pendingTerminalError = this.host.owner.getTerminalError(
+              this.host.owner.setError(
                 context.ownerId,
+                terminalMessage ?? "Turn failed",
+                {
+                  clearActiveTurnId: true,
+                },
               );
-              const safeError = turnError
-                ? getAppServerErrorInfo(turnError, "Turn failed")
-                : pendingTerminalError?.turnId === turnId
-                  ? { message: pendingTerminalError?.message ?? "Turn failed" }
-                  : { message: "Turn failed" };
-              terminalMessage = formatAppServerErrorInfo(safeError);
-              this.host.owner.setError(context.ownerId, terminalMessage, {
-                clearActiveTurnId: true,
-              });
               if (turnId) {
                 this.host.owner.setTerminalError(context.ownerId, {
                   turnId,
-                  message: terminalMessage,
+                  message: terminalMessage ?? "Turn failed",
                   phase: "final",
                 });
               }
@@ -808,13 +903,6 @@ export class AppServerRouter {
             await this.host.queue.finalizeAcceptedAgentMessages(
               context.projectId,
               context.ownerId,
-            );
-            await this.host.compaction.observeTurn(
-              context.ownerId,
-              context.threadId ?? "",
-              turnId,
-              turnStatus,
-              terminalMessage,
             );
             if (turnId) {
               this.host.owner.resolveTurnWaiter(context.ownerId, turnId);
@@ -845,7 +933,13 @@ export class AppServerRouter {
           normalizedStatus === "Error" ||
           normalizedStatus === "Interrupted"
         ) {
-          this.host.queue.pauseAgentTarget(context.projectId, context.ownerId);
+          this.host.queue.pauseAgentTarget(
+            context.projectId,
+            context.ownerId,
+            normalizedStatus === "Interrupted"
+              ? "user-interruption"
+              : "turn-failure",
+          );
         }
         if (
           context.ownerKind === "worker" &&
@@ -955,7 +1049,9 @@ export class AppServerRouter {
               context.threadId ?? "",
               compactionTurnId,
               item.id,
-              method !== "item/started",
+              context.ownerKind === "owner" &&
+                method === "item/completed" &&
+                rawItem?.type === "contextCompaction",
             )
           : false;
         if (consumedByPendingCompaction) {
@@ -1100,6 +1196,43 @@ export class AppServerRouter {
           : { message: clipText(getString(params.message) ?? method) };
       const messageText = formatAppServerErrorInfo(safeError);
       const temporaryContext = this.host.findTemporaryContextFromParams(params);
+      const itemId = getString(params.itemId);
+      const existingTemporaryItem = itemId
+        ? temporaryContext?.conversation.timelineItems?.find(
+            (item) => item.id === itemId,
+          )
+        : undefined;
+      const existingOwnerItem = itemId
+        ? this.host.findOwnerTimelineItemById(itemId)
+        : undefined;
+      const knownMcpItem = [existingTemporaryItem, existingOwnerItem].some(
+        (item) => item?.kind === "activity" && item.activityType === "mcpTool",
+      );
+      if (itemId && knownMcpItem) {
+        const mcpErrorItem = normalizeThreadItem(
+          {
+            id: itemId,
+            type: "mcpToolCall",
+            server: getString(params.server) ?? "",
+            tool: getString(params.tool) ?? "",
+            error: params.error ?? { message: messageText },
+          },
+          temporaryContext?.session.title ?? context?.ownerName ?? "Owner",
+          this.host.now,
+        );
+        if (mcpErrorItem && temporaryContext) {
+          this.host.temporary.upsertItem(
+            temporaryContext.session.id,
+            mcpErrorItem,
+          );
+        } else if (mcpErrorItem && context) {
+          this.host.owner.upsertItem(
+            context.projectId,
+            context.conversationId,
+            mcpErrorItem,
+          );
+        }
+      }
       if (temporaryContext) {
         const notice: TemporaryAppServerNotice = {
           method,
@@ -1117,7 +1250,11 @@ export class AppServerRouter {
       }
       if (context) {
         if (method === "error" && !willRetry) {
-          this.host.queue.pauseAgentTarget(context.projectId, context.ownerId);
+          this.host.queue.pauseAgentTarget(
+            context.projectId,
+            context.ownerId,
+            "app-server-error",
+          );
         }
         const item: TimelineItem = {
           kind: "activity",
@@ -1159,6 +1296,69 @@ export class AppServerRouter {
         detail: (willRetry ? "will retry: " : "") + messageText,
       });
     }
+  }
+
+  private ownerThreadLifecycleThreadId(
+    method: string | undefined,
+    params: JsonRecord,
+  ): string | undefined {
+    if (method === "thread/tokenUsage/updated") {
+      const threadId = getString(params.threadId);
+      if (!threadId) {
+        return undefined;
+      }
+      const context = this.host.findOwnerContextByThreadId(threadId);
+      return context?.ownerKind === "owner" ? threadId : undefined;
+    }
+    const isLifecycleNotification =
+      method === "turn/started" ||
+      method === "turn/completed" ||
+      method === "thread/status/changed" ||
+      method === "hook/started" ||
+      method === "hook/completed" ||
+      ((method === "item/started" || method === "item/completed") &&
+        getRecord(params.item)?.type === "contextCompaction");
+    if (!isLifecycleNotification) {
+      return undefined;
+    }
+
+    const context = this.findOwnerContextFromParams(params);
+    return context?.ownerKind === "owner" ? context.threadId : undefined;
+  }
+
+  private notificationTurnId(
+    method: string | undefined,
+    params: JsonRecord,
+  ): string | undefined {
+    if (method !== "turn/started" && method !== "turn/completed") {
+      return undefined;
+    }
+    return (
+      getString(getRecord(params.turn)?.id) ??
+      getString(params.turnId) ??
+      undefined
+    );
+  }
+
+  private ownerThreadLifecycleLane(threadId: string): OwnerThreadLifecycleLane {
+    let lane = this.ownerThreadLifecycleLanes.get(threadId);
+    if (!lane) {
+      lane = { tail: Promise.resolve() };
+      this.ownerThreadLifecycleLanes.set(threadId, lane);
+    }
+    return lane;
+  }
+
+  private enqueueOwnerThreadLifecycle(
+    lane: OwnerThreadLifecycleLane,
+    operation: () => void | Promise<void>,
+  ): Promise<void> {
+    const result = lane.tail.then(operation);
+    lane.tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   }
 
   private findOwnerContextFromParams(

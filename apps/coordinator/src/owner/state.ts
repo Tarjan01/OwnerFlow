@@ -14,10 +14,16 @@ export function isOwnerTurnBusy(owner: Agent | undefined): boolean {
   );
 }
 
-export function ownerTurnSandboxPolicy(owner: Agent): JsonRecord | undefined {
+export function ownerTurnSandboxPolicy(
+  owner: Agent,
+  temporaryDocumentsPath?: string,
+): JsonRecord | undefined {
   if (owner.kind !== "owner" || !owner.worktreePath) return undefined;
   return {
     type: "workspaceWrite",
-    writableRoots: [resolve(owner.worktreePath)],
+    writableRoots: [
+      resolve(owner.worktreePath),
+      ...(temporaryDocumentsPath ? [resolve(temporaryDocumentsPath)] : []),
+    ],
   };
 }

@@ -31,6 +31,11 @@ This document records the current Worker behavior in OwnerFlow.
   changes before integration.
 - Each Worker has a private Artifact staging directory. Submitted Artifacts are
   managed by the Artifact Store and remain separate from the Worker worktree.
+- Each Worker also has a private temporary-document directory under OwnerFlow
+  application data, outside the project worktree. Each Worker gets a separate
+  writable scratch root; worktree access continues to follow `workspaceAccess`.
+  Scratch contents are temporary, must not be committed or merged, and should
+  be submitted as an Artifact when they need to be kept.
 
 ## Message delivery
 
@@ -44,9 +49,10 @@ This document records the current Worker behavior in OwnerFlow.
   submitted Artifact references. If Artifact lookup fails, it appends a short
   instruction to check with `artifact_list`. OwnerFlow does not parse a result
   schema or make an extra model call to summarize the report.
-- Queue mode is the default. `worker_send` may explicitly use `steer` to send
-  input to an active Worker turn without consuming earlier queued messages. If
-  the Worker is idle while messages are queued, new input stays behind them.
+- `worker_send` without `dispatchMode` steers an active Worker immediately. If
+  no turn is active, it enters the Worker's ordinary FIFO queue. Explicit
+  `queue` waits behind earlier messages; explicit `steer` sends to an active
+  turn without consuming earlier queued messages.
 - A matching `turn/completed: completed` event marks the end of a turn and
   allows the next FIFO message to dispatch when the target is not paused. A
   completed turn does not itself mean the Worker task is complete.
@@ -55,10 +61,18 @@ This document records the current Worker behavior in OwnerFlow.
   marked uncertain across restart. The user can explicitly send it again or
   remove it; a resend may duplicate a message that already reached Codex.
 - Coordinator cold start pauses Owner, Worker, and Temporary Session queues.
-  A valid message to that target or an explicit retry resumes only that target.
-  Project reopen, browser refresh, unrelated Agent completion, and message
-  deletion do not resume a paused queue. New Worker initial messages follow the
-  same rule.
+  After an Owner thread recovers successfully to a dispatch-ready state, its
+  recovery pause is released after startup queue reconciliation and Worker
+  progress or terminal notices can wake the Owner FIFO automatically. A notice
+  that arrives during recovery waits for that reconciliation; a notice that
+  arrives while the Owner turn is active waits for the normal turn boundary.
+  Recovery failure, an interrupted recovery snapshot, explicit interruption or
+  turn failure, transport uncertainty, and project or Worker close keep their
+  own queue pause until the corresponding explicit recovery or retry path.
+  A valid user message or explicit retry retains its existing per-target resume
+  behavior. Project reopen, browser refresh, unrelated Agent completion, and
+  message deletion do not resume a paused queue. New Worker initial messages
+  follow the same rule.
 
 ## Status and attention
 
@@ -95,9 +109,9 @@ This document records the current Worker behavior in OwnerFlow.
   explicitly interrupts a working Worker, waits for its terminal state, and
   then closes it.
 - Close archives submitted Artifacts, deletes the App Server thread, revokes
-  the Worker MCP binding, removes the staging directory, and removes the
-  Worker from active project collections. Submitted documents remain visible
-  under the archived Worker name.
+  the Worker MCP binding, removes its temporary-document directory and Artifact
+  staging directory, and removes the Worker from active project collections.
+  Submitted documents remain visible under the archived Worker name.
 - If a delivered report's active Artifact reference no longer resolves after
   close, use `artifact_list({ archived: true })` and read the returned
   `archiveReference` with `artifact_read`.

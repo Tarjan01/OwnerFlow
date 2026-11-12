@@ -6,6 +6,7 @@ export interface WorkerPermissionInput {
   workspaceAccess: WorkerWorkspaceAccess;
   ownerWorktreePath: string;
   stagingPath: string;
+  temporaryDocumentsPath: string;
   researchRepositoriesPath?: string;
 }
 
@@ -26,6 +27,7 @@ export function workerPermissionPolicy(
     input.workspaceAccess === "workspace-write"
       ? [resolve(input.ownerWorktreePath), stagingPath]
       : [stagingPath];
+  writableRoots.push(resolve(input.temporaryDocumentsPath));
   if (input.researchRepositoriesPath) {
     writableRoots.push(resolve(input.researchRepositoriesPath));
   }

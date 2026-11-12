@@ -53,6 +53,7 @@ export type ContextSource =
 export type ContextRole =
   | "developer-instruction"
   | "profile-prompt"
+  | "application-context"
   | "project-instruction"
   | "runtime-setting"
   | "skill"
@@ -93,6 +94,7 @@ export interface ContextSnapshotResponse {
   target: ContextTargetIdentity;
   developerInstructions: ContextSection;
   profilePrompt: ContextSection;
+  applicationContext: ContextSection;
   runtimeInputs: ContextSection;
   projectMemory: ContextSection;
   skills: ContextSection;
@@ -176,6 +178,7 @@ export interface ApiErrorResponse {
   error: string;
   detail?: string;
   code?: string;
+  requestOutcome?: "rejected" | "uncertain";
 }
 
 export interface RepositoryInspectionRequest {
@@ -320,6 +323,7 @@ export type WorkerPresetFields = Pick<
   | "model"
   | "effort"
   | "prompt"
+  | "ownerDescription"
   | "workspaceAccess"
   | "modelContextWindow"
   | "modelAutoCompactTokenLimit"

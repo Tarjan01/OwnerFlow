@@ -84,6 +84,9 @@ export function ContentPane({
   document,
   documentLoading,
   conversation,
+  draftState,
+  onDraftChange,
+  onClearDraftIfCurrent,
   agent,
   modelCatalog,
   liveSendPhase,
@@ -114,6 +117,9 @@ export function ContentPane({
           project={undefined}
           temporarySession={temporarySession}
           conversation={conversation}
+          draftState={draftState}
+          onDraftChange={onDraftChange}
+          onClearDraftIfCurrent={onClearDraftIfCurrent}
           modelCatalog={modelCatalog}
           liveSendPhase={liveSendPhase}
           showBackButton={showBackButton}
@@ -153,6 +159,9 @@ export function ContentPane({
         <ConversationPane
           project={project}
           conversation={conversation}
+          draftState={draftState}
+          onDraftChange={onDraftChange}
+          onClearDraftIfCurrent={onClearDraftIfCurrent}
           agent={agent}
           modelCatalog={modelCatalog}
           liveSendPhase={liveSendPhase}

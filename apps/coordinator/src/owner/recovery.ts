@@ -1,6 +1,10 @@
 import type { PersistedDeveloperContextV1 } from "@ownerflow/shared";
-import { renderOwnerDeveloperInstruction } from "../promptRegistry";
-import { getRecord, type JsonRecord } from "../support/json";
+import {
+  getArray,
+  getRecord,
+  getString,
+  type JsonRecord,
+} from "../support/json";
 
 export interface OwnerRecoveryOwner {
   id: string;
@@ -77,7 +81,14 @@ export interface OwnerRecoveryControllerHost {
     message: string,
   ): void;
 
-  dispatchNextQueuedMessage(projectId: string, ownerId: string): void;
+  dispatchNextQueuedMessage(
+    projectId: string,
+    ownerId: string,
+    options: {
+      recoveredPauseSource?: "recovered-interrupted" | "turn-failure";
+      isCurrent: () => boolean;
+    },
+  ): void;
   clearRuntimeRecoveryIfFailed(): void;
   formatAppServerError(error: unknown): string;
 }
@@ -106,16 +117,10 @@ export class OwnerRecoveryController {
     try {
       const mcpBinding = this.host.createOwnerMcpBinding(projectId, owner.id);
       this.host.discardOwnerBindings(projectId, owner.id);
-      const developerInstructions =
-        owner.developerContext?.developerInstructions ??
-        renderOwnerDeveloperInstruction({
-          ownerName: owner.name,
-          resolvedProfilePrompt: owner.prompt,
-        });
       const response = await appServer.resumeThread({
         threadId: owner.threadId,
         cwd: owner.worktreePath,
-        developerInstructions,
+        developerInstructions: "",
         ...(owner.model ? { model: owner.model } : {}),
         ...(mcpBinding ? { config: mcpBinding.config } : {}),
       });
@@ -140,20 +145,10 @@ export class OwnerRecoveryController {
         return;
       }
 
-      const developerContext = owner.developerContext
-        ? undefined
-        : {
-            developerInstructions,
-            provenance: "legacy-resume" as const,
-          };
-      if (
-        developerContext !== undefined ||
-        this.host.hasPersistedOwnerRecoveryError(projectId, owner.id)
-      ) {
+      if (this.host.hasPersistedOwnerRecoveryError(projectId, owner.id)) {
         await this.host.persistRecoveredOwner({
           projectId,
           ownerId: owner.id,
-          ...(developerContext === undefined ? {} : { developerContext }),
         });
       }
       this.host.publishRecoveredOwner({
@@ -163,7 +158,17 @@ export class OwnerRecoveryController {
         worktreePath: owner.worktreePath,
         threadId: owner.threadId,
       });
-      this.host.dispatchNextQueuedMessage(projectId, owner.id);
+      const latestTurn = getRecord(getArray(threadRecord.turns)?.at(-1));
+      const latestStatus = getString(latestTurn?.status);
+      this.host.dispatchNextQueuedMessage(projectId, owner.id, {
+        recoveredPauseSource:
+          latestStatus === "interrupted"
+            ? "recovered-interrupted"
+            : latestStatus === "failed"
+              ? "turn-failure"
+              : undefined,
+        isCurrent: () => !this.host.isShuttingDown() && appServer.isCurrent(),
+      });
       if (this.host.isShuttingDown() || !appServer.isCurrent()) {
         return;
       }

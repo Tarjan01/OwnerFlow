@@ -39,19 +39,23 @@ export function SettingsCollapsibleSection({
   status,
   message,
   children,
+  headingLevel = 2,
 }: {
   title: string;
   status: string;
   message?: string;
   children: ReactNode;
+  headingLevel?: 2 | 3;
 }) {
+  const Heading = headingLevel === 2 ? "h2" : "h3";
+
   return (
     <section className="settings-section" aria-label={title}>
       <details>
         <summary className="settings-section__summary">
           <span className="settings-section__summary-title">
             <ChevronRight size={16} aria-hidden="true" />
-            <h2>{title}</h2>
+            <Heading>{title}</Heading>
           </span>
           <Badge
             label={settingsStatusLabel(status)}

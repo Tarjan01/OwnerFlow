@@ -1,6 +1,10 @@
 import { formatAppServerError } from "../app-server/client";
 import { isRecord } from "../support/json";
 import { isUnsupportedAppServerRequestError } from "../app-server/protocol";
+import {
+  ownerContextEntries,
+  OWNERFLOW_TEMPORARY_DOCUMENT_CONTEXT_KEY,
+} from "../owner/applicationContext";
 import type {
   ContextHistoryResponse,
   ContextRecord,
@@ -43,8 +47,19 @@ export type ContextTargetSnapshot =
 export interface ContextServiceHost {
   isAppServerAvailable(): boolean;
   appServerUnavailableMessage(fallback?: string): string;
+  getOwnerContextDelivery(clientUserMessageId: string): {
+    state: "in-flight" | "accepted" | "uncertain";
+    turnId?: string;
+  };
+  getOwnerContextAdditionalContext(
+    clientUserMessageId: string,
+  ): Record<string, { kind: "application"; value: string }> | undefined;
   readThread(threadId: string): Promise<unknown>;
   getWorkerArtifactStagingPath(
+    projectId: string,
+    workerId: string,
+  ): string | undefined;
+  getWorkerTemporaryDocumentsPath(
     projectId: string,
     workerId: string,
   ): string | undefined;
@@ -205,9 +220,70 @@ export class ContextService {
 
     let developerInstructions: ContextSection;
     let profilePrompt: ContextSection;
+    let applicationContext: ContextSection;
     let runtimeInputs: ContextSection;
     let projectMemory: ContextSection;
     if (target.kind === "owner") {
+      const lifecycle = target.owner.contextLifecycle;
+      const snapshot = lifecycle?.snapshot;
+      const attemptedContext = snapshot?.clientUserMessageId
+        ? this.host.getOwnerContextAdditionalContext(
+            snapshot.clientUserMessageId,
+          )
+        : undefined;
+      const cycleTemporaryDocumentEntries = Object.entries(
+        attemptedContext ?? {},
+      ).filter(
+        ([key]) =>
+          key ===
+          `${OWNERFLOW_TEMPORARY_DOCUMENT_CONTEXT_KEY}-cycle-${lifecycle?.cycle ?? 0}`,
+      );
+      applicationContext = snapshot
+        ? contextSection("available", [
+            {
+              label: "OwnerFlow context delivery",
+              source: "ownerflow-persisted",
+              role: "application-context",
+              temporalScope: "historical-exact",
+              value: {
+                cycle: lifecycle.cycle,
+                frozenAt: snapshot.frozenAt,
+                ...(snapshot.clientUserMessageId
+                  ? {
+                      clientUserMessageId: snapshot.clientUserMessageId,
+                      ...this.host.getOwnerContextDelivery(
+                        snapshot.clientUserMessageId,
+                      ),
+                    }
+                  : { state: "awaiting-dispatch" }),
+              },
+              detail:
+                "Frozen request values. Accepted means App Server acceptance, not model consumption. Unknown delivery is not automatically reassigned.",
+            },
+            ...Object.entries(ownerContextEntries(snapshot.values)).map(
+              ([key, entry]): ContextRecord => ({
+                label: key,
+                source: "ownerflow-persisted",
+                role: "application-context",
+                temporalScope: "historical-exact",
+                value: entry.value,
+              }),
+            ),
+            ...cycleTemporaryDocumentEntries.map(
+              ([key, entry]): ContextRecord => ({
+                label: key,
+                source: "ownerflow-persisted",
+                role: "application-context",
+                temporalScope: "historical-exact",
+                value: entry.value,
+              }),
+            ),
+          ])
+        : contextSection(
+            "empty",
+            [],
+            `Cycle ${lifecycle?.cycle ?? 0} awaits its first message dispatch; no context snapshot has been frozen.`,
+          );
       const developer = target.owner.developerContext;
       developerInstructions = developer
         ? contextSection("available", [
@@ -218,9 +294,12 @@ export class ContextService {
               temporalScope: "historical-exact",
               value: developer.developerInstructions,
               detail:
-                developer.provenance === "thread-start"
+                (developer.provenance === "thread-start"
                   ? "Captured at thread start."
-                  : "Captured at OwnerFlow resume; original thread-start instruction unavailable.",
+                  : "Captured at OwnerFlow resume; original thread-start instruction unavailable.") +
+                (developer.developerInstructions
+                  ? " Historical instructions cannot be removed. Warm-loaded legacy threads may retain static configuration until cold resume."
+                  : " OwnerFlow workflow is supplied with a context-cycle message, not this empty static request."),
             },
           ])
         : contextSection(
@@ -270,6 +349,11 @@ export class ContextService {
           : "No Project Memory metadata is available.",
       );
     } else if (target.kind === "worker") {
+      applicationContext = contextSection(
+        "empty",
+        [],
+        "Owner application context does not apply to Worker threads.",
+      );
       const developer = target.worker.developerContext;
       developerInstructions = developer
         ? contextSection("available", [
@@ -314,6 +398,22 @@ export class ContextService {
               "Resolved from the stable Worker identity; legacy Worker instructions may not include this path.",
           }
         : undefined;
+      const temporaryDocumentsPath = this.host.getWorkerTemporaryDocumentsPath(
+        target.project.id,
+        target.worker.id,
+      );
+      const temporaryDocumentsRecord: ContextRecord | undefined =
+        temporaryDocumentsPath
+          ? {
+              label: "Temporary documents path",
+              source: "ownerflow-runtime",
+              role: "runtime-setting",
+              temporalScope: "current-effective",
+              value: temporaryDocumentsPath,
+              detail:
+                "Resolved from the stable Worker identity; removed when this Worker is closed.",
+            }
+          : undefined;
       runtimeInputs = contextSection("available", [
         {
           label: "Model",
@@ -344,6 +444,7 @@ export class ContextService {
           value: target.worker.workspaceAccess,
         },
         ...(stagingRecord ? [stagingRecord] : []),
+        ...(temporaryDocumentsRecord ? [temporaryDocumentsRecord] : []),
       ]);
       const memory = target.memory;
       const records = memory ? memoryContextRecords(memory) : [];
@@ -355,6 +456,11 @@ export class ContextService {
           : "No Project Memory metadata is available.",
       );
     } else {
+      applicationContext = contextSection(
+        "empty",
+        [],
+        "Owner application context does not apply to temporary sessions.",
+      );
       developerInstructions = contextSection("available", [
         {
           label: "Rendered developer instruction",
@@ -434,6 +540,7 @@ export class ContextService {
       target: identity,
       developerInstructions,
       profilePrompt,
+      applicationContext,
       runtimeInputs,
       projectMemory,
       skills: dynamicSection(skills, (skill) => ({

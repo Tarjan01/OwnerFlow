@@ -140,6 +140,16 @@ export interface WorkerControllerHost {
     workerId: string,
     workerName: string,
   ): Promise<void>;
+  prepareWorkerTemporaryDocuments(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+  ): Promise<string>;
+  removeWorkerTemporaryDocuments(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+  ): Promise<void>;
   assertAcceptingRequests(): void;
   assertProjectLifecycleAllowsMutation(projectId: string): void;
   isShuttingDown(): boolean;
@@ -276,6 +286,14 @@ export interface WorkerControllerHost {
   log(record: CoordinatorLogRecord): Promise<void>;
 }
 
+function resolveWorkerSendRequest(
+  request: SendMessageRequest,
+): SendMessageRequest {
+  return request.dispatchMode === undefined
+    ? { ...request, dispatchMode: "steer" }
+    : request;
+}
+
 export class WorkerController {
   private readonly creationController: WorkerCreationController;
   private readonly recoveryController: WorkerRecoveryController;
@@ -314,6 +332,8 @@ export class WorkerController {
           workerId,
           workerName,
         ),
+      removeWorkerTemporaryDocuments: (projectId, ownerId, workerId) =>
+        this.host.removeWorkerTemporaryDocuments(projectId, ownerId, workerId),
       commitWorkerClosed: (input) => this.host.commitWorkerClosed(input),
       beginProjectOperation: (projectId) =>
         this.host.beginProjectOperation(projectId),
@@ -403,6 +423,10 @@ export class WorkerController {
           workerId,
           workerName,
         ),
+      prepareWorkerTemporaryDocuments: (projectId, ownerId, workerId) =>
+        this.host.prepareWorkerTemporaryDocuments(projectId, ownerId, workerId),
+      removeWorkerTemporaryDocuments: (projectId, ownerId, workerId) =>
+        this.host.removeWorkerTemporaryDocuments(projectId, ownerId, workerId),
       beginProjectOperation: (projectId) =>
         this.host.beginProjectOperation(projectId),
       finishProjectOperation: (operation) =>
@@ -453,6 +477,8 @@ export class WorkerController {
           workerId,
           workerName,
         ),
+      prepareWorkerTemporaryDocuments: (projectId, ownerId, workerId) =>
+        this.host.prepareWorkerTemporaryDocuments(projectId, ownerId, workerId),
       isShuttingDown: () => this.host.isShuttingDown(),
       acquireWorkerRecoveryTransport: (projectId, ownerId, workerId) =>
         this.host.acquireWorkerRecoveryTransport(projectId, ownerId, workerId),
@@ -582,7 +608,7 @@ export class WorkerController {
     }
     const result = await this.host.dispatchWorkerUserMessage(
       workerId,
-      request,
+      resolveWorkerSendRequest(request),
       {
         ...context,
       },

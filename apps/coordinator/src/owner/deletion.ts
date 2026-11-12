@@ -51,7 +51,7 @@ export interface OwnerDeletionControllerHost {
   getProjectGitRoots(projectId: string): OwnerDeletionGitRoots | undefined;
 
   assertProjectLifecycleAllowsMutation(projectId: string): void;
-  hasPendingActionForOwner(ownerId: string): boolean;
+  hasPendingActionForOwnerTree(ownerId: string): boolean;
   hasPendingCompactionForOwner(ownerId: string): boolean;
   assertOwnerMutationAvailable(ownerId: string): void;
   beginProjectOperation(projectId: string): ProjectOperationHandle;
@@ -82,6 +82,10 @@ export interface OwnerDeletionControllerHost {
     retainedWorktree: PersistedRetainedWorktreeV1;
     deletion: PersistedOwnerDeletionV1;
   }): Promise<void>;
+  removeOwnerTemporaryDocuments(
+    projectId: string,
+    ownerId: string,
+  ): Promise<void>;
   publishOwnerDetach(input: {
     projectId: string;
     ownerId: string;
@@ -223,7 +227,7 @@ export class OwnerDeletionController {
         "Interrupt and finish the active Owner operation before deleting the Owner",
       );
     }
-    if (this.host.hasPendingActionForOwner(ownerId)) {
+    if (this.host.hasPendingActionForOwnerTree(ownerId)) {
       throw new Error(
         "Resolve the pending Action Required before deleting the Owner",
       );
@@ -418,6 +422,8 @@ export class OwnerDeletionController {
       }
       this.host.discardWorkerBindings(projectId, worker.id);
     }
+
+    await this.host.removeOwnerTemporaryDocuments(projectId, ownerId);
 
     const retainedWorktree = snapshot.retainedWorktree;
     const initialDeletion: PersistedOwnerDeletionV1 = {

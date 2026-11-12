@@ -5,6 +5,7 @@ import type {
   ArtifactDocumentMetadata,
 } from "../../domain";
 import { Badge } from "../Badge";
+import { PanelHost } from "./PanelHost";
 
 export function ArtifactPreview({
   artifact,
@@ -13,6 +14,13 @@ export function ArtifactPreview({
   error,
   onClose,
   onRetry,
+  viewportMode,
+  desktopWidth,
+  desktopMinWidth,
+  desktopMaxWidth,
+  onDesktopWidthChange,
+  mobileHeight,
+  onMobileHeightChange,
 }: {
   artifact: ArtifactDocumentMetadata | ArtifactArchiveMetadata;
   markdown?: string;
@@ -20,13 +28,26 @@ export function ArtifactPreview({
   error?: string;
   onClose: () => void;
   onRetry: () => void;
+  viewportMode?: "mobile" | "desktop";
+  desktopWidth?: number;
+  desktopMinWidth?: number;
+  desktopMaxWidth?: number;
+  onDesktopWidthChange?: (width: number) => void;
+  mobileHeight?: number;
+  onMobileHeightChange?: (height: number) => void;
 }) {
   return (
-    <aside
+    <PanelHost
       className="memory-preview"
-      role="dialog"
-      aria-modal="false"
-      aria-label="Worker Artifact preview"
+      ariaLabel="Worker Artifact preview"
+      onClose={onClose}
+      viewportMode={viewportMode}
+      desktopWidth={desktopWidth}
+      desktopMinWidth={desktopMinWidth}
+      desktopMaxWidth={desktopMaxWidth}
+      onDesktopWidthChange={onDesktopWidthChange}
+      mobileHeight={mobileHeight}
+      onMobileHeightChange={onMobileHeightChange}
     >
       <header className="memory-preview__header">
         <div className="memory-preview__heading">
@@ -66,6 +87,6 @@ export function ArtifactPreview({
           <p className="memory-preview__empty">This document is empty.</p>
         )}
       </div>
-    </aside>
+    </PanelHost>
   );
 }

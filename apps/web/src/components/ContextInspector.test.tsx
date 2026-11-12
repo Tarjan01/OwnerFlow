@@ -1,5 +1,6 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type { ReactNode } from "react";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import * as coordinator from "../coordinator";
 import type { ContextSnapshotResponse, DiagnosticsResponse } from "../domain";
@@ -15,9 +16,26 @@ vi.mock("../coordinator", () => ({
   fetchWorkerContextHistory: vi.fn(),
 }));
 
+vi.mock("./preview/PanelHost", () => ({
+  PanelHost: ({
+    ariaLabel,
+    children,
+  }: {
+    ariaLabel: string;
+    children: ReactNode;
+  }) => (
+    <aside role="dialog" aria-label={ariaLabel}>
+      {children}
+    </aside>
+  ),
+}));
+
 const fetchOwnerContextMock = vi.mocked(coordinator.fetchOwnerContext);
 const fetchOwnerHistoryMock = vi.mocked(coordinator.fetchOwnerContextHistory);
 const fetchDiagnosticsMock = vi.mocked(coordinator.fetchDiagnostics);
+const fetchTemporarySessionContextMock = vi.mocked(
+  coordinator.fetchTemporarySessionContext,
+);
 const fetchWorkerContextMock = vi.mocked(coordinator.fetchWorkerContext);
 const fetchWorkerHistoryMock = vi.mocked(coordinator.fetchWorkerContextHistory);
 
@@ -39,6 +57,7 @@ function context(name: string): ContextSnapshotResponse {
     },
     developerInstructions: section,
     profilePrompt: { status: "empty", records: [] },
+    applicationContext: { status: "empty", records: [] },
     runtimeInputs: { status: "empty", records: [] },
     projectMemory: { status: "empty", records: [] },
     skills: { status: "empty", records: [] },
@@ -102,7 +121,7 @@ describe("ContextInspector", () => {
     expect(screen.queryAllByText("A")).toHaveLength(0);
   });
 
-  test("does not request history until clicked and clears it on target change", async () => {
+  test("keeps history loading in Context and clears it on target change", async () => {
     fetchOwnerContextMock.mockResolvedValue(context("A"));
     fetchOwnerHistoryMock.mockResolvedValue({
       threadId: "thread-A",
@@ -118,7 +137,6 @@ describe("ContextInspector", () => {
     );
     await waitFor(() => expect(fetchOwnerContextMock).toHaveBeenCalled());
     expect(fetchOwnerHistoryMock).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("tab", { name: "Stored history" }));
     await user.click(
       screen.getByRole("button", { name: "Load stored history" }),
     );
@@ -162,6 +180,29 @@ describe("ContextInspector", () => {
           temporalScope: "current-effective",
           value: "/data/staging/worker-1",
         },
+        {
+          label: "Temporary documents path",
+          source: "ownerflow-runtime",
+          role: "runtime-setting",
+          temporalScope: "current-effective",
+          value: "/data/temp/worker-1",
+          detail: "Removed when this Worker is closed.",
+        },
+      ],
+    };
+    response.applicationContext = {
+      status: "available",
+      records: [
+        {
+          label: "OwnerFlow application context",
+          source: "ownerflow-persisted",
+          role: "application-context",
+          temporalScope: "historical-exact",
+          value:
+            "OwnerFlow context cycle=2; segment=1\nProject: Example\nWorker: Researcher [Running]",
+          detail:
+            "Frozen request values. Accepted means App Server acceptance, not model consumption.",
+        },
       ],
     };
     fetchOwnerContextMock.mockResolvedValue(response);
@@ -184,14 +225,29 @@ describe("ContextInspector", () => {
       ),
     ).toBeInTheDocument();
     expect(
-      screen.getByText(
+      screen.getAllByText(
         /OwnerFlow runtime · runtime-setting · Current\/effective/,
+      ),
+    ).toHaveLength(2);
+    expect(screen.getByText("/data/temp/worker-1")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /OwnerFlow persisted · application-context · Historical exact/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Accepted means App Server acceptance, not model consumption/,
       ),
     ).toBeInTheDocument();
     await user.click(screen.getAllByText("Show value")[0]);
     expect(screen.getAllByText("Owner A").length).toBeGreaterThan(0);
     await user.click(screen.getAllByText("Show value")[1]);
     expect(screen.getByText("Exact profile text")).toBeInTheDocument();
+    await user.click(screen.getAllByText("Show value")[2]);
+    expect(
+      screen.getByText(/Worker: Researcher \[Running\]/),
+    ).toBeInTheDocument();
     expect(
       screen.getByRole("heading", {
         name: "Provider-managed instructions",
@@ -236,7 +292,6 @@ describe("ContextInspector", () => {
         onClose={() => undefined}
       />,
     );
-    await user.click(screen.getByRole("tab", { name: "Stored history" }));
     await user.click(
       screen.getByRole("button", { name: "Load stored history" }),
     );
@@ -261,13 +316,20 @@ describe("ContextInspector", () => {
     const user = userEvent.setup();
     render(
       <ContextInspector
-        target={{ kind: "worker", id: "worker-a", threadId: "thread-worker-a" }}
+        target={{
+          kind: "worker",
+          id: "worker-a",
+          projectId: "project-a",
+          threadId: "thread-worker-a",
+        }}
         onClose={() => undefined}
       />,
     );
 
     await waitFor(() => expect(fetchWorkerContextMock).toHaveBeenCalled());
-    await user.click(screen.getByRole("tab", { name: "Stored history" }));
+    expect(
+      screen.getByRole("region", { name: "Project Activity" }),
+    ).toBeInTheDocument();
     await user.click(
       screen.getByRole("button", { name: "Load stored history" }),
     );
@@ -275,6 +337,91 @@ describe("ContextInspector", () => {
     await waitFor(() => expect(fetchWorkerHistoryMock).toHaveBeenCalled());
     expect(fetchOwnerContextMock).not.toHaveBeenCalled();
     expect(fetchOwnerHistoryMock).not.toHaveBeenCalled();
+  });
+
+  test("places Project Activity inside the Owner Inspector and refreshes it", async () => {
+    fetchOwnerContextMock.mockResolvedValue(context("Owner A"));
+    fetchDiagnosticsMock.mockResolvedValue({
+      records: [
+        {
+          timestamp: "2026-08-28T00:00:00.000Z",
+          severity: "info",
+          component: "runtime",
+          event: "mcp.memory.operation",
+          projectId: "project-a",
+          ownerId: "owner-a",
+          operation: "read",
+          actorKind: "owner",
+          actorId: "owner-a",
+          relativePath: "FlowMemory/note.md",
+          outcome: "succeeded",
+        },
+      ],
+      skippedRecordCount: 0,
+      omittedRawTraceCount: 0,
+      scannedByteCount: 10,
+      tailWindowBytes: 256,
+    });
+    const user = userEvent.setup();
+    render(
+      <ContextInspector
+        target={{
+          kind: "owner",
+          id: "owner-a",
+          projectId: "project-a",
+          threadId: "thread-a",
+        }}
+        onClose={() => undefined}
+      />,
+    );
+
+    const activity = await screen.findByRole("region", {
+      name: "Project Activity",
+    });
+    expect(screen.getByRole("tab", { name: "Context" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(screen.queryByRole("tab", { name: "Stored history" })).toBeNull();
+    await user.click(within(activity).getByText("Project Activity"));
+    await waitFor(() =>
+      expect(fetchDiagnosticsMock).toHaveBeenCalledWith({
+        projectId: "project-a",
+        limit: 100,
+      }),
+    );
+    expect(
+      within(activity).getByText(/FlowMemory\/note\.md/),
+    ).toBeInTheDocument();
+    await user.click(
+      within(activity).getByRole("button", {
+        name: "Refresh Project Activity",
+      }),
+    );
+    await waitFor(() => expect(fetchDiagnosticsMock).toHaveBeenCalledTimes(2));
+  });
+
+  test("does not render Project Activity for a temporary session", async () => {
+    fetchTemporarySessionContextMock.mockResolvedValue(
+      context("Scratch") as ContextSnapshotResponse,
+    );
+    render(
+      <ContextInspector
+        target={{
+          kind: "temporary-session",
+          id: "session-a",
+          threadId: "thread-session-a",
+        }}
+        onClose={() => undefined}
+      />,
+    );
+    await waitFor(() =>
+      expect(fetchTemporarySessionContextMock).toHaveBeenCalled(),
+    );
+    expect(
+      screen.queryByRole("region", { name: "Project Activity" }),
+    ).toBeNull();
+    expect(fetchDiagnosticsMock).not.toHaveBeenCalled();
   });
 
   test("links Project Memory records to the existing preview callback", async () => {

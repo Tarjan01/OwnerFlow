@@ -128,6 +128,27 @@ describe("app-server client", () => {
     expect(onExit).not.toHaveBeenCalled();
   });
 
+  test("starts app-server with native multi-agent mode disabled", () => {
+    const child = createFakeChild();
+    spawnMock.mockReturnValue(
+      child as unknown as ChildProcessWithoutNullStreams,
+    );
+
+    const client = new AppServerClient({
+      onRequest: vi.fn(),
+      onNotification: vi.fn(),
+      onProtocolError: vi.fn(),
+      onExit: vi.fn(),
+    });
+
+    expect(spawnMock).toHaveBeenCalledWith(
+      "codex",
+      ["app-server", "--stdio", "--disable", "multi_agent"],
+      expect.objectContaining({ stdio: ["pipe", "pipe", "pipe"] }),
+    );
+    client.stop();
+  });
+
   test("routes server requests and rejects all outstanding calls with the child exit reason", async () => {
     const child = createFakeChild();
     const onRequest = vi.fn();

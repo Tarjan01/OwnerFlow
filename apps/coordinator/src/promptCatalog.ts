@@ -1,4 +1,6 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   MEMORY_TOOL_NAMES,
@@ -12,6 +14,7 @@ import {
   type PromptCatalogSnapshot,
   type WorkerPreset,
 } from "@ownerflow/shared";
+import { getOwnerFlowDataDir } from "./storage/persistence";
 
 export const promptRoot = (relativePath: string): string =>
   fileURLToPath(new URL("../../../prompts/" + relativePath, import.meta.url));
@@ -95,14 +98,73 @@ const definitions: PromptDefinition[] = [
 
 const definitionsById = new Map(definitions.map((entry) => [entry.id, entry]));
 
-function readDefinition(definition: PromptDefinition): PromptCatalogEntry {
+interface PersistedPromptCatalogV1 {
+  version: 1;
+  prompts: Record<string, string>;
+}
+
+function promptCatalogPath(): string {
+  return join(getOwnerFlowDataDir(), "prompt.json");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function readPromptOverrides(): Record<string, string> {
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(promptCatalogPath(), "utf8")) as unknown;
+  } catch (error) {
+    if (isRecord(error) && "code" in error && error.code === "ENOENT") {
+      return {};
+    }
+    throw error;
+  }
+
+  if (!isRecord(value) || value.version !== 1 || !isRecord(value.prompts)) {
+    throw new Error("Prompt catalog is invalid");
+  }
+
+  const prompts: Record<string, string> = {};
+  for (const [promptId, text] of Object.entries(value.prompts)) {
+    if (!definitionsById.has(promptId) || typeof text !== "string") {
+      throw new Error("Prompt catalog contains an invalid prompt");
+    }
+    const normalizedText = text.trim();
+    if (!normalizedText) {
+      throw new Error("Prompt catalog contains an empty prompt");
+    }
+    prompts[promptId] = normalizedText;
+  }
+  return prompts;
+}
+
+function writePromptOverrides(prompts: Record<string, string>): void {
+  const filePath = promptCatalogPath();
+  const temporaryPath = join(
+    dirname(filePath),
+    ".prompt-" + randomUUID() + ".json",
+  );
+  mkdirSync(dirname(filePath), { recursive: true });
+  const catalog: PersistedPromptCatalogV1 = { version: 1, prompts };
+  writeFileSync(temporaryPath, JSON.stringify(catalog, null, 2), "utf8");
+  renameSync(temporaryPath, filePath);
+}
+
+function readDefinition(
+  definition: PromptDefinition,
+  overrides: Record<string, string>,
+): PromptCatalogEntry {
   return {
     id: definition.id,
     kind: definition.kind,
     role: definition.role,
     label: definition.label,
     path: "prompts/" + definition.relativePath,
-    text: readFileSync(promptRoot(definition.relativePath), "utf8").trim(),
+    text:
+      overrides[definition.id] ??
+      readFileSync(promptRoot(definition.relativePath), "utf8").trim(),
   };
 }
 
@@ -118,7 +180,10 @@ export function readPrompt(promptId: string): string {
   if (!definition) {
     throw new Error("Unknown prompt: " + promptId);
   }
-  return readFileSync(promptRoot(definition.relativePath), "utf8").trim();
+  return (
+    readPromptOverrides()[promptId] ??
+    readFileSync(promptRoot(definition.relativePath), "utf8").trim()
+  );
 }
 
 export function writePrompt(
@@ -139,14 +204,19 @@ export function writePrompt(
   if (!nextText) {
     throw new Error("Prompt text must not be empty");
   }
-  writeFileSync(promptRoot(definition.relativePath), nextText + "\n", "utf8");
-  return readDefinition(definition);
+  const overrides = readPromptOverrides();
+  overrides[promptId] = nextText;
+  writePromptOverrides(overrides);
+  return readDefinition(definition, overrides);
 }
 
 export function getPromptCatalog(
   workerPresets: WorkerPreset[],
 ): PromptCatalogSnapshot {
-  const entries = definitions.map(readDefinition);
+  const overrides = readPromptOverrides();
+  const entries = definitions.map((definition) =>
+    readDefinition(definition, overrides),
+  );
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   return {
     entries,

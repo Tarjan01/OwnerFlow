@@ -201,6 +201,7 @@ export interface WorkerPreset {
   model: string;
   effort: string;
   prompt: string;
+  ownerDescription?: string;
   workspaceAccess: WorkerWorkspaceAccess;
   modelContextWindow?: number;
   modelAutoCompactTokenLimit?: number;
@@ -214,6 +215,7 @@ export interface WorkerPresetSummary {
   name: string;
   model: string;
   effort: string;
+  ownerDescription?: string;
   workspaceAccess: WorkerWorkspaceAccess;
   modelContextWindow?: number;
   modelAutoCompactTokenLimit?: number;
@@ -227,6 +229,7 @@ export interface PendingWorkerPresetDraft {
   model: string;
   effort: string;
   prompt: string;
+  ownerDescription?: string;
   workspaceAccess: WorkerWorkspaceAccess;
   modelContextWindow?: number;
   modelAutoCompactTokenLimit?: number;

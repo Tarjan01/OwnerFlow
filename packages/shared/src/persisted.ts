@@ -36,6 +36,32 @@ export interface PersistedQueuedMessageV1 {
   error?: string;
   outcomeUnknown?: boolean;
   acceptedTurnId?: string;
+  latestAttemptId?: string;
+}
+
+export interface PersistedUserMessageAttemptMemberV1 extends Pick<
+  PersistedQueuedMessageV1,
+  | "clientUserMessageId"
+  | "body"
+  | "sender"
+  | "dispatchMode"
+  | "requestedDispatchMode"
+  | "artifactReferences"
+  | "createdAt"
+> {}
+
+export interface PersistedUserMessageAttemptV1 {
+  version: 1;
+  wireRequestId: string;
+  targetKind: PersistedUserMessageTargetKindV1;
+  targetId: string;
+  projectId?: string;
+  conversationId: string;
+  threadId?: string;
+  inputText: string;
+  additionalContext?: Record<string, { kind: "application"; value: string }>;
+  members: PersistedUserMessageAttemptMemberV1[];
+  createdAt: string;
 }
 
 export interface PersistedUserMessageOutcomeV1 {
@@ -52,6 +78,7 @@ export interface PersistedUserMessageOutcomeV1 {
   outcome: "accepted";
   turnId?: string;
   createdAt: string;
+  latestAttemptId?: string;
 }
 
 export interface PersistedTemporarySessionV1 {
@@ -93,6 +120,16 @@ export interface PersistedCompactionMarkerV1 {
   ownerId: string;
   threadId: string;
   createdAt: string;
+  completed?: true;
+}
+
+export interface PersistedOwnerContextLifecycleV1 {
+  cycle: number;
+  snapshot?: {
+    frozenAt: string;
+    values: string[];
+    clientUserMessageId?: string;
+  };
 }
 
 export type OwnerDeleteWorktreeMode = "keep" | "remove";
@@ -125,6 +162,7 @@ export interface PersistedOwnerV1 {
   worktreeOrigin?: OwnerWorktreeOrigin;
   recoveryError?: string;
   developerContext?: PersistedDeveloperContextV1;
+  contextLifecycle?: PersistedOwnerContextLifecycleV1;
 }
 
 export interface PersistedWorkerV1 {
@@ -174,5 +212,6 @@ export interface PersistedStateV1 {
   ownerDeletions?: Array<PersistedOwnerDeletionV1>;
   temporarySessions?: Array<PersistedTemporarySessionV1>;
   queuedMessages?: Array<PersistedQueuedMessageV1>;
+  userMessageAttempts?: Array<PersistedUserMessageAttemptV1>;
   userMessageOutcomes?: Array<PersistedUserMessageOutcomeV1>;
 }
