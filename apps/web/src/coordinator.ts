@@ -126,6 +126,10 @@ export async function fetchCoordinatorState(): ApiResult<StateEnvelope> {
   );
 }
 
+export async function repairCoordinatorRecovery(): ApiResult<StateEnvelope> {
+  return requestJson<StateEnvelope>("/api/recovery/repair", {});
+}
+
 export async function fetchCoordinatorSettings(): ApiResult<SystemSettingsEnvelope> {
   return getJson<SystemSettingsEnvelope>(
     "/api/settings",

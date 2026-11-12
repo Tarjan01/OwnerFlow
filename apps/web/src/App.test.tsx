@@ -39,6 +39,7 @@ vi.mock("./coordinator", () => ({
   deleteOwner: vi.fn(),
   createTemporarySession: vi.fn(),
   fetchCoordinatorState: vi.fn(),
+  repairCoordinatorRecovery: vi.fn(),
   fetchCoordinatorSettings: vi.fn(),
   fetchPromptCatalog: vi.fn(),
   fetchWorkerPresetCatalog: vi.fn(),
@@ -6007,6 +6008,92 @@ describe("OwnerFlow live shell", () => {
       screen.getByRole("button", { name: /Frontend Owner/ }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+  });
+
+  test("offers Repair only for a supported Coordinator recovery and applies the repaired snapshot", async () => {
+    const user = userEvent.setup();
+    currentEnvelope = createEnvelope([]);
+    currentEnvelope.state.runtime = {
+      status: "recovery-failed",
+      message: "Persisted project recovery failed",
+      repair: { kind: "worker-initial-message-conflict", messageCount: 2 },
+    };
+    let finishRepair!: (value: StateEnvelope) => void;
+    vi.mocked(coordinator.repairCoordinatorRecovery).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishRepair = resolve;
+        }),
+    );
+    render(<App />);
+    const repair = await screen.findByRole("button", { name: "Repair" });
+    await user.click(repair);
+    expect(screen.getByRole("button", { name: "Repairing…" })).toBeDisabled();
+    expect(coordinator.repairCoordinatorRecovery).toHaveBeenCalledTimes(1);
+    currentEnvelope = createEnvelope([]);
+    currentEnvelope.revision += 10;
+    currentEnvelope.state.revision = currentEnvelope.revision;
+    await act(async () => finishRepair(currentEnvelope));
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: /Repair/ }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByText("Persisted project recovery failed"),
+    ).not.toBeInTheDocument();
+  });
+
+  test.each(["recovery-failed", "error"] as const)(
+    "hides Repair for unsupported %s errors",
+    async (status) => {
+      const project = createLiveProjectWithOwner();
+      currentEnvelope = createEnvelope([project], project.id);
+      currentEnvelope.state.runtime = {
+        status,
+        message: "Unsupported Coordinator failure",
+      };
+      render(<App />);
+      await screen.findByText("Unsupported Coordinator failure");
+      expect(
+        screen.queryByRole("button", { name: "Repair" }),
+      ).not.toBeInTheDocument();
+    },
+  );
+
+  test("refreshes repair capability after failure and keeps the error visible", async () => {
+    const user = userEvent.setup();
+    currentEnvelope = createEnvelope([]);
+    currentEnvelope.state.runtime = {
+      status: "recovery-failed",
+      message: "Persisted project recovery failed",
+      repair: { kind: "worker-initial-message-conflict", messageCount: 1 },
+    };
+    vi.mocked(coordinator.repairCoordinatorRecovery).mockImplementation(
+      async () => {
+        currentEnvelope = {
+          ...currentEnvelope,
+          revision: 10,
+          state: {
+            ...currentEnvelope.state,
+            revision: 10,
+            runtime: {
+              status: "recovery-failed",
+              message: "Persisted project recovery failed",
+            },
+          },
+        };
+        throw new Error("Repair no longer available");
+      },
+    );
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Repair" }));
+    expect(
+      (await screen.findAllByText("Repair no longer available")).length,
+    ).toBeGreaterThan(0);
+    expect(
+      screen.queryByRole("button", { name: "Repair" }),
+    ).not.toBeInTheDocument();
   });
 
   test("failed Owner deletion keeps the Owner visible and retryable", async () => {
