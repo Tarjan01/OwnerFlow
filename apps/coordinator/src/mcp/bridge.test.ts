@@ -169,6 +169,48 @@ function registerWorkerToken(
 }
 
 describe("McpBridgeController", () => {
+  test("keeps creation operation identities out of the model-facing MCP result", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const internalId = "mcp:create_worker:owner-a:private-session:6";
+    const controller = new McpBridgeController(
+      {
+        ...host,
+        createWorker: async (_projectId, _ownerId, request) => {
+          expect(request.clientCreateWorkerId).toBe(internalId);
+          return {
+            accepted: true,
+            project,
+            worker: {
+              ...project.workers![0]!,
+              clientCreateWorkerId: internalId,
+            },
+            clientCreateWorkerId: internalId,
+          };
+        },
+      },
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+    const result = await controller.handleBridgeRequest(token, {
+      operation: "create_worker",
+      requestId: "private-session:6",
+      preset: "Review Worker",
+      task: "Review",
+      message: "Review input",
+    });
+    expect(result).toEqual({
+      accepted: true,
+      worker: {
+        task: project.workers![0]!.task,
+        name: project.workers![0]!.name,
+        createdAt: project.workers![0]!.createdAt,
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain(internalId);
+    expect(JSON.stringify(result)).not.toContain("private-session");
+  });
+
   test("exposes Worker preset owner descriptions through MCP list and read", async () => {
     const preset: WorkerPreset = {
       recordId: "preset-research",

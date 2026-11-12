@@ -9,6 +9,73 @@ function response(body: unknown, status = 200): Response {
   });
 }
 
+test("scopes create and close operation IDs per MCP session without exposing them in tool input or output", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const options = {
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message: Record<string, unknown>) => writes.push(message),
+    fetchImpl: async (_input: unknown, init?: RequestInit) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return response({ accepted: true, worker: { name: "Alice" } });
+    },
+  };
+  const first = new McpServerSession(options);
+  const second = new McpServerSession(options);
+  const create = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: {
+      name: "create_worker",
+      arguments: {
+        preset: "Review Worker",
+        task: "Review",
+        message: "Start review",
+      },
+    },
+  });
+  await first.handleLine(create);
+  await first.handleLine(create);
+  await second.handleLine(create);
+  expect(requests[0]?.requestId).toMatch(/^[0-9a-f-]{36}:6$/);
+  expect(requests[0]?.requestId).toBe(requests[1]?.requestId);
+  expect(requests[2]?.requestId).not.toBe(requests[0]?.requestId);
+  const close = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: { name: "worker_close", arguments: { name: "Alice" } },
+  });
+  await first.handleLine(close);
+  await second.handleLine(close);
+  expect(requests[3]?.requestId).not.toBe(requests[4]?.requestId);
+  for (let index = 0; index < requests.length; index += 1) {
+    expect(writes[index]?.id).toBe(index < 3 ? 6 : 7);
+    expect(JSON.stringify(writes[index])).not.toContain(
+      String(requests[index]?.requestId),
+    );
+  }
+  await first.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/list" }),
+  );
+  const tools = (
+    writes.at(-1)?.result as {
+      tools: Array<{
+        name: string;
+        inputSchema: { properties: Record<string, unknown> };
+      }>;
+    }
+  ).tools;
+  for (const tool of tools.filter(
+    (entry) => entry.name === "create_worker" || entry.name === "worker_close",
+  )) {
+    expect(tool.inputSchema.properties).not.toHaveProperty("requestId");
+    expect(tool.inputSchema.properties).not.toHaveProperty("sessionId");
+  }
+});
+
 test("implements MCP initialize, tools/list, and read tool framing", async () => {
   const writes: Array<Record<string, unknown>> = [];
   const session = new McpServerSession({
@@ -330,7 +397,7 @@ test("forwards Worker tool arguments and the MCP request id", async () => {
       systemPrompt: "Inspect current API behavior.",
       task: "Inspect the API",
       message: "Inspect current API behavior.",
-      requestId: "11",
+      requestId: expect.stringMatching(/^[0-9a-f-]{36}:11$/),
     },
     { operation: "worker_list", stage: "execute" },
     {
@@ -575,7 +642,7 @@ test("accepts dynamic preset names without a static enum", async () => {
       preset: "New User Preset",
       task: "Inspect",
       message: "Inspect the code.",
-      requestId: "16",
+      requestId: expect.stringMatching(/^[0-9a-f-]{36}:16$/),
     },
   ]);
   expect(writes[0]).toMatchObject({

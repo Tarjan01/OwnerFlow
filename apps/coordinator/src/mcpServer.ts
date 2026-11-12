@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
@@ -215,6 +216,7 @@ function approvalWasAccepted(value: unknown): boolean {
 }
 
 export class McpServerSession {
+  private readonly sessionId = randomUUID();
   private readonly fetchImpl: typeof fetch;
   private readonly requestTimeoutMs: number;
   private readonly allowedToolNames: readonly McpToolName[];
@@ -412,7 +414,7 @@ export class McpServerSession {
         : {}),
       ...(requestId !== undefined &&
       (toolName === "create_worker" || toolName === "worker_close")
-        ? { requestId: String(requestId) }
+        ? { requestId: this.sessionId + ":" + requestId }
         : {}),
       ...(requestId !== undefined && toolName === "sync_owner_to_source"
         ? { requestId: String(requestId) }
