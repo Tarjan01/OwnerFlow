@@ -6,6 +6,7 @@ import type {
   TimelineActionItem,
   TimelineItem,
 } from "./api";
+import { upsertTimelineItem } from "./timeline";
 
 function upsertProject(
   projects: Array<Project>,
@@ -35,41 +36,18 @@ function upsertConversation(
   };
 }
 
-function upsertTimelineItem(
+function updateConversationTokenUsage(
   conversation: Conversation,
-  item: TimelineItem,
+  latestTokenUsage: CoordinatorEvent["latestTokenUsage"],
 ): Conversation {
-  const timelineItems = conversation.timelineItems ?? [];
-  let index = timelineItems.findIndex((entry) => entry.id === item.id);
-
-  if (
-    index === -1 &&
-    item.kind === "message" &&
-    item.authorKind === "user" &&
-    item.clientUserMessageId
-  ) {
-    index = timelineItems.findIndex(
-      (entry) =>
-        entry.kind === "message" &&
-        entry.authorKind === "user" &&
-        (entry.id === item.clientUserMessageId ||
-          entry.clientUserMessageId === item.clientUserMessageId),
-    );
+  if (latestTokenUsage === null) {
+    const { latestTokenUsage: _latestTokenUsage, ...withoutTokenUsage } =
+      conversation;
+    return withoutTokenUsage;
   }
-
-  if (index === -1) {
-    return {
-      ...conversation,
-      timelineItems: [...timelineItems, item],
-    };
-  }
-
-  const next = timelineItems.slice();
-  next[index] = item;
-  return {
-    ...conversation,
-    timelineItems: next,
-  };
+  return latestTokenUsage === undefined
+    ? conversation
+    : { ...conversation, latestTokenUsage };
 }
 
 function upsertActionItem(
@@ -171,6 +149,39 @@ export function applyCoordinatorEvent(
               upsertTimelineItem(conversation, event.item as TimelineItem),
           );
         }),
+      };
+    case "conversation.tokenUsage.changed":
+      if (event.sessionId && event.conversationId) {
+        return {
+          ...state,
+          revision: event.revision,
+          temporarySessions: (state.temporarySessions ?? []).map((session) =>
+            session.id === event.sessionId &&
+            session.conversation.id === event.conversationId
+              ? {
+                  ...session,
+                  conversation: updateConversationTokenUsage(
+                    session.conversation,
+                    event.latestTokenUsage,
+                  ),
+                }
+              : session,
+          ),
+        };
+      }
+      return {
+        ...state,
+        revision: event.revision,
+        projects: state.projects.map((project) =>
+          project.id === event.projectId && event.conversationId
+            ? upsertConversation(project, event.conversationId, (conversation) =>
+                updateConversationTokenUsage(
+                  conversation,
+                  event.latestTokenUsage,
+                ),
+              )
+            : project,
+        ),
       };
     case "action.changed":
       if (event.sessionId && event.conversationId && event.item) {

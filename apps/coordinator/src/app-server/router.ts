@@ -1,6 +1,9 @@
 import type {
   Agent,
+  ConversationTokenUsageSample,
   PersistedCompactionMarkerV1,
+  ProviderTokenUsage,
+  ProviderTokenUsageBreakdown,
   TimelineActionItem,
   TimelineItem,
 } from "@ownerflow/shared";
@@ -20,6 +23,7 @@ import {
   getBoolean,
   getRecord,
   getRequestIdValue,
+  getNumber,
   getString,
   normalizeRequestId,
   type JsonRecord,
@@ -63,6 +67,84 @@ interface AppServerTransportFailure {
   stopCapturedTransport(): void;
 }
 
+const TOKEN_USAGE_BREAKDOWN_FIELDS = [
+  "totalTokens",
+  "inputTokens",
+  "cachedInputTokens",
+  "cacheWriteInputTokens",
+  "outputTokens",
+  "reasoningOutputTokens",
+] as const;
+
+function normalizeTokenUsageBreakdown(
+  value: unknown,
+): ProviderTokenUsageBreakdown | undefined {
+  const record = getRecord(value);
+  if (!record) {
+    return undefined;
+  }
+  const values = TOKEN_USAGE_BREAKDOWN_FIELDS.map((field) =>
+    getNumber(record[field]),
+  );
+  if (values.some((entry) => entry === undefined || !Number.isFinite(entry))) {
+    return undefined;
+  }
+  return {
+    totalTokens: values[0]!,
+    inputTokens: values[1]!,
+    cachedInputTokens: values[2]!,
+    cacheWriteInputTokens: values[3]!,
+    outputTokens: values[4]!,
+    reasoningOutputTokens: values[5]!,
+  };
+}
+
+function normalizeTokenUsage(
+  params: JsonRecord,
+  receiptTime: string,
+): ConversationTokenUsageSample | undefined {
+  const threadId = getString(params.threadId);
+  const turnId = getString(params.turnId);
+  const rawUsage = getRecord(params.tokenUsage);
+  if (!threadId || !turnId || !rawUsage) {
+    return undefined;
+  }
+  const total = normalizeTokenUsageBreakdown(rawUsage.total);
+  const last = normalizeTokenUsageBreakdown(rawUsage.last);
+  const modelContextWindow =
+    rawUsage.modelContextWindow === null
+      ? null
+      : getNumber(rawUsage.modelContextWindow);
+  if (
+    !total ||
+    !last ||
+    (modelContextWindow !== null &&
+      (modelContextWindow === undefined ||
+        !Number.isFinite(modelContextWindow)))
+  ) {
+    return undefined;
+  }
+  const tokenUsage: ProviderTokenUsage = {
+    total,
+    last,
+    modelContextWindow,
+  };
+  return {
+    threadId,
+    turnId,
+    tokenUsage,
+    receiptTime,
+    freshness: "fresh",
+  };
+}
+
+function recordHasCompactionItem(record: JsonRecord): boolean {
+  return (getArray(record.items) ?? []).some((item) => {
+    const itemRecord = getRecord(item);
+    return getString(itemRecord?.type) === "contextCompaction";
+  });
+}
+
 export interface AppServerRouterHost {
   isAcceptingAppServerEvents(): boolean;
   now: () => Date;
@@ -94,6 +176,18 @@ export interface AppServerRouterHost {
   findTemporaryContextByThreadId(
     threadId: string,
   ): TemporaryThreadContext | undefined;
+  tokenUsage: {
+    recordOwner(
+      context: AppServerOwnerContext,
+      sample: ConversationTokenUsageSample,
+    ): void;
+    recordTemporary(
+      context: TemporaryThreadContext,
+      sample: ConversationTokenUsageSample,
+    ): void;
+    invalidateOwner(context: AppServerOwnerContext, turnId: string): void;
+    invalidateTemporary(context: TemporaryThreadContext, turnId: string): void;
+  };
   pendingCompactionThreadIdForTurn(turnId: string): string | undefined;
   pendingCompactionThreadIdForItem(itemId: string): string | undefined;
 
@@ -240,7 +334,75 @@ export interface AppServerRouterHost {
 }
 
 export class AppServerRouter {
+  private readonly tokenUsageThreadState = new Map<
+    string,
+    {
+      invalidatingTurnId?: string;
+      observedOrdinaryTurnId?: string;
+    }
+  >();
+
   constructor(private readonly host: AppServerRouterHost) {}
+
+  private threadTokenUsageState(threadId: string): {
+    invalidatingTurnId?: string;
+    observedOrdinaryTurnId?: string;
+  } {
+    const current = this.tokenUsageThreadState.get(threadId);
+    if (current) {
+      return current;
+    }
+    const created = {};
+    this.tokenUsageThreadState.set(threadId, created);
+    return created;
+  }
+
+  private rememberCompactionTurn(threadId: string, turnId: string): boolean {
+    const state = this.threadTokenUsageState(threadId);
+    if (state.invalidatingTurnId === turnId) {
+      return false;
+    }
+    state.invalidatingTurnId = turnId;
+    state.observedOrdinaryTurnId = undefined;
+    return true;
+  }
+
+  private rememberOrdinaryTurn(threadId: string, turnId: string): void {
+    const state = this.threadTokenUsageState(threadId);
+    if (state.invalidatingTurnId === turnId) {
+      return;
+    }
+    state.observedOrdinaryTurnId = turnId;
+  }
+
+  private acceptsTokenUsage(threadId: string, turnId: string): boolean {
+    const state = this.tokenUsageThreadState.get(threadId);
+    return (
+      state === undefined ||
+      state.invalidatingTurnId === undefined ||
+      state.observedOrdinaryTurnId === turnId
+    );
+  }
+
+  private canObserveCompactionItem(
+    threadId: string,
+    turnId: string,
+    activeTurnId: string | undefined,
+    pendingTurn: boolean,
+    pendingItem: boolean,
+  ): boolean {
+    if (pendingTurn || pendingItem || activeTurnId === turnId) {
+      return true;
+    }
+    const state = this.tokenUsageThreadState.get(threadId);
+    if (!state) {
+      return true;
+    }
+    if (state.invalidatingTurnId !== undefined) {
+      return state.invalidatingTurnId === turnId;
+    }
+    return state.observedOrdinaryTurnId === undefined;
+  }
 
   createHandlers(): AppServerHandlers {
     return {
@@ -449,6 +611,29 @@ export class AppServerRouter {
       return;
     }
 
+    if (method === "thread/tokenUsage/updated") {
+      const threadId = getString(params.threadId);
+      const turnId = getString(params.turnId);
+      if (!threadId || !turnId || !this.acceptsTokenUsage(threadId, turnId)) {
+        return;
+      }
+      const sample = normalizeTokenUsage(params, nowIso(this.host.now));
+      if (!sample) {
+        return;
+      }
+      const temporaryContext =
+        this.host.findTemporaryContextByThreadId(threadId);
+      if (temporaryContext) {
+        this.host.tokenUsage.recordTemporary(temporaryContext, sample);
+        return;
+      }
+      const context = this.host.findOwnerContextByThreadId(threadId);
+      if (context) {
+        this.host.tokenUsage.recordOwner(context, sample);
+      }
+      return;
+    }
+
     if (
       method === "thread/started" ||
       method === "turn/started" ||
@@ -462,12 +647,25 @@ export class AppServerRouter {
           getString(thread.id) ??
           getString(params.turnId) ??
           temporaryContext.session.activeTurnId;
+        const threadId = temporaryContext.session.threadId;
         if (
           method === "turn/completed" &&
           temporaryContext.session.activeTurnId !== undefined &&
           turnId !== temporaryContext.session.activeTurnId
         ) {
           return;
+        }
+        if (method !== "thread/started" && threadId && turnId) {
+          if (recordHasCompactionItem(thread)) {
+            if (this.rememberCompactionTurn(threadId, turnId)) {
+              this.host.tokenUsage.invalidateTemporary(
+                temporaryContext,
+                turnId,
+              );
+            }
+          } else {
+            this.rememberOrdinaryTurn(threadId, turnId);
+          }
         }
         const matchesActiveTurn =
           turnId !== undefined &&
@@ -497,6 +695,7 @@ export class AppServerRouter {
             getString(thread.id) ??
             getString(params.turnId) ??
             context.activeTurnId;
+          const threadId = context.threadId;
           if (
             method === "turn/completed" &&
             context.activeTurnId !== undefined &&
@@ -504,13 +703,34 @@ export class AppServerRouter {
           ) {
             return;
           }
-          const matchesActiveTurn =
-            turnId !== undefined && context.activeTurnId === turnId;
           this.host.compaction.bindTurn(
             context.ownerId,
-            context.threadId ?? "",
+            threadId ?? "",
             turnId,
           );
+          const isPendingCompactionTurn = Boolean(
+            threadId &&
+            turnId &&
+            this.host.pendingCompactionThreadIdForTurn(turnId) === threadId,
+          );
+          if (
+            threadId &&
+            turnId &&
+            (recordHasCompactionItem(thread) || isPendingCompactionTurn) &&
+            this.rememberCompactionTurn(threadId, turnId)
+          ) {
+            this.host.tokenUsage.invalidateOwner(context, turnId);
+          }
+          if (
+            threadId &&
+            turnId &&
+            !recordHasCompactionItem(thread) &&
+            !isPendingCompactionTurn
+          ) {
+            this.rememberOrdinaryTurn(threadId, turnId);
+          }
+          const matchesActiveTurn =
+            turnId !== undefined && context.activeTurnId === turnId;
           if (method === "turn/completed" && context.ownerKind === "worker") {
             if (!this.host.isAcceptingAppServerEvents()) {
               return;
@@ -652,6 +872,35 @@ export class AppServerRouter {
         this.host.now,
       );
       if (temporaryContext) {
+        const rawItem = getRecord(params.item);
+        const compactionTurnId =
+          getString(params.turnId) ??
+          getString(rawItem?.turnId) ??
+          temporaryContext.session.activeTurnId;
+        const isCompactionItem =
+          temporaryItem?.kind === "activity" &&
+          temporaryItem.activityType === "compaction";
+        if (
+          isCompactionItem &&
+          temporaryContext.session.threadId &&
+          compactionTurnId &&
+          this.canObserveCompactionItem(
+            temporaryContext.session.threadId,
+            compactionTurnId,
+            temporaryContext.session.activeTurnId,
+            false,
+            false,
+          ) &&
+          this.rememberCompactionTurn(
+            temporaryContext.session.threadId,
+            compactionTurnId,
+          )
+        ) {
+          this.host.tokenUsage.invalidateTemporary(
+            temporaryContext,
+            compactionTurnId,
+          );
+        }
         if (temporaryItem) {
           this.host.temporary.upsertItem(
             temporaryContext.session.id,
@@ -671,7 +920,35 @@ export class AppServerRouter {
           item.kind === "activity" && item.activityType === "compaction";
         const rawItem = getRecord(params.item);
         const compactionTurnId =
-          getString(params.turnId) ?? getString(rawItem?.turnId) ?? undefined;
+          getString(params.turnId) ??
+          getString(rawItem?.turnId) ??
+          context.activeTurnId;
+        const pendingCompactionTurn = Boolean(
+          context.threadId &&
+          compactionTurnId &&
+          this.host.pendingCompactionThreadIdForTurn(compactionTurnId) ===
+            context.threadId,
+        );
+        const pendingCompactionItem = Boolean(
+          context.threadId &&
+          this.host.pendingCompactionThreadIdForItem(item.id) ===
+            context.threadId,
+        );
+        if (
+          isCompactionItem &&
+          context.threadId &&
+          compactionTurnId &&
+          this.canObserveCompactionItem(
+            context.threadId,
+            compactionTurnId,
+            context.activeTurnId,
+            pendingCompactionTurn,
+            pendingCompactionItem,
+          ) &&
+          this.rememberCompactionTurn(context.threadId, compactionTurnId)
+        ) {
+          this.host.tokenUsage.invalidateOwner(context, compactionTurnId);
+        }
         const consumedByPendingCompaction = isCompactionItem
           ? await this.host.compaction.observeItem(
               context.ownerId,

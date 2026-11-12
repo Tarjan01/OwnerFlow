@@ -34,6 +34,7 @@ import type {
   RetryQueuedMessageResponse,
   SendMessageRequest,
   SendMessageResponse,
+  SteerQueuedMessagesResponse,
   SendTemporarySessionMessageRequest,
   SendTemporarySessionMessageResponse,
   ResumeTemporarySessionRequest,
@@ -158,6 +159,12 @@ function parseContextRefresh(url: URL): boolean {
 function parseNoQuery(url: URL): void {
   if (Array.from(url.searchParams.keys()).length > 0) {
     throw new RequestValidationError("Query parameters are not supported");
+  }
+}
+
+function parseEmptyObjectRequest(value: unknown): void {
+  if (!isRecord(value) || Object.keys(value).length > 0) {
+    throw new RequestValidationError("Request body must be an empty object");
   }
 }
 
@@ -1045,6 +1052,20 @@ export async function createCoordinatorServer(
       const temporaryQueueActionMatch = url.pathname.match(
         /^\/api\/(?:temporary-sessions|sessions)\/([^/]+)\/messages\/([^/]+)\/(retry|remove|resend)$/,
       );
+      const temporarySteerQueueMatch = url.pathname.match(
+        /^\/api\/(?:temporary-sessions|sessions)\/([^/]+)\/messages\/steer-queue$/,
+      );
+      if (request.method === "POST" && temporarySteerQueueMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        parseEmptyObjectRequest(await readJsonBody(request));
+        const result = await runtime.steerQueuedMessages(
+          "temporary-session",
+          decodeURIComponent(temporarySteerQueueMatch[1] ?? ""),
+        );
+        jsonResponse(response, 200, result as SteerQueuedMessagesResponse);
+        return;
+      }
       if (request.method === "POST" && temporaryQueueActionMatch) {
         parseNoQuery(url);
         await runtime.start();
@@ -1197,6 +1218,20 @@ export async function createCoordinatorServer(
       const ownerQueueActionMatch = url.pathname.match(
         /^\/api\/owners\/([^/]+)\/messages\/([^/]+)\/(retry|remove|resend)$/,
       );
+      const ownerSteerQueueMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/messages\/steer-queue$/,
+      );
+      if (request.method === "POST" && ownerSteerQueueMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        parseEmptyObjectRequest(await readJsonBody(request));
+        const result = await runtime.steerQueuedMessages(
+          "agent",
+          decodeURIComponent(ownerSteerQueueMatch[1] ?? ""),
+        );
+        jsonResponse(response, 200, result as SteerQueuedMessagesResponse);
+        return;
+      }
       if (request.method === "POST" && ownerQueueActionMatch) {
         parseNoQuery(url);
         await runtime.start();
@@ -1250,6 +1285,20 @@ export async function createCoordinatorServer(
       const workerQueueActionMatch = url.pathname.match(
         /^\/api\/workers\/([^/]+)\/messages\/([^/]+)\/(retry|remove|resend)$/,
       );
+      const workerSteerQueueMatch = url.pathname.match(
+        /^\/api\/workers\/([^/]+)\/messages\/steer-queue$/,
+      );
+      if (request.method === "POST" && workerSteerQueueMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        parseEmptyObjectRequest(await readJsonBody(request));
+        const result = await runtime.steerQueuedMessages(
+          "agent",
+          decodeURIComponent(workerSteerQueueMatch[1] ?? ""),
+        );
+        jsonResponse(response, 200, result as SteerQueuedMessagesResponse);
+        return;
+      }
       if (request.method === "POST" && workerQueueActionMatch) {
         parseNoQuery(url);
         await runtime.start();

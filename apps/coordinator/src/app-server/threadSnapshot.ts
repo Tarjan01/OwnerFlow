@@ -5,6 +5,7 @@ import type {
   Project,
   TimelineItem,
 } from "@ownerflow/shared";
+import { reconcileQueuedTimeline } from "@ownerflow/shared";
 import {
   createCompactionActivity,
   createOwnerConversation,
@@ -44,6 +45,7 @@ export interface ThreadSnapshotInput {
   rejectedCompaction?: RejectedCompactionOwnerState;
   compactionMarkers: readonly PersistedCompactionMarkerV1[];
   pendingCompaction: boolean;
+  queuedClientUserMessageIds: ReadonlySet<string>;
   isRejectedCompactionItem: (itemId: string) => boolean;
   attributeMessage: (item: TimelineItem) => TimelineItem;
 }
@@ -54,6 +56,7 @@ function projectThreadConversation(
   conversation: Conversation | undefined,
 ): Conversation {
   const { agent } = input;
+  const queuedClientUserMessageIds = input.queuedClientUserMessageIds;
   const snapshotItems = turns.flatMap((turn) =>
     normalizeSnapshotItems({
       turn: getRecord(turn),
@@ -101,21 +104,54 @@ function projectThreadConversation(
           !snapshotItemIds.has(item.id),
       ),
     );
+    const preservedItemIds = new Set(timelineItems.map((item) => item.id));
+    timelineItems.push(
+      ...(conversation.timelineItems ?? conversation.messages).filter(
+        (item) =>
+          item.kind === "action" &&
+          (item.status === "pending" || item.status === "responding") &&
+          !preservedItemIds.has(item.id),
+      ),
+    );
+    const queuedItemIds = new Set(timelineItems.map((item) => item.id));
+    timelineItems.push(
+      ...(conversation.timelineItems ?? conversation.messages).filter(
+        (item) =>
+          item.kind === "message" &&
+          item.deliveryStatus === "queued" &&
+          queuedClientUserMessageIds.has(item.clientUserMessageId ?? item.id) &&
+          !queuedItemIds.has(item.id),
+      ),
+    );
   }
   const nextConversation = conversation
     ? input.pendingCompaction
-      ? timelineItems.reduce<Conversation>(
-          (current, item) => upsertTimelineItem(current, item),
-          {
-            ...conversation,
-            timelineItems: conversation.timelineItems ?? conversation.messages,
-          },
+      ? reconcileQueuedTimeline(
+          timelineItems.reduce<Conversation>(
+            (current, item) => upsertTimelineItem(current, item),
+            {
+              ...conversation,
+              timelineItems:
+                conversation.timelineItems ?? conversation.messages,
+            },
+          ),
+          queuedClientUserMessageIds,
         )
-      : rebuildConversationMessages({ ...conversation, timelineItems })
-    : rebuildConversationMessages({
-        ...createOwnerConversation(agent.conversationId, agent.name, agent.id),
-        timelineItems,
-      });
+      : reconcileQueuedTimeline(
+          rebuildConversationMessages({ ...conversation, timelineItems }),
+          queuedClientUserMessageIds,
+        )
+    : reconcileQueuedTimeline(
+        rebuildConversationMessages({
+          ...createOwnerConversation(
+            agent.conversationId,
+            agent.name,
+            agent.id,
+          ),
+          timelineItems,
+        }),
+        queuedClientUserMessageIds,
+      );
   return nextConversation;
 }
 

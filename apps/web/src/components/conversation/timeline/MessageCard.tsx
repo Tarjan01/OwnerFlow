@@ -1,4 +1,4 @@
-import { RefreshCw, Trash2 } from "lucide-react";
+import { RefreshCw, Send, Trash2 } from "lucide-react";
 import { useState } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Message } from "../../../domain";
@@ -43,16 +43,16 @@ export function MessageCard({
   message,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onResendMessage,
+  onSteerQueuedMessage,
 }: {
   message: Message;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
-  onResendMessage?: MessageAction;
+  onSteerQueuedMessage?: MessageAction;
 }) {
   const delivery = deliveryStatusMeta(message);
   const [pendingAction, setPendingAction] = useState<
-    "retry" | "remove" | "resend" | null
+    "retry" | "remove" | "steer" | null
   >(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const retryable =
@@ -64,7 +64,9 @@ export function MessageCard({
     message.deliveryStatus === "queued" ||
     message.deliveryStatus === "uncertain" ||
     (message.deliveryStatus === "failed" && message.requiresRetry === true);
-  const runQueueAction = async (action: "retry" | "remove") => {
+  const steerable =
+    message.deliveryStatus === "queued" && onSteerQueuedMessage !== undefined;
+  const runQueueAction = async (action: "retry" | "remove" | "steer") => {
     if (!message.clientUserMessageId) {
       return;
     }
@@ -73,8 +75,10 @@ export function MessageCard({
     try {
       if (action === "retry") {
         await onRetryQueuedMessage?.(message.clientUserMessageId);
-      } else {
+      } else if (action === "remove") {
         await onRemoveQueuedMessage?.(message.clientUserMessageId);
+      } else {
+        await onSteerQueuedMessage?.(message.clientUserMessageId);
       }
     } catch (error) {
       setActionError(
@@ -85,26 +89,10 @@ export function MessageCard({
     }
   };
 
-  const runResend = async () => {
-    if (!message.clientUserMessageId || !onResendMessage) {
-      return;
-    }
-    setPendingAction("resend");
-    setActionError(null);
-    try {
-      await onResendMessage(message.clientUserMessageId);
-    } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : "Message send failed",
-      );
-    } finally {
-      setPendingAction(null);
-    }
-  };
-
   const queueControls =
     (retryable && onRetryQueuedMessage) ||
-    (removable && onRemoveQueuedMessage) ? (
+    (removable && onRemoveQueuedMessage) ||
+    steerable ? (
       <div className="message__queue-actions">
         {retryable && onRetryQueuedMessage ? (
           <button
@@ -132,14 +120,19 @@ export function MessageCard({
             <span>Remove</span>
           </button>
         ) : null}
+        {steerable ? (
+          <button
+            type="button"
+            className="text-button"
+            disabled={pendingAction !== null}
+            onClick={() => void runQueueAction("steer")}
+          >
+            <Send size={14} />
+            <span>Steer</span>
+          </button>
+        ) : null}
       </div>
     ) : null;
-  const canResend =
-    message.deliveryStatus === "sent" &&
-    Boolean(message.clientUserMessageId) &&
-    (message.authorKind === "user" || message.source !== undefined) &&
-    onResendMessage !== undefined;
-
   return message.kind === "event" ? (
     <article
       className="message message--event"
@@ -153,19 +146,6 @@ export function MessageCard({
         <ReactMarkdown>{message.body}</ReactMarkdown>
       </div>
       {queueControls}
-      {canResend ? (
-        <div className="message__queue-actions">
-          <button
-            type="button"
-            className="text-button"
-            disabled={pendingAction !== null}
-            onClick={() => void runResend()}
-          >
-            <RefreshCw size={14} />
-            <span>Send again (may duplicate)</span>
-          </button>
-        </div>
-      ) : null}
       {actionError ? (
         <p className="timeline-card__error">{actionError}</p>
       ) : null}
@@ -184,19 +164,6 @@ export function MessageCard({
         <ReactMarkdown>{message.body}</ReactMarkdown>
       </div>
       {queueControls}
-      {canResend ? (
-        <div className="message__queue-actions">
-          <button
-            type="button"
-            className="text-button"
-            disabled={pendingAction !== null}
-            onClick={() => void runResend()}
-          >
-            <RefreshCw size={14} />
-            <span>Send again (may duplicate)</span>
-          </button>
-        </div>
-      ) : null}
       {actionError ? (
         <p className="timeline-card__error">{actionError}</p>
       ) : null}

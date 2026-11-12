@@ -6,10 +6,10 @@ import type {
   TimelineItem,
   UserDispatchMode,
 } from "@ownerflow/shared";
-
-function isMessageItem(item: TimelineItem): item is Message {
-  return item.kind === "message";
-}
+import {
+  rebuildTimelineConversation,
+  upsertTimelineItem as upsertSharedTimelineItem,
+} from "@ownerflow/shared";
 
 export function rebuildConversationMessages(
   conversation: Conversation,
@@ -18,54 +18,14 @@ export function rebuildConversationMessages(
     return conversation;
   }
 
-  return {
-    ...conversation,
-    messages: conversation.timelineItems.filter(isMessageItem),
-  };
+  return rebuildTimelineConversation(conversation);
 }
 
 export function upsertTimelineItem(
   conversation: Conversation,
   item: TimelineItem,
 ): Conversation {
-  const timelineItems = conversation.timelineItems ?? [];
-  let index = timelineItems.findIndex((entry) => entry.id === item.id);
-
-  if (index === -1 && item.kind === "message" && item.clientUserMessageId) {
-    index = timelineItems.findIndex(
-      (entry) =>
-        entry.kind === "message" &&
-        (entry.id === item.clientUserMessageId ||
-          entry.clientUserMessageId === item.clientUserMessageId),
-    );
-  }
-
-  if (index === -1) {
-    return rebuildConversationMessages({
-      ...conversation,
-      timelineItems: [...timelineItems, item],
-    });
-  }
-
-  const next = timelineItems.slice();
-  const existing = timelineItems[index];
-  next[index] =
-    item.kind === "message" &&
-    existing?.kind === "message" &&
-    item.clientUserMessageId &&
-    existing.clientUserMessageId === item.clientUserMessageId
-      ? {
-          ...item,
-          authorKind: existing.authorKind,
-          authorLabel: existing.authorLabel,
-          source: item.source ?? existing.source,
-        }
-      : item;
-
-  return rebuildConversationMessages({
-    ...conversation,
-    timelineItems: next,
-  });
+  return upsertSharedTimelineItem(conversation, item);
 }
 
 export function updateTimelineItem(
@@ -78,7 +38,7 @@ export function updateTimelineItem(
     item.id === itemId ? updater(item) : item,
   );
 
-  return rebuildConversationMessages({
+  return rebuildTimelineConversation({
     ...conversation,
     timelineItems: next,
   });

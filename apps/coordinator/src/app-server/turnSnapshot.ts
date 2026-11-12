@@ -5,6 +5,7 @@ import type {
   Project,
   TimelineItem,
 } from "@ownerflow/shared";
+import { reconcileQueuedTimeline } from "@ownerflow/shared";
 import { upsertTimelineItem } from "../messaging/conversation";
 import type { RejectedCompactionOwnerState } from "../owner/compaction";
 import type { WorkerTerminalPersistenceFailure } from "../worker/terminalAttention";
@@ -33,6 +34,7 @@ export interface TurnSnapshotInput {
   rejectedCompaction?: RejectedCompactionOwnerState;
   compactionMarkers: readonly PersistedCompactionMarkerV1[];
   pendingCompaction: boolean;
+  queuedClientUserMessageIds: ReadonlySet<string>;
   isRejectedCompactionItem: (itemId: string, turnId?: string) => boolean;
   attributeMessage: (item: TimelineItem) => TimelineItem;
 }
@@ -127,7 +129,10 @@ export function projectTurnSnapshot(input: TurnSnapshotInput): {
     );
     return marker ? createCompactionActivity(marker) : item;
   });
-  let nextConversation = input.conversation;
+  let nextConversation = reconcileQueuedTimeline(
+    input.conversation,
+    input.queuedClientUserMessageIds,
+  );
   for (const item of items) {
     nextConversation = upsertTimelineItem(nextConversation, item);
   }

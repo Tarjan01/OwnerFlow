@@ -2,6 +2,7 @@ import type {
   Agent,
   BrowserState,
   Conversation,
+  ConversationTokenUsageSample,
   McpElicitationSchema,
   McpServerElicitationRequestResponse,
   ModelCatalogModel,
@@ -417,6 +418,8 @@ export interface SendMessageResponse {
   error?: string;
 }
 
+export type SteerQueuedMessagesResponse = SendMessageResponse[];
+
 export interface RetryQueuedMessageResponse {
   accepted: boolean;
   clientUserMessageId: string;
@@ -590,6 +593,7 @@ export interface CoordinatorEvent {
     | "project.removed"
     | "selection.changed"
     | "timeline.upserted"
+    | "conversation.tokenUsage.changed"
     | "action.changed"
     | "action.resolved"
     | "temporarySession.upserted"
@@ -598,6 +602,7 @@ export interface CoordinatorEvent {
   sessionId?: string;
   conversationId?: string;
   item?: TimelineItem;
+  latestTokenUsage?: ConversationTokenUsageSample | null;
   actionId?: string;
   runtime?: RuntimeState;
   project?: Project;

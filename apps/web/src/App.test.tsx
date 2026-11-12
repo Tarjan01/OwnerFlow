@@ -63,10 +63,10 @@ vi.mock("./coordinator", () => ({
   respondAction: vi.fn(),
   removeQueuedMessage: vi.fn(),
   retryQueuedMessage: vi.fn(),
-  resendAcceptedMessage: vi.fn(),
   sendMessage: vi.fn(),
   sendWorkerMessage: vi.fn(),
   sendTemporarySessionMessage: vi.fn(),
+  steerQueuedMessages: vi.fn(),
   resumeTemporarySession: vi.fn(),
   updateOwnerModel: vi.fn(),
   updatePrompt: vi.fn(),
@@ -98,12 +98,12 @@ const closeTemporarySessionMock = vi.mocked(coordinator.closeTemporarySession);
 const deleteOwnerMock = vi.mocked(coordinator.deleteOwner);
 const compactOwnerMock = vi.mocked(coordinator.compactOwner);
 const sendMessageMock = vi.mocked(coordinator.sendMessage);
-const resendAcceptedMessageMock = vi.mocked(coordinator.resendAcceptedMessage);
 const sendWorkerMessageMock = vi.mocked(coordinator.sendWorkerMessage);
 const interruptWorkerMock = vi.mocked(coordinator.interruptWorker);
 const sendTemporarySessionMessageMock = vi.mocked(
   coordinator.sendTemporarySessionMessage,
 );
+const steerQueuedMessagesMock = vi.mocked(coordinator.steerQueuedMessages);
 const createTemporarySessionMock = vi.mocked(
   coordinator.createTemporarySession,
 );
@@ -838,6 +838,7 @@ beforeEach(() => {
     turnId: "temporary-turn-1",
     clientUserMessageId: "temporary-message-1",
   });
+  steerQueuedMessagesMock.mockResolvedValue([]);
   closeTemporarySessionMock.mockResolvedValue({
     accepted: true,
     session: createTemporarySession({ open: false, status: "Closed" }),
@@ -1093,6 +1094,7 @@ describe("OwnerFlow live shell", () => {
     const action = createCommandApprovalAction({
       id: "worker-approval-action",
       threadId: "thread-worker-1",
+      availableDecisions: ["accept", "decline"],
     });
     const workerConversation: Conversation = {
       id: "worker-approval-conversation",
@@ -1127,6 +1129,11 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
+    expect(screen.getByRole("button", { name: "Accept" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Decline" })).toBeEnabled();
+    expect(
+      screen.queryByRole("button", { name: "Accept for session" }),
+    ).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Accept" }));
 
     await waitFor(() =>
@@ -3614,6 +3621,13 @@ describe("OwnerFlow live shell", () => {
     render(<App />);
     await screen.findByText("Remove this queued message");
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Steer" }));
+    await waitFor(() =>
+      expect(steerQueuedMessagesMock).toHaveBeenCalledWith({
+        kind: "owner",
+        id: project.agents[0].id,
+      }),
+    );
     await user.click(screen.getByRole("button", { name: "Remove" }));
 
     await waitFor(() =>
@@ -3770,7 +3784,7 @@ describe("OwnerFlow live shell", () => {
     expect(sendMessageMock).toHaveBeenCalledTimes(1);
   });
 
-  test("resends a delivered user message with a new request id", async () => {
+  test("does not offer Send Again for a delivered user message", async () => {
     const user = userEvent.setup();
     const project = createLiveProjectWithOwner();
     const delivered: Message = {
@@ -3787,29 +3801,15 @@ describe("OwnerFlow live shell", () => {
       [withConversation(project, conversation)],
       project.id,
     );
-    resendAcceptedMessageMock.mockResolvedValue({
-      accepted: true,
-      turnId: "turn-redelivery",
-      clientUserMessageId: "new-delivery-id",
-    });
-
     render(<App />);
     await screen.findByRole("tab", { name: /Live Repo/ });
     await user.click(screen.getByRole("tab", { name: /Live Repo/ }));
-    await user.click(
-      screen.getByRole("button", { name: "Send again (may duplicate)" }),
-    );
-
-    await waitFor(() =>
-      expect(resendAcceptedMessageMock).toHaveBeenCalledWith(
-        { kind: "owner", id: project.agents[0].id },
-        "original-delivery-id",
-      ),
-    );
+    expect(
+      screen.queryByRole("button", { name: "Send again (may duplicate)" }),
+    ).not.toBeInTheDocument();
   });
 
-  test("resends an accepted Worker report through the source-preserving API", async () => {
-    const user = userEvent.setup();
+  test("does not offer Send Again for an accepted Worker report", async () => {
     const project = createLiveProjectWithOwner({
       conversation: createOwnerConversation({
         timelineItems: [
@@ -3829,26 +3829,11 @@ describe("OwnerFlow live shell", () => {
       }),
     });
     currentEnvelope = createEnvelope([project], project.id);
-    resendAcceptedMessageMock.mockResolvedValue({
-      accepted: true,
-      clientUserMessageId: "resend:worker-report-message:new-id",
-      dispatchMode: "queue",
-      outcome: "queued",
-      queued: true,
-    });
-
     render(<App />);
     await screen.findByText("Report saved in Alice/report");
-    await user.click(
-      screen.getByRole("button", { name: "Send again (may duplicate)" }),
-    );
-
-    await waitFor(() =>
-      expect(resendAcceptedMessageMock).toHaveBeenCalledWith(
-        { kind: "owner", id: project.agents[0].id },
-        "worker-report-message",
-      ),
-    );
+    expect(
+      screen.queryByRole("button", { name: "Send again (may duplicate)" }),
+    ).not.toBeInTheDocument();
   });
 
   test("failed live messages retain the draft and retry with the same id", async () => {

@@ -371,6 +371,14 @@ export function normalizeThreadItem(
         title: "Context Compacted",
         status: "completed",
       };
+    case "imageView":
+      return {
+        kind: "activity",
+        id,
+        activityType: "other",
+        title: "Viewed Image",
+        body: getString(rawItem.path) ?? "",
+      };
     case "warning":
       return {
         kind: "activity",
@@ -530,13 +538,27 @@ function normalizeCommandApprovalDecisionNames(
     return undefined;
   }
 
-  return decisions.filter(
-    (decision): decision is CommandExecutionApprovalDecisionName =>
+  return decisions.flatMap((decision) => {
+    if (
       typeof decision === "string" &&
       commandApprovalDecisionNames.has(
         decision as CommandExecutionApprovalDecisionName,
-      ),
-  );
+      )
+    ) {
+      return [decision as CommandExecutionApprovalDecisionName];
+    }
+
+    if (!isRecord(decision)) {
+      return [];
+    }
+
+    return [
+      "acceptWithExecpolicyAmendment",
+      "applyNetworkPolicyAmendment",
+    ].filter(
+      (name): name is CommandExecutionApprovalDecisionName => name in decision,
+    );
+  });
 }
 
 export function normalizeActionRequest(

@@ -49,11 +49,11 @@ import {
   openCoordinatorEventStream,
   respondAction,
   removeQueuedMessage,
-  resendAcceptedMessage,
   retryQueuedMessage,
   sendMessage,
   sendWorkerMessage,
   sendTemporarySessionMessage,
+  steerQueuedMessages,
   resumeTemporarySession,
   updateOwnerModel,
   updatePrompt,
@@ -83,6 +83,7 @@ import {
   type CreateTemporarySessionRequest,
   type RuntimeState,
   type Selection,
+  type TimelineActionItem,
   type UserDispatchMode,
   type WorkerPresetCatalogSnapshot,
   type WorkerPresetFields,
@@ -115,6 +116,67 @@ type LiveSendPhase =
       clientUserMessageId: string;
       body: string;
     };
+
+type BrowserNotificationPermission = NotificationPermission | "unsupported";
+
+interface PendingApprovalNotice {
+  actionId: string;
+  projectId?: string;
+  conversationId: string;
+  sessionId?: string;
+  contextLabel: string;
+}
+
+function readBrowserNotificationPermission(): BrowserNotificationPermission {
+  if (typeof window === "undefined" || !("Notification" in window)) {
+    return "unsupported";
+  }
+  return window.Notification.permission;
+}
+
+function pendingApprovalNotices(
+  state: BrowserState | null,
+): PendingApprovalNotice[] {
+  if (!state) {
+    return [];
+  }
+  const notices: PendingApprovalNotice[] = [];
+  for (const project of state.projects) {
+    for (const conversation of project.conversations) {
+      for (const item of conversation.timelineItems ?? conversation.messages) {
+        if (item.kind !== "action" || item.status !== "pending") {
+          continue;
+        }
+        const action = item as TimelineActionItem;
+        const agent = project.agents.find(
+          (candidate) => candidate.conversationId === conversation.id,
+        );
+        notices.push({
+          actionId: action.id,
+          projectId: project.id,
+          conversationId: conversation.id,
+          contextLabel: agent
+            ? project.name + " · " + agent.name
+            : project.name,
+        });
+      }
+    }
+  }
+  for (const session of state.temporarySessions ?? []) {
+    for (const item of session.conversation.timelineItems ?? []) {
+      if (item.kind !== "action" || item.status !== "pending") {
+        continue;
+      }
+      notices.push({
+        actionId: item.id,
+        conversationId: session.conversation.id,
+        sessionId: session.id,
+        contextLabel: session.title,
+      });
+    }
+  }
+  return notices;
+}
 
 function mergeProjects(
   fixtureProjects: Project[],
@@ -174,6 +236,8 @@ function App({ demoMode = false }: AppProps) {
   const [coordinatorState, setCoordinatorState] = useState<BrowserState | null>(
     null,
   );
+  const [notificationPermission, setNotificationPermission] =
+    useState<BrowserNotificationPermission>(readBrowserNotificationPermission);
   const [coordinatorError, setCoordinatorError] = useState<string | null>(null);
   const [systemSettingsState, setSystemSettingsState] = useState<{
     status: "loading" | "ready" | "error";
@@ -309,6 +373,11 @@ function App({ demoMode = false }: AppProps) {
   );
   const temporaryCloseRequestIds = useRef(new Map<string, string>());
   const temporaryResumeRequestIds = useRef(new Map<string, string>());
+  const knownPendingApprovalIds = useRef(new Set<string>());
+  const notificationStateInitialized = useRef(false);
+  const notificationNavigationRef = useRef<
+    (notice: PendingApprovalNotice) => void
+  >(() => undefined);
 
   useEffect(() => {
     let cancelled = false;
@@ -387,6 +456,7 @@ function App({ demoMode = false }: AppProps) {
     status: "starting",
     message: coordinatorError ?? "Connecting to Coordinator",
   };
+
   const liveModelCatalog: ModelCatalogState | undefined =
     coordinatorState?.runtime.modelCatalog;
 
@@ -1183,6 +1253,77 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
+  notificationNavigationRef.current = (notice) => {
+    setContextInspectorTarget(null);
+    setMobileScreen("content");
+    if (notice.projectId) {
+      setSelectedTemporarySessionId(null);
+      setSelectedProjectId(notice.projectId);
+      setSelectedView("project");
+      setLiveSelectionOverrides((current) => ({
+        ...current,
+        [notice.projectId as string]: {
+          kind: "conversation",
+          conversationId: notice.conversationId,
+        },
+      }));
+      dispatch({ type: "setActiveProject", projectId: notice.projectId });
+      return;
+    }
+    if (notice.sessionId) {
+      setSelectedTemporarySessionId(notice.sessionId);
+      setSelectedView("temporary");
+    }
+  };
+
+  const handleEnableNotifications = async () => {
+    if (typeof window === "undefined" || !("Notification" in window)) {
+      setNotificationPermission("unsupported");
+      return;
+    }
+    const permission = await window.Notification.requestPermission();
+    setNotificationPermission(permission);
+  };
+
+  useEffect(() => {
+    if (!coordinatorState) {
+      return;
+    }
+    const notices = pendingApprovalNotices(coordinatorState);
+    if (!notificationStateInitialized.current) {
+      for (const notice of notices) {
+        knownPendingApprovalIds.current.add(notice.actionId);
+      }
+      notificationStateInitialized.current = true;
+      return;
+    }
+    for (const notice of notices) {
+      if (knownPendingApprovalIds.current.has(notice.actionId)) {
+        continue;
+      }
+      knownPendingApprovalIds.current.add(notice.actionId);
+      if (
+        notificationPermission !== "granted" ||
+        typeof window === "undefined" ||
+        !("Notification" in window)
+      ) {
+        continue;
+      }
+      try {
+        const notification = new window.Notification(notice.contextLabel, {
+          body: "Approval needed",
+        });
+        notification.onclick = () => {
+          window.focus();
+          notificationNavigationRef.current(notice);
+          notification.close();
+        };
+      } catch {
+        // Browser notification construction can fail after permission changes.
+      }
+    }
+  }, [coordinatorState, notificationPermission]);
+
   const selectMemoryDocument = (projectId: string, documentId: string) => {
     const project = projects.find((entry) => entry.id === projectId);
     if (project?.origin === "live") {
@@ -1587,11 +1728,24 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
-  const handleResendMessage = async (clientUserMessageId: string) => {
+  const handleSteerQueuedMessage = async (_clientUserMessageId: string) => {
     const target = selectedQueueTarget();
-    if (!target) return;
-    await resendAcceptedMessage(target, clientUserMessageId);
-    await refreshCoordinatorState();
+    if (!target) {
+      return;
+    }
+    try {
+      const results = await steerQueuedMessages(target);
+      const failure = results.find((result) => !result.accepted);
+      if (failure) {
+        throw new Error(failure.error ?? "Queued steer failed");
+      }
+      await refreshCoordinatorState();
+    } catch (error) {
+      setCoordinatorError(
+        error instanceof Error ? error.message : "Steer queued messages failed",
+      );
+      throw error;
+    }
   };
 
   const handleInterruptAgent = async () => {
@@ -1967,6 +2121,10 @@ function App({ demoMode = false }: AppProps) {
 
         {selectedView === "settings" ? (
           <SystemSettingsPane
+            notificationPermission={notificationPermission}
+            onEnableNotifications={() => {
+              void handleEnableNotifications();
+            }}
             runtimeBadgeTone={runtimeBadgeTone}
             runtimeLabel={
               runtime.status === "ready" && !coordinatorError
@@ -2082,7 +2240,7 @@ function App({ demoMode = false }: AppProps) {
             }}
             onRetryQueuedMessage={handleRetryQueuedMessage}
             onRemoveQueuedMessage={handleRemoveQueuedMessage}
-            onResendMessage={handleResendMessage}
+            onSteerQueuedMessage={handleSteerQueuedMessage}
             onInspectContext={() => {
               if (selectedView === "temporary" && activeTemporarySession) {
                 setMemoryPreviewDocumentId(null);

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import type { Agent, Project } from "@ownerflow/shared";
+import type { Agent, Project, TimelineItem } from "@ownerflow/shared";
 import { createWorkerConversation } from "../project/state";
 import {
   projectThreadSnapshot,
@@ -39,6 +39,7 @@ function snapshotInput(): ThreadSnapshotInput {
     now: () => new Date("2026-01-01T00:00:00Z"),
     compactionMarkers: [],
     pendingCompaction: false,
+    queuedClientUserMessageIds: new Set<string>(),
     isRejectedCompactionItem: () => false,
     attributeMessage: (item) => item,
   };
@@ -82,6 +83,7 @@ describe("projectThreadSnapshot", () => {
               type: "userMessage",
               content: [{ text: "hello" }],
             },
+            { id: "image", type: "imageView", path: "/tmp/image.png" },
             { id: "provider-compaction", type: "contextCompaction" },
           ],
         },
@@ -110,13 +112,104 @@ describe("projectThreadSnapshot", () => {
     ]);
     expect(conversation.timelineItems?.map((item) => item.id)).toEqual([
       "message",
+      "image",
       "marker",
     ]);
+    expect(conversation.timelineItems?.[1]).toMatchObject({
+      title: "Viewed Image",
+      body: "/tmp/image.png",
+    });
     expect(result.project.selection).toEqual({
       kind: "conversation",
       conversationId: "conversation",
     });
   });
+});
+
+test("preserves unresolved Worker actions across a thread snapshot rebuild", () => {
+  const input = snapshotInput();
+  const agent: Agent = {
+    ...input.agent,
+    id: "worker",
+    kind: "worker",
+    name: "Worker",
+    conversationId: "worker-conversation",
+    threadId: "worker-thread",
+    status: "Action required",
+  };
+  const pendingAction: TimelineItem = {
+    kind: "action",
+    id: "request-1",
+    actionKind: "item/commandExecution/requestApproval",
+    status: "pending",
+    title: "Command approval",
+    threadId: "worker-thread",
+    turnId: "worker-turn",
+    itemId: "command-1",
+    startedAtMs: 1,
+    command: "curl https://example.test",
+    cwd: "/worktree",
+    availableDecisions: ["accept", "decline"],
+  };
+  const respondingAction: TimelineItem = {
+    ...pendingAction,
+    id: "request-2",
+    status: "responding",
+  };
+  const resolvedAction: TimelineItem = {
+    ...pendingAction,
+    id: "request-3",
+    status: "resolved",
+  };
+  const conversation = createWorkerConversation(
+    agent.conversationId,
+    agent.name,
+    agent.id,
+  );
+  conversation.timelineItems = [
+    pendingAction,
+    respondingAction,
+    resolvedAction,
+  ];
+  const project: Project = {
+    ...input.project,
+    agents: [agent],
+    conversations: [conversation],
+  };
+
+  const result = projectThreadSnapshot({
+    ...input,
+    project,
+    agent,
+    thread: {
+      id: agent.threadId,
+      status: { type: "active", activeFlags: ["waitingOnApproval"] },
+      turns: [
+        {
+          id: "worker-turn",
+          status: "inProgress",
+          items: [
+            {
+              id: "command-1",
+              type: "commandExecution",
+              command: "curl https://example.test",
+              cwd: "/worktree",
+              status: "inProgress",
+            },
+          ],
+        },
+      ],
+    },
+  });
+  const items = result.project.conversations[0]?.timelineItems ?? [];
+
+  expect(items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ id: "request-1", status: "pending" }),
+      expect.objectContaining({ id: "request-2", status: "responding" }),
+    ]),
+  );
+  expect(items.some((item) => item.id === "request-3")).toBe(false);
 });
 
 test("a Worker failure is retained for its old turn and cleared by new output", () => {
@@ -158,6 +251,7 @@ test("a Worker failure is retained for its old turn and cleared by new output", 
     canClearWorkerRuntimeError: true,
     compactionMarkers: [],
     pendingCompaction: false,
+    queuedClientUserMessageIds: new Set<string>(),
     isRejectedCompactionItem: () => false,
     attributeMessage: input.attributeMessage,
   };

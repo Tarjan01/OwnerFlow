@@ -607,6 +607,31 @@ export type TimelineActionItem =
 
 export type TimelineItem = Message | ActivityItem | TimelineActionItem;
 
+export interface ProviderTokenUsageBreakdown {
+  totalTokens: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+}
+
+export interface ProviderTokenUsage {
+  total: ProviderTokenUsageBreakdown;
+  last: ProviderTokenUsageBreakdown;
+  modelContextWindow: number | null;
+}
+
+export type TokenUsageFreshness = "fresh" | "last-known" | "stale";
+
+export interface ConversationTokenUsageSample {
+  threadId: string;
+  turnId: string;
+  tokenUsage: ProviderTokenUsage;
+  receiptTime: string;
+  freshness: TokenUsageFreshness;
+}
+
 export interface Conversation {
   id: string;
   kind: ConversationKind;
@@ -616,6 +641,7 @@ export interface Conversation {
   participantLabels?: Array<string>;
   messages: Array<Message>;
   timelineItems?: Array<TimelineItem>;
+  latestTokenUsage?: ConversationTokenUsageSample;
 }
 
 export interface TemporarySessionPermissionProfile {

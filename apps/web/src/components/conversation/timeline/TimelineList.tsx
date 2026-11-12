@@ -22,13 +22,13 @@ function TimelineItemView({
   onRespondAction,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onResendMessage,
+  onSteerQueuedMessage,
 }: {
   item: TimelineItem;
   onRespondAction: RespondAction;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
-  onResendMessage?: MessageAction;
+  onSteerQueuedMessage?: MessageAction;
 }) {
   if (item.kind === "message" || item.kind === "event") {
     return (
@@ -36,7 +36,7 @@ function TimelineItemView({
         message={item}
         onRetryQueuedMessage={onRetryQueuedMessage}
         onRemoveQueuedMessage={onRemoveQueuedMessage}
-        onResendMessage={onResendMessage}
+        onSteerQueuedMessage={onSteerQueuedMessage}
       />
     );
   }
@@ -62,14 +62,14 @@ export function TimelineList({
   showWorkingIndicator,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onResendMessage,
+  onSteerQueuedMessage,
 }: {
   items: TimelineItem[];
   onRespondAction: RespondAction;
   showWorkingIndicator?: boolean;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
-  onResendMessage?: MessageAction;
+  onSteerQueuedMessage?: MessageAction;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -106,7 +106,7 @@ export function TimelineList({
           onRespondAction={onRespondAction}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onResendMessage={onResendMessage}
+          onSteerQueuedMessage={onSteerQueuedMessage}
         />
       ))}
       {showWorkingIndicator ? <TimelineWorkingIndicator /> : null}

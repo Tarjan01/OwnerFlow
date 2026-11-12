@@ -1811,6 +1811,52 @@ p {
   font-size: 0.85rem;
 }
 
+.composer__token-usage {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.composer__token-usage-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.composer__token-usage-heading span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.composer__token-usage-heading span:last-child {
+  flex: none;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.composer__token-usage-track {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 3px;
+  background: var(--surface-strong);
+}
+
+.composer__token-usage-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 120ms ease;
+}
+
+.composer__token-usage-caption {
+  overflow-wrap: anywhere;
+}
+
 .message__queue-actions {
   display: flex;
   flex-wrap: wrap;

@@ -1,6 +1,13 @@
 import { getPresetById } from "./agentCatalog";
-import type { AppState, DeliveryStatus, OwnerRequest, Project } from "./domain";
+import type {
+  AppState,
+  BrowserState,
+  DeliveryStatus,
+  OwnerRequest,
+  Project,
+} from "./domain";
 import { appReducer, createInitialState } from "./state";
+import { applyCoordinatorEvent } from "@ownerflow/shared";
 
 function getProject(state: AppState, projectId: string): Project {
   const project = state.projects.find((entry) => entry.id === projectId);
@@ -227,5 +234,245 @@ describe("app reducer", () => {
     expect(
       nextOwnerConversation?.messages.map((message) => message.body),
     ).not.toContain(workerTranscript);
+  });
+});
+
+describe("coordinator timeline reconciliation", () => {
+  test("keeps queued messages visible at the end as stream events arrive", () => {
+    const baseConversation = {
+      id: "conversation",
+      kind: "owner" as const,
+      title: "Owner",
+      origin: "live" as const,
+      messages: [],
+      timelineItems: [
+        {
+          id: "assistant-1",
+          kind: "message" as const,
+          authorKind: "owner" as const,
+          authorLabel: "Owner",
+          body: "Working",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          deliveryStatus: "sent" as const,
+        },
+      ],
+    };
+    const state: BrowserState = {
+      revision: 0,
+      runtime: { status: "ready" as const, message: "Ready" },
+      activeProjectId: "project",
+      projects: [
+        {
+          id: "project",
+          name: "Project",
+          repoPath: "/project",
+          origin: "live" as const,
+          badge: "Live" as const,
+          selection: {
+            kind: "conversation" as const,
+            conversationId: "conversation",
+          },
+          memory: [],
+          expandedFolderIds: [],
+          conversations: [baseConversation],
+          agents: [],
+          ownerRequests: [],
+        },
+      ],
+      temporarySessions: [],
+    };
+    const queued = {
+      id: "queued-1",
+      kind: "message" as const,
+      authorKind: "user" as const,
+      authorLabel: "User",
+      body: "Queue me",
+      createdAt: "2026-01-01T00:00:01.000Z",
+      deliveryStatus: "queued" as const,
+      clientUserMessageId: "queued-1",
+      dispatchMode: "queue" as const,
+    };
+    const streamed = {
+      id: "assistant-2",
+      kind: "activity" as const,
+      activityType: "reasoning" as const,
+      title: "Reasoning",
+      body: "More output",
+    };
+    const withQueued = applyCoordinatorEvent(state, {
+      revision: 1,
+      type: "timeline.upserted",
+      projectId: "project",
+      conversationId: "conversation",
+      item: queued,
+    });
+    const withStream = applyCoordinatorEvent(withQueued, {
+      revision: 2,
+      type: "timeline.upserted",
+      projectId: "project",
+      conversationId: "conversation",
+      item: streamed,
+    });
+    const items = withStream.projects[0]?.conversations[0]?.timelineItems ?? [];
+    expect(items.map((item) => item.id)).toEqual([
+      "assistant-1",
+      "assistant-2",
+      "queued-1",
+    ]);
+  });
+});
+
+describe("coordinator token usage events", () => {
+  test("updates only the addressed conversation and clears it with null", () => {
+    const sample = {
+      threadId: "owner-thread",
+      turnId: "turn-1",
+      tokenUsage: {
+        total: {
+          totalTokens: 20,
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          cacheWriteInputTokens: 1,
+          outputTokens: 8,
+          reasoningOutputTokens: 1,
+        },
+        last: {
+          totalTokens: 10,
+          inputTokens: 6,
+          cachedInputTokens: 2,
+          cacheWriteInputTokens: 0,
+          outputTokens: 3,
+          reasoningOutputTokens: 1,
+        },
+        modelContextWindow: null,
+      },
+      receiptTime: "2026-01-01T00:00:00.000Z",
+      freshness: "fresh" as const,
+    };
+    const conversation = {
+      id: "conversation",
+      kind: "owner" as const,
+      title: "Owner",
+      origin: "live" as const,
+      messages: [],
+    };
+    const otherConversation = {
+      ...conversation,
+      id: "other-conversation",
+    };
+    const state: BrowserState = {
+      revision: 0,
+      runtime: { status: "ready", message: "Ready" },
+      activeProjectId: "project",
+      projects: [
+        {
+          id: "project",
+          name: "Project",
+          repoPath: "/project",
+          origin: "live",
+          badge: "Live",
+          selection: { kind: "conversation", conversationId: conversation.id },
+          memory: [],
+          expandedFolderIds: [],
+          conversations: [conversation, otherConversation],
+          agents: [],
+          ownerRequests: [],
+        },
+      ],
+      temporarySessions: [],
+    };
+
+    const updated = applyCoordinatorEvent(state, {
+      revision: 1,
+      type: "conversation.tokenUsage.changed",
+      projectId: "project",
+      conversationId: "conversation",
+      latestTokenUsage: sample,
+    });
+    expect(updated.projects[0]?.conversations[0]?.latestTokenUsage).toEqual(
+      sample,
+    );
+    expect(updated.projects[0]?.conversations[1]?.latestTokenUsage).toBe(
+      undefined,
+    );
+
+    const cleared = applyCoordinatorEvent(updated, {
+      revision: 2,
+      type: "conversation.tokenUsage.changed",
+      projectId: "project",
+      conversationId: "conversation",
+      latestTokenUsage: null,
+    });
+    expect(cleared.projects[0]?.conversations[0]?.latestTokenUsage).toBe(
+      undefined,
+    );
+  });
+
+  test("routes temporary token usage by session and conversation", () => {
+    const sample = {
+      threadId: "temporary-thread",
+      turnId: "turn-1",
+      tokenUsage: {
+        total: {
+          totalTokens: 2,
+          inputTokens: 1,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          outputTokens: 1,
+          reasoningOutputTokens: 0,
+        },
+        last: {
+          totalTokens: 2,
+          inputTokens: 1,
+          cachedInputTokens: 0,
+          cacheWriteInputTokens: 0,
+          outputTokens: 1,
+          reasoningOutputTokens: 0,
+        },
+        modelContextWindow: 100,
+      },
+      receiptTime: "2026-01-01T00:00:00.000Z",
+      freshness: "last-known" as const,
+    };
+    const state: BrowserState = {
+      revision: 0,
+      runtime: { status: "ready", message: "Ready" },
+      activeProjectId: "",
+      projects: [],
+      temporarySessions: [
+        {
+          id: "session",
+          title: "Temporary",
+          threadId: "temporary-thread",
+          scratchPath: "/tmp/session",
+          presetKind: "owner",
+          presetId: "owner",
+          model: "model",
+          permissions: { network: false, localRead: true, localWrite: false },
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          open: true,
+          status: "Idle",
+          conversation: {
+            id: "temporary-conversation",
+            kind: "temporary",
+            title: "Temporary",
+            origin: "live",
+            messages: [],
+          },
+        },
+      ],
+    };
+
+    const updated = applyCoordinatorEvent(state, {
+      revision: 1,
+      type: "conversation.tokenUsage.changed",
+      sessionId: "session",
+      conversationId: "temporary-conversation",
+      latestTokenUsage: sample,
+    });
+    expect(
+      updated.temporarySessions?.[0]?.conversation.latestTokenUsage,
+    ).toEqual(sample);
   });
 });

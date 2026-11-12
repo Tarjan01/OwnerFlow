@@ -105,7 +105,7 @@ export function ContentPane({
   onSelectConversation,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onResendMessage,
+  onSteerQueuedMessage,
 }: ContentPaneProps) {
   return (
     <main className="content-pane" role="main" aria-label="Content">
@@ -132,7 +132,7 @@ export function ContentPane({
           onSelectConversation={onSelectConversation}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onResendMessage={onResendMessage}
+          onSteerQueuedMessage={onSteerQueuedMessage}
         />
       ) : !project ? (
         <EmptyState
@@ -172,7 +172,7 @@ export function ContentPane({
           onSelectConversation={onSelectConversation}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onResendMessage={onResendMessage}
+          onSteerQueuedMessage={onSteerQueuedMessage}
         />
       ) : (
         <EmptyState

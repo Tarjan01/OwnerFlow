@@ -47,5 +47,5 @@ export interface ContentPaneProps {
   onSelectConversation?: (conversationId: string) => void;
   onRetryQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
   onRemoveQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
-  onResendMessage?: (clientUserMessageId: string) => Promise<void> | void;
+  onSteerQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
 }

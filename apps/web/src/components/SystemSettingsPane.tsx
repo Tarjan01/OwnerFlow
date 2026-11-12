@@ -28,6 +28,8 @@ import type {
 type FetchStatus = "loading" | "ready" | "error";
 
 interface SystemSettingsPaneProps {
+  notificationPermission: "default" | "granted" | "denied" | "unsupported";
+  onEnableNotifications: () => void;
   runtimeBadgeTone?: BadgeTone;
   runtimeLabel?: string;
   status: FetchStatus;
@@ -585,7 +587,45 @@ function PromptSection({
   );
 }
 
+function BrowserNotificationsSection({
+  permission,
+  onEnable,
+}: {
+  permission: SystemSettingsPaneProps["notificationPermission"];
+  onEnable: SystemSettingsPaneProps["onEnableNotifications"];
+}) {
+  const status = permission === "unsupported" ? "unavailable" : "available";
+  const message =
+    permission === "unsupported"
+      ? "This browser does not support notifications."
+      : permission === "denied"
+        ? "Notifications are blocked by the browser."
+        : permission === "granted"
+          ? "Approval notifications are enabled."
+          : "Allow approval notifications for this page.";
+
+  return (
+    <SettingsCollapsibleSection
+      title="Browser Notifications"
+      status={status}
+      message={message}
+    >
+      {permission === "default" ? (
+        <button
+          type="button"
+          className="command-button command-button--primary"
+          onClick={onEnable}
+        >
+          Enable notifications
+        </button>
+      ) : null}
+    </SettingsCollapsibleSection>
+  );
+}
+
 export function SystemSettingsPane({
+  notificationPermission,
+  onEnableNotifications,
   runtimeBadgeTone = "status",
   runtimeLabel,
   status,
@@ -682,6 +722,10 @@ export function SystemSettingsPane({
           onReset={onResetWorkerPreset}
         />
         <PromptSection state={promptCatalogState} onSave={onSavePrompt} />
+        <BrowserNotificationsSection
+          permission={notificationPermission}
+          onEnable={onEnableNotifications}
+        />
         <SettingsCollapsibleSection title="Diagnostics" status="Read-only">
           <DiagnosticsPanel />
         </SettingsCollapsibleSection>

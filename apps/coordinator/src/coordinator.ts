@@ -14,6 +14,7 @@ import type {
   CloseWorkerResponse,
   BrowserState,
   Conversation,
+  ConversationTokenUsageSample,
   CompactOwnerRequest,
   CompactOwnerResponse,
   CloseProjectRequest,
@@ -334,6 +335,7 @@ type WorkerRuntimeValues = WorkerRuntimeUpdate;
 interface PendingActionRecord {
   actionId: string;
   projectId: string;
+  ownerId: string;
   conversationId: string;
   requestId: string | number;
   requestKind: TimelineActionItem["actionKind"];
@@ -372,6 +374,7 @@ interface RequestContext {
   dispatchQueued?: boolean;
   sender?: PersistedMessageSenderV1;
   artifactReferences?: string[];
+  expectedSteerTurnId?: string;
 }
 
 async function sameFilesystemRoot(
@@ -1054,14 +1057,25 @@ export class Coordinator {
         const nextProjects = updateProject(
           this.state.projects,
           projectId,
-          (project) => ({
-            ...project,
-            agents: project.agents.map((agent) =>
-              agent.id === ownerId
-                ? { ...agent, branch, worktreePath, threadId }
-                : agent,
-            ),
-          }),
+          (project) => {
+            const currentOwner = project.agents.find(
+              (agent) => agent.id === ownerId,
+            );
+            const nextProject = {
+              ...project,
+              agents: project.agents.map((agent) =>
+                agent.id === ownerId
+                  ? { ...agent, branch, worktreePath, threadId }
+                  : agent,
+              ),
+            };
+            return currentOwner?.threadId !== threadId
+              ? this.clearProjectTokenUsage(
+                  nextProject,
+                  currentOwner?.conversationId ?? "",
+                )
+              : nextProject;
+          },
         );
         this.state = {
           ...this.state,
@@ -1463,6 +1477,16 @@ export class Coordinator {
         this.temporarySessionController.findContextFromParams(params),
       findTemporaryContextByThreadId: (threadId) =>
         this.temporarySessionController.findContextByThreadId(threadId),
+      tokenUsage: {
+        recordOwner: (context, sample) =>
+          this.recordOwnerTokenUsage(context, sample),
+        recordTemporary: (context, sample) =>
+          this.recordTemporaryTokenUsage(context.session.id, sample),
+        invalidateOwner: (context, turnId) =>
+          this.invalidateOwnerTokenUsage(context, turnId),
+        invalidateTemporary: (context, turnId) =>
+          this.invalidateTemporaryTokenUsage(context.session.id, turnId),
+      },
       pendingCompactionThreadIdForTurn: (turnId) =>
         this.compactionController.pendingThreadIdForTurn(turnId),
       pendingCompactionThreadIdForItem: (itemId) =>
@@ -1472,6 +1496,7 @@ export class Coordinator {
           this.pendingActionsByRequestId.set(String(requestId), {
             actionId: action.id,
             projectId: context.projectId,
+            ownerId: context.ownerId,
             conversationId: context.conversationId,
             requestId,
             requestKind: action.actionKind,
@@ -1479,6 +1504,7 @@ export class Coordinator {
           this.pendingActionsByActionId.set(action.id, {
             actionId: action.id,
             projectId: context.projectId,
+            ownerId: context.ownerId,
             conversationId: context.conversationId,
             requestId,
             requestKind: action.actionKind,
@@ -1603,12 +1629,17 @@ export class Coordinator {
           this.workerController.handleAppServerFailure(message),
       },
       temporary: {
-        applyThreadSnapshot: (sessionId, thread) =>
+        applyThreadSnapshot: (sessionId, thread) => {
           this.temporarySessionController.applyThreadSnapshot(
             sessionId,
             thread,
             false,
-          ),
+          );
+          const threadId = this.findTemporarySessionById(sessionId)?.threadId;
+          if (threadId) {
+            this.markTemporaryTokenUsageLastKnown(sessionId, threadId);
+          }
+        },
         applyTurnSnapshot: (sessionId, turn) =>
           this.temporarySessionController.applyTurnSnapshot(
             sessionId,
@@ -2588,6 +2619,38 @@ export class Coordinator {
           },
         );
       },
+      dispatchSteeredQueuedMessage: async (record, expectedTurnId) => {
+        if (record.targetKind === "agent") {
+          return this.sendMessage(
+            record.targetId,
+            {
+              clientUserMessageId: record.clientUserMessageId,
+              body: record.body,
+              dispatchMode: "steer",
+            },
+            {
+              dispatchQueued: true,
+              sender: record.sender,
+              artifactReferences: record.artifactReferences,
+              expectedSteerTurnId: expectedTurnId,
+            },
+          );
+        }
+        return this.sendTemporarySessionMessage(
+          record.targetId,
+          {
+            clientUserMessageId: record.clientUserMessageId,
+            body: record.body,
+            dispatchMode: "steer",
+          },
+          {
+            dispatchQueued: true,
+            sender: record.sender,
+            artifactReferences: record.artifactReferences,
+            expectedSteerTurnId: expectedTurnId,
+          },
+        );
+      },
       now: this.now,
       log: (record) => this.log(record),
     };
@@ -3511,6 +3574,11 @@ export class Coordinator {
 
   private createTemporarySessionControllerHost(): TemporarySessionControllerHost {
     const queue: TemporarySessionQueueAdapter = {
+      listQueuedMessages: (sessionId) =>
+        this.messageDispatchController.queuedMessagesForTarget({
+          kind: "temporary-session",
+          sessionId,
+        }),
       findPersistedQueuedMessage: (clientUserMessageId) =>
         this.messageDispatchController.findPersistedQueuedMessage(
           clientUserMessageId,
@@ -3587,13 +3655,19 @@ export class Coordinator {
         this.updateTemporarySession(
           sessionId,
           (current) => {
-            const conversation = patch.mergeTimelineItems
+            const mergedConversation = patch.mergeTimelineItems
               ? patch.mergeTimelineItems.reduce(
                   (nextConversation, item) =>
                     upsertTimelineItem(nextConversation, item),
                   current.conversation,
                 )
               : current.conversation;
+            const threadChanged =
+              patch.threadId !== undefined &&
+              patch.threadId !== current.threadId;
+            const conversation = threadChanged
+              ? this.clearConversationTokenUsage(mergedConversation)
+              : mergedConversation;
             return {
               ...current,
               ...(patch.status === undefined ? {} : { status: patch.status }),
@@ -5410,6 +5484,17 @@ export class Coordinator {
     );
   }
 
+  async steerQueuedMessages(
+    targetKind: "agent" | "temporary-session",
+    targetId: string,
+    projectId?: string,
+  ): Promise<SendMessageResponse[]> {
+    this.assertRuntimeAcceptingRequests();
+    return this.messageDispatchController.steerQueuedMessages(
+      this.resolveMessageDispatchTarget(targetKind, targetId, projectId),
+    );
+  }
+
   async removeQueuedMessage(
     targetKind: "agent" | "temporary-session",
     targetId: string,
@@ -6055,6 +6140,12 @@ export class Coordinator {
       currentProject =
         findProjectById(this.state.projects, project.id) ?? currentProject;
       currentOwner = findAgentById(currentProject, ownerId) ?? currentOwner;
+      if (
+        context.expectedSteerTurnId &&
+        currentOwner.activeTurnId !== context.expectedSteerTurnId
+      ) {
+        throw new Error("Target turn changed before queued message steer");
+      }
       operationMode =
         dispatchMode === "steer" && currentOwner.activeTurnId
           ? "steer"
@@ -6083,7 +6174,8 @@ export class Coordinator {
               text_elements: [],
             },
           ],
-          expectedTurnId: currentOwner.activeTurnId,
+          expectedTurnId:
+            context.expectedSteerTurnId ?? currentOwner.activeTurnId,
         });
         const turnId = getString(getRecord(steerResult)?.turnId);
         if (!turnId) {
@@ -6247,6 +6339,14 @@ export class Coordinator {
           "Unexpected app-server failure",
         );
         const visibleMessage = formatAppServerErrorInfo(safeError);
+        const steerTurnChanged =
+          context.expectedSteerTurnId !== undefined &&
+          visibleMessage === "Target turn changed before queued message steer";
+        if (steerTurnChanged && context.dispatchQueued && persistedQueued) {
+          this.messageDispatchController.restoreQueuedAgentMessage(
+            persistedQueued,
+          );
+        }
         if (acceptedTurnId === undefined) {
           if (
             error instanceof AppServerRequestError &&
@@ -6284,12 +6384,13 @@ export class Coordinator {
                 visibleMessage,
               );
             }
-          } else {
+          } else if (!steerTurnChanged) {
             this.markMessageFailed(request.clientUserMessageId, visibleMessage);
           }
         }
         if (
           acceptedTurnId === undefined &&
+          !steerTurnChanged &&
           owner.kind === "worker" &&
           operationMode === "start"
         ) {
@@ -6331,7 +6432,11 @@ export class Coordinator {
             currentAgent.runtimeError === visibleMessage)
         ) {
           this.setOwnerError(ownerId, visibleMessage);
-        } else if (acceptedTurnId === undefined && owner.kind !== "worker") {
+        } else if (
+          acceptedTurnId === undefined &&
+          !steerTurnChanged &&
+          owner.kind !== "worker"
+        ) {
           this.setOwnerError(ownerId, visibleMessage, {
             clearActiveTurnId: operationMode === "start",
           });
@@ -6517,10 +6622,24 @@ export class Coordinator {
         ownerId,
         threadId,
       ),
+      queuedClientUserMessageIds: new Set(
+        this.messageDispatchController
+          .queuedMessagesForTarget({
+            kind: "agent",
+            projectId,
+            agentId: ownerId,
+          })
+          .map((record) => record.clientUserMessageId),
+      ),
       isRejectedCompactionItem: (itemId) =>
         this.compactionController.isRejectedIdentity(itemId, undefined),
       attributeMessage: (item) => this.messageWithPersistedSource(item),
     });
+    const nextProject = this.markProjectTokenUsageLastKnown(
+      snapshot.project,
+      owner.conversationId,
+      threadId,
+    );
     if (snapshot.terminalError) {
       this.terminalErrorByOwnerId.set(ownerId, snapshot.terminalError);
     } else {
@@ -6531,7 +6650,7 @@ export class Coordinator {
       projects: updateProject(
         this.state.projects,
         projectId,
-        () => snapshot.project,
+        () => nextProject,
       ),
       activeProjectId: projectId,
       revision: this.nextRevision(),
@@ -6539,7 +6658,7 @@ export class Coordinator {
     this.emit({
       revision: this.state.revision,
       type: "project.upserted",
-      project: snapshot.project,
+      project: nextProject,
     });
   }
 
@@ -6587,6 +6706,15 @@ export class Coordinator {
       pendingCompaction: this.compactionController.hasPendingForOwnerThread(
         ownerId,
         threadId,
+      ),
+      queuedClientUserMessageIds: new Set(
+        this.messageDispatchController
+          .queuedMessagesForTarget({
+            kind: "agent",
+            projectId,
+            agentId: ownerId,
+          })
+          .map((record) => record.clientUserMessageId),
       ),
       isRejectedCompactionItem: (itemId, itemTurnId) =>
         this.compactionController.isRejectedIdentity(itemId, itemTurnId),
@@ -6681,19 +6809,33 @@ export class Coordinator {
     const nextProjects = updateProject(
       this.state.projects,
       projectId,
-      (project) => ({
-        ...project,
-        workers: (project.workers ?? []).map((worker) => {
-          return worker.id === workerId
-            ? applyWorkerRuntimeRecord(worker, values)
-            : worker;
-        }),
-        agents: project.agents.map((agent) =>
-          agent.id === workerId
-            ? applyWorkerRuntimeAgent(agent, values)
-            : agent,
-        ),
-      }),
+      (project) => {
+        const currentAgent = project.agents.find(
+          (agent) => agent.id === workerId,
+        );
+        const threadChanged =
+          values.threadId !== undefined &&
+          currentAgent?.threadId !== values.threadId;
+        const nextProject = {
+          ...project,
+          workers: (project.workers ?? []).map((worker) => {
+            return worker.id === workerId
+              ? applyWorkerRuntimeRecord(worker, values)
+              : worker;
+          }),
+          agents: project.agents.map((agent) =>
+            agent.id === workerId
+              ? applyWorkerRuntimeAgent(agent, values)
+              : agent,
+          ),
+        };
+        return threadChanged
+          ? this.clearProjectTokenUsage(
+              nextProject,
+              currentAgent?.conversationId ?? "",
+            )
+          : nextProject;
+      },
     );
     this.state = {
       ...this.state,
@@ -6806,6 +6948,242 @@ export class Coordinator {
 
     this.updateOwnerStatus(ownerId, previousStatus);
     return true;
+  }
+
+  private updateConversationTokenUsage(
+    projectId: string,
+    conversationId: string,
+    latestTokenUsage: ConversationTokenUsageSample | null,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    const conversation = project
+      ? findConversation(project, conversationId)
+      : undefined;
+    if (!project || !conversation) {
+      return;
+    }
+    if (
+      latestTokenUsage === null
+        ? conversation.latestTokenUsage === undefined
+        : sameJsonValue(conversation.latestTokenUsage, latestTokenUsage)
+    ) {
+      return;
+    }
+    this.updateConversation(projectId, conversationId, (current) => {
+      if (latestTokenUsage === null) {
+        const { latestTokenUsage: _latestTokenUsage, ...withoutTokenUsage } =
+          current;
+        return withoutTokenUsage;
+      }
+      return { ...current, latestTokenUsage };
+    });
+    this.emit({
+      revision: this.state.revision,
+      type: "conversation.tokenUsage.changed",
+      projectId,
+      conversationId,
+      latestTokenUsage,
+    });
+  }
+
+  private recordOwnerTokenUsage(
+    context: AppServerOwnerContext,
+    sample: ConversationTokenUsageSample,
+  ): void {
+    if (!context.threadId || context.threadId !== sample.threadId) {
+      return;
+    }
+    this.updateConversationTokenUsage(
+      context.projectId,
+      context.conversationId,
+      sample,
+    );
+  }
+
+  private recordTemporaryTokenUsage(
+    sessionId: string,
+    sample: ConversationTokenUsageSample,
+  ): void {
+    const session = this.findTemporarySessionById(sessionId);
+    if (!session || session.threadId !== sample.threadId) {
+      return;
+    }
+    const conversation = session.conversation;
+    if (
+      conversation.latestTokenUsage !== undefined &&
+      sameJsonValue(conversation.latestTokenUsage, sample)
+    ) {
+      return;
+    }
+    this.updateTemporarySession(
+      sessionId,
+      (current) => ({
+        ...current,
+        conversation: { ...current.conversation, latestTokenUsage: sample },
+      }),
+      false,
+    );
+    const nextSession = this.findTemporarySessionById(sessionId);
+    if (!nextSession) {
+      return;
+    }
+    this.emit({
+      revision: this.state.revision,
+      type: "conversation.tokenUsage.changed",
+      sessionId,
+      conversationId: nextSession.conversation.id,
+      latestTokenUsage: sample,
+    });
+  }
+
+  private invalidateOwnerTokenUsage(
+    context: AppServerOwnerContext,
+    _turnId: string,
+  ): void {
+    if (!context.threadId) {
+      return;
+    }
+    const project = findProjectById(this.state.projects, context.projectId);
+    const conversation = project
+      ? findConversation(project, context.conversationId)
+      : undefined;
+    const current = conversation?.latestTokenUsage;
+    if (
+      !current ||
+      current.threadId !== context.threadId ||
+      current.freshness === "stale"
+    ) {
+      return;
+    }
+    this.updateConversationTokenUsage(
+      context.projectId,
+      context.conversationId,
+      {
+        ...current,
+        freshness: "stale",
+      },
+    );
+  }
+
+  private invalidateTemporaryTokenUsage(
+    sessionId: string,
+    _turnId: string,
+  ): void {
+    const session = this.findTemporarySessionById(sessionId);
+    const current = session?.conversation.latestTokenUsage;
+    if (
+      !session ||
+      !current ||
+      current.threadId !== session.threadId ||
+      current.freshness === "stale"
+    ) {
+      return;
+    }
+    this.updateTemporaryTokenUsageFreshness(sessionId, "stale");
+  }
+
+  private updateTemporaryTokenUsageFreshness(
+    sessionId: string,
+    freshness: ConversationTokenUsageSample["freshness"],
+  ): void {
+    const session = this.findTemporarySessionById(sessionId);
+    const current = session?.conversation.latestTokenUsage;
+    if (!session || !current || current.freshness === freshness) {
+      return;
+    }
+    const latestTokenUsage = { ...current, freshness };
+    this.updateTemporarySession(
+      sessionId,
+      (entry) => ({
+        ...entry,
+        conversation: { ...entry.conversation, latestTokenUsage },
+      }),
+      false,
+    );
+    const nextSession = this.findTemporarySessionById(sessionId);
+    if (!nextSession) {
+      return;
+    }
+    this.emit({
+      revision: this.state.revision,
+      type: "conversation.tokenUsage.changed",
+      sessionId,
+      conversationId: nextSession.conversation.id,
+      latestTokenUsage,
+    });
+  }
+
+  private markProjectTokenUsageLastKnown(
+    project: Project,
+    conversationId: string,
+    threadId: string,
+  ): Project {
+    let changed = false;
+    const conversations = project.conversations.map((conversation) => {
+      const current = conversation.latestTokenUsage;
+      if (
+        conversation.id !== conversationId ||
+        !current ||
+        current.threadId !== threadId ||
+        current.freshness !== "fresh"
+      ) {
+        return conversation;
+      }
+      changed = true;
+      return {
+        ...conversation,
+        latestTokenUsage: { ...current, freshness: "last-known" as const },
+      };
+    });
+    return changed ? { ...project, conversations } : project;
+  }
+
+  private markTemporaryTokenUsageLastKnown(
+    sessionId: string,
+    threadId: string,
+  ): void {
+    const session = this.findTemporarySessionById(sessionId);
+    const current = session?.conversation.latestTokenUsage;
+    if (
+      !session ||
+      !current ||
+      current.threadId !== threadId ||
+      current.freshness !== "fresh"
+    ) {
+      return;
+    }
+    this.updateTemporaryTokenUsageFreshness(sessionId, "last-known");
+  }
+
+  private clearProjectTokenUsage(
+    project: Project,
+    conversationId: string,
+  ): Project {
+    let changed = false;
+    const conversations = project.conversations.map((conversation) => {
+      if (
+        conversation.id !== conversationId ||
+        !conversation.latestTokenUsage
+      ) {
+        return conversation;
+      }
+      changed = true;
+      const { latestTokenUsage: _latestTokenUsage, ...withoutTokenUsage } =
+        conversation;
+      return withoutTokenUsage;
+    });
+    return changed ? { ...project, conversations } : project;
+  }
+
+  private clearConversationTokenUsage(
+    conversation: Conversation,
+  ): Conversation {
+    if (!conversation.latestTokenUsage) {
+      return conversation;
+    }
+    const { latestTokenUsage: _latestTokenUsage, ...withoutTokenUsage } =
+      conversation;
+    return withoutTokenUsage;
   }
 
   private updateConversation(
@@ -7044,12 +7422,7 @@ export class Coordinator {
     ownerId: string,
   ): PendingActionRecord | undefined {
     for (const record of this.pendingActionsByActionId.values()) {
-      const project = findProjectById(this.state.projects, record.projectId);
-      if (!project) {
-        continue;
-      }
-      const owner = project.agents.find((agent) => agent.id === ownerId);
-      if (owner) {
+      if (record.ownerId === ownerId) {
         return record;
       }
     }

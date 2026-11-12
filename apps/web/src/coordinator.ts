@@ -27,6 +27,7 @@ import type {
   RetryQueuedMessageResponse,
   SendMessageRequest,
   SendMessageResponse,
+  SteerQueuedMessagesResponse,
   SendTemporarySessionMessageRequest,
   SendTemporarySessionMessageResponse,
   ResumeTemporarySessionRequest,
@@ -344,6 +345,22 @@ export async function sendWorkerMessage(
   return requestJson<WorkerSendResponse>(
     "/api/workers/" + encodeURIComponent(workerId) + "/messages",
     request,
+  );
+}
+
+export async function steerQueuedMessages(target: {
+  kind: "owner" | "worker" | "temporary-session";
+  id: string;
+}): ApiResult<SteerQueuedMessagesResponse> {
+  const path =
+    target.kind === "temporary-session"
+      ? "/api/temporary-sessions/" + encodeURIComponent(target.id)
+      : target.kind === "worker"
+        ? "/api/workers/" + encodeURIComponent(target.id)
+        : "/api/owners/" + encodeURIComponent(target.id);
+  return requestJson<SteerQueuedMessagesResponse>(
+    path + "/messages/steer-queue",
+    {},
   );
 }
 

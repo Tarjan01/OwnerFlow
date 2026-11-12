@@ -41,6 +41,7 @@ export interface WorkerSendContext {
   requestId?: string;
   dispatchQueued?: boolean;
   sender?: PersistedMessageSenderV1;
+  expectedSteerTurnId?: string;
 }
 
 export interface WorkerInterruptContext {

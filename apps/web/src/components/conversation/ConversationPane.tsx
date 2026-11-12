@@ -12,6 +12,7 @@ import {
 import type {
   Agent,
   Conversation,
+  ConversationTokenUsageSample,
   ModelCatalogState,
   Project,
   TemporarySession,
@@ -116,6 +117,87 @@ function conversationLiveStatus(
   }
 }
 
+function formatTokenCount(value: number): string {
+  return value.toLocaleString();
+}
+
+function TokenUsageMeter({
+  sample,
+}: {
+  sample?: ConversationTokenUsageSample;
+}) {
+  const lastInputTokens = sample?.tokenUsage.last.inputTokens;
+  const modelContextWindow = sample?.tokenUsage.modelContextWindow;
+  const available =
+    sample !== undefined &&
+    sample.freshness !== "stale" &&
+    typeof lastInputTokens === "number" &&
+    Number.isFinite(lastInputTokens) &&
+    lastInputTokens >= 0 &&
+    typeof modelContextWindow === "number" &&
+    Number.isFinite(modelContextWindow) &&
+    modelContextWindow > 0;
+  const ratio = available
+    ? (lastInputTokens as number) / (modelContextWindow as number)
+    : undefined;
+  const visualPercent =
+    ratio === undefined ? 0 : Math.min(100, Math.max(0, ratio * 100));
+  const historicalTitle =
+    sample?.freshness === "stale"
+      ? "Last stale sample: " +
+        formatTokenCount(sample.tokenUsage.last.inputTokens) +
+        " / " +
+        (sample.tokenUsage.modelContextWindow === null
+          ? "unknown"
+          : formatTokenCount(sample.tokenUsage.modelContextWindow)) +
+        " tokens"
+      : undefined;
+  const freshnessLabel =
+    sample?.freshness === "last-known"
+      ? "Last known sample; not real-time or distance to compaction"
+      : "Last reported sample; not real-time or distance to compaction";
+
+  return (
+    <div
+      className="composer__token-usage"
+      title={historicalTitle}
+      aria-label="Recent input occupancy estimate"
+    >
+      <div className="composer__token-usage-heading">
+        <span>Recent input occupancy (estimate)</span>
+        <span>
+          {available
+            ? formatTokenCount(lastInputTokens as number) +
+              " / " +
+              formatTokenCount(modelContextWindow as number) +
+              " tokens"
+            : "Unknown"}
+        </span>
+      </div>
+      <div
+        className="composer__token-usage-track"
+        role="progressbar"
+        aria-label="Recent input occupancy estimate"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        {...(available ? { "aria-valuenow": visualPercent } : {})}
+      >
+        <span
+          className="composer__token-usage-fill"
+          style={{ width: visualPercent + "%" }}
+        />
+      </div>
+      <span className="composer__token-usage-caption">
+        {sample?.freshness === "stale"
+          ? "Unknown after compaction"
+          : sample
+            ? freshnessLabel
+            : "No sample reported"}
+      </span>
+    </div>
+  );
+}
+
 export function ConversationPane({
   project,
   temporarySession,
@@ -139,7 +221,7 @@ export function ConversationPane({
   onSelectConversation,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onResendMessage,
+  onSteerQueuedMessage,
 }: {
   project?: Project;
   temporarySession?: TemporarySession;
@@ -163,7 +245,7 @@ export function ConversationPane({
   onSelectConversation?: (conversationId: string) => void;
   onRetryQueuedMessage?: ContentPaneProps["onRetryQueuedMessage"];
   onRemoveQueuedMessage?: ContentPaneProps["onRemoveQueuedMessage"];
-  onResendMessage?: ContentPaneProps["onResendMessage"];
+  onSteerQueuedMessage?: ContentPaneProps["onSteerQueuedMessage"];
 }) {
   const [draft, setDraft] = useState("");
   const [clientUserMessageId, setClientUserMessageId] = useState(() =>
@@ -590,7 +672,7 @@ export function ConversationPane({
           showWorkingIndicator={showWorkingIndicator}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onResendMessage={onResendMessage}
+          onSteerQueuedMessage={onSteerQueuedMessage}
         />
         {projectClosePending ? (
           <p className="composer__notice" role="status">
@@ -661,6 +743,7 @@ export function ConversationPane({
               setClientUserMessageId(nextClientUserMessageId);
             }}
           />
+          <TokenUsageMeter sample={conversation.latestTokenUsage} />
           <div className="composer__actions">
             {showWorkingIndicator ? (
               <div

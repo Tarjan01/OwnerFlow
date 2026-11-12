@@ -137,12 +137,16 @@ export interface MessageDispatchControllerHost {
   removeQueuedTemporaryMessageTimeline(record: PersistedQueuedMessageV1): void;
 
   dispatchQueuedMessage(record: PersistedQueuedMessageV1): Promise<void>;
+  dispatchSteeredQueuedMessage(
+    record: PersistedQueuedMessageV1,
+    expectedTurnId: string,
+  ): Promise<SendMessageResponse>;
   now(): Date;
   log(record: CoordinatorLogRecord): Promise<void>;
 }
 
 interface QueuedMessageTargetOperation {
-  kind: "dispatch" | "retry" | "remove";
+  kind: "dispatch" | "retry" | "remove" | "steer";
   clientUserMessageId: string;
   promise: Promise<unknown>;
 }
@@ -775,6 +779,146 @@ export class MessageDispatchController {
     if (operation.status !== "busy" && operation.promise) {
       await operation.promise;
     }
+  }
+
+  async steerQueuedMessages(
+    target: MessageDispatchTarget,
+  ): Promise<SendMessageResponse[]> {
+    this.host.assertAcceptingRequests();
+    const records = this.queuedMessagesForTarget(target);
+    if (records.length === 0) {
+      return [];
+    }
+    if (this.hasQueueOperation(target)) {
+      throw new Error("Queued message operation is already in progress");
+    }
+    const snapshot = this.host.getTargetSnapshot(target);
+    if (!snapshot?.activeTurnId) {
+      throw new Error("Target turn is not active");
+    }
+    const operation = this.beginQueuedMessageTargetOperation(
+      target,
+      "steer",
+      records[0]?.clientUserMessageId ?? "",
+      () =>
+        this.steerQueuedMessagesUnderTargetLock(
+          records,
+          snapshot.activeTurnId!,
+        ),
+    );
+    if (operation.status === "busy" || !operation.promise) {
+      throw new Error("Queued message operation is already in progress");
+    }
+    const result = await operation.promise;
+    void this.maybeDispatchNextQueuedMessage(target);
+    return result;
+  }
+
+  private async steerQueuedMessagesUnderTargetLock(
+    records: readonly PersistedQueuedMessageV1[],
+    expectedTurnId: string,
+  ): Promise<SendMessageResponse[]> {
+    const results: SendMessageResponse[] = [];
+    for (const record of records) {
+      const current = this.findPersistedQueuedMessage(
+        record.clientUserMessageId,
+      );
+      if (!current) {
+        continue;
+      }
+      const pendingAcceptedOutcome =
+        this.pendingAcceptedUserMessagesByClientId.get(
+          current.clientUserMessageId,
+        );
+      if (pendingAcceptedOutcome) {
+        results.push(this.persistedOutcomeResponse(pendingAcceptedOutcome));
+        break;
+      }
+      if (current.acceptedTurnId) {
+        results.push({
+          accepted: true,
+          turnId: current.acceptedTurnId,
+          clientUserMessageId: current.clientUserMessageId,
+          dispatchMode: "queue",
+          outcome: "accepted",
+          queued: false,
+        });
+        break;
+      }
+      if (current.requiresRetry || current.outcomeUnknown) {
+        results.push({
+          accepted: false,
+          clientUserMessageId: current.clientUserMessageId,
+          dispatchMode: "steer",
+          outcome: "queued",
+          queued: true,
+          error: current.outcomeUnknown
+            ? "Delivery is uncertain; retry or remove this message before steering the queue"
+            : (current.error ??
+              "Retry or remove this queued message before steering the queue"),
+        });
+        break;
+      }
+      try {
+        const response = await this.host.dispatchSteeredQueuedMessage(
+          current,
+          expectedTurnId,
+        );
+        results.push(response);
+        if (!response.accepted || response.outcome !== "accepted") {
+          break;
+        }
+      } catch (error) {
+        const message = formatAppServerError(error);
+        const outcomeUnknown =
+          error instanceof AppServerRequestError &&
+          error.requestOutcome === "uncertain";
+        const turnChanged =
+          message === "Target turn changed before queued message steer" ||
+          message === "Target turn is not active";
+        if (!turnChanged) {
+          await this.host.updateQueuedMessageRetryState(current, {
+            requiresRetry: true,
+            error: message,
+            outcomeUnknown,
+          });
+        }
+        const retryable = this.findPersistedQueuedMessage(
+          current.clientUserMessageId,
+        );
+        if (retryable && !turnChanged) {
+          if (retryable.targetKind === "agent") {
+            this.restoreQueuedAgentMessage(retryable, message);
+          } else {
+            this.restoreQueuedTemporaryMessage(retryable, message);
+          }
+        }
+        results.push({
+          accepted: false,
+          clientUserMessageId: current.clientUserMessageId,
+          dispatchMode: "steer",
+          outcome: "queued",
+          queued: true,
+          error: message,
+        });
+        break;
+      }
+    }
+    const attempted = new Set(
+      results.map((result) => result.clientUserMessageId),
+    );
+    for (const record of records) {
+      if (attempted.has(record.clientUserMessageId)) {
+        continue;
+      }
+      const remaining = this.findPersistedQueuedMessage(
+        record.clientUserMessageId,
+      );
+      if (remaining) {
+        results.push(this.queuedMessageResponse(remaining));
+      }
+    }
+    return results;
   }
 
   maybeDispatchQueuedMessagesForProject(

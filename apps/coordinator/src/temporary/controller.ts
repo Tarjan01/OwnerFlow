@@ -66,6 +66,7 @@ export interface TemporarySessionRequestContext {
   dispatchQueued?: boolean;
   sender?: PersistedMessageSenderV1;
   artifactReferences?: string[];
+  expectedSteerTurnId?: string;
 }
 
 export interface TemporaryThreadContext {
@@ -119,6 +120,7 @@ export interface TemporarySessionViewPatch {
 }
 
 export interface TemporarySessionQueueAdapter {
+  listQueuedMessages(sessionId: string): readonly PersistedQueuedMessageV1[];
   findPersistedQueuedMessage(
     clientUserMessageId: string,
   ): PersistedQueuedMessageV1 | undefined;
@@ -790,6 +792,20 @@ export class TemporarySessionController {
         this.host.now,
       ),
     );
+    const queuedClientIds = new Set(
+      this.host.queue
+        .listQueuedMessages(sessionId)
+        .map((record) => record.clientUserMessageId),
+    );
+    for (const item of session.conversation.timelineItems ?? []) {
+      if (
+        item.kind === "message" &&
+        item.deliveryStatus === "queued" &&
+        !queuedClientIds.has(item.clientUserMessageId ?? item.id)
+      ) {
+        this.host.removeTemporaryConversationItem(sessionId, item.id);
+      }
+    }
     this.updateSession(sessionId, {
       status: status === "Idle" && !session.open ? "Closed" : status,
       activeTurnId: activeTurnId ?? null,
@@ -815,6 +831,20 @@ export class TemporarySessionController {
       session.title,
       this.host.now,
     );
+    const queuedClientIds = new Set(
+      this.host.queue
+        .listQueuedMessages(sessionId)
+        .map((record) => record.clientUserMessageId),
+    );
+    for (const item of session.conversation.timelineItems ?? []) {
+      if (
+        item.kind === "message" &&
+        item.deliveryStatus === "queued" &&
+        !queuedClientIds.has(item.clientUserMessageId ?? item.id)
+      ) {
+        this.host.removeTemporaryConversationItem(sessionId, item.id);
+      }
+    }
     let nextStatus: TemporarySessionStatus;
     if (turnStatus === "inProgress") {
       nextStatus = "Running";
@@ -1557,6 +1587,12 @@ export class TemporarySessionController {
           let turnId: string | undefined;
           let turnIsActive = dispatchMode === "steer";
           const currentSession = this.host.getTemporarySessionById(sessionId);
+          if (
+            context.expectedSteerTurnId &&
+            currentSession?.activeTurnId !== context.expectedSteerTurnId
+          ) {
+            throw new Error("Target turn changed before queued message steer");
+          }
           if (dispatchMode === "steer" && currentSession?.activeTurnId) {
             const result = await lease.request("turn/steer", {
               threadId,
@@ -1568,7 +1604,8 @@ export class TemporarySessionController {
                   text_elements: [],
                 },
               ],
-              expectedTurnId: currentSession.activeTurnId,
+              expectedTurnId:
+                context.expectedSteerTurnId ?? currentSession.activeTurnId,
             });
             turnId = getString(getRecord(result)?.turnId);
           } else {
@@ -1640,20 +1677,32 @@ export class TemporarySessionController {
           };
         } catch (error) {
           const visibleMessage = formatAppServerError(error);
+          const steerTurnChanged =
+            context.expectedSteerTurnId !== undefined &&
+            visibleMessage ===
+              "Target turn changed before queued message steer";
+          if (steerTurnChanged && context.dispatchQueued && persistedQueued) {
+            this.host.queue.restoreQueuedTemporaryMessage(persistedQueued);
+          }
           if (acceptedTurnId === undefined) {
-            this.markMessageFailed(request.clientUserMessageId, visibleMessage);
-            this.setStatus(
-              sessionId,
-              "Error",
-              visibleMessage,
-              session.activeTurnId,
-            );
-            if (session.activeTurnId)
-              this.terminalErrors.set(sessionId, {
-                turnId: session.activeTurnId,
-                message: visibleMessage,
-                phase: "pending",
-              });
+            if (!steerTurnChanged) {
+              this.markMessageFailed(
+                request.clientUserMessageId,
+                visibleMessage,
+              );
+              this.setStatus(
+                sessionId,
+                "Error",
+                visibleMessage,
+                session.activeTurnId,
+              );
+              if (session.activeTurnId)
+                this.terminalErrors.set(sessionId, {
+                  turnId: session.activeTurnId,
+                  message: visibleMessage,
+                  phase: "pending",
+                });
+            }
           } else {
             const currentSession = this.host.getTemporarySessionById(sessionId);
             if (
