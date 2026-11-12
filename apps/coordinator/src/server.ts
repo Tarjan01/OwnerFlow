@@ -639,9 +639,25 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
   }
 }
 
-function sendSse(response: ServerResponse, event: string, data: unknown): void {
-  response.write("event: " + event + "\n");
-  response.write("data: " + JSON.stringify(data) + "\n\n");
+const MAX_SSE_BUFFERED_BYTES = 1024 * 1024;
+
+function sendSse(
+  response: ServerResponse,
+  event: string,
+  data: unknown,
+): boolean {
+  if (response.destroyed || response.writableEnded) return false;
+  // A slow client must not retain an unlimited history of serialized updates.
+  // The browser reconnects and reconciles from the authoritative snapshot.
+  // Allow one frame to exceed the limit so a large event can still be sent.
+  if (response.writableLength >= MAX_SSE_BUFFERED_BYTES) {
+    response.destroy();
+    return false;
+  }
+  response.write(
+    "event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n",
+  );
+  return true;
 }
 
 function sendSseComment(response: ServerResponse, comment: string): void {
@@ -1039,13 +1055,19 @@ export async function createCoordinatorServer(
             return;
           }
 
-          sendSse(response, "update", event);
+          if (!sendSse(response, "update", event)) {
+            clients.delete(clientId);
+            unsubscribe();
+          }
         });
 
-        request.on("close", () => {
+        const cleanup = () => {
           clients.delete(clientId);
           unsubscribe();
-        });
+        };
+        request.once("close", cleanup);
+        response.once("close", cleanup);
+        response.once("error", cleanup);
 
         sendSseComment(response, "connected");
         return;
