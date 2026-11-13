@@ -1,4 +1,5 @@
 import { request as requestHttp } from "node:http";
+import { gunzipSync } from "node:zlib";
 import type {
   DiagnosticsRecord,
   PersistedQueuedMessageV1,
@@ -91,6 +92,32 @@ function request(
   });
 }
 
+function requestBytes(
+  url: string,
+  headers?: Record<string, string>,
+): Promise<{
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  body: Buffer;
+}> {
+  return new Promise((resolve, reject) => {
+    const req = requestHttp(url, { headers });
+    req.on("error", reject);
+    req.on("response", (response) => {
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer) => chunks.push(chunk));
+      response.on("end", () =>
+        resolve({
+          status: response.statusCode ?? 0,
+          headers: response.headers,
+          body: Buffer.concat(chunks),
+        }),
+      );
+    });
+    req.end();
+  });
+}
+
 function acceptedState(): PersistedStateV1 {
   const member = {
     clientUserMessageId: "accepted-before-restart",
@@ -166,6 +193,61 @@ function acceptedState(): PersistedStateV1 {
     ],
   };
 }
+
+test("negotiates gzip for state snapshots without changing entity bytes", async () => {
+  const transport = new RecoveryTransport();
+  const originalRequest = transport.request.bind(transport);
+  transport.request = async <T = unknown>(method: string): Promise<T> => {
+    if (method === "model/list") return { data: [] } as T;
+    return originalRequest<T>(method);
+  };
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    persistedStateReader: async () => acceptedState(),
+    persistedStateWriter: async () => undefined,
+  });
+  try {
+    await server.runtime.start();
+    const identity = await requestBytes(server.url + "/api/state", {
+      "accept-encoding": "identity",
+    });
+    const gzip = await requestBytes(server.url + "/api/state", {
+      "accept-encoding": "gzip",
+    });
+    const decompressed = gunzipSync(gzip.body);
+
+    expect(identity.status).toBe(200);
+    expect(identity.headers["content-type"]).toBe(
+      "application/json; charset=utf-8",
+    );
+    expect(identity.headers["content-encoding"]).toBeUndefined();
+    expect(identity.headers.vary).toBe("Accept-Encoding");
+    expect(gzip.status).toBe(200);
+    expect(gzip.headers["content-type"]).toBe(
+      "application/json; charset=utf-8",
+    );
+    expect(gzip.headers["content-encoding"]).toBe("gzip");
+    expect(gzip.headers.vary).toBe("Accept-Encoding");
+    expect(decompressed.equals(identity.body)).toBe(true);
+    expect(gzip.body.length).toBeLessThan(identity.body.length);
+
+    const reduction =
+      ((identity.body.length - gzip.body.length) / identity.body.length) * 100;
+    console.info(
+      "GET /api/state entity bytes: identity=" +
+        identity.body.length +
+        ", gzip=" +
+        gzip.body.length +
+        ", reduction=" +
+        reduction.toFixed(2) +
+        "%",
+    );
+  } finally {
+    await server.close();
+  }
+});
 
 test("HTTP repair recovers proven initial-message collisions without restarting or resending", async () => {
   const state = initialMessageConflictState();

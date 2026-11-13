@@ -1,5 +1,6 @@
 import type {
   Agent,
+  ApprovalRulesSnapshot,
   BrowserState,
   Conversation,
   ConversationTokenUsageSample,
@@ -17,6 +18,7 @@ import type {
   WorkerPresetRecord,
   WorkerPresetSummary,
   WorkerWorkspaceAccess,
+  GlobalApprovalRule,
   TemporarySession,
   TemporarySessionPermissionProfile,
   TemporarySessionEffectivePolicy,
@@ -574,6 +576,14 @@ export interface StateEnvelope {
 export interface SystemSettingsEnvelope {
   revision: number;
   settings: SystemSettingsSnapshot;
+}
+
+export interface UpdateApprovalRulesRequest {
+  rules: GlobalApprovalRule[];
+}
+
+export interface UpdateApprovalRulesResponse {
+  approvalRules: ApprovalRulesSnapshot;
 }
 
 export interface PromptCatalogEnvelope {

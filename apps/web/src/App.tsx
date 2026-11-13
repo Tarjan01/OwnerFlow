@@ -64,6 +64,7 @@ import {
   resumeTemporarySession,
   updateOwnerModel,
   updatePrompt,
+  updateApprovalRules,
   createWorkerPresetRecord,
   confirmWorkerPresetDraft,
   updateWorkerPresetRecord,
@@ -81,6 +82,8 @@ import {
   type ArtifactDocumentContent,
   type ArtifactDocumentMetadata,
   type ArtifactStorageMode,
+  type ApprovalRulesSnapshot,
+  type GlobalApprovalRule,
   type MemoryDocument,
   type ModelCatalogState,
   type Message,
@@ -1453,6 +1456,24 @@ function App({ demoMode = false }: AppProps) {
     return result.prompt;
   };
 
+  const handleSaveApprovalRules = async (
+    rules: GlobalApprovalRule[],
+  ): Promise<ApprovalRulesSnapshot> => {
+    const result = await updateApprovalRules({ rules });
+    setSystemSettingsState((current) =>
+      current.snapshot
+        ? {
+            ...current,
+            snapshot: {
+              ...current.snapshot,
+              approvalRules: result.approvalRules,
+            },
+          }
+        : current,
+    );
+    return result.approvalRules;
+  };
+
   const acceptWorkerPresetMutation = async (
     result: Awaited<ReturnType<typeof createWorkerPresetRecord>>,
   ) => {
@@ -2397,23 +2418,22 @@ function App({ demoMode = false }: AppProps) {
     }
 
     setCompactPendingByOwnerId((current) => ({ ...current, [ownerId]: true }));
-    try {
-      await compactOwner(ownerId, {
-        clientCompactionId: createClientId("owner-compact"),
+    void compactOwner(ownerId, {
+      clientCompactionId: createClientId("owner-compact"),
+    })
+      .then(() => refreshCoordinatorState())
+      .catch((error: unknown) => {
+        setCoordinatorError(
+          error instanceof Error ? error.message : "Context compaction failed",
+        );
+      })
+      .finally(() => {
+        setCompactPendingByOwnerId((current) => {
+          const next = { ...current };
+          delete next[ownerId];
+          return next;
+        });
       });
-      await refreshCoordinatorState();
-    } catch (error) {
-      setCoordinatorError(
-        error instanceof Error ? error.message : "Context compaction failed",
-      );
-      throw error;
-    } finally {
-      setCompactPendingByOwnerId((current) => {
-        const next = { ...current };
-        delete next[ownerId];
-        return next;
-      });
-    }
   };
 
   const deleteTargetProject = deleteOwnerId
@@ -2452,6 +2472,10 @@ function App({ demoMode = false }: AppProps) {
       : selectedView === "temporary"
         ? (activeTemporarySession?.id ?? "")
         : selectedProjectId;
+  const targetCompactionPending =
+    selectedView === "temporary"
+      ? activeTemporarySession?.pendingCompaction === true
+      : selectedAgent?.pendingCompaction === true;
   const hasSidebar = selectedView === "project" && Boolean(activeProject);
   const hasMemoryPreview = Boolean(
     selectedView === "project" && previewDocument,
@@ -2639,6 +2663,7 @@ function App({ demoMode = false }: AppProps) {
             onUpdateWorkerPreset={handleUpdateWorkerPreset}
             onDeleteWorkerPreset={handleDeleteWorkerPreset}
             onResetWorkerPreset={handleResetWorkerPreset}
+            onSaveApprovalRules={handleSaveApprovalRules}
           />
         ) : (
           <ContentPane
@@ -2705,7 +2730,10 @@ function App({ demoMode = false }: AppProps) {
               }
             }}
             compactPending={
-              selectedAgent ? compactPendingByOwnerId[selectedAgent.id] : false
+              targetCompactionPending ||
+              (selectedAgent
+                ? compactPendingByOwnerId[selectedAgent.id] === true
+                : false)
             }
             ownerModelPending={
               selectedAgent

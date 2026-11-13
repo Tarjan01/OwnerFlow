@@ -30,6 +30,7 @@ describe("TimelineList pagination", () => {
       name: "Conversation pages",
     });
     expect(timeline.firstElementChild).toBe(pagination);
+    expect(pagination).not.toHaveAttribute("style");
     expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
     expect(screen.getAllByRole("article")).toHaveLength(256);
 
@@ -156,8 +157,24 @@ describe("TimelineList pagination", () => {
             dispatchMode: "queue",
             clientUserMessageId: "queued",
           },
+          {
+            id: "failed",
+            authorKind: "user",
+            authorLabel: "User",
+            body: "Failed delivery",
+            kind: "message",
+            createdAt: "2026-11-09T00:00:01.000Z",
+            deliveryStatus: "failed",
+            dispatchMode: "queue",
+            clientUserMessageId: "failed",
+            requiresRetry: true,
+          },
         ]}
         onRespondAction={async () => {}}
+        onRetryQueuedMessage={() => undefined}
+        onRemoveQueuedMessage={() => undefined}
+        onSteerQueuedMessage={() => undefined}
+        sendActionsDisabled
       />,
     );
 
@@ -173,6 +190,21 @@ describe("TimelineList pagination", () => {
     expect(
       screen.getByRole("region", { name: "Queued messages" }),
     ).toHaveTextContent("Waiting to send");
+    const failedMessage = screen
+      .getByText("Failed delivery")
+      .closest("article");
+    expect(failedMessage).not.toBeNull();
+    expect(
+      within(failedMessage as HTMLElement).getByRole("button", {
+        name: "Retry",
+      }),
+    ).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Steer" })).toBeDisabled();
+    expect(
+      within(failedMessage as HTMLElement).getByRole("button", {
+        name: "Remove",
+      }),
+    ).toBeEnabled();
   });
 
   test("limits mounted queue cards while paginating every FIFO entry", async () => {

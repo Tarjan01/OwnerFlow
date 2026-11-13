@@ -32,12 +32,14 @@ function TimelineItemView({
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
+  sendActionsDisabled,
 }: {
   item: TimelineItem;
   onRespondAction: RespondAction;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
   onSteerQueuedMessage?: MessageAction;
+  sendActionsDisabled?: boolean;
 }) {
   if (item.kind === "message" || item.kind === "event") {
     return (
@@ -46,6 +48,7 @@ function TimelineItemView({
         onRetryQueuedMessage={onRetryQueuedMessage}
         onRemoveQueuedMessage={onRemoveQueuedMessage}
         onSteerQueuedMessage={onSteerQueuedMessage}
+        sendActionsDisabled={sendActionsDisabled}
       />
     );
   }
@@ -72,6 +75,7 @@ export function TimelineList({
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
+  sendActionsDisabled = false,
   approvalOverlay,
 }: {
   items: TimelineItem[];
@@ -80,6 +84,7 @@ export function TimelineList({
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
   onSteerQueuedMessage?: MessageAction;
+  sendActionsDisabled?: boolean;
   approvalOverlay?: boolean;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -248,6 +253,7 @@ export function TimelineList({
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
           onSteerQueuedMessage={onSteerQueuedMessage}
+          sendActionsDisabled={sendActionsDisabled}
         />
       ))}
       {queuedItems.length > 0 ? (
@@ -317,6 +323,7 @@ export function TimelineList({
               onRetryQueuedMessage={onRetryQueuedMessage}
               onRemoveQueuedMessage={onRemoveQueuedMessage}
               onSteerQueuedMessage={onSteerQueuedMessage}
+              sendActionsDisabled={sendActionsDisabled}
             />
           ))}
         </section>

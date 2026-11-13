@@ -45,12 +45,14 @@ export function MessageCard({
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
+  sendActionsDisabled = false,
   presentation = "timeline",
 }: {
   message: Message;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
   onSteerQueuedMessage?: MessageAction;
+  sendActionsDisabled?: boolean;
   presentation?: "timeline" | "queue";
 }) {
   const delivery = deliveryStatusMeta(message);
@@ -101,7 +103,7 @@ export function MessageCard({
           <button
             type="button"
             className="text-button"
-            disabled={pendingAction !== null}
+            disabled={pendingAction !== null || sendActionsDisabled}
             onClick={() => void runQueueAction("retry")}
           >
             <RefreshCw size={14} />
@@ -127,7 +129,7 @@ export function MessageCard({
           <button
             type="button"
             className="text-button"
-            disabled={pendingAction !== null}
+            disabled={pendingAction !== null || sendActionsDisabled}
             onClick={() => void runQueueAction("steer")}
           >
             <Send size={14} />

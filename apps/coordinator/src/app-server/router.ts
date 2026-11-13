@@ -54,6 +54,24 @@ export interface AppServerOwnerContext {
   status: Agent["status"];
 }
 
+export type AutomaticCompactionTarget =
+  | { kind: "agent"; projectId: string; agentId: string }
+  | { kind: "temporary-session"; sessionId: string };
+
+export interface AutomaticCompactionIdentity {
+  target: AutomaticCompactionTarget;
+  threadId: string;
+  turnId: string;
+  itemId: string;
+}
+
+export interface AutomaticCompactionTerminalIdentity {
+  target: AutomaticCompactionTarget;
+  threadId: string;
+  turnId: string;
+  itemId?: string;
+}
+
 interface AppServerRequestRejector {
   reject(
     id: string | number,
@@ -146,6 +164,35 @@ function recordHasCompactionItem(record: JsonRecord): boolean {
   });
 }
 
+function activeCompactionItem(record: JsonRecord): JsonRecord | undefined {
+  const status = getString(record.status);
+  if (
+    status === "completed" ||
+    status === "failed" ||
+    status === "interrupted"
+  ) {
+    return undefined;
+  }
+  return (getArray(record.items) ?? []).map(getRecord).find((item) => {
+    if (!item || getString(item.type) !== "contextCompaction") {
+      return false;
+    }
+    const itemStatus = getString(item.status);
+    return (
+      itemStatus !== "completed" &&
+      itemStatus !== "failed" &&
+      itemStatus !== "interrupted"
+    );
+  });
+}
+
+function compactionItemId(record: JsonRecord): string | undefined {
+  const item = (getArray(record.items) ?? [])
+    .map(getRecord)
+    .find((item) => getString(item?.type) === "contextCompaction");
+  return getString(item?.id);
+}
+
 export interface AppServerRouterHost {
   isAcceptingAppServerEvents(): boolean;
   now: () => Date;
@@ -198,14 +245,20 @@ export interface AppServerRouterHost {
       context: AppServerOwnerContext,
       action: TimelineActionItem,
       requestId: string | number,
-    ): void;
+    ): string;
     resolveOwnerAction(requestId: string): void;
     recordTemporaryAction(
       context: TemporaryThreadContext,
       action: TimelineActionItem,
       requestId: string | number,
-    ): void;
+    ): string;
     resolveTemporaryAction(sessionId: string, requestId: string | number): void;
+    maybeAutoRespond?(
+      actionId: string,
+      action: TimelineActionItem,
+      requestId: string | number,
+      params: JsonRecord,
+    ): void;
   };
   owner: {
     applyThreadSnapshot(
@@ -294,6 +347,7 @@ export interface AppServerRouterHost {
     failActiveSessions(message: string): void;
   };
   compaction: {
+    hasPendingForOwnerThread?(ownerId: string, threadId: string): boolean;
     bindTurn(
       ownerId: string,
       threadId: string,
@@ -325,6 +379,11 @@ export interface AppServerRouterHost {
       itemId: string,
     ): Promise<PersistedCompactionMarkerV1 | undefined>;
     rejectAllPending(message: string): Promise<void>;
+  };
+  automaticCompaction?: {
+    begin(identity: AutomaticCompactionIdentity): void;
+    complete(identity: AutomaticCompactionIdentity): void;
+    completeTurn(identity: AutomaticCompactionTerminalIdentity): void;
   };
   queue: {
     finalizeAcceptedAgentMessages(
@@ -621,13 +680,19 @@ export class AppServerRouter {
     });
 
     if (temporaryContext) {
-      this.host.actions.recordTemporaryAction(
+      const actionId = this.host.actions.recordTemporaryAction(
         temporaryContext,
         action,
         requestId,
       );
+      this.host.actions.maybeAutoRespond?.(actionId, action, requestId, params);
     } else if (context) {
-      this.host.actions.recordOwnerAction(context, action, requestId);
+      const actionId = this.host.actions.recordOwnerAction(
+        context,
+        action,
+        requestId,
+      );
+      this.host.actions.maybeAutoRespond?.(actionId, action, requestId, params);
     }
   }
 
@@ -721,6 +786,14 @@ export class AppServerRouter {
           temporaryContext.session.activeTurnId !== undefined &&
           turnId !== temporaryContext.session.activeTurnId
         ) {
+          if (threadId && turnId) {
+            this.host.automaticCompaction?.completeTurn({
+              target: { kind: "temporary-session", sessionId },
+              threadId,
+              turnId,
+              itemId: compactionItemId(thread),
+            });
+          }
           return;
         }
         if (method !== "thread/started" && threadId && turnId) {
@@ -738,6 +811,23 @@ export class AppServerRouter {
         const matchesActiveTurn =
           turnId !== undefined &&
           temporaryContext.session.activeTurnId === turnId;
+        if (
+          method === "turn/started" &&
+          threadId &&
+          turnId &&
+          this.host.automaticCompaction
+        ) {
+          const item = activeCompactionItem(thread);
+          const itemId = item ? getString(item.id) : undefined;
+          if (itemId) {
+            this.host.automaticCompaction.begin({
+              target: { kind: "temporary-session", sessionId },
+              threadId,
+              turnId,
+              itemId,
+            });
+          }
+        }
         if (method === "thread/started") {
           this.host.temporary.applyThreadSnapshot(sessionId, thread);
         } else {
@@ -749,6 +839,14 @@ export class AppServerRouter {
               turnId,
               matchesActiveTurn,
             );
+            if (threadId) {
+              this.host.automaticCompaction?.completeTurn({
+                target: { kind: "temporary-session", sessionId },
+                threadId,
+                turnId,
+                itemId: compactionItemId(thread),
+              });
+            }
           }
         }
         return;
@@ -800,6 +898,18 @@ export class AppServerRouter {
             context.activeTurnId !== undefined &&
             turnId !== context.activeTurnId
           ) {
+            if (context.threadId && turnId) {
+              this.host.automaticCompaction?.completeTurn({
+                target: {
+                  kind: "agent",
+                  projectId: context.projectId,
+                  agentId: context.ownerId,
+                },
+                threadId: context.threadId,
+                turnId,
+                itemId: compactionItemId(thread),
+              });
+            }
             return;
           }
           const isCompactionTurn =
@@ -817,6 +927,34 @@ export class AppServerRouter {
           }
           const matchesActiveTurn =
             turnId !== undefined && context.activeTurnId === turnId;
+          if (
+            method === "turn/started" &&
+            context.threadId &&
+            turnId &&
+            this.host.automaticCompaction
+          ) {
+            const manualPending =
+              context.ownerKind === "owner" &&
+              (this.host.compaction.hasPendingForOwnerThread?.(
+                context.ownerId,
+                context.threadId,
+              ) ??
+                false);
+            const item = activeCompactionItem(thread);
+            const itemId = item ? getString(item.id) : undefined;
+            if (!manualPending && itemId) {
+              this.host.automaticCompaction.begin({
+                target: {
+                  kind: "agent",
+                  projectId: context.projectId,
+                  agentId: context.ownerId,
+                },
+                threadId: context.threadId,
+                turnId,
+                itemId,
+              });
+            }
+          }
           if (method === "turn/started") {
             this.host.compaction.bindTurn(
               context.ownerId,
@@ -858,6 +996,18 @@ export class AppServerRouter {
             );
             if (matchesActiveTurn) {
               this.host.queue.dispatchProjectMessages(context.projectId);
+            }
+            if (context.threadId && turnId) {
+              this.host.automaticCompaction?.completeTurn({
+                target: {
+                  kind: "agent",
+                  projectId: context.projectId,
+                  agentId: context.ownerId,
+                },
+                threadId: context.threadId,
+                turnId,
+                itemId: compactionItemId(thread),
+              });
             }
             return;
           }
@@ -910,6 +1060,18 @@ export class AppServerRouter {
             await this.host.owner.refreshGitStatus(context.projectId);
             if (context.ownerKind === "owner" && matchesActiveTurn) {
               this.host.queue.dispatchProjectMessages(context.projectId);
+            }
+            if (context.threadId && turnId) {
+              this.host.automaticCompaction?.completeTurn({
+                target: {
+                  kind: "agent",
+                  projectId: context.projectId,
+                  agentId: context.ownerId,
+                },
+                threadId: context.threadId,
+                turnId,
+                itemId: compactionItemId(thread),
+              });
             }
           }
         }
@@ -974,6 +1136,10 @@ export class AppServerRouter {
         const isCompactionItem =
           temporaryItem?.kind === "activity" &&
           temporaryItem.activityType === "compaction";
+        const itemIsActive =
+          getString(rawItem?.status) !== "completed" &&
+          getString(rawItem?.status) !== "failed" &&
+          getString(rawItem?.status) !== "interrupted";
         if (
           isCompactionItem &&
           temporaryContext.session.threadId &&
@@ -1001,6 +1167,39 @@ export class AppServerRouter {
             temporaryItem,
           );
         }
+        if (
+          isCompactionItem &&
+          temporaryContext.session.threadId &&
+          compactionTurnId &&
+          this.host.automaticCompaction
+        ) {
+          const target = {
+            kind: "temporary-session" as const,
+            sessionId: temporaryContext.session.id,
+          };
+          if (
+            method === "item/started" &&
+            itemIsActive &&
+            temporaryContext.session.activeTurnId === compactionTurnId
+          ) {
+            this.host.automaticCompaction.begin({
+              target,
+              threadId: temporaryContext.session.threadId,
+              turnId: compactionTurnId,
+              itemId: temporaryItem.id,
+            });
+          } else if (
+            method === "item/completed" ||
+            method === "rawResponseItem/completed"
+          ) {
+            this.host.automaticCompaction.complete({
+              target,
+              threadId: temporaryContext.session.threadId,
+              turnId: compactionTurnId,
+              itemId: temporaryItem.id,
+            });
+          }
+        }
         return;
       }
       const context = this.findOwnerContextFromParams(params);
@@ -1017,6 +1216,10 @@ export class AppServerRouter {
           getString(params.turnId) ??
           getString(rawItem?.turnId) ??
           context.activeTurnId;
+        const itemIsActive =
+          getString(rawItem?.status) !== "completed" &&
+          getString(rawItem?.status) !== "failed" &&
+          getString(rawItem?.status) !== "interrupted";
         const pendingCompactionTurn = Boolean(
           context.threadId &&
           compactionTurnId &&
@@ -1042,6 +1245,51 @@ export class AppServerRouter {
           this.rememberCompactionTurn(context.threadId, compactionTurnId)
         ) {
           this.host.tokenUsage.invalidateOwner(context, compactionTurnId);
+        }
+        if (
+          isCompactionItem &&
+          context.threadId &&
+          compactionTurnId &&
+          this.host.automaticCompaction
+        ) {
+          const manualPending =
+            context.ownerKind === "owner" &&
+            ((this.host.compaction.hasPendingForOwnerThread?.(
+              context.ownerId,
+              context.threadId,
+            ) ??
+              false) ||
+              pendingCompactionTurn ||
+              pendingCompactionItem);
+          const target = {
+            kind: "agent" as const,
+            projectId: context.projectId,
+            agentId: context.ownerId,
+          };
+          if (
+            method === "item/started" &&
+            !manualPending &&
+            itemIsActive &&
+            context.activeTurnId === compactionTurnId
+          ) {
+            this.host.automaticCompaction.begin({
+              target,
+              threadId: context.threadId,
+              turnId: compactionTurnId,
+              itemId: item.id,
+            });
+          } else if (
+            (method === "item/completed" ||
+              method === "rawResponseItem/completed") &&
+            !manualPending
+          ) {
+            this.host.automaticCompaction.complete({
+              target,
+              threadId: context.threadId,
+              turnId: compactionTurnId,
+              itemId: item.id,
+            });
+          }
         }
         const consumedByPendingCompaction = isCompactionItem
           ? await this.host.compaction.observeItem(

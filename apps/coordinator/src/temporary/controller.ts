@@ -1080,7 +1080,7 @@ export class TemporarySessionController {
     context: TemporaryThreadContext,
     action: TimelineActionItem,
     requestId: string | number,
-  ): void {
+  ): string {
     const scopedAction = {
       ...action,
       id: this.temporaryActionKey(context.session.id, action.id),
@@ -1104,6 +1104,7 @@ export class TemporarySessionController {
       context.session.activeTurnId,
     );
     this.host.upsertTemporaryConversationItem(context.session.id, scopedAction);
+    return scopedAction.id;
   }
 
   findPendingAction(
@@ -1523,6 +1524,11 @@ export class TemporarySessionController {
     if (!session) throw new Error("Temporary session not found");
     if (!session.open) throw new Error("Temporary session is closed");
     assertTemporarySessionScratchPath(session.scratchPath);
+    if (session.pendingCompaction) {
+      throw new Error(
+        "Wait for context compaction to finish before sending a message",
+      );
+    }
     if (context.queuedBatch) {
       return this.sendQueuedTemporaryBatch(
         sessionId,

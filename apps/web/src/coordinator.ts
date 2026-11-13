@@ -34,6 +34,8 @@ import type {
   ResumeTemporarySessionResponse,
   StateEnvelope,
   SystemSettingsEnvelope,
+  UpdateApprovalRulesRequest,
+  UpdateApprovalRulesResponse,
   UpdateOwnerModelRequest,
   UpdateOwnerModelResponse,
   WorkerInterruptResponse,
@@ -134,6 +136,16 @@ export async function fetchCoordinatorSettings(): ApiResult<SystemSettingsEnvelo
   return getJson<SystemSettingsEnvelope>(
     "/api/settings",
     "Failed to load System Settings",
+  );
+}
+
+export async function updateApprovalRules(
+  request: UpdateApprovalRulesRequest,
+): ApiResult<UpdateApprovalRulesResponse> {
+  return requestJson<UpdateApprovalRulesResponse>(
+    "/api/settings/approval-rules",
+    request,
+    "PUT",
   );
 }
 

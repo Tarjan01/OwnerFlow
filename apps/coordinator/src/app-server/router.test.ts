@@ -1,5 +1,10 @@
 import { describe, expect, test } from "vitest";
-import type { AppServerOwnerContext, AppServerRouterHost } from "./router";
+import type {
+  AppServerOwnerContext,
+  AppServerRouterHost,
+  AutomaticCompactionIdentity,
+  AutomaticCompactionTerminalIdentity,
+} from "./router";
 import { AppServerRouter } from "./router";
 import type { Conversation, TemporarySession } from "@ownerflow/shared";
 
@@ -87,6 +92,10 @@ function createRouterFixture() {
   let workerSample: unknown;
   let temporarySample: unknown;
   const invalidated: string[] = [];
+  const automaticStarts: AutomaticCompactionIdentity[] = [];
+  const automaticCompletions: AutomaticCompactionIdentity[] = [];
+  const automaticTerminalCompletions: AutomaticCompactionTerminalIdentity[] =
+    [];
   const host = {
     isAcceptingAppServerEvents: () => true,
     now: () => new Date("2026-01-01T00:00:00.000Z"),
@@ -174,6 +183,14 @@ function createRouterFixture() {
       resolveProviderMarker: async () => undefined,
       rejectAllPending: async () => undefined,
     },
+    automaticCompaction: {
+      begin: (identity: AutomaticCompactionIdentity) =>
+        automaticStarts.push(identity),
+      complete: (identity: AutomaticCompactionIdentity) =>
+        automaticCompletions.push(identity),
+      completeTurn: (identity: AutomaticCompactionTerminalIdentity) =>
+        automaticTerminalCompletions.push(identity),
+    },
     queue: {
       finalizeAcceptedAgentMessages: async () => undefined,
       pauseAgentTarget: () => undefined,
@@ -199,6 +216,9 @@ function createRouterFixture() {
         return temporarySample;
       },
       invalidated,
+      automaticStarts,
+      automaticCompletions,
+      automaticTerminalCompletions,
     },
   };
 }
@@ -402,6 +422,142 @@ describe("AppServerRouter token usage notifications", () => {
       "owner-thread:snapshot-compaction-turn",
     );
     expect(fixture.values.ownerSample).toMatchObject({ freshness: "stale" });
+  });
+
+  test("routes active automatic compaction lifecycle by exact target and turn", async () => {
+    const fixture = createRouterFixture();
+    const notify = fixture.handlers.onNotification;
+
+    notify({
+      method: "turn/started",
+      params: {
+        threadId: "owner-thread",
+        turn: {
+          id: "owner-compaction-turn",
+          status: "inProgress",
+          items: [{ id: "owner-compaction-item", type: "contextCompaction" }],
+        },
+      },
+    });
+    notify({
+      method: "turn/started",
+      params: {
+        threadId: "worker-thread",
+        turn: {
+          id: "worker-compaction-turn",
+          status: "inProgress",
+          items: [{ id: "worker-compaction-item", type: "contextCompaction" }],
+        },
+      },
+    });
+    notify({
+      method: "turn/started",
+      params: {
+        threadId: "temporary-thread",
+        turn: {
+          id: "temporary-compaction-turn",
+          status: "inProgress",
+          items: [
+            { id: "temporary-compaction-item", type: "contextCompaction" },
+          ],
+        },
+      },
+    });
+    await flushNotification();
+
+    expect(fixture.values.automaticStarts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          target: { kind: "agent", projectId: "project", agentId: "owner" },
+          threadId: "owner-thread",
+          turnId: "owner-compaction-turn",
+          itemId: "owner-compaction-item",
+        }),
+        expect.objectContaining({
+          target: { kind: "agent", projectId: "project", agentId: "worker" },
+          threadId: "worker-thread",
+          turnId: "worker-compaction-turn",
+          itemId: "worker-compaction-item",
+        }),
+        expect.objectContaining({
+          target: { kind: "temporary-session", sessionId: "temporary-session" },
+          threadId: "temporary-thread",
+          turnId: "temporary-compaction-turn",
+          itemId: "temporary-compaction-item",
+        }),
+      ]),
+    );
+
+    notify({
+      method: "item/completed",
+      params: {
+        threadId: "owner-thread",
+        turnId: "owner-compaction-turn",
+        item: { id: "owner-compaction-item", type: "contextCompaction" },
+      },
+    });
+    notify({
+      method: "turn/completed",
+      params: {
+        threadId: "worker-thread",
+        turn: {
+          id: "worker-compaction-turn",
+          status: "failed",
+          items: [{ id: "worker-compaction-item", type: "contextCompaction" }],
+        },
+      },
+    });
+    notify({
+      method: "turn/completed",
+      params: {
+        threadId: "temporary-thread",
+        turn: {
+          id: "temporary-compaction-turn",
+          status: "completed",
+          items: [
+            { id: "temporary-compaction-item", type: "contextCompaction" },
+          ],
+        },
+      },
+    });
+    await flushNotification();
+
+    expect(fixture.values.automaticCompletions).toEqual([
+      expect.objectContaining({
+        target: { kind: "agent", projectId: "project", agentId: "owner" },
+        threadId: "owner-thread",
+        turnId: "owner-compaction-turn",
+        itemId: "owner-compaction-item",
+      }),
+    ]);
+    expect(fixture.values.automaticTerminalCompletions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          target: { kind: "agent", projectId: "project", agentId: "worker" },
+          threadId: "worker-thread",
+          turnId: "worker-compaction-turn",
+        }),
+        expect.objectContaining({
+          target: { kind: "temporary-session", sessionId: "temporary-session" },
+          threadId: "temporary-thread",
+          turnId: "temporary-compaction-turn",
+        }),
+      ]),
+    );
+
+    notify({
+      method: "turn/completed",
+      params: {
+        threadId: "owner-thread",
+        turn: {
+          id: "replayed-owner-turn",
+          status: "completed",
+          items: [{ id: "replayed-owner-item", type: "contextCompaction" }],
+        },
+      },
+    });
+    await flushNotification();
+    expect(fixture.values.automaticStarts).toHaveLength(3);
   });
 
   test("serializes exact Owner token usage behind the lifecycle lane", async () => {

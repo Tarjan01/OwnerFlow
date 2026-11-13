@@ -327,10 +327,7 @@ export class MessageDispatchController {
     this.logQueuePauseDecision(target, "message.queue.paused", source);
   }
 
-  resumeTarget(
-    target: MessageDispatchTarget,
-    source?: Extract<QueuePauseSource, "recovery">,
-  ): void {
+  resumeTarget(target: MessageDispatchTarget, source?: QueuePauseSource): void {
     const key = this.queuedMessageTargetKey(target);
     const reasons = this.pausedTargets.get(key);
     if (!reasons || reasons.size === 0) {
@@ -1099,6 +1096,9 @@ export class MessageDispatchController {
       );
       return;
     }
+    if (this.host.getTargetSnapshot(target)?.pendingCompaction) {
+      return;
+    }
     const block = this.dispatchBlock(target);
     if (block) {
       this.logDispatchSkipped(target, head, block.gate);
@@ -1140,6 +1140,11 @@ export class MessageDispatchController {
       throw new Error("Queued message operation is already in progress");
     }
     const snapshot = this.host.getTargetSnapshot(target);
+    if (snapshot?.pendingCompaction) {
+      throw new Error(
+        "Wait for context compaction to finish before steering queued messages",
+      );
+    }
     if (!snapshot?.activeTurnId) {
       throw new Error("Target turn is not active");
     }

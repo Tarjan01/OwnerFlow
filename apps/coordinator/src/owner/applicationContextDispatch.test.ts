@@ -4087,7 +4087,6 @@ test("successful automatic compaction advances once and reinjects every frozen s
   await setup.compactItem("automatic");
   expect(setup.owner().contextLifecycle).toEqual({ cycle: 1 });
   await setup.compactItem("automatic");
-  await setup.compactItem("automatic", false);
   expect(setup.owner().contextLifecycle).toEqual({ cycle: 1 });
   expect(setup.durableState.projects[0].compactionMarkers![0].completed).toBe(
     true,
@@ -4117,6 +4116,83 @@ test("successful automatic compaction advances once and reinjects every frozen s
   const restarted = await harness({ persistedState: setup.durableState });
   await restarted.compactItem("second");
   expect(restarted.owner().contextLifecycle).toEqual({ cycle: 2 });
+});
+
+test("automatic compaction exposes a transient target lock and clears at item or turn terminal", async () => {
+  const setup = await harness();
+  setup.liveOwner().status = "Running";
+  await setup.send("baseline");
+  const turnId = setup.liveOwner().activeTurnId ?? "compaction-turn";
+
+  await setup.compactItem("runtime-lock", false, "thread-owner-a", turnId);
+  expect(
+    setup.coordinator.snapshot().projects[0].agents[0].pendingCompaction,
+  ).toBe(true);
+  expect(setup.durableState.projects[0].owners[0]).not.toHaveProperty(
+    "pendingCompaction",
+  );
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "blocked-by-runtime-lock",
+      body: "blocked",
+      dispatchMode: "steer",
+    }),
+  ).rejects.toThrow(
+    "Wait for context compaction to finish before sending a message",
+  );
+
+  await setup.compactItem("runtime-lock", true, "thread-owner-a", turnId);
+  expect(
+    setup.coordinator.snapshot().projects[0].agents[0].pendingCompaction,
+  ).toBeUndefined();
+
+  await setup.compactItem("terminal-lock", false, "thread-owner-a", turnId);
+  expect(
+    setup.coordinator.snapshot().projects[0].agents[0].pendingCompaction,
+  ).toBe(true);
+  setup.liveOwner().activeTurnId = "unrelated-active-turn";
+  await setup.turn(turnId, true, "thread-owner-a", "completed");
+  expect(
+    setup.coordinator.snapshot().projects[0].agents[0].pendingCompaction,
+  ).toBeUndefined();
+
+  await setup.compactItem(
+    "replayed-item",
+    true,
+    "thread-owner-a",
+    "replayed-turn",
+  );
+  await setup.emitNotification("turn/started", {
+    turn: {
+      id: "replayed-turn",
+      status: "inProgress",
+      items: [{ id: "replayed-item", type: "contextCompaction" }],
+    },
+  });
+  await flush();
+  expect(
+    setup.coordinator.snapshot().projects[0].agents[0].pendingCompaction,
+  ).toBeUndefined();
+
+  await setup.emitNotification("turn/completed", {
+    turn: {
+      id: "terminal-replay-turn",
+      status: "completed",
+      items: [{ id: "terminal-replay-item", type: "contextCompaction" }],
+    },
+  });
+  await flush();
+  await setup.emitNotification("turn/started", {
+    turn: {
+      id: "terminal-replay-turn",
+      status: "inProgress",
+      items: [{ id: "terminal-replay-item", type: "contextCompaction" }],
+    },
+  });
+  await flush();
+  expect(
+    setup.coordinator.snapshot().projects[0].agents[0].pendingCompaction,
+  ).toBeUndefined();
 });
 
 test.each(["ack", "reject"])(
@@ -4598,6 +4674,14 @@ test("direct Owner send reservation excludes manual compaction in both entry ord
   ).rejects.toThrow(
     "Wait for context compaction to finish before sending a message",
   );
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "queued-after-compact",
+      body: "later",
+    }),
+  ).rejects.toThrow(
+    "Wait for context compaction to finish before sending a message",
+  );
   expect(
     setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
   ).toHaveLength(1);
@@ -4620,21 +4704,32 @@ test("direct Owner send reservation excludes manual compaction in both entry ord
   await compact;
 });
 
-test("queues a user message submitted during background compaction and resumes it", async () => {
+test("rejects queued and steered messages submitted during background compaction", async () => {
   const setup = await harness();
+  await setup.send("baseline");
+  const turnStartCount = setup.transport.requestCalls.filter(
+    (call) => call.method === "turn/start",
+  ).length;
+  await setup.internals.messageDispatchController.persistQueuedMessage({
+    version: 1,
+    clientUserMessageId: "queued-before-background-compact",
+    targetKind: "agent",
+    targetId: "owner-a",
+    projectId: "project-a",
+    conversationId: "owner-a-conversation",
+    threadId: "thread-owner-a",
+    body: "already queued",
+    dispatchMode: "queue",
+    requestedDispatchMode: "queue",
+    createdAt: new Date().toISOString(),
+  });
   setup.idle();
   const compactAck = deferred<unknown>();
   setup.transport.response = async (method) => {
     if (method === "thread/compact/start") {
       return compactAck.promise;
     }
-    return {
-      turn: {
-        id: "queued-after-background-compact",
-        status: "inProgress",
-        items: [],
-      },
-    };
+    return {};
   };
 
   const compact = setup.coordinator.compactOwner("owner-a", {
@@ -4648,14 +4743,38 @@ test("queues a user message submitted during background compaction and resumes i
     ).toBe(true),
   );
 
-  const queued = await setup.coordinator.sendMessage("owner-a", {
-    clientUserMessageId: "queued-during-background-compact",
-    body: "send after compaction",
-  });
-  expect(queued).toMatchObject({ outcome: "queued", queued: true });
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "queued-during-background-compact",
+      body: "send after compaction",
+    }),
+  ).rejects.toThrow(
+    "Wait for context compaction to finish before sending a message",
+  );
+  await expect(
+    setup.coordinator.steerQueuedMessages("agent", "owner-a", "project-a"),
+  ).rejects.toThrow(
+    "Wait for context compaction to finish before steering queued messages",
+  );
   expect(
     setup.transport.requestCalls.some((call) => call.method === "turn/start"),
-  ).toBe(false);
+  ).toBe(true);
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(turnStartCount);
+  await setup.internals.messageDispatchController.maybeDispatchNextQueuedMessage(
+    {
+      kind: "agent",
+      projectId: "project-a",
+      agentId: "owner-a",
+    },
+  );
+  expect(
+    setup.transport.requestCalls.some((call) => call.method === "turn/start"),
+  ).toBe(true);
+  expect(
+    setup.transport.requestCalls.filter((call) => call.method === "turn/start"),
+  ).toHaveLength(turnStartCount);
 
   compactAck.resolve({});
   await setup.turn("background-compact-turn");
@@ -4673,15 +4792,6 @@ test("queues a user message submitted during background compaction and resumes i
   );
   await setup.turn("background-compact-turn", true);
   await compact;
-
-  await vi.waitFor(() =>
-    expect(
-      setup.durableState.userMessageOutcomes?.some(
-        (entry) =>
-          entry.clientUserMessageId === "queued-during-background-compact",
-      ),
-    ).toBe(true),
-  );
 });
 
 test.each([true, false])(

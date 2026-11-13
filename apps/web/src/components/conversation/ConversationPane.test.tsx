@@ -1,7 +1,10 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, test } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, test, vi } from "vitest";
 import type { Conversation, TemporarySession } from "../../domain";
 import { ConversationPane } from "./ConversationPane";
+
+type ConversationPaneProps = Parameters<typeof ConversationPane>[0];
 
 function buildSession(): TemporarySession {
   return {
@@ -27,8 +30,11 @@ function buildSession(): TemporarySession {
   };
 }
 
-function renderPane(conversation: Conversation) {
-  const session = buildSession();
+function renderPane(
+  conversation: Conversation,
+  overrides: Partial<ConversationPaneProps> = {},
+) {
+  const session = overrides.temporarySession ?? buildSession();
   return render(
     <ConversationPane
       temporarySession={session}
@@ -41,6 +47,7 @@ function renderPane(conversation: Conversation) {
       onChangeOwnerModel={() => undefined}
       onInterruptAgent={() => undefined}
       onRespondAction={async () => undefined}
+      {...overrides}
     />,
   );
 }
@@ -78,12 +85,17 @@ describe("ConversationPane token usage meter", () => {
 
     renderPane(conversation);
 
-    expect(screen.getByText("200 / 100 tokens")).toBeInTheDocument();
+    expect(screen.getByText("200 / 100 tokens (200%)")).toBeInTheDocument();
     expect(
-      screen.getByText(
+      screen.queryByText(
         "Last reported sample; not real-time or distance to compaction",
       ),
-    ).toBeInTheDocument();
+    ).not.toBeInTheDocument();
+    const composer = screen
+      .getByRole("textbox", { name: "Message" })
+      .closest("form");
+    expect(composer?.firstElementChild).toHaveClass("composer__token-usage");
+    expect(composer?.querySelector("textarea")).toBe(composer?.children[1]);
     expect(screen.getByRole("progressbar")).toHaveAttribute(
       "aria-valuenow",
       "100",
@@ -125,7 +137,9 @@ describe("ConversationPane token usage meter", () => {
     expect(screen.getByRole("progressbar")).not.toHaveAttribute(
       "aria-valuenow",
     );
-    expect(screen.getByTitle("Last stale sample: 18 / 100 tokens")).toBeInTheDocument();
+    expect(
+      screen.getByTitle("Last stale sample: 18 / 100 tokens"),
+    ).toBeInTheDocument();
 
     const nullWindowConversation: Conversation = {
       ...staleConversation,
@@ -156,5 +170,103 @@ describe("ConversationPane token usage meter", () => {
     expect(screen.getByRole("progressbar")).not.toHaveAttribute(
       "aria-valuenow",
     );
+  });
+
+  test("keeps the composer accessible without a visible Message label", () => {
+    renderPane(buildSession().conversation);
+
+    expect(
+      screen.getByRole("textbox", { name: "Message" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Message")).not.toBeInTheDocument();
+  });
+});
+
+describe("ConversationPane dispatch controls", () => {
+  test("submits active turns with the clicked mode and keyboard Queue", async () => {
+    const user = userEvent.setup();
+    const session = { ...buildSession(), status: "Running" as const };
+    const onSendMessage = vi.fn(() => undefined);
+
+    renderPane(session.conversation, {
+      temporarySession: session,
+      draftState: {
+        draft: "Active message",
+        clientUserMessageId: "active-client",
+        dispatchMode: "queue",
+      },
+      onSendMessage,
+    });
+
+    expect(
+      screen.queryByRole("button", { name: "Send" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Steer" }));
+    expect(onSendMessage).toHaveBeenLastCalledWith({
+      body: "Active message",
+      clientUserMessageId: "active-client",
+      dispatchMode: "steer",
+    });
+
+    await user.click(screen.getByRole("button", { name: "Queue" }));
+    expect(onSendMessage).toHaveBeenLastCalledWith({
+      body: "Active message",
+      clientUserMessageId: "active-client",
+      dispatchMode: "queue",
+    });
+
+    await user.click(screen.getByRole("textbox", { name: "Message" }));
+    await user.keyboard("{Enter}");
+    expect(onSendMessage).toHaveBeenLastCalledWith({
+      body: "Active message",
+      clientUserMessageId: "active-client",
+      dispatchMode: "queue",
+    });
+  });
+
+  test("shows idle Send and uses the queue contract for keyboard submit", async () => {
+    const user = userEvent.setup();
+    const onSendMessage = vi.fn(() => undefined);
+
+    renderPane(buildSession().conversation, {
+      draftState: {
+        draft: "Idle message",
+        clientUserMessageId: "idle-client",
+        dispatchMode: "steer",
+      },
+      onSendMessage,
+    });
+
+    expect(screen.getByRole("button", { name: "Send" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Queue" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Steer" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("textbox", { name: "Message" }));
+    await user.keyboard("{Enter}");
+    expect(onSendMessage).toHaveBeenCalledWith({
+      body: "Idle message",
+      clientUserMessageId: "idle-client",
+      dispatchMode: "queue",
+    });
+  });
+
+  test("disables active Queue and Steer buttons while context is compacting", () => {
+    const session = { ...buildSession(), status: "Running" as const };
+
+    renderPane(session.conversation, {
+      temporarySession: session,
+      draftState: {
+        draft: "Wait for compaction",
+        clientUserMessageId: "compact-client",
+        dispatchMode: "queue",
+      },
+      compactPending: true,
+    });
+
+    expect(screen.getByRole("button", { name: "Queue" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Steer" })).toBeDisabled();
   });
 });

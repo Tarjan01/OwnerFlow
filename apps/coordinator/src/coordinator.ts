@@ -76,6 +76,8 @@ import type {
   ContextSnapshotResponse,
   DiagnosticsResponse,
   UserDispatchMode,
+  UpdateApprovalRulesRequest,
+  UpdateApprovalRulesResponse,
 } from "@ownerflow/shared";
 import { workerNameKey } from "@ownerflow/shared";
 import type {
@@ -128,6 +130,7 @@ import {
   type ContextTargetSnapshot,
 } from "./settings/context";
 import { SettingsService } from "./settings/service";
+import { ApprovalRulesCatalog, type ApprovalRuleMatch } from "./approval/rules";
 import {
   assertWorkerPresetSettings,
   resolveCreateOwnerSettings,
@@ -282,6 +285,9 @@ import {
 } from "./worker/permissions";
 import {
   AppServerRouter,
+  type AutomaticCompactionIdentity,
+  type AutomaticCompactionTarget,
+  type AutomaticCompactionTerminalIdentity,
   type AppServerOwnerContext,
   type AppServerRouterHost,
 } from "./app-server/router";
@@ -365,6 +371,10 @@ interface PendingActionRecord {
   requestKind: TimelineActionItem["actionKind"];
 }
 
+type AutomaticApprovalWarningTarget =
+  | { kind: "conversation"; projectId: string; conversationId: string }
+  | { kind: "temporary-session"; sessionId: string };
+
 interface PendingMessageRecord {
   clientUserMessageId: string;
   projectId: string;
@@ -392,6 +402,13 @@ interface OwnerTurnWaiter {
   ownerId: string;
   turnId: string;
   deferred: DeferredPromise<void>;
+}
+
+interface AutomaticCompactionRecord {
+  target: AutomaticCompactionTarget;
+  threadId: string;
+  turnId: string;
+  itemId: string;
 }
 
 interface RequestContext {
@@ -478,6 +495,7 @@ export class Coordinator {
   private readonly artifactService: ArtifactService;
   private readonly temporaryDocumentStore: TemporaryDocumentStore;
   private readonly settingsService: SettingsService;
+  private readonly approvalRulesCatalog: ApprovalRulesCatalog;
   private readonly contextService: ContextService;
   private readonly temporarySessionController: TemporarySessionController;
   private readonly projectLifecycleController: ProjectLifecycleController;
@@ -557,6 +575,12 @@ export class Coordinator {
     string,
     TerminalErrorState
   >();
+  private readonly automaticCompactionsByTarget = new Map<
+    string,
+    AutomaticCompactionRecord
+  >();
+  private readonly completedAutomaticCompactionItems = new Set<string>();
+  private readonly completedAutomaticCompactionTurns = new Set<string>();
   private readonly workerTerminalAttention: WorkerTerminalAttention;
   private readonly projectCloseCommitIdentitiesById = new Map<
     string,
@@ -697,6 +721,7 @@ export class Coordinator {
       loadContextSections: (options) =>
         this.settingsService.loadContextSections(options),
     });
+    this.approvalRulesCatalog = new ApprovalRulesCatalog();
     this.projectGitMemoryController = new ProjectGitMemoryController(
       this.createProjectGitMemoryControllerHost(),
     );
@@ -1670,6 +1695,7 @@ export class Coordinator {
             context.conversationId,
             action,
           );
+          return action.id;
         },
         resolveOwnerAction: (requestId) => {
           const pending = this.pendingActionsByRequestId.get(requestId);
@@ -1695,6 +1721,9 @@ export class Coordinator {
             action,
             requestId,
           ),
+        maybeAutoRespond: (actionId, action, requestId, params) => {
+          void this.maybeAutoRespondAction(actionId, action, requestId, params);
+        },
         resolveTemporaryAction: (sessionId, requestId) => {
           this.temporarySessionController.resolveActionForRequest(
             sessionId,
@@ -1850,6 +1879,8 @@ export class Coordinator {
           ),
       },
       compaction: {
+        hasPendingForOwnerThread: (ownerId, threadId) =>
+          this.compactionController.hasPendingForOwnerThread(ownerId, threadId),
         bindTurn: (ownerId, threadId, turnId) =>
           this.compactionController.bindTurn(ownerId, threadId, turnId),
         isPendingOperationTurn: (ownerId, threadId, turnId) =>
@@ -1883,6 +1914,12 @@ export class Coordinator {
           ),
         rejectAllPending: (message) =>
           this.compactionController.rejectAllPending(message, "error"),
+      },
+      automaticCompaction: {
+        begin: (identity) => this.beginAutomaticCompaction(identity),
+        complete: (identity) => this.completeAutomaticCompaction(identity),
+        completeTurn: (identity) =>
+          this.completeAutomaticCompactionTurn(identity),
       },
       queue: {
         finalizeAcceptedAgentMessages: (projectId, agentId) =>
@@ -3134,6 +3171,230 @@ export class Coordinator {
     };
   }
 
+  private automaticCompactionTargetKey(
+    target: AutomaticCompactionTarget,
+  ): string {
+    return target.kind === "agent"
+      ? ["agent", target.projectId, target.agentId].join("\u0000")
+      : ["temporary-session", target.sessionId].join("\u0000");
+  }
+
+  private automaticCompactionTurnKey(
+    target: AutomaticCompactionTarget,
+    threadId: string,
+    turnId: string,
+  ): string {
+    return [this.automaticCompactionTargetKey(target), threadId, turnId].join(
+      "\u0000",
+    );
+  }
+
+  private automaticCompactionItemKey(
+    identity: AutomaticCompactionIdentity,
+  ): string {
+    return [
+      this.automaticCompactionTurnKey(
+        identity.target,
+        identity.threadId,
+        identity.turnId,
+      ),
+      identity.itemId,
+    ].join("\u0000");
+  }
+
+  private setAutomaticCompactionFlag(
+    target: AutomaticCompactionTarget,
+    pending: boolean,
+  ): void {
+    if (target.kind === "agent") {
+      const project = findProjectById(this.state.projects, target.projectId);
+      const agent = project?.agents.find(
+        (entry) => entry.id === target.agentId,
+      );
+      if (!project || !agent || Boolean(agent.pendingCompaction) === pending) {
+        return;
+      }
+      const nextProjects = updateProject(
+        this.state.projects,
+        target.projectId,
+        (current) => ({
+          ...current,
+          agents: current.agents.map((entry) => {
+            if (entry.id !== target.agentId) {
+              return entry;
+            }
+            if (pending) {
+              return { ...entry, pendingCompaction: true };
+            }
+            const { pendingCompaction: _pendingCompaction, ...withoutPending } =
+              entry;
+            return withoutPending;
+          }),
+        }),
+      );
+      this.state = {
+        ...this.state,
+        projects: nextProjects,
+        revision: this.nextRevision(),
+      };
+      this.emitProject(target.projectId);
+      return;
+    }
+
+    const session = this.findTemporarySessionById(target.sessionId);
+    if (!session || Boolean(session.pendingCompaction) === pending) {
+      return;
+    }
+    this.updateTemporarySession(target.sessionId, (current) => {
+      if (pending) {
+        return { ...current, pendingCompaction: true };
+      }
+      const { pendingCompaction: _pendingCompaction, ...withoutPending } =
+        current;
+      return withoutPending;
+    });
+  }
+
+  private automaticCompactionTargetExistsWithThread(
+    target: AutomaticCompactionTarget,
+    threadId: string,
+  ): boolean {
+    if (target.kind === "agent") {
+      const project = findProjectById(this.state.projects, target.projectId);
+      return (
+        project?.agents.some(
+          (agent) => agent.id === target.agentId && agent.threadId === threadId,
+        ) ?? false
+      );
+    }
+    return (
+      this.findTemporarySessionById(target.sessionId)?.threadId === threadId
+    );
+  }
+
+  private beginAutomaticCompaction(
+    identity: AutomaticCompactionIdentity,
+  ): void {
+    if (
+      !this.automaticCompactionTargetExistsWithThread(
+        identity.target,
+        identity.threadId,
+      )
+    ) {
+      return;
+    }
+    if (
+      this.completedAutomaticCompactionTurns.has(
+        this.automaticCompactionTurnKey(
+          identity.target,
+          identity.threadId,
+          identity.turnId,
+        ),
+      ) ||
+      this.completedAutomaticCompactionItems.has(
+        this.automaticCompactionItemKey(identity),
+      )
+    ) {
+      return;
+    }
+    if (identity.target.kind === "agent") {
+      const agentTarget = identity.target;
+      const project = findProjectById(
+        this.state.projects,
+        agentTarget.projectId,
+      );
+      const agent = project?.agents.find(
+        (entry) => entry.id === agentTarget.agentId,
+      );
+      if (
+        agent?.kind === "owner" &&
+        this.compactionController.hasPendingForOwnerThread(
+          agentTarget.agentId,
+          identity.threadId,
+        )
+      ) {
+        return;
+      }
+    }
+    this.automaticCompactionsByTarget.set(
+      this.automaticCompactionTargetKey(identity.target),
+      identity,
+    );
+    this.setAutomaticCompactionFlag(identity.target, true);
+    this.messageDispatchController.pauseTarget(identity.target, "compaction");
+  }
+
+  private clearAutomaticCompactionRecord(
+    target: AutomaticCompactionTarget,
+    matches: (record: AutomaticCompactionRecord) => boolean,
+  ): void {
+    const key = this.automaticCompactionTargetKey(target);
+    const record = this.automaticCompactionsByTarget.get(key);
+    if (!record || !matches(record)) {
+      return;
+    }
+    this.automaticCompactionsByTarget.delete(key);
+    this.setAutomaticCompactionFlag(target, false);
+    this.messageDispatchController.resumeTarget(target, "compaction");
+    void this.messageDispatchController.maybeDispatchNextQueuedMessage(target);
+  }
+
+  private completeAutomaticCompaction(
+    identity: AutomaticCompactionIdentity,
+  ): void {
+    this.completedAutomaticCompactionItems.add(
+      this.automaticCompactionItemKey(identity),
+    );
+    this.clearAutomaticCompactionRecord(
+      identity.target,
+      (record) =>
+        record.threadId === identity.threadId &&
+        record.turnId === identity.turnId &&
+        record.itemId === identity.itemId,
+    );
+  }
+
+  private completeAutomaticCompactionTurn(
+    identity: AutomaticCompactionTerminalIdentity,
+  ): void {
+    const record = this.automaticCompactionsByTarget.get(
+      this.automaticCompactionTargetKey(identity.target),
+    );
+    if (
+      (!record ||
+        record.threadId !== identity.threadId ||
+        record.turnId !== identity.turnId) &&
+      identity.itemId === undefined
+    ) {
+      return;
+    }
+    this.completedAutomaticCompactionTurns.add(
+      this.automaticCompactionTurnKey(
+        identity.target,
+        identity.threadId,
+        identity.turnId,
+      ),
+    );
+    if (identity.itemId !== undefined) {
+      this.completedAutomaticCompactionItems.add(
+        [
+          this.automaticCompactionTurnKey(
+            identity.target,
+            identity.threadId,
+            identity.turnId,
+          ),
+          identity.itemId,
+        ].join("\u0000"),
+      );
+    }
+    this.clearAutomaticCompactionRecord(
+      identity.target,
+      (record) =>
+        record.threadId === identity.threadId &&
+        record.turnId === identity.turnId,
+    );
+  }
+
   private getMessageDispatchTargetSnapshot(
     target: MessageDispatchTarget,
   ): QueueTargetSnapshot | undefined {
@@ -3160,9 +3421,12 @@ export class Coordinator {
           agent.kind === "worker" &&
           this.workerController.hasPendingClose(agent.id),
         pendingAction: Boolean(this.findPendingActionForOwner(agent.id)),
-        pendingCompaction: this.compactionController.hasPendingForOwner(
-          agent.id,
-        ),
+        pendingCompaction:
+          agent.pendingCompaction === true ||
+          this.automaticCompactionsByTarget.has(
+            this.automaticCompactionTargetKey(target),
+          ) ||
+          this.compactionController.hasPendingForOwner(agent.id),
         ownerMutationBusy:
           agent.kind === "owner" && this.isOwnerMutationBusy(agent.id),
       };
@@ -3187,7 +3451,11 @@ export class Coordinator {
       pendingAction: this.temporarySessionController.hasPendingAction(
         target.sessionId,
       ),
-      pendingCompaction: false,
+      pendingCompaction:
+        session.pendingCompaction === true ||
+        this.automaticCompactionsByTarget.has(
+          this.automaticCompactionTargetKey(target),
+        ),
       ownerMutationBusy: false,
     };
   }
@@ -4645,6 +4913,16 @@ export class Coordinator {
     context: RequestContext = {},
   ): Promise<SendTemporarySessionMessageResponse> {
     this.assertBootstrapDispatchReady();
+    if (
+      this.getMessageDispatchTargetSnapshot({
+        kind: "temporary-session",
+        sessionId,
+      })?.pendingCompaction
+    ) {
+      throw new Error(
+        "Wait for context compaction to finish before sending a message",
+      );
+    }
     return this.temporarySessionController.sendTemporarySessionMessage(
       sessionId,
       request,
@@ -5605,7 +5883,20 @@ export class Coordinator {
   }
 
   async getSystemSettings(): Promise<SystemSettingsSnapshot> {
-    return this.settingsService.getSystemSettings();
+    const [settings, approvalRules] = await Promise.all([
+      this.settingsService.getSystemSettings(),
+      this.approvalRulesCatalog.snapshot(),
+    ]);
+    return { ...settings, approvalRules };
+  }
+
+  async updateApprovalRules(
+    request: UpdateApprovalRulesRequest,
+  ): Promise<UpdateApprovalRulesResponse> {
+    this.assertRuntimeAcceptingRequests();
+    return {
+      approvalRules: await this.approvalRulesCatalog.replace(request.rules),
+    };
   }
 
   async getWorkerPresetCatalog(): Promise<WorkerPresetCatalogSnapshot> {
@@ -6882,6 +7173,17 @@ export class Coordinator {
     if (this.workerController.hasPendingClose(ownerId)) {
       throw new Error("Worker is closing");
     }
+    if (
+      this.getMessageDispatchTargetSnapshot({
+        kind: "agent",
+        projectId: project.id,
+        agentId: ownerId,
+      })?.pendingCompaction
+    ) {
+      throw new Error(
+        "Wait for context compaction to finish before sending a message",
+      );
+    }
     const execute = async (): Promise<SendMessageResponse> => {
       let currentProject =
         findProjectById(this.state.projects, project.id) ?? project;
@@ -7345,8 +7647,15 @@ export class Coordinator {
       throw new Error("Resolve the pending action before sending a message");
     }
     const pendingCompaction =
-      this.compactionController.hasPendingForOwner(ownerId);
-    if (pendingCompaction && context.dispatchQueued) {
+      this.compactionController.hasPendingForOwner(ownerId) ||
+      this.automaticCompactionsByTarget.has(
+        this.automaticCompactionTargetKey({
+          kind: "agent",
+          projectId: project.id,
+          agentId: ownerId,
+        }),
+      );
+    if (pendingCompaction) {
       throw new Error(
         "Wait for context compaction to finish before sending a message",
       );
@@ -8017,6 +8326,146 @@ export class Coordinator {
     });
   }
 
+  private recordAutomaticApprovalWarning(
+    target: AutomaticApprovalWarningTarget | undefined,
+    actionId: string,
+    match: ApprovalRuleMatch,
+  ): void {
+    if (!target) {
+      return;
+    }
+    const warning: ActivityItem = {
+      kind: "activity",
+      id: "approval-auto-declined:" + actionId,
+      activityType: "warning",
+      title: "Automatically declined",
+      body: match.rule.reason,
+      detail: "OwnerFlow rule " + match.rule.id,
+      status: "completed",
+    };
+    if (target.kind === "conversation") {
+      this.upsertConversationItem(
+        target.projectId,
+        target.conversationId,
+        warning,
+      );
+      return;
+    }
+    this.upsertTemporaryConversationItem(target.sessionId, warning);
+  }
+
+  private captureAutomaticApprovalWarningTarget(
+    actionId: string,
+  ): AutomaticApprovalWarningTarget | undefined {
+    const pending = this.pendingActionsByActionId.get(actionId);
+    if (pending) {
+      return {
+        kind: "conversation",
+        projectId: pending.projectId,
+        conversationId: pending.conversationId,
+      };
+    }
+    const temporary =
+      this.temporarySessionController.findPendingAction(actionId);
+    return temporary
+      ? { kind: "temporary-session", sessionId: temporary.sessionId }
+      : undefined;
+  }
+
+  private async logAutomaticApprovalResponseFailure(
+    actionId: string,
+    requestId: string | number,
+    detail: string,
+    severity: "warn" | "error",
+  ): Promise<void> {
+    await this.log({
+      severity,
+      component: "runtime",
+      event: "approval.auto.respond.failed",
+      appServerRequestId: String(requestId),
+      itemId: actionId,
+      detail,
+      category: "command",
+    });
+  }
+
+  private async maybeAutoRespondAction(
+    actionId: string,
+    action: TimelineActionItem,
+    requestId: string | number,
+    params: JsonRecord,
+  ): Promise<void> {
+    if (
+      action.kind !== "action" ||
+      action.actionKind !== "item/commandExecution/requestApproval"
+    ) {
+      return;
+    }
+    const evaluation = await this.approvalRulesCatalog.evaluateCommand(
+      getString(params.command),
+      action.availableDecisions,
+    );
+    if (evaluation.error) {
+      await this.log({
+        severity: "warn",
+        component: "runtime",
+        event: "approval.auto.config-error",
+        appServerRequestId: String(requestId),
+        itemId: actionId,
+        detail: evaluation.error,
+        category: "command",
+      });
+      return;
+    }
+    const match = evaluation.match;
+    if (!match) {
+      return;
+    }
+    const warningTarget =
+      match.rule.decision === "decline"
+        ? this.captureAutomaticApprovalWarningTarget(actionId)
+        : undefined;
+    let result: ActionResponseResult;
+    try {
+      result = await this.respondAction(actionId, {
+        actionKind: action.actionKind,
+        response: { decision: match.rule.decision },
+      });
+    } catch (error) {
+      await this.logAutomaticApprovalResponseFailure(
+        actionId,
+        requestId,
+        error instanceof Error ? error.message : String(error),
+        "error",
+      );
+      return;
+    }
+    if (!result.accepted) {
+      await this.logAutomaticApprovalResponseFailure(
+        actionId,
+        requestId,
+        result.error ?? "Approval response was not accepted",
+        "warn",
+      );
+      return;
+    }
+    if (match.rule.decision === "decline") {
+      this.recordAutomaticApprovalWarning(warningTarget, actionId, match);
+    }
+    await this.log({
+      severity: "info",
+      component: "runtime",
+      event:
+        match.rule.decision === "decline"
+          ? "approval.auto.declined"
+          : "approval.auto.accepted",
+      appServerRequestId: String(requestId),
+      itemId: actionId,
+      detail: match.rule.reason,
+      category: "command",
+    });
+  }
+
   async respondAction(
     actionId: string,
     request: ActionResponseRequest,
@@ -8101,10 +8550,15 @@ export class Coordinator {
           projectId,
           ownerId,
         ) ?? [],
-      pendingCompaction: this.compactionController.hasPendingForOwnerThread(
-        ownerId,
-        threadId,
-      ),
+      pendingCompaction:
+        this.compactionController.hasPendingForOwnerThread(ownerId, threadId) ||
+        this.automaticCompactionsByTarget.has(
+          this.automaticCompactionTargetKey({
+            kind: "agent",
+            projectId,
+            agentId: ownerId,
+          }),
+        ),
       queuedClientUserMessageIds: new Set(
         this.messageDispatchController
           .queuedMessagesForTarget({
@@ -8188,10 +8642,15 @@ export class Coordinator {
           projectId,
           ownerId,
         ) ?? [],
-      pendingCompaction: this.compactionController.hasPendingForOwnerThread(
-        ownerId,
-        threadId,
-      ),
+      pendingCompaction:
+        this.compactionController.hasPendingForOwnerThread(ownerId, threadId) ||
+        this.automaticCompactionsByTarget.has(
+          this.automaticCompactionTargetKey({
+            kind: "agent",
+            projectId,
+            agentId: ownerId,
+          }),
+        ),
       queuedClientUserMessageIds: new Set(
         this.messageDispatchController
           .queuedMessagesForTarget({

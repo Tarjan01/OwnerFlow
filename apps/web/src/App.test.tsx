@@ -1111,7 +1111,7 @@ describe("OwnerFlow live shell", () => {
     ).toHaveAttribute("data-selected", "true");
 
     await user.type(screen.getByLabelText("Message"), "Add a focused test");
-    await user.click(screen.getByRole("button", { name: "Send" }));
+    await user.click(screen.getByRole("button", { name: "Queue" }));
     await waitFor(() =>
       expect(sendWorkerMessageMock).toHaveBeenCalledWith(
         worker.id,
@@ -2878,7 +2878,7 @@ describe("OwnerFlow live shell", () => {
     expect(composer).toHaveValue("New Owner edit");
   });
 
-  test("keeps independent drafts and dispatch modes across Agent switches", async () => {
+  test("keeps independent drafts across Agent switches", async () => {
     const user = userEvent.setup();
     const owner = createOwnerAgent({
       id: "draft-mode-owner",
@@ -2932,7 +2932,8 @@ describe("OwnerFlow live shell", () => {
 
     const ownerComposer = screen.getByRole("textbox", { name: "Message" });
     await user.type(ownerComposer, "Owner draft");
-    await user.click(screen.getByRole("button", { name: "Steer" }));
+    expect(screen.getByRole("button", { name: "Queue" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Steer" })).toBeInTheDocument();
 
     await user.click(
       within(screen.getByLabelText("Agents")).getByRole("button", {
@@ -2941,10 +2942,8 @@ describe("OwnerFlow live shell", () => {
     );
     const workerComposer = screen.getByRole("textbox", { name: "Message" });
     await user.type(workerComposer, "Worker draft");
-    expect(screen.getByRole("button", { name: "Queue" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    expect(screen.getByRole("button", { name: "Queue" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Steer" })).toBeInTheDocument();
 
     await user.click(
       within(screen.getByLabelText("Agents")).getByRole("button", {
@@ -2954,10 +2953,8 @@ describe("OwnerFlow live shell", () => {
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
       "Owner draft",
     );
-    expect(screen.getByRole("button", { name: "Steer" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    expect(screen.getByRole("button", { name: "Queue" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Steer" })).toBeInTheDocument();
 
     await user.click(
       within(screen.getByLabelText("Agents")).getByRole("button", {
@@ -2967,10 +2964,8 @@ describe("OwnerFlow live shell", () => {
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
       "Worker draft",
     );
-    expect(screen.getByRole("button", { name: "Queue" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
+    expect(screen.getByRole("button", { name: "Queue" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Steer" })).toBeInTheDocument();
   });
 
   test("exposes diagnostics filters in System Settings and changes requests", async () => {
@@ -3208,7 +3203,8 @@ describe("OwnerFlow live shell", () => {
     expect(
       screen.getByText("Project is closing; reopen it before continuing."),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Queue" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Steer" })).toBeDisabled();
     expect(
       screen.getByRole("button", { name: "Compact context" }),
     ).toBeDisabled();
@@ -4307,7 +4303,6 @@ describe("OwnerFlow live shell", () => {
     expect(screen.getByRole("button", { name: "Queue" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Steer" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Steer" }));
-    await user.click(screen.getByRole("button", { name: "Send" }));
 
     await waitFor(() =>
       expect(sendMessageMock).toHaveBeenCalledWith(
@@ -4670,7 +4665,11 @@ describe("OwnerFlow live shell", () => {
       render(<App />);
       const composer = await screen.findByRole("textbox", { name: "Message" });
       await user.type(composer, body);
-      await user.click(screen.getByRole("button", { name: "Send" }));
+      await user.click(
+        screen.getByRole("button", {
+          name: outcome === "queued" ? "Queue" : "Send",
+        }),
+      );
 
       await waitFor(() => expect(composer).toHaveValue(""));
     },
@@ -5591,7 +5590,7 @@ describe("OwnerFlow live shell", () => {
     });
 
     expect(await screen.findByText("Resolved")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Queue" })).toBeEnabled();
   });
 
   test("keeps Send disabled while an errored turn is awaiting completion", async () => {
@@ -6279,7 +6278,7 @@ describe("OwnerFlow live shell", () => {
     await waitFor(() => expect(deleteOwnerMock).toHaveBeenCalledTimes(1));
   });
 
-  test("disables compact while the live Coordinator request is pending", async () => {
+  test("runs compact in the background and locks only the selected Owner send", async () => {
     const user = userEvent.setup();
     const project = createLiveProjectWithOwner();
     const compactDeferred = createDeferred<{
@@ -6317,7 +6316,12 @@ describe("OwnerFlow live shell", () => {
       within(compactDialog).getByRole("button", { name: "Compact context" }),
     );
     expect(compactButton).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: "Compact context" }),
+      ).not.toBeInTheDocument(),
+    );
     compactDeferred.resolve({
       accepted: true,
       ownerId: "owner-1",
@@ -6329,6 +6333,23 @@ describe("OwnerFlow live shell", () => {
     expect(
       screen.queryByRole("dialog", { name: "Compact context" }),
     ).not.toBeInTheDocument();
+  });
+
+  test("locks the selected conversation from the runtime compaction state", async () => {
+    const user = userEvent.setup();
+    const owner = createOwnerAgent();
+    owner.pendingCompaction = true;
+    const project = createLiveProjectWithOwner({ owner });
+    currentEnvelope = createEnvelope([project], project.id);
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "Wait");
+
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Compact context" }),
+    ).toBeDisabled();
   });
 
   test("renders one centered Context Compacted divider and identifies adopted worktrees", async () => {

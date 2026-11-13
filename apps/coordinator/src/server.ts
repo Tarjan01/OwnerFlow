@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { gzipSync } from "node:zlib";
 import {
   createServer,
   type IncomingMessage,
@@ -42,6 +43,8 @@ import type {
   TemporarySessionPermissionProfile,
   StateEnvelope,
   SystemSettingsEnvelope,
+  UpdateApprovalRulesRequest,
+  UpdateApprovalRulesResponse,
   ContextHistoryResponse,
   ContextSnapshotResponse,
   DiagnosticsResponse,
@@ -80,6 +83,7 @@ import {
   type DiagnosticsQuery,
 } from "./diagnostics/logger";
 import { PromptCatalogConflictError } from "./promptCatalog";
+import { ApprovalRulesValidationError } from "./approval/rules";
 import {
   WorkerPresetCatalogConflictError,
   WorkerPresetNotFoundError,
@@ -166,6 +170,15 @@ function parseEmptyObjectRequest(value: unknown): void {
   if (!isRecord(value) || Object.keys(value).length > 0) {
     throw new RequestValidationError("Request body must be an empty object");
   }
+}
+
+function parseApprovalRulesRequest(
+  value: unknown,
+): UpdateApprovalRulesRequest {
+  if (!isRecord(value) || !Array.isArray(value.rules)) {
+    throw new RequestValidationError("rules must be an array");
+  }
+  return { rules: value.rules as UpdateApprovalRulesRequest["rules"] };
 }
 
 function parseArtifactStorageModeRequest(value: unknown): ArtifactStorageMode {
@@ -605,6 +618,52 @@ function jsonResponse(
   response.end(JSON.stringify(body));
 }
 
+function acceptsGzip(request: IncomingMessage): boolean {
+  const header = request.headers["accept-encoding"];
+  const values = Array.isArray(header) ? header : header ? [header] : [];
+  let wildcardQuality: number | undefined;
+  let gzipQuality: number | undefined;
+
+  for (const value of values) {
+    for (const part of value.toLowerCase().split(",")) {
+      const [encoding, ...parameters] = part.trim().split(";");
+      if (!encoding) {
+        continue;
+      }
+      const qualityParameter = parameters.find((parameter: string) =>
+        parameter.trim().startsWith("q="),
+      );
+      const quality = qualityParameter
+        ? Number(qualityParameter.trim().slice(2))
+        : 1;
+      const normalizedQuality = Number.isFinite(quality) ? quality : 0;
+      if (encoding === "gzip") {
+        gzipQuality = normalizedQuality;
+      } else if (encoding === "*") {
+        wildcardQuality = normalizedQuality;
+      }
+    }
+  }
+
+  return (gzipQuality ?? wildcardQuality ?? 0) > 0;
+}
+
+function stateResponse(
+  response: ServerResponse,
+  statusCode: number,
+  body: unknown,
+  request: IncomingMessage,
+): void {
+  const identityBody = Buffer.from(JSON.stringify(body), "utf8");
+  const gzip = acceptsGzip(request);
+  response.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    vary: "Accept-Encoding",
+    ...(gzip ? { "content-encoding": "gzip" } : {}),
+  });
+  response.end(gzip ? gzipSync(identityBody) : identityBody);
+}
+
 function errorResponse(
   response: ServerResponse,
   statusCode: number,
@@ -730,7 +789,7 @@ export async function createCoordinatorServer(
           revision: snapshot.revision,
           state: snapshot,
         };
-        jsonResponse(response, 200, state);
+        stateResponse(response, 200, state, request);
         return;
       }
 
@@ -818,6 +877,19 @@ export async function createCoordinatorServer(
           settings,
         };
         jsonResponse(response, 200, body);
+        return;
+      }
+
+      if (
+        request.method === "PUT" &&
+        url.pathname === "/api/settings/approval-rules"
+      ) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result = await runtime.updateApprovalRules(
+          parseApprovalRulesRequest(await readJsonBody(request)),
+        );
+        jsonResponse(response, 200, result as UpdateApprovalRulesResponse);
         return;
       }
 
@@ -1518,7 +1590,10 @@ export async function createCoordinatorServer(
         request.url ?? "/",
         error,
       );
-      if (error instanceof RequestValidationError) {
+      if (
+        error instanceof RequestValidationError ||
+        error instanceof ApprovalRulesValidationError
+      ) {
         errorResponse(response, 400, "Invalid request body", message);
       } else if (error instanceof URIError) {
         errorResponse(response, 400, "Invalid route parameter");

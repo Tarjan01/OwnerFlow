@@ -150,11 +150,6 @@ function TokenUsageMeter({
           : formatTokenCount(sample.tokenUsage.modelContextWindow)) +
         " tokens"
       : undefined;
-  const freshnessLabel =
-    sample?.freshness === "last-known"
-      ? "Last known sample; not real-time or distance to compaction"
-      : "Last reported sample; not real-time or distance to compaction";
-
   return (
     <div
       className="composer__token-usage"
@@ -168,7 +163,9 @@ function TokenUsageMeter({
             ? formatTokenCount(lastInputTokens as number) +
               " / " +
               formatTokenCount(modelContextWindow as number) +
-              " tokens"
+              " tokens (" +
+              Math.round((ratio as number) * 100) +
+              "%)"
             : "Unknown"}
         </span>
       </div>
@@ -185,13 +182,6 @@ function TokenUsageMeter({
           style={{ width: visualPercent + "%" }}
         />
       </div>
-      <span className="composer__token-usage-caption">
-        {sample?.freshness === "stale"
-          ? "Unknown after compaction"
-          : sample
-            ? freshnessLabel
-            : "No sample reported"}
-      </span>
     </div>
   );
 }
@@ -407,6 +397,7 @@ export function ConversationPane({
   const sendDisabled =
     !draft.trim() ||
     projectClosePending ||
+    compactPending ||
     liveSendPhase?.phase === "requesting" ||
     Boolean(blockingAction) ||
     agent?.status === "Interrupting" ||
@@ -665,6 +656,7 @@ export function ConversationPane({
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
           onSteerQueuedMessage={onSteerQueuedMessage}
+          sendActionsDisabled={compactPending}
         />
         {projectClosePending ? (
           <p className="composer__notice" role="status">
@@ -678,10 +670,17 @@ export function ConversationPane({
             const submittedDraft = draftRef.current;
             const submittedClientUserMessageId = clientUserMessageIdRef.current;
             const nextMessage = submittedDraft.trim();
+            const submitter = (event.nativeEvent as SubmitEvent).submitter;
+            const submitMode =
+              showWorkingIndicator &&
+              submitter?.getAttribute("value") === "steer"
+                ? "steer"
+                : "queue";
 
             if (
               !nextMessage ||
               projectClosePending ||
+              compactPending ||
               liveSendPhase?.phase === "requesting" ||
               blockingAction ||
               agent?.status === "Interrupting" ||
@@ -700,7 +699,7 @@ export function ConversationPane({
                 onSendMessage({
                   body: nextMessage,
                   clientUserMessageId: submittedClientUserMessageId,
-                  dispatchMode,
+                  dispatchMode: submitMode,
                 }),
               );
               if (sendOutcome === "accepted" || sendOutcome === "queued") {
@@ -714,14 +713,19 @@ export function ConversationPane({
             }
           }}
         >
-          <label className="composer__label" htmlFor="message-draft">
-            Message
-          </label>
+          <TokenUsageMeter sample={conversation.latestTokenUsage} />
           <textarea
             id="message-draft"
             className="composer__input"
+            aria-label="Message"
             value={draft}
             rows={4}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }
+            }}
             onChange={(event) => {
               const nextDraft = event.target.value;
               const nextClientUserMessageId =
@@ -737,64 +741,41 @@ export function ConversationPane({
               });
             }}
           />
-          <TokenUsageMeter sample={conversation.latestTokenUsage} />
           <div className="composer__actions">
             {showWorkingIndicator ? (
-              <div
-                className="dispatch-mode"
-                role="group"
-                aria-label="Message dispatch mode"
-              >
+              <>
                 <button
-                  type="button"
-                  className={
-                    dispatchMode === "queue"
-                      ? "dispatch-mode__button dispatch-mode__button--selected"
-                      : "dispatch-mode__button"
-                  }
-                  aria-pressed={dispatchMode === "queue"}
-                  onClick={() => {
-                    dispatchModeRef.current = "queue";
-                    onDraftChange?.({
-                      draft: draftRef.current,
-                      clientUserMessageId: clientUserMessageIdRef.current,
-                      dispatchMode: "queue",
-                    });
-                  }}
-                  disabled={liveSendPhase?.phase === "requesting"}
+                  type="submit"
+                  name="dispatchMode"
+                  value="queue"
+                  className="command-button command-button--primary"
+                  disabled={sendDisabled}
                 >
                   Queue
                 </button>
                 <button
-                  type="button"
-                  className={
-                    dispatchMode === "steer"
-                      ? "dispatch-mode__button dispatch-mode__button--selected"
-                      : "dispatch-mode__button"
-                  }
-                  aria-pressed={dispatchMode === "steer"}
-                  onClick={() => {
-                    dispatchModeRef.current = "steer";
-                    onDraftChange?.({
-                      draft: draftRef.current,
-                      clientUserMessageId: clientUserMessageIdRef.current,
-                      dispatchMode: "steer",
-                    });
-                  }}
-                  disabled={liveSendPhase?.phase === "requesting"}
+                  type="submit"
+                  name="dispatchMode"
+                  value="steer"
+                  className="command-button"
+                  disabled={sendDisabled}
                 >
                   Steer
                 </button>
-              </div>
+              </>
             ) : null}
-            <button
-              type="submit"
-              className="command-button command-button--primary"
-              disabled={sendDisabled}
-            >
-              <Send size={16} />
-              <span>Send</span>
-            </button>
+            {!showWorkingIndicator ? (
+              <button
+                type="submit"
+                name="dispatchMode"
+                value="queue"
+                className="command-button command-button--primary"
+                disabled={sendDisabled}
+              >
+                <Send size={16} />
+                <span>Send</span>
+              </button>
+            ) : null}
           </div>
         </form>
       </div>

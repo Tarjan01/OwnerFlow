@@ -159,6 +159,23 @@ export interface SystemSettingsConfigSection {
   message?: string;
 }
 
+export type ApprovalRuleKind = "command" | "file-path";
+export type ApprovalRuleDecision = "accept" | "decline";
+
+export interface GlobalApprovalRule {
+  id: string;
+  kind: ApprovalRuleKind;
+  pattern: string;
+  decision: ApprovalRuleDecision;
+  reason: string;
+}
+
+export interface ApprovalRulesSnapshot {
+  status: SystemSettingsSectionStatus;
+  rules: GlobalApprovalRule[];
+  error?: string;
+}
+
 export interface AgentPreset {
   id: string;
   kind: AgentKind;
@@ -692,6 +709,8 @@ export interface TemporarySession {
   status: TemporarySessionStatus;
   activeTurnId?: string;
   runtimeError?: string;
+  /** Runtime-only lock while the provider is actively compacting this session. */
+  pendingCompaction?: boolean;
   conversation: Conversation;
 }
 
@@ -717,6 +736,8 @@ export interface Agent {
   runtimeError?: string;
   /** Runtime-only notice correlation for current Worker error attention. */
   runtimeErrorNoticeId?: string;
+  /** Runtime-only lock while the provider is actively compacting this target. */
+  pendingCompaction?: boolean;
   worktreeStatus?: GitCheckoutStatus;
 }
 
@@ -794,6 +815,7 @@ export interface SystemSettingsSnapshot {
   skills: SystemSettingsSkillsSection;
   mcpServers: SystemSettingsMcpSection;
   effectiveConfig: SystemSettingsConfigSection;
+  approvalRules?: ApprovalRulesSnapshot;
 }
 
 export interface BrowserState {

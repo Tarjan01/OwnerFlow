@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import type { BadgeTone } from "./Badge";
 import { Badge } from "./Badge";
 import { DiagnosticsPanel } from "./ContextInspector";
+import { ApprovalRulesSection } from "./ApprovalRulesSection";
 import {
   SettingsCollapsibleSection,
   settingsStatusLabel,
@@ -14,6 +15,8 @@ import type {
   PromptCatalogEntry,
   PromptCatalogSnapshot,
   SystemSettingsAccountSection,
+  ApprovalRulesSnapshot,
+  GlobalApprovalRule,
   SystemSettingsConfigSection,
   SystemSettingsMcpSection,
   SystemSettingsSnapshot,
@@ -71,6 +74,9 @@ interface SystemSettingsPaneProps {
     seedId: string,
     request: WorkerPresetResetRequest,
   ) => Promise<void>;
+  onSaveApprovalRules: (
+    rules: GlobalApprovalRule[],
+  ) => Promise<ApprovalRulesSnapshot>;
 }
 
 interface PromptOptionGroup {
@@ -648,6 +654,7 @@ export function SystemSettingsPane({
   onUpdateWorkerPreset,
   onDeleteWorkerPreset,
   onResetWorkerPreset,
+  onSaveApprovalRules,
 }: SystemSettingsPaneProps) {
   const isLoading = status === "loading";
   const account = snapshot?.account ?? null;
@@ -732,6 +739,10 @@ export function SystemSettingsPane({
           onReset={onResetWorkerPreset}
         />
         <PromptSection state={promptCatalogState} onSave={onSavePrompt} />
+        <ApprovalRulesSection
+          snapshot={snapshot?.approvalRules ?? null}
+          onSave={onSaveApprovalRules}
+        />
         <BrowserNotificationsSection
           permission={notificationPermission}
           onEnable={onEnableNotifications}
