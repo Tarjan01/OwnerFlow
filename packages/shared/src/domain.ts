@@ -343,6 +343,8 @@ export interface ActivityItem {
   title: string;
   body?: string;
   detail?: string;
+  /** Browser-only reference to finalized output, loaded when details open. */
+  detailUrl?: string;
   source?: string;
   status?: string;
   paths?: string[];

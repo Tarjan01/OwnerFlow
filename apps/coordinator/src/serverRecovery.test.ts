@@ -223,13 +223,17 @@ test("negotiates gzip for state snapshots without changing entity bytes", async 
       "application/json; charset=utf-8",
     );
     expect(identity.headers["content-encoding"]).toBeUndefined();
-    expect(identity.headers.vary).toBe("Accept-Encoding");
+    expect(identity.headers.vary).toBe(
+      "Accept-Encoding, X-OwnerFlow-Activity-Details",
+    );
     expect(gzip.status).toBe(200);
     expect(gzip.headers["content-type"]).toBe(
       "application/json; charset=utf-8",
     );
     expect(gzip.headers["content-encoding"]).toBe("gzip");
-    expect(gzip.headers.vary).toBe("Accept-Encoding");
+    expect(gzip.headers.vary).toBe(
+      "Accept-Encoding, X-OwnerFlow-Activity-Details",
+    );
     expect(decompressed.equals(identity.body)).toBe(true);
     expect(gzip.body.length).toBeLessThan(identity.body.length);
 

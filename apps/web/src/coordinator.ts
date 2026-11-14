@@ -103,8 +103,18 @@ async function parseJsonResponse<T>(
   return (await response.json()) as T;
 }
 
-async function getJson<T>(path: string, fallbackMessage: string): ApiResult<T> {
-  return parseJsonResponse<T>(await fetch(path), fallbackMessage);
+async function getJson<T>(
+  path: string,
+  fallbackMessage: string,
+  signal?: AbortSignal,
+): ApiResult<T> {
+  return parseJsonResponse<T>(
+    await fetch(path, {
+      headers: { "x-ownerflow-activity-details": "lazy" },
+      signal,
+    }),
+    fallbackMessage,
+  );
 }
 
 async function requestJson<T>(
@@ -114,7 +124,10 @@ async function requestJson<T>(
 ): ApiResult<T> {
   const response = await fetch(path, {
     method,
-    headers: body ? { "content-type": "application/json" } : undefined,
+    headers: {
+      "x-ownerflow-activity-details": "lazy",
+      ...(body ? { "content-type": "application/json" } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
 
@@ -126,6 +139,13 @@ export async function fetchCoordinatorState(): ApiResult<StateEnvelope> {
     "/api/state",
     "Failed to load Coordinator state",
   );
+}
+
+export async function fetchActivityDetail(
+  url: string,
+  signal: AbortSignal,
+): ApiResult<{ detail?: string }> {
+  return getJson(url, "Failed to load activity details", signal);
 }
 
 export async function repairCoordinatorRecovery(): ApiResult<StateEnvelope> {
@@ -624,7 +644,7 @@ export function openCoordinatorEventStream(
       return;
     }
     const generation = ++streamGeneration;
-    const nextSource = new EventSource("/api/events");
+    const nextSource = new EventSource("/api/events?activityDetails=lazy");
     source = nextSource;
 
     nextSource.addEventListener("ready", (event) => {

@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import {
+  findActivityDetail,
+  serializeActivityDetails,
+} from "./activityDetails";
+import {
   createServer,
   type IncomingMessage,
   type Server,
@@ -172,9 +176,7 @@ function parseEmptyObjectRequest(value: unknown): void {
   }
 }
 
-function parseApprovalRulesRequest(
-  value: unknown,
-): UpdateApprovalRulesRequest {
+function parseApprovalRulesRequest(value: unknown): UpdateApprovalRulesRequest {
   if (!isRecord(value) || !Array.isArray(value.rules)) {
     throw new RequestValidationError("rules must be an array");
   }
@@ -614,8 +616,14 @@ function jsonResponse(
 ): void {
   response.writeHead(statusCode, {
     "content-type": "application/json; charset=utf-8",
+    vary: "X-OwnerFlow-Activity-Details",
   });
-  response.end(JSON.stringify(body));
+  response.end(
+    serializeActivityDetails(
+      body,
+      response.req.headers["x-ownerflow-activity-details"] === "lazy",
+    ),
+  );
 }
 
 function acceptsGzip(request: IncomingMessage): boolean {
@@ -654,11 +662,17 @@ function stateResponse(
   body: unknown,
   request: IncomingMessage,
 ): void {
-  const identityBody = Buffer.from(JSON.stringify(body), "utf8");
+  const identityBody = Buffer.from(
+    serializeActivityDetails(
+      body,
+      request.headers["x-ownerflow-activity-details"] === "lazy",
+    ),
+    "utf8",
+  );
   const gzip = acceptsGzip(request);
   response.writeHead(statusCode, {
     "content-type": "application/json; charset=utf-8",
-    vary: "Accept-Encoding",
+    vary: "Accept-Encoding, X-OwnerFlow-Activity-Details",
     ...(gzip ? { "content-encoding": "gzip" } : {}),
   });
   response.end(gzip ? gzipSync(identityBody) : identityBody);
@@ -704,6 +718,7 @@ function sendSse(
   response: ServerResponse,
   event: string,
   data: unknown,
+  lazyDetails = false,
 ): boolean {
   if (response.destroyed || response.writableEnded) return false;
   // A slow client must not retain an unlimited history of serialized updates.
@@ -714,7 +729,11 @@ function sendSse(
     return false;
   }
   response.write(
-    "event: " + event + "\ndata: " + JSON.stringify(data) + "\n\n",
+    "event: " +
+      event +
+      "\ndata: " +
+      serializeActivityDetails(data, lazyDetails) +
+      "\n\n",
   );
   return true;
 }
@@ -765,6 +784,36 @@ export async function createCoordinatorServer(
           await readJsonBody(request),
         );
         jsonResponse(response, 200, result);
+        return;
+      }
+
+      if (
+        request.method === "GET" &&
+        url.pathname === "/api/activity-details"
+      ) {
+        const projectId = url.searchParams.get("projectId") ?? undefined;
+        const sessionId = url.searchParams.get("sessionId") ?? undefined;
+        const conversationId = url.searchParams.get("conversationId");
+        const itemId = url.searchParams.get("itemId");
+        if (
+          !conversationId ||
+          !itemId ||
+          Boolean(projectId) === Boolean(sessionId)
+        ) {
+          throw new RequestValidationError(
+            "Provide a conversation, item, and exactly one project or session",
+          );
+        }
+        const activity = findActivityDetail(
+          runtime.snapshot(),
+          { projectId, sessionId, conversationId },
+          itemId,
+        );
+        if (!activity) {
+          errorResponse(response, 404, "Activity not found");
+          return;
+        }
+        jsonResponse(response, 200, { detail: activity.detail });
         return;
       }
 
@@ -1127,7 +1176,14 @@ export async function createCoordinatorServer(
             return;
           }
 
-          if (!sendSse(response, "update", event)) {
+          if (
+            !sendSse(
+              response,
+              "update",
+              event,
+              url.searchParams.get("activityDetails") === "lazy",
+            )
+          ) {
             clients.delete(clientId);
             unsubscribe();
           }

@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import type { ActivityItem } from "../../../domain";
 import { ActivityCard } from "./ActivityCard";
+
+afterEach(() => vi.unstubAllGlobals());
 
 function commandActivity(overrides: Partial<ActivityItem> = {}): ActivityItem {
   return {
@@ -22,6 +24,126 @@ function commandActivity(overrides: Partial<ActivityItem> = {}): ActivityItem {
 }
 
 describe("ActivityCard command bubble", () => {
+  test("loads finalized output only while expanded and keeps it during unrelated updates", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ detail: "完整输出\nline 2" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const activity = commandActivity({
+      detail: undefined,
+      detailUrl: "/api/activity-details?itemId=command-1",
+    });
+    const { rerender } = render(<ActivityCard activity={activity} />);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const bubble = screen.getByRole("button", {
+      name: "Ran pnpm test, Completed",
+    });
+    await user.click(bubble);
+    expect(await screen.findByText("完整输出 line 2")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      activity.detailUrl,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    rerender(<ActivityCard activity={{ ...activity, durationMs: 1500 }} />);
+    expect(screen.getByText("完整输出 line 2")).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await user.click(bubble);
+    expect(screen.queryByText("完整输出 line 2")).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls[0]![1].signal.aborted).toBe(true);
+  });
+
+  test("keeps an open running card current when finalized output becomes lazy", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ detail: "Complete final output" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const { rerender } = render(
+      <ActivityCard
+        activity={commandActivity({
+          status: "inProgress",
+          detail: "Running output",
+        })}
+      />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Running pnpm test, Running" }),
+    );
+    expect(screen.getByText("Running output")).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+    rerender(
+      <ActivityCard
+        activity={commandActivity({
+          detail: undefined,
+          detailUrl: "/api/activity-details?itemId=command-1",
+        })}
+      />,
+    );
+    expect(
+      await screen.findByText("Complete final output"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Ran pnpm test, Completed" }),
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  test("shows detail failures and retries without collapsing the card", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Output unavailable"))
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ detail: "Recovered output" }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ActivityCard
+        activity={commandActivity({
+          detail: undefined,
+          detailUrl: "/api/activity-details?itemId=command-1",
+        })}
+      />,
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Ran pnpm test, Completed" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Output unavailable",
+    );
+    await user.click(screen.getByRole("button", { name: "Retry details" }));
+    expect(await screen.findByText("Recovered output")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Ran pnpm test, Completed" }),
+    ).toHaveAttribute("aria-expanded", "true");
+  });
+
+  test("aborts a pending detail read when the card closes", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.fn().mockImplementation(() => new Promise(() => {}));
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ActivityCard
+        activity={commandActivity({
+          detail: undefined,
+          detailUrl: "/api/activity-details?itemId=command-1",
+        })}
+      />,
+    );
+    const bubble = screen.getByRole("button", {
+      name: "Ran pnpm test, Completed",
+    });
+    await user.click(bubble);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading details");
+    await user.click(bubble);
+    expect(fetchMock.mock.calls[0]![1].signal.aborted).toBe(true);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
   test("shows running and finished summaries with their status and chevron", () => {
     const { rerender, container } = render(
       <ActivityCard activity={commandActivity({ status: "inProgress" })} />,

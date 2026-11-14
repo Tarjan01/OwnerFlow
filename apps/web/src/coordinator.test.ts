@@ -24,7 +24,10 @@ describe("Coordinator HTTP client", () => {
     await expect(repairCoordinatorRecovery()).resolves.toEqual(result);
     expect(fetchMock).toHaveBeenCalledWith("/api/recovery/repair", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-ownerflow-activity-details": "lazy",
+      },
       body: "{}",
     });
   });

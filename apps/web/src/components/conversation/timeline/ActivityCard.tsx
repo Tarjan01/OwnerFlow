@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import type { ActivityItem } from "../../../domain";
+import { fetchActivityDetail } from "../../../coordinator";
 import { Badge, type BadgeTone } from "../../Badge";
 import { TimelineCardFrame } from "../TimelineCardFrame";
 import "./ActivityCard.css";
@@ -113,8 +114,59 @@ function renderActivitySummary(activity: ActivityItem): ReactNode {
 }
 
 function ActivityDetails({ activity }: { activity: ActivityItem }) {
+  const [loaded, setLoaded] = useState<{
+    url?: string;
+    detail?: string;
+    error?: string;
+  }>({});
+  const [attempt, setAttempt] = useState(0);
+  const detailUrl = activity.detailUrl;
+  useEffect(() => {
+    if (!detailUrl) return;
+    const controller = new AbortController();
+    setLoaded({});
+    void fetchActivityDetail(detailUrl, controller.signal).then(
+      (result) => {
+        if (!controller.signal.aborted)
+          setLoaded({ url: detailUrl, detail: result.detail });
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted)
+          setLoaded({
+            url: detailUrl,
+            error:
+              error instanceof Error
+                ? error.message
+                : "Failed to load activity details",
+          });
+      },
+    );
+    return () => controller.abort();
+  }, [detailUrl, attempt]);
+  const detail = detailUrl
+    ? loaded.url === detailUrl
+      ? loaded.detail
+      : undefined
+    : activity.detail;
   return (
     <div className="timeline-card__content">
+      {detailUrl && loaded.url !== detailUrl ? (
+        <p role="status">Loading details…</p>
+      ) : null}
+      {detailUrl && loaded.url === detailUrl && loaded.error ? (
+        <div role="alert">
+          <p>{loaded.error}</p>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              setAttempt((current) => current + 1);
+            }}
+          >
+            Retry details
+          </button>
+        </div>
+      ) : null}
       {activity.activityType === "fileChange" && activity.paths?.length ? (
         <ul className="timeline-card__path-list">
           {activity.paths.map((path) => (
@@ -124,9 +176,7 @@ function ActivityDetails({ activity }: { activity: ActivityItem }) {
           ))}
         </ul>
       ) : null}
-      {activity.detail ? (
-        <pre className="timeline-card__detail">{activity.detail}</pre>
-      ) : null}
+      {detail ? <pre className="timeline-card__detail">{detail}</pre> : null}
       <div className="timeline-card__meta-grid">
         {activity.source ? (
           <div className="timeline-card__meta-row">
