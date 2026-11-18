@@ -49,10 +49,9 @@ export function ProjectTabs({
                 onClick={() => onSelectProject(project.id)}
               >
                 <span className="project-tab__label">{project.name}</span>
-                <Badge
-                  label={project.badge}
-                  tone={project.badge === "Demo" ? "demo" : "live"}
-                />
+                {project.badge === "Demo" ? (
+                  <Badge label="Demo" tone="demo" />
+                ) : null}
                 {closePending ? (
                   <span className="project-tab__pending">Waiting</span>
                 ) : null}

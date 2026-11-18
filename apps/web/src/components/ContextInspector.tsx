@@ -10,13 +10,16 @@ import {
   fetchWorkerContextHistory,
 } from "../coordinator";
 import type {
+  Agent,
   ContextHistoryResponse,
   ContextRecord,
   ContextSection,
   ContextSnapshotResponse,
   DiagnosticsResponse,
+  Project,
 } from "../domain";
 import { Badge } from "./Badge";
+import { GitStatusPanel } from "./conversation/panels/GitStatusPanel";
 import { ProjectActivityPanel } from "./conversation/panels/ProjectActivityPanel";
 import { PanelHost } from "./preview/PanelHost";
 
@@ -371,6 +374,8 @@ export function DiagnosticsPanel({
 
 export function ContextInspector({
   target,
+  project,
+  agent,
   onClose,
   onPreviewMemory,
   viewportMode,
@@ -382,6 +387,8 @@ export function ContextInspector({
   onMobileHeightChange,
 }: {
   target: InspectorTarget;
+  project?: Project;
+  agent?: Agent;
   onClose: () => void;
   onPreviewMemory?: (documentId: string) => void;
   viewportMode?: "mobile" | "desktop";
@@ -392,7 +399,15 @@ export function ContextInspector({
   mobileHeight?: number;
   onMobileHeightChange?: (height: number) => void;
 }) {
-  const [tab, setTab] = useState<"context" | "diagnostics">("context");
+  const hasGitStatus =
+    target.kind === "owner" &&
+    agent?.kind === "owner" &&
+    project !== undefined &&
+    (project.gitStatus !== undefined || agent.worktreeStatus !== undefined);
+  const [tab, setTab] = useState<"git" | "context" | "diagnostics">(() =>
+    hasGitStatus ? "git" : "context",
+  );
+  const activeTab = tab === "git" && !hasGitStatus ? "context" : tab;
   const [context, setContext] = useState<LoadState<ContextSnapshotResponse>>({
     loading: true,
     data: null,
@@ -501,7 +516,7 @@ export function ContextInspector({
   return (
     <PanelHost
       className="context-inspector"
-      ariaLabel="Agent context inspector"
+      ariaLabel="Agent Inspector"
       onClose={onClose}
       viewportMode={viewportMode}
       desktopWidth={desktopWidth}
@@ -513,35 +528,47 @@ export function ContextInspector({
     >
       <header className="context-inspector__header">
         <div>
-          <span className="memory-preview__eyebrow">Context Inspector</span>
-          <h2>{context.data?.target.displayName ?? "Agent context"}</h2>
+          <span className="memory-preview__eyebrow">Agent Inspector</span>
+          <h2>{context.data?.target.displayName ?? agent?.name ?? "Agent"}</h2>
           <p>{target.threadId ?? "Not started"}</p>
         </div>
         <button
           type="button"
           className="icon-button"
-          aria-label="Close context inspector"
-          title="Close context inspector"
+          aria-label="Close Agent Inspector"
+          title="Close Agent Inspector"
           onClick={onClose}
         >
           <X size={18} />
         </button>
       </header>
       <div className="context-inspector__tabs" role="tablist">
-        {(["context", "diagnostics"] as const).map((value) => (
+        {(
+          [
+            ...(hasGitStatus ? (["git"] as const) : []),
+            "context",
+            "diagnostics",
+          ] as const
+        ).map((value) => (
           <button
             type="button"
             role="tab"
-            aria-selected={tab === value}
+            aria-selected={activeTab === value}
             key={value}
             onClick={() => setTab(value)}
           >
-            {value === "context" ? "Context" : "Diagnostics"}
+            {value === "git"
+              ? "Git Status"
+              : value === "context"
+                ? "Context"
+                : "Diagnostics"}
           </button>
         ))}
       </div>
       <div className="context-inspector__body">
-        {tab === "context" ? (
+        {activeTab === "git" && hasGitStatus && project && agent ? (
+          <GitStatusPanel project={project} agent={agent} />
+        ) : activeTab === "context" ? (
           <>
             <section className="stored-history inspector-section">
               <header className="inspector-section__header">

@@ -999,9 +999,11 @@ describe("OwnerFlow live shell", () => {
       await screen.findByRole("dialog", { name: "Worker Artifact preview" }),
     ).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Inspect Agent" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
     expect(
-      await screen.findByRole("dialog", { name: "Agent context inspector" }),
+      await screen.findByRole("dialog", { name: "Agent Inspector" }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("dialog", { name: "Worker Artifact preview" }),
@@ -1026,14 +1028,16 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("button", { name: "Inspect Agent" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
     expect(
-      await screen.findByRole("dialog", { name: "Agent context inspector" }),
+      await screen.findByRole("dialog", { name: "Agent Inspector" }),
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: /Second project/ }));
     expect(
-      screen.queryByRole("dialog", { name: "Agent context inspector" }),
+      screen.queryByRole("dialog", { name: "Agent Inspector" }),
     ).not.toBeInTheDocument();
   });
 
@@ -1079,7 +1083,7 @@ describe("OwnerFlow live shell", () => {
     await user.click(screen.getByRole("button", { name: "Inspect Agent" }));
 
     expect(
-      await screen.findByRole("dialog", { name: "Agent context inspector" }),
+      await screen.findByRole("dialog", { name: "Agent Inspector" }),
     ).toBeInTheDocument();
     expect(fetchWorkerContextMock).toHaveBeenCalledWith("worker-1", false);
   });
@@ -1895,9 +1899,11 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("button", { name: "Inspect Agent" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
     const inspector = await screen.findByRole("dialog", {
-      name: "Agent context inspector",
+      name: "Agent Inspector",
     });
     const activity = screen.getByRole("region", { name: "Project Activity" });
     expect(fetchDiagnosticsMock).not.toHaveBeenCalledWith(
@@ -1990,8 +1996,8 @@ describe("OwnerFlow live shell", () => {
     await waitForCoordinatorReady();
     await userEvent
       .setup()
-      .click(screen.getByRole("button", { name: "Inspect Agent" }));
-    await screen.findByRole("dialog", { name: "Agent context inspector" });
+      .click(await screen.findByRole("button", { name: "Inspect Agent" }));
+    await screen.findByRole("dialog", { name: "Agent Inspector" });
     const activity = screen.getByRole("region", { name: "Project Activity" });
     await userEvent
       .setup()
@@ -2033,9 +2039,9 @@ describe("OwnerFlow live shell", () => {
       .click(screen.getByRole("tab", { name: /Scratch session/ }));
     await userEvent
       .setup()
-      .click(screen.getByRole("button", { name: "Inspect Agent" }));
+      .click(await screen.findByRole("button", { name: "Inspect Agent" }));
     expect(
-      await screen.findByRole("dialog", { name: "Agent context inspector" }),
+      await screen.findByRole("dialog", { name: "Agent Inspector" }),
     ).toBeInTheDocument();
     expect(fetchTemporarySessionContextMock).toHaveBeenCalledWith(
       session.id,
@@ -2710,9 +2716,8 @@ describe("OwnerFlow live shell", () => {
 
     render(<App demoMode />);
 
-    expect(
-      await screen.findByRole("tab", { name: /Live Repo/ }),
-    ).toHaveTextContent("Live");
+    const liveTab = await screen.findByRole("tab", { name: /Live Repo/ });
+    expect(liveTab.textContent?.trim()).toBe("Live Repo");
     expect(screen.getByRole("tab", { name: /Acme Console/ })).toHaveTextContent(
       "Demo",
     );
@@ -2759,10 +2764,20 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
 
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
+    const inspector = await screen.findByRole("dialog", {
+      name: "Agent Inspector",
+    });
+    const inspectorTabs = within(inspector).getAllByRole("tab");
+    expect(inspectorTabs[0]).toHaveAccessibleName("Git Status");
     expect(
-      await screen.findByRole("region", { name: "Git status" }),
-    ).toBeInTheDocument();
-    const gitStatus = screen.getByRole("region", { name: "Git status" });
+      within(inspector).getByRole("tab", { name: "Git Status" }),
+    ).toHaveAttribute("aria-selected", "true");
+    const gitStatus = within(inspector).getByRole("region", {
+      name: "Git status",
+    });
     expect(gitStatus.querySelector("details")).not.toHaveAttribute("open");
     await user.click(within(gitStatus).getByText("Git status"));
     expect(gitStatus.querySelector("details")).toHaveAttribute("open");
@@ -2808,7 +2823,15 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
 
-    const gitStatus = await screen.findByRole("region", { name: "Git status" });
+    await userEvent
+      .setup()
+      .click(await screen.findByRole("button", { name: "Inspect Agent" }));
+    const inspector = await screen.findByRole("dialog", {
+      name: "Agent Inspector",
+    });
+    const gitStatus = within(inspector).getByRole("region", {
+      name: "Git status",
+    });
     expect(gitStatus.querySelector("details")).not.toHaveAttribute("open");
     await userEvent.setup().click(within(gitStatus).getByText("Git status"));
     const warning = await screen.findByRole("note", {
@@ -2866,9 +2889,8 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
 
-    expect(
-      await screen.findByRole("tab", { name: /Live Repo/ }),
-    ).toHaveTextContent("Live");
+    const liveTab = await screen.findByRole("tab", { name: /Live Repo/ });
+    expect(liveTab.textContent?.trim()).toBe("Live Repo");
     expect(
       screen.queryByRole("tab", { name: /Acme Console/ }),
     ).not.toBeInTheDocument();
@@ -3366,7 +3388,7 @@ describe("OwnerFlow live shell", () => {
       screen.getByRole("heading", { name: "Beta Conversation" }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("dialog", { name: "Agent context inspector" }),
+      screen.queryByRole("dialog", { name: "Agent Inspector" }),
     ).not.toBeInTheDocument();
   });
 
@@ -4140,7 +4162,7 @@ describe("OwnerFlow live shell", () => {
     render(<App />);
     await waitForCoordinatorReady();
     await user.click(screen.getByRole("button", { name: "Inspect Agent" }));
-    await screen.findByRole("dialog", { name: "Agent context inspector" });
+    await screen.findByRole("dialog", { name: "Agent Inspector" });
 
     await user.click(getToolbarOpenRepositoryButton());
     let dialog = await screen.findByRole("dialog", { name: "Open repository" });
@@ -4171,12 +4193,11 @@ describe("OwnerFlow live shell", () => {
     await screen.findByText("/canonical/blank-live-repo");
     await user.click(screen.getByRole("button", { name: "Trust and import" }));
 
-    expect(
-      await screen.findByRole("tab", { name: /Blank Live Repo/ }),
-    ).toHaveTextContent("Live");
+    const liveTab = await screen.findByRole("tab", { name: /Blank Live Repo/ });
+    expect(liveTab.textContent?.trim()).toBe("Blank Live Repo");
     expect(screen.getByRole("main")).toHaveTextContent("No Owner yet.");
     expect(
-      screen.queryByRole("dialog", { name: "Agent context inspector" }),
+      screen.queryByRole("dialog", { name: "Agent Inspector" }),
     ).not.toBeInTheDocument();
     expect(
       within(screen.getByLabelText("Agents")).queryByText("Owner + User"),
@@ -6231,9 +6252,10 @@ describe("OwnerFlow live shell", () => {
       await readyTask;
     });
 
-    expect(
-      await screen.findByRole("tab", { name: /Buffered Live Repo/ }),
-    ).toHaveTextContent("Live");
+    const liveTab = await screen.findByRole("tab", {
+      name: /Buffered Live Repo/,
+    });
+    expect(liveTab.textContent?.trim()).toBe("Buffered Live Repo");
   });
 
   test("keeps a Recovery failed Owner visible and disables Send", async () => {
@@ -6485,7 +6507,7 @@ describe("OwnerFlow live shell", () => {
       screen.queryByRole("button", { name: /Frontend Owner/ }),
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("dialog", { name: "Agent context inspector" }),
+      screen.queryByRole("dialog", { name: "Agent Inspector" }),
     ).not.toBeInTheDocument();
   });
 
@@ -6646,8 +6668,8 @@ describe("OwnerFlow live shell", () => {
     ).toBeInTheDocument();
     expect(screen.getAllByText("Context Compacted")).toHaveLength(1);
     expect(
-      screen.getByRole("region", { name: "Git status" }),
-    ).toHaveTextContent("Owner worktree (adopted)");
+      screen.queryByRole("region", { name: "Git status" }),
+    ).not.toBeInTheDocument();
     expect(screen.getByText("Before")).toBeInTheDocument();
     expect(screen.getByText("After")).toBeInTheDocument();
   });

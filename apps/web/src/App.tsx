@@ -3033,6 +3033,18 @@ function App({ demoMode = false }: AppProps) {
               contextInspectorTarget.threadId
             }
             target={contextInspectorTarget}
+            project={
+              contextInspectorTarget.projectId === activeProject?.id
+                ? activeProject
+                : undefined
+            }
+            agent={
+              contextInspectorTarget.projectId === activeProject?.id
+                ? activeProject?.agents.find(
+                    (candidate) => candidate.id === contextInspectorTarget.id,
+                  )
+                : undefined
+            }
             onClose={() => setContextInspectorTarget(null)}
             viewportMode={mobileViewport ? "mobile" : "desktop"}
             desktopWidth={effectiveDesktopPanelWidth}

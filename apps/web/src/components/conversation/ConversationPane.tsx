@@ -23,7 +23,6 @@ import { Badge, type BadgeTone } from "../Badge";
 import { ContentHeader } from "../ContentHeader";
 import type { ContentPaneProps } from "../contentPaneTypes";
 import { AuxiliarySection } from "./panels/AuxiliarySection";
-import { GitStatusPanel } from "./panels/GitStatusPanel";
 import { OwnerQueue } from "./panels/OwnerQueue";
 import { timelineItemsForConversation } from "./timeline/selector";
 import { TimelineList } from "./timeline/TimelineList";
@@ -604,9 +603,6 @@ export function ConversationPane({
 
       <div className="content-body content-body--conversation">
         <div className="conversation-auxiliary">
-          {project && agent && agent.kind === "owner" ? (
-            <GitStatusPanel project={project} agent={agent} />
-          ) : null}
           {project && agent && agent.kind === "owner" ? (
             <OwnerQueue
               project={project}
