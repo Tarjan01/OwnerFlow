@@ -667,13 +667,61 @@ describe("ActivityCard command bubble", () => {
     );
 
     const showDetails = screen.getByRole("button", { name: "Show details" });
+    expect(
+      screen
+        .getByRole("article", { name: "Edited files" })
+        .querySelector(".timeline-card__summary"),
+    ).toHaveTextContent("src/App.tsx");
     await user.click(showDetails);
     expect(
       screen.getByRole("button", { name: "Hide details" }),
     ).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("PASS src/App.test.tsx")).toBeInTheDocument();
+    expect(screen.getByRole("list")).toHaveTextContent("src/App.tsx");
     expect(
       screen.queryByRole("button", { name: /Ran|Running/ }),
     ).not.toBeInTheDocument();
   });
+});
+
+describe("ActivityCard warning and error content", () => {
+  test.each([
+    {
+      activityType: "warning" as const,
+      title: "App Server retrying",
+      body: "The transport is reconnecting",
+      detail: "Will retry connection",
+    },
+    {
+      activityType: "error" as const,
+      title: "App Server failure",
+      body: "The transport could not reconnect",
+    },
+  ])(
+    "shows the $activityType body once",
+    ({ activityType, title, body, detail }) => {
+      render(
+        <ActivityCard
+          activity={{
+            kind: "activity",
+            id: "transport-" + activityType,
+            activityType,
+            title,
+            body,
+            ...(detail ? { detail } : {}),
+          }}
+        />,
+      );
+
+      expect(screen.getAllByText(body, { exact: true })).toHaveLength(1);
+      expect(
+        screen
+          .getByRole("article", { name: title })
+          .querySelector(".timeline-card__summary"),
+      ).toBeNull();
+      if (detail) {
+        expect(screen.getByText(detail)).toBeInTheDocument();
+      }
+    },
+  );
 });

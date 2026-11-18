@@ -408,7 +408,7 @@ function StandardActivityCard({ activity }: { activity: ActivityItem }) {
   return (
     <TimelineCardFrame
       title={activity.title}
-      summary={renderActivitySummary(activity)}
+      summary={collapsible ? renderActivitySummary(activity) : undefined}
       badge={badge ?? undefined}
       ariaLabel={activity.title}
       className={

@@ -1,7 +1,8 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
-import type { Message } from "../../../domain";
+import type { ActivityItem, Message } from "../../../domain";
+import type { CommandApprovalAction } from "../actions/types";
 import { TimelineList } from "./TimelineList";
 
 function messages(count: number, offset = 0): Message[] {
@@ -14,6 +15,24 @@ function messages(count: number, offset = 0): Message[] {
     createdAt: "2026-11-09T00:00:00.000Z",
     deliveryStatus: "sent",
   }));
+}
+
+function commandApproval(): CommandApprovalAction {
+  return {
+    kind: "action",
+    id: "command-approval",
+    actionKind: "item/commandExecution/requestApproval",
+    title: "Command execution approval",
+    status: "pending",
+    threadId: "thread",
+    turnId: "turn",
+    itemId: "command-item",
+    startedAtMs: 1,
+    command: "pnpm test",
+    cwd: "/workspace/project",
+    reason: "The command matches a restricted operation",
+    availableDecisions: ["accept", "decline"],
+  };
 }
 
 describe("TimelineList pagination", () => {
@@ -48,6 +67,72 @@ describe("TimelineList pagination", () => {
     expect(screen.getByText("Timeline message 256")).toBeInTheDocument();
     expect(screen.queryByText("Timeline message 0")).not.toBeInTheDocument();
   });
+
+  test.each([
+    { mode: "standalone", approvalOverlay: false },
+    { mode: "paired overlay", approvalOverlay: true },
+  ])(
+    "renders command approval content once in $mode mode",
+    ({ approvalOverlay }) => {
+      const action = commandApproval();
+      const commandActivity: ActivityItem = {
+        kind: "activity",
+        id: "command-activity",
+        activityType: "command",
+        title: "Ran command",
+        body: action.command ?? "",
+        cwd: action.cwd ?? undefined,
+        status: "completed",
+      };
+      const items = approvalOverlay ? [commandActivity, action] : [action];
+
+      render(
+        <TimelineList
+          items={items}
+          onRespondAction={async () => {}}
+          approvalOverlay={approvalOverlay}
+        />,
+      );
+
+      const approval = approvalOverlay
+        ? within(screen.getByLabelText("Command approval overlay")).getByRole(
+            "article",
+            { name: "Command execution approval" },
+          )
+        : screen.getByRole("article", { name: "Command execution approval" });
+      expect(
+        within(approval).getAllByText("pnpm test", { exact: true }),
+      ).toHaveLength(1);
+      expect(
+        within(approval).getAllByText("/workspace/project", { exact: true }),
+      ).toHaveLength(1);
+      expect(
+        within(approval).getAllByText(
+          "The command matches a restricted operation",
+          { exact: true },
+        ),
+      ).toHaveLength(1);
+      expect(within(approval).getByText("Pending")).toBeInTheDocument();
+      expect(
+        within(approval).getByRole("button", { name: "Accept" }),
+      ).toBeEnabled();
+
+      if (approvalOverlay) {
+        expect(
+          screen.getAllByRole("article", {
+            name: "Command execution approval",
+          }),
+        ).toHaveLength(1);
+        expect(
+          screen.getByRole("article", { name: "Ran command" }),
+        ).toBeInTheDocument();
+      } else {
+        expect(
+          screen.queryByLabelText("Command approval overlay"),
+        ).not.toBeInTheDocument();
+      }
+    },
+  );
 
   test("starts every explicitly selected page at its top", async () => {
     const user = userEvent.setup();

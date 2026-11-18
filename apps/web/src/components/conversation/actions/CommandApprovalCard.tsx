@@ -104,13 +104,6 @@ export function CommandApprovalCard({
   return (
     <TimelineCardFrame
       title={action.title}
-      summary={
-        <span className="timeline-card__inline-summary">
-          {action.command ? <code>{action.command}</code> : null}
-          {action.cwd ? <code>{action.cwd}</code> : null}
-          {action.reason ? <span>{action.reason}</span> : null}
-        </span>
-      }
       badge={actionStatusMeta(action.status)}
       ariaLabel={action.title}
       className="action-card"
