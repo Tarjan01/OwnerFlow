@@ -48,6 +48,108 @@ function collectFrames(response: IncomingMessage) {
   return () => text;
 }
 
+function interceptHeartbeatInterval() {
+  const originalSetInterval = globalThis.setInterval;
+  const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+  const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+  let fireHeartbeat: (() => void) | undefined;
+  let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  setIntervalSpy.mockImplementation((handler, timeout, ...args) => {
+    const timer = originalSetInterval(handler, timeout, ...args);
+    if (timeout === 15_000 && typeof handler === "function") {
+      heartbeatTimer = timer;
+      fireHeartbeat = () => handler(...args);
+    }
+    return timer;
+  });
+  return {
+    fire: () => {
+      if (!fireHeartbeat) {
+        throw new Error("SSE heartbeat interval was not registered");
+      }
+      fireHeartbeat();
+    },
+    timer: () => heartbeatTimer,
+    setIntervalSpy,
+    clearIntervalSpy,
+  };
+}
+
+function spyOnSubscriptions(server: Awaited<ReturnType<typeof startServer>>) {
+  const subscribe = server.runtime.subscribe.bind(server.runtime);
+  const unsubscribes: Array<ReturnType<typeof vi.fn>> = [];
+  vi.spyOn(server.runtime, "subscribe").mockImplementation((listener) => {
+    const unsubscribe = vi.fn(subscribe(listener));
+    unsubscribes.push(unsubscribe);
+    return unsubscribe;
+  });
+  return unsubscribes;
+}
+
+test("sends comment heartbeats without a state revision and clears on close", async () => {
+  const server = await startServer();
+  const heartbeat = interceptHeartbeatInterval();
+  const unsubscribes = spyOnSubscriptions(server);
+  let stream: IncomingMessage | undefined;
+  try {
+    stream = await openEvents(server.url);
+    const text = collectFrames(stream);
+    await vi.waitFor(() => expect(text()).toContain(": connected"));
+    const revision = server.runtime.snapshot().revision;
+
+    heartbeat.fire();
+    await vi.waitFor(() => expect(text()).toContain(": keep-alive\n\n"));
+    expect(server.runtime.snapshot().revision).toBe(revision);
+    expect(unsubscribes[0]).not.toHaveBeenCalled();
+
+    stream.destroy();
+    await vi.waitFor(() => expect(unsubscribes[0]).toHaveBeenCalledTimes(1));
+    expect(heartbeat.clearIntervalSpy).toHaveBeenCalledWith(heartbeat.timer());
+    const textAfterClose = text();
+    heartbeat.fire();
+    expect(text()).toBe(textAfterClose);
+  } finally {
+    stream?.destroy();
+    heartbeat.setIntervalSpy.mockRestore();
+    heartbeat.clearIntervalSpy.mockRestore();
+    await server.close();
+  }
+});
+
+test("disconnects an SSE client when a heartbeat reaches the buffer limit", async () => {
+  const server = await startServer();
+  const heartbeat = interceptHeartbeatInterval();
+  const unsubscribes = spyOnSubscriptions(server);
+  let bufferedBytes = 0;
+  let response: import("node:http").ServerResponse | undefined;
+  server.server.prependListener("request", (request, stream) => {
+    if (request.url === "/api/events") {
+      response = stream;
+      Object.defineProperty(response, "writableLength", {
+        get: () => bufferedBytes,
+      });
+    }
+  });
+  let client: IncomingMessage | undefined;
+  try {
+    client = await openEvents(server.url);
+    const text = collectFrames(client);
+    await vi.waitFor(() => expect(text()).toContain(": connected"));
+    bufferedBytes = 1024 * 1024;
+
+    heartbeat.fire();
+
+    expect(response!.destroyed).toBe(true);
+    await vi.waitFor(() => expect(unsubscribes[0]).toHaveBeenCalledTimes(1));
+    expect(heartbeat.clearIntervalSpy).toHaveBeenCalledWith(heartbeat.timer());
+  } finally {
+    client?.destroy();
+    heartbeat.setIntervalSpy.mockRestore();
+    heartbeat.clearIntervalSpy.mockRestore();
+    await server.close();
+  }
+});
+
 test("disconnects an overloaded SSE client before serializing more updates and allows snapshot resync", async () => {
   const server = await startServer();
   const streams: IncomingMessage[] = [];

@@ -34,6 +34,8 @@ import type {
   OwnerSyncResult,
   SystemSettingsSnapshot,
   ProjectMemoryDocumentResponse,
+  ProjectResourceContentRequest,
+  ProjectResourceListingResponse,
   PromptCatalogEntry,
   PromptCatalogSnapshot,
   PersistedOwnerV1,
@@ -78,6 +80,7 @@ import type {
   UserDispatchMode,
   UpdateApprovalRulesRequest,
   UpdateApprovalRulesResponse,
+  WorkerApprovalRenderDiagnostic,
 } from "@ownerflow/shared";
 import { workerNameKey } from "@ownerflow/shared";
 import type {
@@ -242,6 +245,11 @@ import {
   type ProjectGitMemoryControllerHost,
 } from "./project/gitMemory";
 import {
+  listProjectResources as listProjectResourcesFromRoot,
+  readProjectResource as readProjectResourceFromRoot,
+  type ProjectResourceReadResult,
+} from "./project/resources";
+import {
   MessageDispatchController,
   type MessageDispatchControllerHost,
   type MessageDispatchMessageTarget,
@@ -336,6 +344,13 @@ export {
   ArtifactNotFoundError,
   ArtifactProjectNotFoundError,
 } from "./artifacts/service";
+
+export class ProjectResourceProjectNotFoundError extends Error {
+  constructor() {
+    super("Project not found");
+    this.name = "ProjectResourceProjectNotFoundError";
+  }
+}
 
 export interface AppServerTransport {
   initialize(params: unknown): Promise<unknown>;
@@ -5006,6 +5021,34 @@ export class Coordinator {
     );
   }
 
+  async listProjectResources(
+    projectId: string,
+    directoryPath: string,
+  ): Promise<ProjectResourceListingResponse> {
+    return listProjectResourcesFromRoot(
+      this.projectResourceRoot(projectId),
+      directoryPath,
+    );
+  }
+
+  async readProjectResource(
+    projectId: string,
+    request: ProjectResourceContentRequest,
+  ): Promise<ProjectResourceReadResult> {
+    return readProjectResourceFromRoot(
+      this.projectResourceRoot(projectId),
+      request,
+    );
+  }
+
+  private projectResourceRoot(projectId: string): string {
+    const project = findProjectById(this.state.projects, projectId);
+    if (!project || project.origin !== "live" || !isProjectOpen(project)) {
+      throw new ProjectResourceProjectNotFoundError();
+    }
+    return project.repoPath;
+  }
+
   async refreshModelCatalog(): Promise<ModelCatalogState | undefined> {
     const appServer = this.appServer;
     if (!appServer) {
@@ -6066,6 +6109,34 @@ export class Coordinator {
 
   async getDiagnostics(query: DiagnosticsQuery): Promise<DiagnosticsResponse> {
     return readCoordinatorDiagnostics(query, { path: this.logger.getPath() });
+  }
+
+  async recordWorkerApprovalRender(
+    diagnostic: WorkerApprovalRenderDiagnostic,
+  ): Promise<void> {
+    await this.log({
+      severity: "info",
+      component: "server",
+      event: "ui.worker-approval-render",
+      projectId: diagnostic.projectId,
+      ownerId: diagnostic.agentId,
+      turnId: diagnostic.activeTurnId,
+      itemId: diagnostic.actionId,
+      category: "ui",
+      detail:
+        "conversation=" +
+        diagnostic.conversationId +
+        " agentStatus=" +
+        diagnostic.agentStatus +
+        " actionStatus=" +
+        (diagnostic.actionStatus ?? "none") +
+        " overlay=" +
+        String(diagnostic.overlay) +
+        " visible=" +
+        String(diagnostic.visible) +
+        " acceptButtons=" +
+        diagnostic.acceptButtonCount,
+    });
   }
 
   private applyCatalogDefaultEfforts(catalog: ModelCatalogState): void {

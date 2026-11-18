@@ -53,6 +53,9 @@ vi.mock("./coordinator", () => ({
   fetchWorkerContext: vi.fn(),
   fetchWorkerContextHistory: vi.fn(),
   fetchProjectArtifacts: vi.fn(),
+  fetchProjectResourceListing: vi.fn(),
+  fetchProjectResourceContent: vi.fn(),
+  reportWorkerApprovalRender: vi.fn(),
   fetchArtifact: vi.fn(),
   fetchProjectMemoryDocument: vi.fn(),
   fetchTemporarySessionContext: vi.fn(),
@@ -84,6 +87,15 @@ const fetchWorkerPresetCatalogMock = vi.mocked(
   coordinator.fetchWorkerPresetCatalog,
 );
 const fetchProjectArtifactsMock = vi.mocked(coordinator.fetchProjectArtifacts);
+const fetchProjectResourceListingMock = vi.mocked(
+  coordinator.fetchProjectResourceListing,
+);
+const fetchProjectResourceContentMock = vi.mocked(
+  coordinator.fetchProjectResourceContent,
+);
+const reportWorkerApprovalRenderMock = vi.mocked(
+  coordinator.reportWorkerApprovalRender,
+);
 const fetchArtifactMock = vi.mocked(coordinator.fetchArtifact);
 const fetchProjectMemoryDocumentMock = vi.mocked(
   coordinator.fetchProjectMemoryDocument,
@@ -805,6 +817,12 @@ beforeEach(() => {
     artifacts: [],
     archived: false,
   });
+  fetchProjectResourceListingMock.mockResolvedValue({ path: "", entries: [] });
+  fetchProjectResourceContentMock.mockResolvedValue({
+    kind: "content",
+    blob: new Blob([]),
+  });
+  reportWorkerApprovalRenderMock.mockResolvedValue(undefined);
   fetchArtifactMock.mockResolvedValue({
     reference: "",
     metadata: {} as ArtifactDocumentMetadata,
@@ -1237,10 +1255,30 @@ describe("OwnerFlow live shell", () => {
     render(<App />);
     await waitForCoordinatorReady();
     expect(screen.getByRole("button", { name: "Accept" })).toBeEnabled();
+    expect(
+      screen
+        .getByLabelText("Conversation timeline")
+        .contains(screen.getByRole("button", { name: "Accept" })),
+    ).toBe(false);
     expect(screen.getByRole("button", { name: "Decline" })).toBeEnabled();
     expect(
       screen.queryByRole("button", { name: "Accept for session" }),
     ).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(reportWorkerApprovalRenderMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: project.id,
+          agentId: worker.id,
+          conversationId: workerConversation.id,
+          activeTurnId: "worker-turn-approval",
+          agentStatus: "Action required",
+          actionId: action.id,
+          actionStatus: "pending",
+          overlay: true,
+          acceptButtonCount: 1,
+        }),
+      ),
+    );
     await user.click(screen.getByRole("button", { name: "Accept" }));
 
     await waitFor(() =>
@@ -2479,6 +2517,160 @@ describe("OwnerFlow live shell", () => {
     deferred.reject(new Error("server detail must stay out of the UI"));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Document is unavailable",
+    );
+  });
+
+  test("loads file directories lazily and previews only supported files", async () => {
+    const user = userEvent.setup();
+    const project = createBlankLiveProject();
+    currentEnvelope = createEnvelope([project], project.id);
+    const readme = {
+      kind: "file" as const,
+      name: "README.md",
+      path: "docs/README.md",
+      sizeBytes: 10,
+      previewKind: "markdown" as const,
+      mediaType: "text/markdown",
+    };
+    fetchProjectResourceListingMock
+      .mockResolvedValueOnce({
+        path: "",
+        entries: [{ kind: "directory", name: "docs", path: "docs" }],
+      })
+      .mockResolvedValueOnce({
+        path: "docs",
+        entries: [
+          readme,
+          {
+            kind: "file",
+            name: "notes.txt",
+            path: "docs/notes.txt",
+            sizeBytes: 12,
+            previewKind: "unsupported",
+          },
+        ],
+      });
+    const markdown = new Blob(["# Project notes\n"], {
+      type: "text/markdown",
+    });
+    fetchProjectResourceContentMock.mockResolvedValue({
+      kind: "content",
+      blob: markdown,
+    });
+
+    render(<App />);
+    await user.click(await screen.findByRole("tab", { name: "Files" }));
+    await screen.findByRole("button", { name: "docs" });
+    expect(fetchProjectResourceListingMock).toHaveBeenCalledWith(
+      project.id,
+      "",
+    );
+
+    await user.click(screen.getByRole("button", { name: "Expand docs" }));
+    await screen.findByRole("button", {
+      name: "README.md, 10 bytes",
+    });
+    expect(fetchProjectResourceListingMock).toHaveBeenLastCalledWith(
+      project.id,
+      "docs",
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "notes.txt, 12 bytes, unsupported preview",
+      }),
+    ).toBeDisabled();
+    expect(fetchProjectResourceContentMock).not.toHaveBeenCalled();
+
+    await user.click(
+      screen.getByRole("button", { name: "README.md, 10 bytes" }),
+    );
+    expect(await screen.findByText("Project notes")).toBeInTheDocument();
+    expect(fetchProjectResourceContentMock).toHaveBeenCalledWith(project.id, {
+      path: "docs/README.md",
+    });
+  });
+
+  test("reconfirms the server's new exact size before reading a changed file", async () => {
+    const user = userEvent.setup();
+    const project = createBlankLiveProject();
+    currentEnvelope = createEnvelope([project], project.id);
+    fetchProjectResourceListingMock.mockResolvedValue({
+      path: "",
+      entries: [
+        {
+          kind: "file",
+          name: "large.md",
+          path: "large.md",
+          sizeBytes: 1_000_001,
+          previewKind: "markdown",
+          mediaType: "text/markdown",
+        },
+      ],
+    });
+    fetchProjectResourceContentMock
+      .mockResolvedValueOnce({
+        kind: "confirmation-required",
+        confirmation: {
+          confirmationRequired: true,
+          path: "large.md",
+          sizeBytes: 1_000_001,
+        },
+      })
+      .mockResolvedValueOnce({
+        kind: "confirmation-required",
+        confirmation: {
+          confirmationRequired: true,
+          path: "large.md",
+          sizeBytes: 1_000_002,
+        },
+      })
+      .mockResolvedValueOnce({
+        kind: "content",
+        blob: new Blob(["Confirmed contents."]),
+      });
+
+    render(<App />);
+    await user.click(await screen.findByRole("tab", { name: "Files" }));
+    await user.click(
+      await screen.findByRole("button", { name: "large.md, 1000001 bytes" }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Load 1000001 bytes" }),
+    ).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Load 1000001 bytes" }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Load 1000002 bytes" }),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Load 1000002 bytes" }),
+    );
+
+    expect(await screen.findByText("Confirmed contents.")).toBeInTheDocument();
+    expect(fetchProjectResourceContentMock).toHaveBeenNthCalledWith(
+      1,
+      project.id,
+      {
+        path: "large.md",
+      },
+    );
+    expect(fetchProjectResourceContentMock).toHaveBeenNthCalledWith(
+      2,
+      project.id,
+      {
+        path: "large.md",
+        confirmedSizeBytes: 1_000_001,
+      },
+    );
+    expect(fetchProjectResourceContentMock).toHaveBeenNthCalledWith(
+      3,
+      project.id,
+      {
+        path: "large.md",
+        confirmedSizeBytes: 1_000_002,
+      },
     );
   });
 

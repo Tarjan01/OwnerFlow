@@ -653,6 +653,19 @@ export function ConversationPane({
           onRespondAction={onRespondAction}
           showWorkingIndicator={showWorkingIndicator}
           approvalOverlay={agent?.kind === "worker"}
+          approvalDiagnosticContext={
+            project?.origin === "live" &&
+            agent?.kind === "worker" &&
+            agent.origin === "live"
+              ? {
+                  projectId: project.id,
+                  agentId: agent.id,
+                  conversationId: conversation.id,
+                  activeTurnId: agent.activeTurnId,
+                  agentStatus: agent.status,
+                }
+              : undefined
+          }
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
           onSteerQueuedMessage={onSteerQueuedMessage}

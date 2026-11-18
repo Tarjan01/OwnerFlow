@@ -33,6 +33,7 @@ import type {
   InterruptOwnerResponse,
   InterruptTemporarySessionResponse,
   ProjectMemoryDocumentResponse,
+  ProjectResourceContentRequest,
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
   RemoveQueuedMessageResponse,
@@ -52,6 +53,7 @@ import type {
   ContextHistoryResponse,
   ContextSnapshotResponse,
   DiagnosticsResponse,
+  WorkerApprovalRenderDiagnostic,
   UpdateOwnerModelRequest,
   UpdateOwnerModelResponse,
   WorkerPresetCatalogEnvelope,
@@ -75,8 +77,10 @@ import {
   ContextTargetNotFoundError,
   Coordinator,
   McpUnauthorizedError,
+  ProjectResourceProjectNotFoundError,
   type CoordinatorOptions,
 } from "./coordinator";
+import { ProjectResourceError } from "./project/resources";
 import {
   AppServerRequestError,
   formatAppServerError,
@@ -255,6 +259,50 @@ function parseArtifactReadQuery(url: URL): {
   };
 }
 
+function parseProjectResourceListingQuery(url: URL): string {
+  for (const key of url.searchParams.keys()) {
+    if (key !== "path" || url.searchParams.getAll(key).length !== 1) {
+      throw new RequestValidationError("Invalid project resource query");
+    }
+  }
+  const path = url.searchParams.get("path");
+  if (path === null) {
+    throw new RequestValidationError("path must be provided");
+  }
+  return path;
+}
+
+function parseProjectResourceContentQuery(
+  url: URL,
+): ProjectResourceContentRequest {
+  for (const key of url.searchParams.keys()) {
+    if (
+      (key !== "path" && key !== "confirmedSizeBytes") ||
+      url.searchParams.getAll(key).length !== 1
+    ) {
+      throw new RequestValidationError("Invalid project resource query");
+    }
+  }
+  const path = url.searchParams.get("path");
+  if (path === null) {
+    throw new RequestValidationError("path must be provided");
+  }
+  const rawConfirmedSizeBytes = url.searchParams.get("confirmedSizeBytes");
+  if (rawConfirmedSizeBytes === null) {
+    return { path };
+  }
+  const confirmedSizeBytes = Number(rawConfirmedSizeBytes);
+  if (
+    !/^\d+$/.test(rawConfirmedSizeBytes) ||
+    !Number.isSafeInteger(confirmedSizeBytes)
+  ) {
+    throw new RequestValidationError(
+      "confirmedSizeBytes must be a non-negative safe integer",
+    );
+  }
+  return { path, confirmedSizeBytes };
+}
+
 function parseDiagnosticsQuery(url: URL): DiagnosticsQuery {
   const allowed = new Set([
     "limit",
@@ -289,6 +337,91 @@ function parseDiagnosticsQuery(url: URL): DiagnosticsQuery {
     }
   }
   return query;
+}
+
+function parseWorkerApprovalRenderDiagnostic(
+  value: unknown,
+): WorkerApprovalRenderDiagnostic {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  const agentStatus = value.agentStatus;
+  const actionStatus = value.actionStatus;
+  if (
+    ![
+      "Active",
+      "Idle",
+      "Waiting for Owner",
+      "Interrupted",
+      "Running",
+      "Action required",
+      "Interrupting",
+      "Error",
+      "Recovery failed",
+      "Closing",
+      "Completed",
+      "Needs Owner",
+      "Blocked",
+    ].includes(String(agentStatus))
+  ) {
+    throw new RequestValidationError("agentStatus is invalid");
+  }
+  if (
+    actionStatus !== undefined &&
+    !["pending", "responding", "resolved", "failed"].includes(
+      String(actionStatus),
+    )
+  ) {
+    throw new RequestValidationError("actionStatus is invalid");
+  }
+  if (
+    typeof value.overlay !== "boolean" ||
+    typeof value.visible !== "boolean"
+  ) {
+    throw new RequestValidationError("overlay and visible must be booleans");
+  }
+  if (
+    typeof value.acceptButtonCount !== "number" ||
+    !Number.isInteger(value.acceptButtonCount) ||
+    value.acceptButtonCount < 0 ||
+    value.acceptButtonCount > 10
+  ) {
+    throw new RequestValidationError("acceptButtonCount must be from 0 to 10");
+  }
+  const activeTurnId =
+    typeof value.activeTurnId === "string" ? value.activeTurnId : undefined;
+  const actionId =
+    typeof value.actionId === "string" ? value.actionId : undefined;
+  for (const [field, fieldValue] of [
+    ["activeTurnId", activeTurnId],
+    ["actionId", actionId],
+  ] as const) {
+    if (
+      fieldValue !== undefined &&
+      (typeof fieldValue !== "string" ||
+        !fieldValue.trim() ||
+        fieldValue.length > 256)
+    ) {
+      throw new RequestValidationError(field + " must be a non-empty value");
+    }
+  }
+  return {
+    projectId: requireNonEmptyString(value, "projectId"),
+    agentId: requireNonEmptyString(value, "agentId"),
+    conversationId: requireNonEmptyString(value, "conversationId"),
+    agentStatus: agentStatus as WorkerApprovalRenderDiagnostic["agentStatus"],
+    overlay: value.overlay,
+    visible: value.visible,
+    acceptButtonCount: value.acceptButtonCount,
+    ...(activeTurnId === undefined ? {} : { activeTurnId }),
+    ...(actionId === undefined ? {} : { actionId }),
+    ...(actionStatus === undefined
+      ? {}
+      : {
+          actionStatus:
+            actionStatus as WorkerApprovalRenderDiagnostic["actionStatus"],
+        }),
+  };
 }
 
 function parseCreateOwnerRequest(value: unknown): CreateOwnerRequest {
@@ -659,23 +792,92 @@ function acceptsGzip(request: IncomingMessage): boolean {
 function stateResponse(
   response: ServerResponse,
   statusCode: number,
-  body: unknown,
+  body: StateEnvelope,
   request: IncomingMessage,
+  runtimeIdentity: string,
 ): void {
+  const lazyDetails =
+    request.headers["x-ownerflow-activity-details"] === "lazy";
+  const etag =
+    'W/"' +
+    runtimeIdentity +
+    "-" +
+    String(body.revision) +
+    "-" +
+    (lazyDetails ? "lazy" : "full") +
+    '"';
+  const headers = {
+    "cache-control": "private, no-cache",
+    etag,
+    vary: "Accept-Encoding, X-OwnerFlow-Activity-Details",
+  };
+  if (ifNoneMatchMatches(request.headers["if-none-match"], etag)) {
+    response.writeHead(304, headers);
+    response.end();
+    return;
+  }
+
   const identityBody = Buffer.from(
-    serializeActivityDetails(
-      body,
-      request.headers["x-ownerflow-activity-details"] === "lazy",
-    ),
+    serializeActivityDetails(body, lazyDetails),
     "utf8",
   );
   const gzip = acceptsGzip(request);
   response.writeHead(statusCode, {
+    ...headers,
     "content-type": "application/json; charset=utf-8",
-    vary: "Accept-Encoding, X-OwnerFlow-Activity-Details",
     ...(gzip ? { "content-encoding": "gzip" } : {}),
   });
   response.end(gzip ? gzipSync(identityBody) : identityBody);
+}
+
+function ifNoneMatchMatches(header: string | undefined, etag: string): boolean {
+  if (!header) {
+    return false;
+  }
+  const weakEtag = etag.startsWith("W/") ? etag.slice(2) : etag;
+  let index = 0;
+  while (index < header.length) {
+    while (index < header.length && /[\s,]/.test(header[index]!)) {
+      index += 1;
+    }
+    if (index >= header.length) {
+      break;
+    }
+    if (header[index] === "*") {
+      return true;
+    }
+    if (header.startsWith("W/", index)) {
+      index += 2;
+    }
+    if (header[index] !== '"') {
+      while (index < header.length && header[index] !== ",") {
+        index += 1;
+      }
+      continue;
+    }
+    const start = index;
+    index += 1;
+    while (index < header.length && header[index] !== '"') {
+      index += 1;
+    }
+    if (index >= header.length) {
+      break;
+    }
+    const candidate = header.slice(start, index + 1);
+    index += 1;
+    if (candidate === weakEtag) {
+      return true;
+    }
+    while (index < header.length && /\s/.test(header[index]!)) {
+      index += 1;
+    }
+    if (header[index] !== ",") {
+      while (index < header.length && header[index] !== ",") {
+        index += 1;
+      }
+    }
+  }
+  return false;
 }
 
 function errorResponse(
@@ -713,6 +915,7 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
 }
 
 const MAX_SSE_BUFFERED_BYTES = 1024 * 1024;
+const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
 
 function sendSse(
   response: ServerResponse,
@@ -738,8 +941,14 @@ function sendSse(
   return true;
 }
 
-function sendSseComment(response: ServerResponse, comment: string): void {
+function sendSseComment(response: ServerResponse, comment: string): boolean {
+  if (response.destroyed || response.writableEnded) return false;
+  if (response.writableLength >= MAX_SSE_BUFFERED_BYTES) {
+    response.destroy();
+    return false;
+  }
   response.write(": " + comment + "\n\n");
+  return true;
 }
 
 function parsePort(value: string | undefined, fallback: number): number {
@@ -769,6 +978,7 @@ export async function createCoordinatorServer(
   options: CoordinatorServerOptions = {},
 ): Promise<CoordinatorServerHandle> {
   const runtime = new Coordinator(options);
+  const stateEtagRuntimeIdentity = randomUUID();
 
   const clients = new Map<string, SseClient>();
   const server = createServer(async (request, response) => {
@@ -838,7 +1048,42 @@ export async function createCoordinatorServer(
           revision: snapshot.revision,
           state: snapshot,
         };
-        stateResponse(response, 200, state, request);
+        stateResponse(response, 200, state, request, stateEtagRuntimeIdentity);
+        return;
+      }
+
+      const resourceContentMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/resources\/content$/,
+      );
+      if (request.method === "GET" && resourceContentMatch) {
+        const projectId = decodeURIComponent(resourceContentMatch[1] ?? "");
+        const resourceRequest = parseProjectResourceContentQuery(url);
+        await runtime.start();
+        const result = await runtime.readProjectResource(
+          projectId,
+          resourceRequest,
+        );
+        if (result.kind === "confirmation-required") {
+          jsonResponse(response, 200, result.confirmation);
+          return;
+        }
+        response.writeHead(200, {
+          "content-type": result.metadata.mediaType,
+          "content-length": String(result.bytes.byteLength),
+        });
+        response.end(result.bytes);
+        return;
+      }
+
+      const resourceListingMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/resources$/,
+      );
+      if (request.method === "GET" && resourceListingMatch) {
+        const projectId = decodeURIComponent(resourceListingMatch[1] ?? "");
+        const path = parseProjectResourceListingQuery(url);
+        await runtime.start();
+        const listing = await runtime.listProjectResources(projectId, path);
+        jsonResponse(response, 200, listing);
         return;
       }
 
@@ -1080,6 +1325,19 @@ export async function createCoordinatorServer(
         return;
       }
 
+      if (
+        request.method === "POST" &&
+        url.pathname === "/api/diagnostics/worker-approval-render"
+      ) {
+        parseNoQuery(url);
+        const diagnostic = parseWorkerApprovalRenderDiagnostic(
+          await readJsonBody(request),
+        );
+        await runtime.recordWorkerApprovalRender(diagnostic);
+        jsonResponse(response, 200, { accepted: true });
+        return;
+      }
+
       const ownerContextMatch = url.pathname.match(
         /^\/api\/owners\/([^/]+)\/context$/,
       );
@@ -1171,7 +1429,23 @@ export async function createCoordinatorServer(
         clients.set(clientId, client);
         sendSse(response, "ready", { revision: runtime.snapshot().revision });
 
-        const unsubscribe = runtime.subscribe((event) => {
+        let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+        let cleaned = false;
+        let unsubscribe = () => {};
+        const cleanup = () => {
+          if (cleaned) {
+            return;
+          }
+          cleaned = true;
+          if (heartbeatTimer !== undefined) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = undefined;
+          }
+          clients.delete(clientId);
+          unsubscribe();
+        };
+
+        unsubscribe = runtime.subscribe((event) => {
           if (!clients.has(clientId)) {
             return;
           }
@@ -1184,20 +1458,23 @@ export async function createCoordinatorServer(
               url.searchParams.get("activityDetails") === "lazy",
             )
           ) {
-            clients.delete(clientId);
-            unsubscribe();
+            cleanup();
           }
         });
 
-        const cleanup = () => {
-          clients.delete(clientId);
-          unsubscribe();
-        };
         request.once("close", cleanup);
         response.once("close", cleanup);
         response.once("error", cleanup);
 
-        sendSseComment(response, "connected");
+        if (!sendSseComment(response, "connected")) {
+          cleanup();
+          return;
+        }
+        heartbeatTimer = setInterval(() => {
+          if (!sendSseComment(response, "keep-alive")) {
+            cleanup();
+          }
+        }, SSE_HEARTBEAT_INTERVAL_MS);
         return;
       }
 
@@ -1657,6 +1934,38 @@ export async function createCoordinatorServer(
         errorResponse(response, 404, "Context target not found");
       } else if (error instanceof ArtifactProjectNotFoundError) {
         errorResponse(response, 404, "Project not found");
+      } else if (error instanceof ProjectResourceProjectNotFoundError) {
+        errorResponse(response, 404, "Project not found");
+      } else if (error instanceof ProjectResourceError) {
+        switch (error.code) {
+          case "invalid-path":
+            errorResponse(
+              response,
+              400,
+              "Invalid project resource path",
+              message,
+            );
+            break;
+          case "unavailable":
+            errorResponse(
+              response,
+              404,
+              "Project resource unavailable",
+              message,
+            );
+            break;
+          case "unsupported":
+            errorResponse(
+              response,
+              415,
+              "Unsupported project resource",
+              message,
+            );
+            break;
+          case "changed":
+            errorResponse(response, 409, "Project resource changed", message);
+            break;
+        }
       } else if (error instanceof ArtifactNotFoundError) {
         errorResponse(response, 404, "Artifact not found");
       } else if (error instanceof DiagnosticsReadError) {

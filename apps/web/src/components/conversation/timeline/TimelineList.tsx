@@ -4,7 +4,9 @@ import type {
   Message,
   TimelineActionItem,
   TimelineItem,
+  WorkerApprovalRenderDiagnostic,
 } from "../../../domain";
+import { reportWorkerApprovalRender } from "../../../coordinator";
 import { TimelineActionCard } from "../actions/TimelineActionCard";
 import { CommandApprovalCard } from "../actions/CommandApprovalCard";
 import type { CommandApprovalAction, RespondAction } from "../actions/types";
@@ -77,6 +79,7 @@ export function TimelineList({
   onSteerQueuedMessage,
   sendActionsDisabled = false,
   approvalOverlay,
+  approvalDiagnosticContext,
 }: {
   items: TimelineItem[];
   onRespondAction: RespondAction;
@@ -86,13 +89,19 @@ export function TimelineList({
   onSteerQueuedMessage?: MessageAction;
   sendActionsDisabled?: boolean;
   approvalOverlay?: boolean;
+  approvalDiagnosticContext?: Pick<
+    WorkerApprovalRenderDiagnostic,
+    "projectId" | "agentId" | "conversationId" | "activeTurnId" | "agentStatus"
+  >;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const approvalRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const previousPageRef = useRef(0);
   const previousHistoryLengthRef = useRef(0);
   const previousHistoryPageRef = useRef(0);
   const previousVisibleHistoryIdsRef = useRef<string[]>([]);
+  const reportedApprovalDiagnosticRef = useRef<string | null>(null);
   const [pageIndex, setPageIndex] = useState(0);
   const [anchoredHistoryIds, setAnchoredHistoryIds] = useState<string[] | null>(
     null,
@@ -197,6 +206,52 @@ export function TimelineList({
     }
   }, [currentPageIndex, items, showWorkingIndicator]);
 
+  useLayoutEffect(() => {
+    const context = approvalDiagnosticContext;
+    if (context?.agentStatus !== "Action required") {
+      reportedApprovalDiagnosticRef.current = null;
+      return;
+    }
+    const overlay = approvalRef.current;
+    const acceptButtons = overlay
+      ? Array.from(overlay.querySelectorAll("button")).filter(
+          (button) => button.textContent?.trim() === "Accept",
+        )
+      : [];
+    const action = overlayAction;
+    const reportKey =
+      context.conversationId +
+      "\u0000" +
+      (context.activeTurnId ?? "") +
+      "\u0000" +
+      (action?.id ?? "missing") +
+      "\u0000" +
+      String(approvalOverlay === true);
+    if (reportedApprovalDiagnosticRef.current === reportKey) {
+      return;
+    }
+    reportedApprovalDiagnosticRef.current = reportKey;
+
+    const containerRect = overlay?.getBoundingClientRect();
+    const acceptRect = acceptButtons[0]?.getBoundingClientRect();
+    const visible = Boolean(
+      overlay &&
+      containerRect &&
+      acceptRect &&
+      acceptRect.width > 0 &&
+      acceptRect.height > 0 &&
+      acceptRect.bottom > Math.max(containerRect.top, 0) &&
+      acceptRect.top < Math.min(containerRect.bottom, window.innerHeight),
+    );
+    void reportWorkerApprovalRender({
+      ...context,
+      ...(action ? { actionId: action.id, actionStatus: action.status } : {}),
+      overlay: Boolean(overlay),
+      visible,
+      acceptButtonCount: acceptButtons.length,
+    });
+  }, [approvalDiagnosticContext, approvalOverlay, overlayAction]);
+
   const goToOlderPage = () => {
     setAnchoredHistoryIds(null);
     setPageIndex((current) => Math.min(current + 1, pageCount - 1));
@@ -207,154 +262,150 @@ export function TimelineList({
   };
 
   return (
-    <div
-      ref={containerRef}
-      className="timeline-list"
-      aria-label="Conversation timeline"
-      onScroll={(event) => {
-        const element = event.currentTarget;
-        const distanceFromBottom =
-          element.scrollHeight - element.clientHeight - element.scrollTop;
-        stickToBottomRef.current = distanceFromBottom < 48;
-      }}
-    >
-      {pageCount > 1 ? (
-        <nav className="timeline-pagination" aria-label="Conversation pages">
-          <button
-            type="button"
-            className="icon-button timeline-pagination__button"
-            aria-label="Older messages"
-            title="Older messages"
-            disabled={currentPageIndex >= pageCount - 1}
-            onClick={goToOlderPage}
-          >
-            <ChevronUp size={16} aria-hidden="true" />
-          </button>
-          <span className="timeline-pagination__status">
-            Page {currentPageIndex + 1} of {pageCount}
-          </span>
-          <button
-            type="button"
-            className="icon-button timeline-pagination__button"
-            aria-label="Newer messages"
-            title="Newer messages"
-            disabled={currentPageIndex === 0}
-            onClick={goToNewerPage}
-          >
-            <ChevronDown size={16} aria-hidden="true" />
-          </button>
-        </nav>
-      ) : null}
-      {visibleItems.map((item) => (
-        <TimelineItemView
-          key={item.id}
-          item={item}
-          onRespondAction={onRespondAction}
-          onRetryQueuedMessage={onRetryQueuedMessage}
-          onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onSteerQueuedMessage={onSteerQueuedMessage}
-          sendActionsDisabled={sendActionsDisabled}
-        />
-      ))}
-      {queuedItems.length > 0 ? (
-        <section
-          className="timeline-list__queue"
-          aria-label="Queued messages"
-          style={{
-            position: "sticky",
-            bottom: 0,
-            zIndex: 2,
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-            padding: "8px 0 0",
-            background: "var(--surface-muted)",
-            maxHeight: "min(42vh, 360px)",
-            ...(queuePageCount > 1
-              ? {
-                  height: "min(42vh, 360px)",
-                  flex: "0 0 min(42vh, 360px)",
-                }
-              : {}),
-            overflowY: "auto",
-          }}
-        >
-          {queuePageCount > 1 ? (
-            <nav
-              className="timeline-pagination"
-              aria-label="Queued message pages"
+    <>
+      <div
+        ref={containerRef}
+        className="timeline-list"
+        aria-label="Conversation timeline"
+        onScroll={(event) => {
+          const element = event.currentTarget;
+          const distanceFromBottom =
+            element.scrollHeight - element.clientHeight - element.scrollTop;
+          stickToBottomRef.current = distanceFromBottom < 48;
+        }}
+      >
+        {pageCount > 1 ? (
+          <nav className="timeline-pagination" aria-label="Conversation pages">
+            <button
+              type="button"
+              className="icon-button timeline-pagination__button"
+              aria-label="Older messages"
+              title="Older messages"
+              disabled={currentPageIndex >= pageCount - 1}
+              onClick={goToOlderPage}
             >
-              <button
-                type="button"
-                className="icon-button timeline-pagination__button"
-                aria-label="Earlier queued messages"
-                title="Earlier queued messages"
-                disabled={currentQueuePageIndex === 0}
-                onClick={() =>
-                  setQueuePageIndex((current) => Math.max(current - 1, 0))
-                }
+              <ChevronUp size={16} aria-hidden="true" />
+            </button>
+            <span className="timeline-pagination__status">
+              Page {currentPageIndex + 1} of {pageCount}
+            </span>
+            <button
+              type="button"
+              className="icon-button timeline-pagination__button"
+              aria-label="Newer messages"
+              title="Newer messages"
+              disabled={currentPageIndex === 0}
+              onClick={goToNewerPage}
+            >
+              <ChevronDown size={16} aria-hidden="true" />
+            </button>
+          </nav>
+        ) : null}
+        {visibleItems.map((item) => (
+          <TimelineItemView
+            key={item.id}
+            item={item}
+            onRespondAction={onRespondAction}
+            onRetryQueuedMessage={onRetryQueuedMessage}
+            onRemoveQueuedMessage={onRemoveQueuedMessage}
+            onSteerQueuedMessage={onSteerQueuedMessage}
+            sendActionsDisabled={sendActionsDisabled}
+          />
+        ))}
+        {queuedItems.length > 0 ? (
+          <section
+            className="timeline-list__queue"
+            aria-label="Queued messages"
+            style={{
+              position: "sticky",
+              bottom: 0,
+              zIndex: 2,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              padding: "8px 0 0",
+              background: "var(--surface-muted)",
+              maxHeight: "min(42vh, 360px)",
+              ...(queuePageCount > 1
+                ? {
+                    height: "min(42vh, 360px)",
+                    flex: "0 0 min(42vh, 360px)",
+                  }
+                : {}),
+              overflowY: "auto",
+            }}
+          >
+            {queuePageCount > 1 ? (
+              <nav
+                className="timeline-pagination"
+                aria-label="Queued message pages"
               >
-                <ChevronUp size={16} aria-hidden="true" />
-              </button>
-              <span className="timeline-pagination__status">
-                Queue {currentQueuePageIndex + 1} of {queuePageCount}
-              </span>
-              <button
-                type="button"
-                className="icon-button timeline-pagination__button"
-                aria-label="Later queued messages"
-                title="Later queued messages"
-                disabled={currentQueuePageIndex >= queuePageCount - 1}
-                onClick={() =>
-                  setQueuePageIndex((current) =>
-                    Math.min(current + 1, queuePageCount - 1),
-                  )
-                }
-              >
-                <ChevronDown size={16} aria-hidden="true" />
-              </button>
-            </nav>
-          ) : null}
-          {visibleQueuedItems.map((item) => (
-            <MessageCard
-              key={item.id}
-              message={item}
-              presentation="queue"
-              onRetryQueuedMessage={onRetryQueuedMessage}
-              onRemoveQueuedMessage={onRemoveQueuedMessage}
-              onSteerQueuedMessage={onSteerQueuedMessage}
-              sendActionsDisabled={sendActionsDisabled}
-            />
-          ))}
-        </section>
-      ) : null}
+                <button
+                  type="button"
+                  className="icon-button timeline-pagination__button"
+                  aria-label="Earlier queued messages"
+                  title="Earlier queued messages"
+                  disabled={currentQueuePageIndex === 0}
+                  onClick={() =>
+                    setQueuePageIndex((current) => Math.max(current - 1, 0))
+                  }
+                >
+                  <ChevronUp size={16} aria-hidden="true" />
+                </button>
+                <span className="timeline-pagination__status">
+                  Queue {currentQueuePageIndex + 1} of {queuePageCount}
+                </span>
+                <button
+                  type="button"
+                  className="icon-button timeline-pagination__button"
+                  aria-label="Later queued messages"
+                  title="Later queued messages"
+                  disabled={currentQueuePageIndex >= queuePageCount - 1}
+                  onClick={() =>
+                    setQueuePageIndex((current) =>
+                      Math.min(current + 1, queuePageCount - 1),
+                    )
+                  }
+                >
+                  <ChevronDown size={16} aria-hidden="true" />
+                </button>
+              </nav>
+            ) : null}
+            {visibleQueuedItems.map((item) => (
+              <MessageCard
+                key={item.id}
+                message={item}
+                presentation="queue"
+                onRetryQueuedMessage={onRetryQueuedMessage}
+                onRemoveQueuedMessage={onRemoveQueuedMessage}
+                onSteerQueuedMessage={onSteerQueuedMessage}
+                sendActionsDisabled={sendActionsDisabled}
+              />
+            ))}
+          </section>
+        ) : null}
+        {showWorkingIndicator ? <TimelineWorkingIndicator /> : null}
+      </div>
       {overlayAction ? (
         <div
+          ref={approvalRef}
           className="timeline-list__approval-overlay"
           aria-label="Command approval overlay"
           style={{
-            position: "sticky",
-            bottom: 0,
-            zIndex: 3,
-            height: "100%",
-            maxHeight: "min(72vh, 520px)",
-            minHeight: 0,
-            display: "flex",
-            flexDirection: "column",
-            overflow: "hidden",
-            padding: "8px 0 0",
+            flex: "0 0 auto",
+            maxHeight: "min(42vh, 360px)",
+            overflowY: "auto",
+            padding: "8px 16px",
             background: "var(--surface-muted)",
           }}
         >
           <CommandApprovalCard
             action={overlayAction}
             onRespondAction={onRespondAction}
-            overlay
           />
         </div>
       ) : null}
-      {showWorkingIndicator ? <TimelineWorkingIndicator /> : null}
-    </div>
+    </>
   );
 }
 

@@ -21,6 +21,9 @@ import type {
   InterruptOwnerResponse,
   InterruptTemporarySessionResponse,
   ProjectMemoryDocumentResponse,
+  ProjectResourceContentRequest,
+  ProjectResourceConfirmationRequiredResponse,
+  ProjectResourceListingResponse,
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
   RemoveQueuedMessageResponse,
@@ -36,6 +39,7 @@ import type {
   SystemSettingsEnvelope,
   UpdateApprovalRulesRequest,
   UpdateApprovalRulesResponse,
+  WorkerApprovalRenderDiagnostic,
   UpdateOwnerModelRequest,
   UpdateOwnerModelResponse,
   WorkerInterruptResponse,
@@ -75,6 +79,13 @@ export class CoordinatorApiError extends Error {
   }
 }
 
+export type ProjectResourceContentResult =
+  | {
+      kind: "confirmation-required";
+      confirmation: ProjectResourceConfirmationRequiredResponse;
+    }
+  | { kind: "content"; blob: Blob };
+
 async function parseJsonResponse<T>(
   response: Response,
   fallbackMessage: string,
@@ -107,11 +118,13 @@ async function getJson<T>(
   path: string,
   fallbackMessage: string,
   signal?: AbortSignal,
+  cache?: RequestCache,
 ): ApiResult<T> {
   return parseJsonResponse<T>(
     await fetch(path, {
       headers: { "x-ownerflow-activity-details": "lazy" },
       signal,
+      ...(cache ? { cache } : {}),
     }),
     fallbackMessage,
   );
@@ -138,7 +151,22 @@ export async function fetchCoordinatorState(): ApiResult<StateEnvelope> {
   return getJson<StateEnvelope>(
     "/api/state",
     "Failed to load Coordinator state",
+    undefined,
+    "no-cache",
   );
+}
+
+export async function reportWorkerApprovalRender(
+  diagnostic: WorkerApprovalRenderDiagnostic,
+): Promise<void> {
+  try {
+    await requestJson<{ accepted: boolean }>(
+      "/api/diagnostics/worker-approval-render",
+      diagnostic,
+    );
+  } catch {
+    // Diagnostics must not interfere with the approval UI.
+  }
 }
 
 export async function fetchActivityDetail(
@@ -249,6 +277,49 @@ export async function fetchProjectMemoryDocument(
       encodeURIComponent(documentId),
     "Failed to load document",
   );
+}
+
+export async function fetchProjectResourceListing(
+  projectId: string,
+  path: string,
+): ApiResult<ProjectResourceListingResponse> {
+  const query = new URLSearchParams({ path });
+  return getJson<ProjectResourceListingResponse>(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/resources?" +
+      query.toString(),
+    "Failed to load project resources",
+  );
+}
+
+export async function fetchProjectResourceContent(
+  projectId: string,
+  request: ProjectResourceContentRequest,
+): ApiResult<ProjectResourceContentResult> {
+  const query = new URLSearchParams({ path: request.path });
+  if (request.confirmedSizeBytes !== undefined) {
+    query.set("confirmedSizeBytes", String(request.confirmedSizeBytes));
+  }
+  const response = await fetch(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/resources/content?" +
+      query.toString(),
+    { headers: { "x-ownerflow-activity-details": "lazy" } },
+  );
+  if (!response.ok) {
+    await parseJsonResponse<never>(response, "Failed to load project resource");
+    throw new CoordinatorApiError("Failed to load project resource");
+  }
+  if (response.headers.get("content-type")?.startsWith("application/json")) {
+    return {
+      kind: "confirmation-required",
+      confirmation:
+        (await response.json()) as ProjectResourceConfirmationRequiredResponse,
+    };
+  }
+  return { kind: "content", blob: await response.blob() };
 }
 
 export async function fetchOwnerContext(

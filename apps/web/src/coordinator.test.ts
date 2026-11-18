@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   CoordinatorApiError,
   fetchCoordinatorState,
+  fetchCoordinatorSettings,
+  reportWorkerApprovalRender,
   repairCoordinatorRecovery,
   openCoordinatorEventStream,
   sendMessage,
@@ -12,6 +14,39 @@ afterEach(() => {
 });
 
 describe("Coordinator HTTP client", () => {
+  test("reports Worker approval visibility without command content", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => ({ accepted: true }) });
+    vi.stubGlobal("fetch", fetchMock);
+    const diagnostic = {
+      projectId: "project-1",
+      agentId: "worker-1",
+      conversationId: "conversation-1",
+      activeTurnId: "turn-1",
+      agentStatus: "Action required" as const,
+      actionId: "0",
+      actionStatus: "pending" as const,
+      overlay: true,
+      visible: true,
+      acceptButtonCount: 1,
+    };
+
+    await reportWorkerApprovalRender(diagnostic);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/diagnostics/worker-approval-render",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ownerflow-activity-details": "lazy",
+        },
+        body: JSON.stringify(diagnostic),
+      },
+    );
+  });
+
   test("posts an empty request to the recovery endpoint independently of state loading", async () => {
     const result = {
       revision: 2,
@@ -31,6 +66,30 @@ describe("Coordinator HTTP client", () => {
       body: "{}",
     });
   });
+
+  test("revalidates only the Coordinator state request through the browser cache", async () => {
+    const result = {
+      revision: 7,
+      state: { revision: 7, runtime: { status: "ready" } },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => result });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(fetchCoordinatorState()).resolves.toEqual(result);
+    await expect(fetchCoordinatorSettings()).resolves.toEqual(result);
+    expect(fetchMock).toHaveBeenCalledWith("/api/state", {
+      headers: { "x-ownerflow-activity-details": "lazy" },
+      signal: undefined,
+      cache: "no-cache",
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/settings", {
+      headers: { "x-ownerflow-activity-details": "lazy" },
+      signal: undefined,
+    });
+  });
+
   test("preserves an API error detail in the rejected request", async () => {
     vi.stubGlobal(
       "fetch",

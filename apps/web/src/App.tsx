@@ -25,6 +25,7 @@ import type {
 } from "./components/contentPaneTypes";
 import { ArtifactPreview } from "./components/preview/ArtifactPreview";
 import { MemoryPreview } from "./components/preview/MemoryPreview";
+import { ProjectResourcePreview } from "./components/preview/ProjectResourcePreview";
 import { ContextInspector } from "./components/ContextInspector";
 import { SystemSettingsPane } from "./components/SystemSettingsPane";
 import { createClientId } from "./clientIds";
@@ -42,6 +43,7 @@ import {
   fetchCoordinatorState,
   repairCoordinatorRecovery,
   fetchCoordinatorSettings,
+  fetchProjectResourceContent,
   fetchPromptCatalog,
   fetchWorkerPresetCatalog,
   fetchProjectMemoryDocument,
@@ -92,6 +94,8 @@ import {
   type PromptCatalogSnapshot,
   type SystemSettingsSnapshot,
   type Project,
+  type ProjectResourceConfirmationRequiredResponse,
+  type ProjectResourceFileEntry,
   type CreateTemporarySessionRequest,
   type RuntimeState,
   type Selection,
@@ -459,6 +463,30 @@ function App({ demoMode = false }: AppProps) {
     reference: string;
     metadata: ArtifactDocumentMetadata | ArtifactArchiveMetadata;
   } | null>(null);
+  const [selectedResource, setSelectedResource] = useState<{
+    projectId: string;
+    resource: ProjectResourceFileEntry;
+    confirmedSizeBytes?: number;
+  } | null>(null);
+  const [resourceContentCache, setResourceContentCache] = useState<
+    Record<
+      string,
+      {
+        blob?: Blob;
+        confirmation?: ProjectResourceConfirmationRequiredResponse;
+        error?: string;
+      }
+    >
+  >({});
+  const [resourceContentLoadingKey, setResourceContentLoadingKey] = useState<
+    string | null
+  >(null);
+  const selectedResourceCacheKey = selectedResource
+    ? selectedResource.projectId + "\u0000" + selectedResource.resource.path
+    : undefined;
+  const selectedResourceContent = selectedResourceCacheKey
+    ? resourceContentCache[selectedResourceCacheKey]
+    : undefined;
   const [artifactContentCache, setArtifactContentCache] = useState<
     Record<string, ArtifactDocumentContent>
   >({});
@@ -895,6 +923,89 @@ function App({ demoMode = false }: AppProps) {
     );
     void refreshProjectArtifacts(activeProject.id);
   }, [activeProject?.id, activeProject?.origin, refreshProjectArtifacts]);
+
+  useEffect(() => {
+    setSelectedResource((current) =>
+      current?.projectId === activeProject?.id ? current : null,
+    );
+  }, [activeProject?.id]);
+
+  useEffect(() => {
+    if (selectedView !== "project") {
+      setSelectedResource(null);
+    }
+  }, [selectedView]);
+
+  useEffect(() => {
+    const selectedKey = selectedResourceCacheKey;
+    setResourceContentCache((current) => {
+      if (selectedKey && current[selectedKey]) {
+        if (Object.keys(current).length === 1) return current;
+        return { [selectedKey]: current[selectedKey] };
+      }
+      return Object.keys(current).length === 0 ? current : {};
+    });
+  }, [selectedResourceCacheKey]);
+
+  useEffect(() => {
+    if (!selectedResource) {
+      setResourceContentLoadingKey(null);
+      return;
+    }
+    const cacheKey =
+      selectedResource.projectId + "\u0000" + selectedResource.resource.path;
+    if (selectedResourceContent) {
+      setResourceContentLoadingKey(null);
+      return;
+    }
+
+    let cancelled = false;
+    setResourceContentLoadingKey(cacheKey);
+    void fetchProjectResourceContent(selectedResource.projectId, {
+      path: selectedResource.resource.path,
+      ...(selectedResource.confirmedSizeBytes === undefined
+        ? {}
+        : { confirmedSizeBytes: selectedResource.confirmedSizeBytes }),
+    })
+      .then((result) => {
+        if (cancelled) return;
+        setResourceContentCache((current) => ({
+          ...current,
+          [cacheKey]:
+            result.kind === "content"
+              ? { blob: result.blob }
+              : { confirmation: result.confirmation },
+        }));
+      })
+      .catch((error) => {
+        if (cancelled) return;
+        setResourceContentCache((current) => ({
+          ...current,
+          [cacheKey]: {
+            error:
+              error instanceof Error
+                ? error.message
+                : "Project file unavailable",
+          },
+        }));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setResourceContentLoadingKey((current) =>
+            current === cacheKey ? null : current,
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedResource?.projectId,
+    selectedResource?.resource.path,
+    selectedResource?.confirmedSizeBytes,
+    selectedResourceContent,
+  ]);
 
   useEffect(() => {
     if (!selectedArtifact) {
@@ -1752,6 +1863,7 @@ function App({ demoMode = false }: AppProps) {
     if (project?.origin === "live") {
       setContextInspectorTarget(null);
       setSelectedArtifact(null);
+      setSelectedResource(null);
       setMemoryPreviewDocumentId(documentId);
       return;
     }
@@ -1800,6 +1912,7 @@ function App({ demoMode = false }: AppProps) {
   ) => {
     setMemoryPreviewDocumentId(null);
     setContextInspectorTarget(null);
+    setSelectedResource(null);
     setSelectedArtifact({
       projectId,
       ownerId: artifact.ownerId,
@@ -1809,6 +1922,17 @@ function App({ demoMode = false }: AppProps) {
           : artifact.workerName + "/" + artifact.documentName,
       metadata: artifact,
     });
+  };
+
+  const selectProjectResource = (
+    projectId: string,
+    resource: ProjectResourceFileEntry,
+  ) => {
+    setContextInspectorTarget(null);
+    setMemoryPreviewDocumentId(null);
+    setSelectedArtifact(null);
+    setSelectedResource({ projectId, resource });
+    setMobileScreen("content");
   };
 
   const handleInspectRepository = async (repoPath: string) => {
@@ -2480,6 +2604,11 @@ function App({ demoMode = false }: AppProps) {
   const hasMemoryPreview = Boolean(
     selectedView === "project" && previewDocument,
   );
+  const hasResourcePreview = Boolean(
+    selectedView === "project" &&
+    selectedResource &&
+    selectedResource.projectId === activeProject?.id,
+  );
   const artifactTreeData = activeProject
     ? (artifactDataByProjectId[activeProject.id] ?? {
         active: [],
@@ -2569,6 +2698,7 @@ function App({ demoMode = false }: AppProps) {
         data-selected-view={selectedView}
         data-has-sidebar={hasSidebar}
         data-has-memory-preview={hasMemoryPreview}
+        data-has-resource-preview={hasResourcePreview}
         data-has-artifact-preview={hasArtifactPreview}
         data-has-context-inspector={hasContextInspector}
       >
@@ -2595,6 +2725,14 @@ function App({ demoMode = false }: AppProps) {
                 ? (memoryPreviewDocumentId ?? undefined)
                 : undefined
             }
+            selectedResourcePath={
+              selectedResource?.projectId === activeProject.id
+                ? selectedResource.resource.path
+                : undefined
+            }
+            onSelectResource={(resource) =>
+              selectProjectResource(activeProject.id, resource)
+            }
             onToggleFolder={(folderId) =>
               toggleFolder(activeProject.id, folderId)
             }
@@ -2603,6 +2741,7 @@ function App({ demoMode = false }: AppProps) {
             }
             onSelectConversation={(conversationId) => {
               setSelectedArtifact(null);
+              setSelectedResource(null);
               setLocalSelection(activeProject.id, {
                 kind: "conversation",
                 conversationId,
@@ -2776,6 +2915,7 @@ function App({ demoMode = false }: AppProps) {
               } else if (selectedAgent?.kind === "owner" && activeProject) {
                 setMemoryPreviewDocumentId(null);
                 setSelectedArtifact(null);
+                setSelectedResource(null);
                 setContextInspectorTarget({
                   kind: "owner",
                   id: selectedAgent.id,
@@ -2785,6 +2925,7 @@ function App({ demoMode = false }: AppProps) {
               } else if (selectedAgent?.kind === "worker" && activeProject) {
                 setMemoryPreviewDocumentId(null);
                 setSelectedArtifact(null);
+                setSelectedResource(null);
                 setContextInspectorTarget({
                   kind: "worker",
                   id: selectedAgent.id,
@@ -2840,6 +2981,47 @@ function App({ demoMode = false }: AppProps) {
             mobileHeight={mobilePanelHeight}
             onMobileHeightChange={setMobilePanelHeight}
           />
+        ) : hasResourcePreview && selectedResource ? (
+          <ProjectResourcePreview
+            key={selectedResourceCacheKey}
+            resource={selectedResource.resource}
+            blob={selectedResourceContent?.blob}
+            confirmation={selectedResourceContent?.confirmation}
+            error={selectedResourceContent?.error}
+            loading={resourceContentLoadingKey === selectedResourceCacheKey}
+            onConfirmLoad={(sizeBytes) => {
+              if (!selectedResourceCacheKey) return;
+              setResourceContentCache((current) => {
+                const next = { ...current };
+                delete next[selectedResourceCacheKey];
+                return next;
+              });
+              setSelectedResource((current) =>
+                current
+                  ? { ...current, confirmedSizeBytes: sizeBytes }
+                  : current,
+              );
+            }}
+            onClose={() => setSelectedResource(null)}
+            onRetry={() => {
+              if (!selectedResourceCacheKey) return;
+              setResourceContentCache((current) => {
+                const next = { ...current };
+                delete next[selectedResourceCacheKey];
+                return next;
+              });
+              setSelectedResource((current) =>
+                current ? { ...current } : current,
+              );
+            }}
+            viewportMode={mobileViewport ? "mobile" : "desktop"}
+            desktopWidth={effectiveDesktopPanelWidth}
+            desktopMinWidth={effectiveDesktopPanelMinWidth}
+            desktopMaxWidth={effectiveDesktopPanelMaxWidth}
+            onDesktopWidthChange={setDesktopPanelWidth}
+            mobileHeight={mobilePanelHeight}
+            onMobileHeightChange={setMobilePanelHeight}
+          />
         ) : null}
         {contextInspectorTarget ? (
           <ContextInspector
@@ -2863,6 +3045,7 @@ function App({ demoMode = false }: AppProps) {
               if (activeProject) {
                 setContextInspectorTarget(null);
                 setSelectedArtifact(null);
+                setSelectedResource(null);
                 setMemoryPreviewDocumentId(documentId);
               }
             }}

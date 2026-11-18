@@ -5,17 +5,21 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  Image,
   MessageSquare,
   Plus,
 } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { Agent, MemoryNode, Project } from "../domain";
 import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentMetadata,
   ArtifactStorageMode,
   PromptCatalogSnapshot,
+  ProjectResourceFileEntry,
+  ProjectResourceListingResponse,
 } from "../domain";
+import { fetchProjectResourceListing } from "../coordinator";
 import { getPresetLabel } from "../agentCatalog";
 import {
   getOwnerAgents,
@@ -43,6 +47,8 @@ interface SidebarProps {
   onStorageModeChange?: (mode: ArtifactStorageMode) => Promise<void> | void;
   storageModePending?: boolean;
   storageModeError?: string;
+  selectedResourcePath?: string;
+  onSelectResource?: (resource: ProjectResourceFileEntry) => void;
 }
 
 interface MemoryTreeProps {
@@ -121,6 +127,144 @@ function MemoryTree({
             >
               <FileText size={16} />
               <span className="tree-row__label">{node.name}</span>
+            </button>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
+function ProjectResourceTree({
+  projectId,
+  directoryPath,
+  listings,
+  loadingPaths,
+  errors,
+  expandedPaths,
+  selectedResourcePath,
+  onToggleDirectory,
+  onSelectResource,
+  onRetry,
+  depth = 0,
+}: {
+  projectId: string;
+  directoryPath: string;
+  listings: Record<string, ProjectResourceListingResponse>;
+  loadingPaths: Record<string, boolean>;
+  errors: Record<string, string>;
+  expandedPaths: Set<string>;
+  selectedResourcePath?: string;
+  onToggleDirectory: (path: string) => void;
+  onSelectResource: (resource: ProjectResourceFileEntry) => void;
+  onRetry: (path: string) => void;
+  depth?: number;
+}) {
+  const key = projectId + "\u0000" + directoryPath;
+  const listing = listings[key];
+  if (!listing) {
+    if (loadingPaths[key]) {
+      return <p className="sidebar-empty">Loading files...</p>;
+    }
+    if (errors[key]) {
+      return (
+        <div className="sidebar-resource-error">
+          <p role="alert">{errors[key]}</p>
+          <button
+            type="button"
+            className="command-button"
+            onClick={() => onRetry(directoryPath)}
+          >
+            Retry
+          </button>
+        </div>
+      );
+    }
+    return null;
+  }
+  if (listing.entries.length === 0) {
+    return <p className="sidebar-empty">No files in this folder.</p>;
+  }
+
+  return (
+    <>
+      {listing.entries.map((entry) => {
+        const padding = { paddingInlineStart: `${12 + depth * 16}px` };
+        const entryKey = projectId + "\u0000" + entry.path;
+        if (entry.kind === "directory") {
+          const expanded = expandedPaths.has(entryKey);
+          return (
+            <div key={entry.path}>
+              <div className="tree-row tree-row--folder" style={padding}>
+                <button
+                  type="button"
+                  className="tree-row__disclosure"
+                  aria-label={`${expanded ? "Collapse" : "Expand"} ${entry.name}`}
+                  aria-expanded={expanded}
+                  onClick={() => onToggleDirectory(entry.path)}
+                >
+                  {expanded ? (
+                    <ChevronDown size={16} />
+                  ) : (
+                    <ChevronRight size={16} />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="tree-row__button"
+                  aria-expanded={expanded}
+                  onClick={() => onToggleDirectory(entry.path)}
+                >
+                  {expanded ? <FolderOpen size={16} /> : <Folder size={16} />}
+                  <span className="tree-row__label">{entry.name}</span>
+                </button>
+              </div>
+              {expanded ? (
+                <ProjectResourceTree
+                  projectId={projectId}
+                  directoryPath={entry.path}
+                  listings={listings}
+                  loadingPaths={loadingPaths}
+                  errors={errors}
+                  expandedPaths={expandedPaths}
+                  selectedResourcePath={selectedResourcePath}
+                  onToggleDirectory={onToggleDirectory}
+                  onSelectResource={onSelectResource}
+                  onRetry={onRetry}
+                  depth={depth + 1}
+                />
+              ) : null}
+            </div>
+          );
+        }
+
+        const unsupported = entry.previewKind === "unsupported";
+        return (
+          <div key={entry.path} className="tree-row" style={padding}>
+            <button
+              type="button"
+              className="tree-row__button tree-row__button--resource"
+              data-selected={selectedResourcePath === entry.path}
+              aria-current={
+                selectedResourcePath === entry.path ? "true" : undefined
+              }
+              aria-label={`${entry.name}, ${entry.sizeBytes} bytes${unsupported ? ", unsupported preview" : ""}`}
+              title={`${entry.name} · ${entry.sizeBytes} bytes${unsupported ? " · Unsupported preview" : ""}`}
+              disabled={unsupported}
+              onClick={() => onSelectResource(entry)}
+            >
+              {entry.previewKind === "image" ? (
+                <Image size={16} />
+              ) : (
+                <FileText size={16} />
+              )}
+              <span className="tree-row__content">
+                <span className="tree-row__label">{entry.name}</span>
+                <span className="tree-row__meta tree-row__meta--secondary">
+                  {entry.sizeBytes} bytes
+                  {unsupported ? " · Unsupported" : ""}
+                </span>
+              </span>
             </button>
           </div>
         );
@@ -293,6 +437,8 @@ export function Sidebar({
   onStorageModeChange,
   storageModePending = false,
   storageModeError,
+  selectedResourcePath,
+  onSelectResource,
 }: SidebarProps) {
   const [expandedWorkerIds, setExpandedWorkerIds] = useState<Set<string>>(
     () => new Set(),
@@ -304,6 +450,19 @@ export function Sidebar({
     memory: false,
     agents: false,
   });
+  const [resourceTab, setResourceTab] = useState<"memory" | "files">("memory");
+  const [resourceListings, setResourceListings] = useState<
+    Record<string, ProjectResourceListingResponse>
+  >({});
+  const [resourceLoadingPaths, setResourceLoadingPaths] = useState<
+    Record<string, boolean>
+  >({});
+  const [resourceErrors, setResourceErrors] = useState<Record<string, string>>(
+    {},
+  );
+  const [expandedResourcePaths, setExpandedResourcePaths] = useState<
+    Set<string>
+  >(() => new Set());
   const selectedDocumentId =
     previewDocumentId ??
     (project.selection.kind === "document"
@@ -326,6 +485,61 @@ export function Sidebar({
       [section]: !current[section],
     }));
   };
+  const loadResourceDirectory = useCallback(
+    async (path: string, retry = false) => {
+      const key = project.id + "\u0000" + path;
+      if (
+        !retry &&
+        (resourceListings[key] !== undefined ||
+          resourceLoadingPaths[key] === true ||
+          resourceErrors[key] !== undefined)
+      ) {
+        return;
+      }
+      setResourceLoadingPaths((current) => ({ ...current, [key]: true }));
+      setResourceErrors((current) => {
+        const next = { ...current };
+        delete next[key];
+        return next;
+      });
+      try {
+        const listing = await fetchProjectResourceListing(project.id, path);
+        setResourceListings((current) => ({ ...current, [key]: listing }));
+      } catch (error) {
+        setResourceErrors((current) => ({
+          ...current,
+          [key]:
+            error instanceof Error
+              ? error.message
+              : "Project files unavailable",
+        }));
+      } finally {
+        setResourceLoadingPaths((current) => ({ ...current, [key]: false }));
+      }
+    },
+    [project.id, resourceErrors, resourceListings, resourceLoadingPaths],
+  );
+  useEffect(() => {
+    if (resourceTab === "files" && project.origin === "live") {
+      void loadResourceDirectory("");
+    }
+  }, [loadResourceDirectory, project.origin, resourceTab]);
+  const toggleResourceDirectory = (path: string) => {
+    const key = project.id + "\u0000" + path;
+    const expanded = expandedResourcePaths.has(key);
+    setExpandedResourcePaths((current) => {
+      const next = new Set(current);
+      if (expanded) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+    if (!expanded) {
+      void loadResourceDirectory(path);
+    }
+  };
 
   return (
     <aside className="sidebar" aria-label="Project navigation">
@@ -334,13 +548,15 @@ export function Sidebar({
         data-collapsed={collapsedSections.memory}
       >
         <header className="section-header">
-          <h2>Project Memory</h2>
+          <h2>
+            {resourceTab === "memory" ? "Project Memory" : "Project Files"}
+          </h2>
           <button
             type="button"
             className="icon-button sidebar-section__collapse"
             aria-expanded={!collapsedSections.memory}
-            aria-label={`${collapsedSections.memory ? "Expand" : "Collapse"} Project Memory`}
-            title={`${collapsedSections.memory ? "Expand" : "Collapse"} Project Memory`}
+            aria-label={`${collapsedSections.memory ? "Expand" : "Collapse"} ${resourceTab === "memory" ? "Project Memory" : "Project Files"}`}
+            title={`${collapsedSections.memory ? "Expand" : "Collapse"} ${resourceTab === "memory" ? "Project Memory" : "Project Files"}`}
             onClick={() => toggleSection("memory")}
           >
             {collapsedSections.memory ? (
@@ -350,17 +566,66 @@ export function Sidebar({
             )}
           </button>
         </header>
-        <div className="section-body" aria-label="Project memory">
-          {project.memory.length > 0 ? (
-            <MemoryTree
-              nodes={project.memory}
-              expandedFolderIds={project.expandedFolderIds}
-              selectedDocumentId={selectedDocumentId}
-              onToggleFolder={onToggleFolder}
-              onSelectDocument={onSelectDocument}
-            />
+        <div
+          className="sidebar-resource-tabs"
+          role="tablist"
+          aria-label="Project resources"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={resourceTab === "memory"}
+            className="sidebar-resource-tab"
+            data-active={resourceTab === "memory"}
+            onClick={() => setResourceTab("memory")}
+          >
+            Memory
+          </button>
+          {project.origin === "live" ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={resourceTab === "files"}
+              className="sidebar-resource-tab"
+              data-active={resourceTab === "files"}
+              onClick={() => setResourceTab("files")}
+            >
+              Files
+            </button>
+          ) : null}
+        </div>
+        <div
+          className="section-body"
+          aria-label={
+            resourceTab === "memory" ? "Project memory" : "Project files"
+          }
+          hidden={collapsedSections.memory}
+        >
+          {resourceTab === "memory" ? (
+            project.memory.length > 0 ? (
+              <MemoryTree
+                nodes={project.memory}
+                expandedFolderIds={project.expandedFolderIds}
+                selectedDocumentId={selectedDocumentId}
+                onToggleFolder={onToggleFolder}
+                onSelectDocument={onSelectDocument}
+              />
+            ) : (
+              <p className="sidebar-empty">No Markdown material yet.</p>
+            )
           ) : (
-            <p className="sidebar-empty">No Markdown material yet.</p>
+            <ProjectResourceTree
+              projectId={project.id}
+              directoryPath=""
+              listings={resourceListings}
+              loadingPaths={resourceLoadingPaths}
+              errors={resourceErrors}
+              expandedPaths={expandedResourcePaths}
+              selectedResourcePath={selectedResourcePath}
+              onToggleDirectory={toggleResourceDirectory}
+              onSelectResource={(resource) => onSelectResource?.(resource)}
+              onRetry={(path) => void loadResourceDirectory(path, true)}
+            />
           )}
         </div>
       </section>

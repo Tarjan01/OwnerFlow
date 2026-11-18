@@ -194,6 +194,129 @@ function acceptedState(): PersistedStateV1 {
   };
 }
 
+async function startEmptyStateServer() {
+  const transport = new RecoveryTransport();
+  const originalRequest = transport.request.bind(transport);
+  transport.request = async <T = unknown>(method: string): Promise<T> => {
+    if (method === "model/list") {
+      transport.calls.push(method);
+      return { data: [] } as T;
+    }
+    return originalRequest<T>(method);
+  };
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    persistedStateReader: async () => ({ version: 1, projects: [] }),
+    persistedStateWriter: async () => undefined,
+  });
+  await server.runtime.start();
+  return server;
+}
+
+test("revalidates state after refresh with instance, revision, and detail-specific weak ETags", async () => {
+  const server = await startEmptyStateServer();
+  let restartedServer:
+    Awaited<ReturnType<typeof startEmptyStateServer>> | undefined;
+  try {
+    const first = await requestBytes(server.url + "/api/state");
+    const firstEtag = first.headers.etag;
+    expect(first.status).toBe(200);
+    expect(firstEtag).toMatch(/^W\/"[^"]+"$/);
+    expect(first.headers["cache-control"]).toBe("private, no-cache");
+    expect(first.headers.vary).toBe(
+      "Accept-Encoding, X-OwnerFlow-Activity-Details",
+    );
+
+    const refreshOrder: string[] = [];
+    const refreshGit = vi
+      .spyOn(server.runtime, "refreshGitStatuses")
+      .mockImplementation(async () => {
+        refreshOrder.push("git-memory");
+        return server.runtime.snapshot();
+      });
+    const refreshModel = vi
+      .spyOn(server.runtime, "refreshModelCatalog")
+      .mockImplementation(async () => {
+        refreshOrder.push("model");
+        return undefined;
+      });
+
+    const strongTag = String(firstEtag).slice(2);
+    const listedMatch = await requestBytes(server.url + "/api/state", {
+      "if-none-match": 'W/"another-tag", ' + strongTag,
+    });
+    expect(listedMatch.status).toBe(304);
+    expect(listedMatch.body).toHaveLength(0);
+    expect(listedMatch.headers.etag).toBe(firstEtag);
+    expect(listedMatch.headers["cache-control"]).toBe("private, no-cache");
+    expect(listedMatch.headers.vary).toBe(
+      "Accept-Encoding, X-OwnerFlow-Activity-Details",
+    );
+    expect(refreshOrder).toEqual(["git-memory", "model"]);
+    expect(refreshGit).toHaveBeenCalledTimes(1);
+    expect(refreshModel).toHaveBeenCalledTimes(1);
+
+    const wildcardMatch = await requestBytes(server.url + "/api/state", {
+      "if-none-match": "*",
+    });
+    expect(wildcardMatch.status).toBe(304);
+    expect(wildcardMatch.body).toHaveLength(0);
+
+    const lazy = await requestBytes(server.url + "/api/state", {
+      "if-none-match": String(firstEtag),
+      "x-ownerflow-activity-details": "lazy",
+    });
+    expect(lazy.status).toBe(200);
+    expect(lazy.headers.etag).not.toBe(firstEtag);
+    const lazyMatch = await requestBytes(server.url + "/api/state", {
+      "if-none-match": String(lazy.headers.etag),
+      "x-ownerflow-activity-details": "lazy",
+    });
+    expect(lazyMatch.status).toBe(304);
+    expect(lazyMatch.body).toHaveLength(0);
+
+    const runtimeWithSetRuntime = server.runtime as unknown as {
+      setRuntime(
+        runtime: ReturnType<typeof server.runtime.snapshot>["runtime"],
+      ): void;
+    };
+    refreshOrder.length = 0;
+    refreshGit.mockImplementation(async () => {
+      refreshOrder.push("git-memory");
+      runtimeWithSetRuntime.setRuntime({
+        ...server.runtime.snapshot().runtime,
+        message: "Refreshed Git and Memory",
+      });
+      return server.runtime.snapshot();
+    });
+    refreshModel.mockImplementation(async () => {
+      refreshOrder.push("model");
+      return undefined;
+    });
+    const refreshed = await requestBytes(server.url + "/api/state", {
+      "if-none-match": String(firstEtag),
+    });
+    expect(refreshOrder).toEqual(["git-memory", "model"]);
+    expect(refreshGit).toHaveBeenCalledTimes(5);
+    expect(refreshModel).toHaveBeenCalledTimes(5);
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.headers.etag).not.toBe(firstEtag);
+
+    restartedServer = await startEmptyStateServer();
+    const otherInstance = await requestBytes(
+      restartedServer.url + "/api/state",
+      { "if-none-match": String(refreshed.headers.etag) },
+    );
+    expect(otherInstance.status).toBe(200);
+    expect(otherInstance.headers.etag).not.toBe(refreshed.headers.etag);
+  } finally {
+    await server.close();
+    await restartedServer?.close();
+  }
+});
+
 test("negotiates gzip for state snapshots without changing entity bytes", async () => {
   const transport = new RecoveryTransport();
   const originalRequest = transport.request.bind(transport);

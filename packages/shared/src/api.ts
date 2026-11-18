@@ -1,5 +1,6 @@
 import type {
   Agent,
+  AgentStatus,
   ApprovalRulesSnapshot,
   BrowserState,
   Conversation,
@@ -176,6 +177,19 @@ export interface DiagnosticsResponse {
   tailWindowBytes: number;
 }
 
+export interface WorkerApprovalRenderDiagnostic {
+  projectId: string;
+  agentId: string;
+  conversationId: string;
+  activeTurnId?: string;
+  agentStatus: AgentStatus;
+  actionId?: string;
+  actionStatus?: TimelineActionItem["status"];
+  overlay: boolean;
+  visible: boolean;
+  acceptButtonCount: number;
+}
+
 export interface ApiErrorResponse {
   error: string;
   detail?: string;
@@ -231,6 +245,51 @@ export interface ProjectMemoryDocumentResponse {
   id: string;
   title: string;
   markdown: string;
+}
+
+export const PROJECT_RESOURCE_CONFIRMATION_THRESHOLD_BYTES = 1_000_000;
+
+export type ProjectResourcePreviewKind = "markdown" | "image" | "unsupported";
+
+export interface ProjectResourceDirectoryEntry {
+  kind: "directory";
+  name: string;
+  path: string;
+}
+
+export interface ProjectResourceFileEntry {
+  kind: "file";
+  name: string;
+  path: string;
+  sizeBytes: number;
+  previewKind: ProjectResourcePreviewKind;
+  mediaType?: string;
+}
+
+export type ProjectResourceEntry =
+  ProjectResourceDirectoryEntry | ProjectResourceFileEntry;
+
+export interface ProjectResourceListingResponse {
+  path: string;
+  entries: ProjectResourceEntry[];
+}
+
+export interface ProjectResourceContentRequest {
+  path: string;
+  confirmedSizeBytes?: number;
+}
+
+export interface ProjectResourceConfirmationRequiredResponse {
+  confirmationRequired: true;
+  path: string;
+  sizeBytes: number;
+}
+
+export interface ProjectResourceContentMetadata {
+  path: string;
+  sizeBytes: number;
+  previewKind: "markdown" | "image";
+  mediaType: string;
 }
 
 export interface CreateOwnerRequest {
