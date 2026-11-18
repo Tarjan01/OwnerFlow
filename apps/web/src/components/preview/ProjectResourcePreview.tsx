@@ -1,10 +1,10 @@
 import { Download, RefreshCw, X } from "lucide-react";
 import { useEffect, useState } from "react";
-import ReactMarkdown from "react-markdown";
 import type {
   ProjectResourceConfirmationRequiredResponse,
   ProjectResourceFileEntry,
 } from "../../domain";
+import { MarkdownContent } from "../MarkdownContent";
 import { PanelHost } from "./PanelHost";
 
 export function ProjectResourcePreview({
@@ -41,48 +41,54 @@ export function ProjectResourcePreview({
   onMobileHeightChange?: (height: number) => void;
 }) {
   const [objectUrl, setObjectUrl] = useState<string>();
-  const [markdown, setMarkdown] = useState<string>();
-  const [markdownLoading, setMarkdownLoading] = useState(false);
-  const [markdownError, setMarkdownError] = useState(false);
+  const [textContent, setTextContent] = useState<string>();
+  const [textLoading, setTextLoading] = useState(false);
+  const [textError, setTextError] = useState(false);
+  const isImage = blob?.type.startsWith("image/") === true;
+  const isMarkdown = blob?.type === "text/markdown";
+  const isPlainText = blob?.type === "text/plain";
 
   useEffect(() => {
-    if (!blob || resource.previewKind !== "image") {
+    if (!blob || !blob.type.startsWith("image/")) {
       setObjectUrl(undefined);
       return;
     }
     const url = URL.createObjectURL(blob);
     setObjectUrl(url);
     return () => URL.revokeObjectURL(url);
-  }, [blob, resource.path, resource.previewKind]);
+  }, [blob, resource.path]);
 
   useEffect(() => {
-    if (!blob || resource.previewKind !== "markdown") {
-      setMarkdown(undefined);
-      setMarkdownLoading(false);
-      setMarkdownError(false);
+    if (
+      !blob ||
+      (blob.type !== "text/markdown" && blob.type !== "text/plain")
+    ) {
+      setTextContent(undefined);
+      setTextLoading(false);
+      setTextError(false);
       return;
     }
     let cancelled = false;
     const reader = new FileReader();
-    setMarkdown(undefined);
-    setMarkdownLoading(true);
-    setMarkdownError(false);
+    setTextContent(undefined);
+    setTextLoading(true);
+    setTextError(false);
     reader.addEventListener("load", () => {
       if (cancelled) return;
-      setMarkdown(typeof reader.result === "string" ? reader.result : "");
-      setMarkdownLoading(false);
+      setTextContent(typeof reader.result === "string" ? reader.result : "");
+      setTextLoading(false);
     });
     reader.addEventListener("error", () => {
       if (cancelled) return;
-      setMarkdownError(true);
-      setMarkdownLoading(false);
+      setTextError(true);
+      setTextLoading(false);
     });
     reader.readAsText(blob);
     return () => {
       cancelled = true;
       reader.abort();
     };
-  }, [blob, resource.path, resource.previewKind]);
+  }, [blob, resource.path]);
 
   return (
     <PanelHost
@@ -146,37 +152,47 @@ export function ProjectResourcePreview({
               </button>
             </div>
           </div>
-        ) : resource.previewKind === "markdown" ? (
-          markdownLoading ? (
-            <p aria-live="polite">Loading file...</p>
-          ) : markdownError ? (
+        ) : isMarkdown || isPlainText ? (
+          textError ? (
             <p role="alert">File contents are unavailable.</p>
-          ) : markdown?.trim() ? (
-            <ReactMarkdown>{markdown}</ReactMarkdown>
-          ) : blob ? (
-            <p className="memory-preview__empty">This file is empty.</p>
-          ) : (
+          ) : textLoading || textContent === undefined ? (
             <p aria-live="polite">Loading file...</p>
+          ) : isMarkdown ? (
+            textContent?.trim() ? (
+              <MarkdownContent>{textContent}</MarkdownContent>
+            ) : (
+              <p className="memory-preview__empty">This file is empty.</p>
+            )
+          ) : (
+            <pre className="project-resource-preview__text">
+              {textContent ?? ""}
+            </pre>
           )
-        ) : objectUrl ? (
-          <>
-            <a
-              className="command-button project-resource-preview__download"
-              href={objectUrl}
-              download={resource.name}
-              aria-label="Download image"
-              title="Download image"
-            >
-              <Download size={16} /> Download
-            </a>
-            <img
-              className="project-resource-preview__image"
-              src={objectUrl}
-              alt={resource.name}
-            />
-          </>
+        ) : isImage ? (
+          objectUrl ? (
+            <>
+              <a
+                className="command-button project-resource-preview__download"
+                href={objectUrl}
+                download={resource.name}
+                aria-label="Download image"
+                title="Download image"
+              >
+                <Download size={16} /> Download
+              </a>
+              <img
+                className="project-resource-preview__image"
+                src={objectUrl}
+                alt={resource.name}
+              />
+            </>
+          ) : (
+            <p aria-live="polite">Loading image...</p>
+          )
+        ) : blob ? (
+          <p role="alert">This file type cannot be previewed.</p>
         ) : (
-          <p aria-live="polite">Loading image...</p>
+          <p aria-live="polite">Loading file...</p>
         )}
       </div>
     </PanelHost>

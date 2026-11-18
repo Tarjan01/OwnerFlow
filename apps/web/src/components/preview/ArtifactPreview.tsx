@@ -1,10 +1,10 @@
 import { RefreshCw, X } from "lucide-react";
-import ReactMarkdown from "react-markdown";
 import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentMetadata,
 } from "../../domain";
 import { Badge } from "../Badge";
+import { MarkdownContent } from "../MarkdownContent";
 import { PanelHost } from "./PanelHost";
 
 export function ArtifactPreview({
@@ -82,7 +82,7 @@ export function ArtifactPreview({
             </button>
           </div>
         ) : markdown?.trim() ? (
-          <ReactMarkdown>{markdown}</ReactMarkdown>
+          <MarkdownContent>{markdown}</MarkdownContent>
         ) : (
           <p className="memory-preview__empty">This document is empty.</p>
         )}

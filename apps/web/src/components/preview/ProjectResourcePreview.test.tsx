@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import type { ProjectResourceFileEntry } from "../../domain";
@@ -9,8 +15,6 @@ const resource: ProjectResourceFileEntry = {
   name: "diagram.png",
   path: "assets/diagram.png",
   sizeBytes: 3,
-  previewKind: "image",
-  mediaType: "image/png",
 };
 
 const originalCreateObjectURL = Object.getOwnPropertyDescriptor(
@@ -88,7 +92,7 @@ test("shows exact confirmation size and sends it when accepted", () => {
   const onConfirmLoad = vi.fn();
   render(
     <ProjectResourcePreview
-      resource={{ ...resource, name: "large.md", previewKind: "markdown" }}
+      resource={{ ...resource, name: "large.md", path: "large.md" }}
       loading={false}
       confirmation={{
         confirmationRequired: true,
@@ -106,4 +110,68 @@ test("shows exact confirmation size and sends it when accepted", () => {
   );
   fireEvent.click(screen.getByRole("button", { name: "Load 1000001 bytes" }));
   expect(onConfirmLoad).toHaveBeenCalledWith(1_000_001);
+});
+
+test("renders text/plain bytes verbatim in a preformatted element", async () => {
+  const text = '{"ok": true}\nLine two <b>stays text</b>';
+  render(
+    <ProjectResourcePreview
+      resource={{ ...resource, name: "notes.png", path: "notes.png" }}
+      blob={new Blob([text], { type: "text/plain" })}
+      loading={false}
+      onConfirmLoad={vi.fn()}
+      onClose={vi.fn()}
+      onRetry={vi.fn()}
+    />,
+  );
+
+  await waitFor(() => {
+    expect(screen.getByRole("dialog").querySelector("pre")?.textContent).toBe(
+      text,
+    );
+  });
+  expect(screen.getByRole("dialog").querySelector("pre b")).toBeNull();
+});
+
+test("shows FileReader errors instead of remaining in the loading state", async () => {
+  vi.spyOn(FileReader.prototype, "readAsText").mockImplementation(function (
+    this: FileReader,
+  ) {
+    this.dispatchEvent(new Event("error"));
+  });
+  render(
+    <ProjectResourcePreview
+      resource={{ ...resource, name: "notes.txt", path: "notes.txt" }}
+      blob={new Blob(["plain text"], { type: "text/plain" })}
+      loading={false}
+      onConfirmLoad={vi.fn()}
+      onClose={vi.fn()}
+      onRetry={vi.fn()}
+    />,
+  );
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "File contents are unavailable.",
+  );
+  expect(screen.queryByText("Loading file...")).not.toBeInTheDocument();
+});
+
+test("renders Markdown tables through the shared GFM renderer", async () => {
+  const markdown = "| Name | Value |\n| --- | --- |\n| answer | 42 |";
+  render(
+    <ProjectResourcePreview
+      resource={{ ...resource, name: "table.md", path: "table.md" }}
+      blob={new Blob([markdown], { type: "text/markdown" })}
+      loading={false}
+      onConfirmLoad={vi.fn()}
+      onClose={vi.fn()}
+      onRetry={vi.fn()}
+    />,
+  );
+
+  const table = await screen.findByRole("table");
+  expect(
+    within(table).getByRole("columnheader", { name: "Name" }),
+  ).toBeInTheDocument();
+  expect(within(table).getByRole("cell", { name: "42" })).toBeInTheDocument();
 });

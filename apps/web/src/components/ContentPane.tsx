@@ -1,6 +1,6 @@
-import ReactMarkdown from "react-markdown";
 import type { MemoryDocument, Project } from "../domain";
 import { ContentHeader } from "./ContentHeader";
+import { MarkdownContent } from "./MarkdownContent";
 import type { ContentPaneProps } from "./contentPaneTypes";
 import { ConversationPane } from "./conversation/ConversationPane";
 
@@ -225,7 +225,7 @@ function DocumentPane({
         ) : document.loadState === "unavailable" ? (
           <p role="alert">{document.error ?? "Document is unavailable"}</p>
         ) : (
-          <ReactMarkdown>{document.markdown ?? ""}</ReactMarkdown>
+          <MarkdownContent>{document.markdown ?? ""}</MarkdownContent>
         )}
       </div>
     </>

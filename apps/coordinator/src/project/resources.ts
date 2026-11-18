@@ -8,7 +8,6 @@ import type {
   ProjectResourceEntry,
   ProjectResourceFileEntry,
   ProjectResourceListingResponse,
-  ProjectResourcePreviewKind,
 } from "@ownerflow/shared";
 import { PROJECT_RESOURCE_CONFIRMATION_THRESHOLD_BYTES } from "@ownerflow/shared";
 
@@ -115,26 +114,77 @@ async function canonicalRoot(rootPath: string): Promise<string> {
   }
 }
 
-function fileClassification(name: string): {
-  previewKind: ProjectResourcePreviewKind;
-  mediaType?: string;
-} {
-  switch (extname(name).toLowerCase()) {
-    case ".md":
-    case ".markdown":
-      return { previewKind: "markdown", mediaType: "text/markdown" };
-    case ".png":
-      return { previewKind: "image", mediaType: "image/png" };
-    case ".jpg":
-    case ".jpeg":
-      return { previewKind: "image", mediaType: "image/jpeg" };
-    case ".gif":
-      return { previewKind: "image", mediaType: "image/gif" };
-    case ".webp":
-      return { previewKind: "image", mediaType: "image/webp" };
-    default:
-      return { previewKind: "unsupported" };
+function rasterMediaType(bytes: Buffer): string | undefined {
+  if (
+    bytes.length >= 8 &&
+    bytes
+      .subarray(0, 8)
+      .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  ) {
+    return "image/png";
   }
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 6 &&
+    (bytes.subarray(0, 6).equals(Buffer.from("GIF87a")) ||
+      bytes.subarray(0, 6).equals(Buffer.from("GIF89a")))
+  ) {
+    return "image/gif";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes.subarray(0, 4).equals(Buffer.from("RIFF")) &&
+    bytes.subarray(8, 12).equals(Buffer.from("WEBP"))
+  ) {
+    return "image/webp";
+  }
+  return undefined;
+}
+
+function validatedText(bytes: Buffer): string | undefined {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return undefined;
+  }
+
+  for (const character of text) {
+    const codePoint = character.codePointAt(0)!;
+    if (
+      (codePoint < 0x20 &&
+        codePoint !== 0x09 &&
+        codePoint !== 0x0a &&
+        codePoint !== 0x0d) ||
+      (codePoint >= 0x7f && codePoint <= 0x9f)
+    ) {
+      return undefined;
+    }
+  }
+  return text;
+}
+
+function contentMediaType(name: string, bytes: Buffer): string {
+  const imageType = rasterMediaType(bytes);
+  if (imageType) return imageType;
+
+  if (validatedText(bytes) === undefined) {
+    throw new ProjectResourceError(
+      "unsupported",
+      "File contents are not supported for preview",
+    );
+  }
+
+  return [".md", ".markdown"].includes(extname(name).toLowerCase())
+    ? "text/markdown"
+    : "text/plain";
 }
 
 function isMissing(error: unknown): boolean {
@@ -301,16 +351,11 @@ export async function listProjectResources(
       continue;
     }
 
-    const classification = fileClassification(dirent.name);
     const entry: ProjectResourceFileEntry = {
       kind: "file",
       name: dirent.name,
       path,
       sizeBytes: stats.size,
-      previewKind: classification.previewKind,
-      ...(classification.mediaType
-        ? { mediaType: classification.mediaType }
-        : {}),
     };
     entries.push(entry);
   }
@@ -329,26 +374,7 @@ export async function readProjectResource(
     false,
     "file",
   );
-  const classification = fileClassification(
-    request.path.split("/").at(-1) ?? "",
-  );
-  if (
-    classification.previewKind !== "markdown" &&
-    classification.previewKind !== "image"
-  ) {
-    throw new ProjectResourceError(
-      "unsupported",
-      "Project resource type is not supported for preview",
-    );
-  }
-
   const stats = resolved.fileStat!;
-  const metadata: ProjectResourceContentMetadata = {
-    path: resolved.relativePath,
-    sizeBytes: stats.size,
-    previewKind: classification.previewKind,
-    mediaType: classification.mediaType!,
-  };
   if (
     stats.size > PROJECT_RESOURCE_CONFIRMATION_THRESHOLD_BYTES &&
     request.confirmedSizeBytes !== stats.size
@@ -445,6 +471,13 @@ export async function readProjectResource(
         "Project resource changed while it was being read",
       );
     }
+
+    const name = request.path.split("/").at(-1) ?? "";
+    const metadata: ProjectResourceContentMetadata = {
+      path: resolved.relativePath,
+      sizeBytes: stats.size,
+      mediaType: contentMediaType(name, bytes),
+    };
 
     return {
       kind: "content",

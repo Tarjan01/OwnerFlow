@@ -5,7 +5,6 @@ import {
   FileText,
   Folder,
   FolderOpen,
-  Image,
   MessageSquare,
   Plus,
 } from "lucide-react";
@@ -238,7 +237,6 @@ function ProjectResourceTree({
           );
         }
 
-        const unsupported = entry.previewKind === "unsupported";
         return (
           <div key={entry.path} className="tree-row" style={padding}>
             <button
@@ -248,21 +246,15 @@ function ProjectResourceTree({
               aria-current={
                 selectedResourcePath === entry.path ? "true" : undefined
               }
-              aria-label={`${entry.name}, ${entry.sizeBytes} bytes${unsupported ? ", unsupported preview" : ""}`}
-              title={`${entry.name} · ${entry.sizeBytes} bytes${unsupported ? " · Unsupported preview" : ""}`}
-              disabled={unsupported}
+              aria-label={`${entry.name}, ${entry.sizeBytes} bytes`}
+              title={`${entry.name} · ${entry.sizeBytes} bytes`}
               onClick={() => onSelectResource(entry)}
             >
-              {entry.previewKind === "image" ? (
-                <Image size={16} />
-              ) : (
-                <FileText size={16} />
-              )}
+              <FileText size={16} />
               <span className="tree-row__content">
                 <span className="tree-row__label">{entry.name}</span>
                 <span className="tree-row__meta tree-row__meta--secondary">
                   {entry.sizeBytes} bytes
-                  {unsupported ? " · Unsupported" : ""}
                 </span>
               </span>
             </button>
@@ -463,6 +455,8 @@ export function Sidebar({
   const [expandedResourcePaths, setExpandedResourcePaths] = useState<
     Set<string>
   >(() => new Set());
+  const effectiveResourceTab =
+    project.origin === "live" && resourceTab === "files" ? "files" : "memory";
   const selectedDocumentId =
     previewDocumentId ??
     (project.selection.kind === "document"
@@ -520,10 +514,10 @@ export function Sidebar({
     [project.id, resourceErrors, resourceListings, resourceLoadingPaths],
   );
   useEffect(() => {
-    if (resourceTab === "files" && project.origin === "live") {
+    if (effectiveResourceTab === "files") {
       void loadResourceDirectory("");
     }
-  }, [loadResourceDirectory, project.origin, resourceTab]);
+  }, [effectiveResourceTab, loadResourceDirectory]);
   const toggleResourceDirectory = (path: string) => {
     const key = project.id + "\u0000" + path;
     const expanded = expandedResourcePaths.has(key);
@@ -549,14 +543,16 @@ export function Sidebar({
       >
         <header className="section-header">
           <h2>
-            {resourceTab === "memory" ? "Project Memory" : "Project Files"}
+            {effectiveResourceTab === "memory"
+              ? "Project Memory"
+              : "Project Files"}
           </h2>
           <button
             type="button"
             className="icon-button sidebar-section__collapse"
             aria-expanded={!collapsedSections.memory}
-            aria-label={`${collapsedSections.memory ? "Expand" : "Collapse"} ${resourceTab === "memory" ? "Project Memory" : "Project Files"}`}
-            title={`${collapsedSections.memory ? "Expand" : "Collapse"} ${resourceTab === "memory" ? "Project Memory" : "Project Files"}`}
+            aria-label={`${collapsedSections.memory ? "Expand" : "Collapse"} ${effectiveResourceTab === "memory" ? "Project Memory" : "Project Files"}`}
+            title={`${collapsedSections.memory ? "Expand" : "Collapse"} ${effectiveResourceTab === "memory" ? "Project Memory" : "Project Files"}`}
             onClick={() => toggleSection("memory")}
           >
             {collapsedSections.memory ? (
@@ -574,9 +570,9 @@ export function Sidebar({
           <button
             type="button"
             role="tab"
-            aria-selected={resourceTab === "memory"}
+            aria-selected={effectiveResourceTab === "memory"}
             className="sidebar-resource-tab"
-            data-active={resourceTab === "memory"}
+            data-active={effectiveResourceTab === "memory"}
             onClick={() => setResourceTab("memory")}
           >
             Memory
@@ -585,9 +581,9 @@ export function Sidebar({
             <button
               type="button"
               role="tab"
-              aria-selected={resourceTab === "files"}
+              aria-selected={effectiveResourceTab === "files"}
               className="sidebar-resource-tab"
-              data-active={resourceTab === "files"}
+              data-active={effectiveResourceTab === "files"}
               onClick={() => setResourceTab("files")}
             >
               Files
@@ -597,11 +593,13 @@ export function Sidebar({
         <div
           className="section-body"
           aria-label={
-            resourceTab === "memory" ? "Project memory" : "Project files"
+            effectiveResourceTab === "memory"
+              ? "Project memory"
+              : "Project files"
           }
           hidden={collapsedSections.memory}
         >
-          {resourceTab === "memory" ? (
+          {effectiveResourceTab === "memory" ? (
             project.memory.length > 0 ? (
               <MemoryTree
                 nodes={project.memory}

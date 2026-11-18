@@ -1,9 +1,8 @@
 import { RefreshCw, Send, Trash2 } from "lucide-react";
 import { useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import type { Message } from "../../../domain";
 import { Badge, type BadgeTone } from "../../Badge";
+import { MarkdownContent } from "../../MarkdownContent";
 
 export type MessageAction = (
   clientUserMessageId: string,
@@ -157,9 +156,7 @@ export function MessageCard({
         <Badge label={delivery.label} tone={delivery.tone} />
       </div>
       <div className="message__body message__markdown">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>
-          {message.body}
-        </ReactMarkdown>
+        <MarkdownContent>{message.body}</MarkdownContent>
       </div>
       {queueControls}
       {actionError ? (
@@ -177,9 +174,7 @@ export function MessageCard({
         <Badge label={delivery.label} tone={delivery.tone} />
       </div>
       <div className="message__body message__markdown">
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>
-          {message.body}
-        </ReactMarkdown>
+        <MarkdownContent>{message.body}</MarkdownContent>
       </div>
       {queueControls}
       {actionError ? (

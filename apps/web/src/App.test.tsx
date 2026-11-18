@@ -2520,7 +2520,7 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
-  test("loads file directories lazily and previews only supported files", async () => {
+  test("loads file directories lazily and chooses preview from content response", async () => {
     const user = userEvent.setup();
     const project = createBlankLiveProject();
     currentEnvelope = createEnvelope([project], project.id);
@@ -2529,8 +2529,6 @@ describe("OwnerFlow live shell", () => {
       name: "README.md",
       path: "docs/README.md",
       sizeBytes: 10,
-      previewKind: "markdown" as const,
-      mediaType: "text/markdown",
     };
     fetchProjectResourceListingMock
       .mockResolvedValueOnce({
@@ -2546,17 +2544,17 @@ describe("OwnerFlow live shell", () => {
             name: "notes.txt",
             path: "docs/notes.txt",
             sizeBytes: 12,
-            previewKind: "unsupported",
           },
         ],
       });
     const markdown = new Blob(["# Project notes\n"], {
       type: "text/markdown",
     });
-    fetchProjectResourceContentMock.mockResolvedValue({
-      kind: "content",
-      blob: markdown,
-    });
+    fetchProjectResourceContentMock
+      .mockResolvedValueOnce({ kind: "content", blob: markdown })
+      .mockRejectedValueOnce(
+        new Error("File contents are not supported for preview"),
+      );
 
     render(<App />);
     await user.click(await screen.findByRole("tab", { name: "Files" }));
@@ -2575,10 +2573,8 @@ describe("OwnerFlow live shell", () => {
       "docs",
     );
     expect(
-      screen.getByRole("button", {
-        name: "notes.txt, 12 bytes, unsupported preview",
-      }),
-    ).toBeDisabled();
+      screen.getByRole("button", { name: "notes.txt, 12 bytes" }),
+    ).toBeEnabled();
     expect(fetchProjectResourceContentMock).not.toHaveBeenCalled();
 
     await user.click(
@@ -2588,6 +2584,19 @@ describe("OwnerFlow live shell", () => {
     expect(fetchProjectResourceContentMock).toHaveBeenCalledWith(project.id, {
       path: "docs/README.md",
     });
+
+    await user.click(
+      screen.getByRole("button", { name: "notes.txt, 12 bytes" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "File contents are not supported for preview",
+    );
+    expect(fetchProjectResourceContentMock).toHaveBeenLastCalledWith(
+      project.id,
+      {
+        path: "docs/notes.txt",
+      },
+    );
   });
 
   test("reconfirms the server's new exact size before reading a changed file", async () => {
@@ -2602,8 +2611,6 @@ describe("OwnerFlow live shell", () => {
           name: "large.md",
           path: "large.md",
           sizeBytes: 1_000_001,
-          previewKind: "markdown",
-          mediaType: "text/markdown",
         },
       ],
     });
@@ -2626,7 +2633,7 @@ describe("OwnerFlow live shell", () => {
       })
       .mockResolvedValueOnce({
         kind: "content",
-        blob: new Blob(["Confirmed contents."]),
+        blob: new Blob(["Confirmed contents."], { type: "text/plain" }),
       });
 
     render(<App />);
@@ -2710,9 +2717,18 @@ describe("OwnerFlow live shell", () => {
       "Demo",
     );
 
+    await user.click(screen.getByRole("tab", { name: /Live Repo/ }));
+    await user.click(screen.getByRole("tab", { name: "Files" }));
+    expect(await screen.findByText("No files in this folder.")).toBeVisible();
     await user.click(screen.getByRole("tab", { name: /Acme Console/ }));
 
     expect(screen.getByRole("main")).toHaveTextContent("Sample data");
+    expect(
+      screen.queryByRole("tab", { name: "Files" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: "Project Memory" }),
+    ).toBeInTheDocument();
   });
 
   test("shows independent source and Owner worktree Git status", async () => {

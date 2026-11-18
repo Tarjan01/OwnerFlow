@@ -249,8 +249,6 @@ export interface ProjectMemoryDocumentResponse {
 
 export const PROJECT_RESOURCE_CONFIRMATION_THRESHOLD_BYTES = 1_000_000;
 
-export type ProjectResourcePreviewKind = "markdown" | "image" | "unsupported";
-
 export interface ProjectResourceDirectoryEntry {
   kind: "directory";
   name: string;
@@ -262,8 +260,6 @@ export interface ProjectResourceFileEntry {
   name: string;
   path: string;
   sizeBytes: number;
-  previewKind: ProjectResourcePreviewKind;
-  mediaType?: string;
 }
 
 export type ProjectResourceEntry =
@@ -288,7 +284,6 @@ export interface ProjectResourceConfirmationRequiredResponse {
 export interface ProjectResourceContentMetadata {
   path: string;
   sizeBytes: number;
-  previewKind: "markdown" | "image";
   mediaType: string;
 }
 

@@ -1,7 +1,7 @@
 import { X } from "lucide-react";
-import ReactMarkdown from "react-markdown";
 import type { MemoryDocument } from "../../domain";
 import { Badge } from "../Badge";
+import { MarkdownContent } from "../MarkdownContent";
 import { PanelHost } from "./PanelHost";
 
 export function MemoryPreview({
@@ -74,7 +74,7 @@ export function MemoryPreview({
             {memoryDocument.error ?? "Document is unavailable"}
           </p>
         ) : memoryDocument.markdown?.trim() ? (
-          <ReactMarkdown>{memoryDocument.markdown}</ReactMarkdown>
+          <MarkdownContent>{memoryDocument.markdown}</MarkdownContent>
         ) : (
           <p className="memory-preview__empty">This document is empty.</p>
         )}

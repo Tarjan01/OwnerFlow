@@ -76,7 +76,10 @@ function installProject(
 async function startResourceServer(): Promise<void> {
   root = await mkdtemp(join(tmpdir(), "ownerflow-http-resources-"));
   await writeFile(join(root, "README.md"), "# Source\n");
-  await writeFile(join(root, "notes.txt"), "unsupported");
+  await writeFile(join(root, "notes.txt"), "plain text\n");
+  await writeFile(join(root, "data.json"), '{"ready": true}\n');
+  await writeFile(join(root, "notes.png"), "Text named like an image.\n");
+  await writeFile(join(root, "broken.png"), Buffer.from([0, 1, 2, 3]));
   server = await createCoordinatorServer({
     host: "127.0.0.1",
     port: 0,
@@ -108,13 +111,24 @@ test("lists one level and returns exact raw byte headers", async () => {
   expect(listing.status).toBe(200);
   expect(JSON.parse(listing.body.toString("utf8")).entries).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ name: "README.md", previewKind: "markdown" }),
+      expect.objectContaining({
+        name: "README.md",
+        path: "README.md",
+        sizeBytes: Buffer.byteLength("# Source\n"),
+      }),
       expect.objectContaining({
         name: "notes.txt",
-        previewKind: "unsupported",
+        path: "notes.txt",
+        sizeBytes: Buffer.byteLength("plain text\n"),
       }),
     ]),
   );
+  for (const entry of JSON.parse(listing.body.toString("utf8")).entries) {
+    if (entry.kind === "file") {
+      expect(entry).not.toHaveProperty("previewKind");
+      expect(entry).not.toHaveProperty("mediaType");
+    }
+  }
 
   const content = await requestBytes(
     server!.url +
@@ -124,15 +138,36 @@ test("lists one level and returns exact raw byte headers", async () => {
   expect(content.headers["content-type"]).toBe("text/markdown");
   expect(content.headers["content-length"]).toBe(String(content.body.length));
   expect(content.body.toString("utf8")).toBe("# Source\n");
+
+  for (const [path, text] of [
+    ["data.json", '{"ready": true}\n'],
+    ["notes.txt", "plain text\n"],
+    ["notes.png", "Text named like an image.\n"],
+  ]) {
+    const response = await requestBytes(
+      server!.url +
+        "/api/projects/project-source/resources/content?path=" +
+        encodeURIComponent(path),
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers["content-type"]).toBe("text/plain");
+    expect(response.headers["content-length"]).toBe(
+      String(response.body.length),
+    );
+    expect(response.body.toString("utf8")).toBe(text);
+  }
 });
 
 test("maps resource failures and unsupported content to the agreed statuses", async () => {
   await startResourceServer();
   const unsupported = await requestBytes(
     server!.url +
-      "/api/projects/project-source/resources/content?path=notes.txt",
+      "/api/projects/project-source/resources/content?path=broken.png",
   );
   expect(unsupported.status).toBe(415);
+  expect(unsupported.body.toString("utf8")).toContain(
+    "not supported for preview",
+  );
 
   const invalid = await requestBytes(
     server!.url +

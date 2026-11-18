@@ -1213,6 +1213,15 @@ p {
   gap: 12px;
 }
 
+.project-resource-preview__text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    monospace;
+}
+
 .project-resource-preview__image {
   display: block;
   width: 100%;

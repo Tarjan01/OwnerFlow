@@ -57,8 +57,6 @@ describe("project resource listing", () => {
       name: "notes.md",
       path: "notes.md",
       sizeBytes: Buffer.byteLength("# Notes\n"),
-      previewKind: "markdown",
-      mediaType: "text/markdown",
     });
 
     const nested = await listProjectResources(root, "nested");
@@ -72,38 +70,21 @@ describe("project resource listing", () => {
     });
   });
 
-  test("classifies only the confirmed Markdown and raster formats for preview", async () => {
-    const files = [
-      ["readme.MD", "markdown", "text/markdown"],
-      ["guide.markdown", "markdown", "text/markdown"],
-      ["image.png", "image", "image/png"],
-      ["image.jpg", "image", "image/jpeg"],
-      ["image.jpeg", "image", "image/jpeg"],
-      ["image.gif", "image", "image/gif"],
-      ["image.webp", "image", "image/webp"],
-      ["notes.txt", "unsupported", undefined],
-      ["page.html", "unsupported", undefined],
-      ["document.pdf", "unsupported", undefined],
-    ] as const;
+  test("lists regular files using metadata only", async () => {
+    const files = ["document.pdf", "image.png", "notes.txt", "readme.MD"];
     await Promise.all(
-      files.map(([name]) => writeFile(join(root, name), "entry")),
+      files.map((name) => writeFile(join(root, name), "entry")),
     );
-
     const listing = await listProjectResources(root);
     expect(listing.entries).toHaveLength(files.length);
-    for (const [name, previewKind, mediaType] of files) {
-      const entry = listing.entries.find(
-        (candidate) => candidate.name === name,
-      );
-      expect(entry).toMatchObject({
+    expect(listing.entries).toEqual(
+      files.map((name) => ({
         kind: "file",
-        previewKind,
-        ...(mediaType ? { mediaType } : {}),
-      });
-    }
-    expect(
-      listing.entries.find(({ name }) => name === "notes.txt"),
-    ).not.toHaveProperty("mediaType");
+        name,
+        path: name,
+        sizeBytes: 5,
+      })),
+    );
   });
 
   test("does not list symlink or non-regular entries", async () => {
@@ -136,7 +117,7 @@ describe("project resource content reads", () => {
     const image = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
     await writeFile(join(root, "readme.md"), markdown);
     await writeFile(join(root, "image.png"), image);
-    await writeFile(join(root, "notes.txt"), "not previewable");
+    await writeFile(join(root, "notes.txt"), Buffer.from([0, 1, 2, 3]));
 
     const markdownResult = await readProjectResource(root, {
       path: "readme.md",
@@ -146,7 +127,6 @@ describe("project resource content reads", () => {
       metadata: {
         path: "readme.md",
         sizeBytes: markdown.length,
-        previewKind: "markdown",
         mediaType: "text/markdown",
       },
     });
@@ -157,7 +137,7 @@ describe("project resource content reads", () => {
     const imageResult = await readProjectResource(root, { path: "image.png" });
     expect(imageResult).toMatchObject({
       kind: "content",
-      metadata: { previewKind: "image", mediaType: "image/png" },
+      metadata: { mediaType: "image/png" },
     });
     if (imageResult.kind === "content") {
       expect(imageResult.bytes.equals(image)).toBe(true);
@@ -165,6 +145,85 @@ describe("project resource content reads", () => {
 
     await expect(
       readProjectResource(root, { path: "notes.txt" }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+  });
+
+  test("classifies raster signatures and validates UTF-8 text before MIME selection", async () => {
+    const fixtures: Array<[string, Buffer, string, string]> = [
+      [
+        "image.png",
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        "image/png",
+        "image",
+      ],
+      [
+        "image.jpg",
+        Buffer.from([0xff, 0xd8, 0xff, 0xd9]),
+        "image/jpeg",
+        "image",
+      ],
+      ["image.gif", Buffer.from("GIF89a"), "image/gif", "image"],
+      [
+        "image.webp",
+        Buffer.from("RIFF\u0000\u0000\u0000\u0000WEBP"),
+        "image/webp",
+        "image",
+      ],
+      ["data.json", Buffer.from('{"ok": true}\n'), "text/plain", "text"],
+      ["main.ts", Buffer.from("const answer = 42;\n"), "text/plain", "text"],
+      [
+        "LICENSE",
+        Buffer.from("Permission is hereby granted.\n"),
+        "text/plain",
+        "text",
+      ],
+      [
+        "notes.png",
+        Buffer.from("This is still UTF-8 text.\n"),
+        "text/plain",
+        "text",
+      ],
+      ["broken.png", Buffer.from([0, 1, 2, 3]), "", "unsupported"],
+      ["broken.txt", Buffer.from([0xff, 0xfe, 0xfd]), "", "unsupported"],
+    ];
+    await Promise.all(
+      fixtures.map(([name, bytes]) => writeFile(join(root, name), bytes)),
+    );
+
+    for (const [name, bytes, mediaType, kind] of fixtures) {
+      if (kind === "unsupported") {
+        await expect(
+          readProjectResource(root, { path: name }),
+        ).rejects.toMatchObject({
+          code: "unsupported",
+        });
+        continue;
+      }
+      const result = await readProjectResource(root, { path: name });
+      expect(result).toMatchObject({
+        kind: "content",
+        metadata: { mediaType },
+      });
+      if (result.kind === "content")
+        expect(result.bytes.equals(bytes)).toBe(true);
+    }
+
+    await writeFile(
+      join(root, "markdown.md"),
+      "| Name | Value |\n| --- | --- |\n| answer | 42 |\n",
+    );
+    expect(
+      await readProjectResource(root, { path: "markdown.md" }),
+    ).toMatchObject({
+      kind: "content",
+      metadata: { mediaType: "text/markdown" },
+    });
+    await writeFile(
+      join(root, "binary.md"),
+      Buffer.from([0x23, 0x20, 0x00, 0xff]),
+    );
+    await expect(
+      readProjectResource(root, { path: "binary.md" }),
     ).rejects.toMatchObject({ code: "unsupported" });
   });
 
