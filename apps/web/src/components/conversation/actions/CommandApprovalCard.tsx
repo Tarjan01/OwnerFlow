@@ -30,11 +30,9 @@ function commandDecisionAvailable(
 export function CommandApprovalCard({
   action,
   onRespondAction,
-  overlay = false,
 }: {
   action: CommandApprovalAction;
   onRespondAction: RespondAction;
-  overlay?: boolean;
 }) {
   const { submitting, setSubmitting, error, setError } = useSubmissionState(
     action.id,
@@ -102,63 +100,23 @@ export function CommandApprovalCard({
   const showsAdvancedDecisions =
     commandDecisionAvailable(action, "acceptWithExecpolicyAmendment") ||
     commandDecisionAvailable(action, "applyNetworkPolicyAmendment");
-  const commandSummary =
-    overlay && action.command
-      ? action.command.split(/\r?\n/, 1)[0] +
-        (action.command.includes("\n") ? " …" : "")
-      : action.command;
 
   return (
     <TimelineCardFrame
       title={action.title}
       summary={
         <span className="timeline-card__inline-summary">
-          {commandSummary ? <code>{commandSummary}</code> : null}
+          {action.command ? <code>{action.command}</code> : null}
           {action.cwd ? <code>{action.cwd}</code> : null}
           {action.reason ? <span>{action.reason}</span> : null}
         </span>
       }
       badge={actionStatusMeta(action.status)}
       ariaLabel={action.title}
-      className={overlay ? "action-card action-card--overlay" : "action-card"}
-      style={
-        overlay
-          ? {
-              height: "100%",
-              flex: "1 1 auto",
-              minHeight: 0,
-              display: "flex",
-              flexDirection: "column",
-              overflow: "hidden",
-            }
-          : undefined
-      }
+      className="action-card"
     >
-      <div
-        className="timeline-card__content"
-        style={
-          overlay
-            ? {
-                minHeight: 0,
-                flex: "1 1 auto",
-                display: "flex",
-                flexDirection: "column",
-                overflow: "hidden",
-              }
-            : undefined
-        }
-      >
-        <div
-          style={
-            overlay
-              ? {
-                  minHeight: 0,
-                  flex: "1 1 auto",
-                  overflow: "auto",
-                }
-              : undefined
-          }
-        >
+      <div className="timeline-card__content">
+        <div>
           {action.command ? (
             <pre className="timeline-card__code">{action.command}</pre>
           ) : null}
@@ -180,18 +138,7 @@ export function CommandApprovalCard({
           </div>
         </div>
 
-        <div
-          className="action-card__button-row"
-          style={
-            overlay
-              ? {
-                  flex: "0 0 auto",
-                  padding: "8px 0",
-                  background: "var(--surface)",
-                }
-              : undefined
-          }
-        >
+        <div className="action-card__button-row">
           {commandDecisionAvailable(action, "accept") ? (
             <button
               type="button"

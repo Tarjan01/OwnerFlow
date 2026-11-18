@@ -389,15 +389,8 @@ export function TimelineList({
       {overlayAction ? (
         <div
           ref={approvalRef}
-          className="timeline-list__approval-overlay"
+          className="conversation-dock conversation-dock--approval"
           aria-label="Command approval overlay"
-          style={{
-            flex: "0 0 auto",
-            maxHeight: "min(42vh, 360px)",
-            overflowY: "auto",
-            padding: "8px 16px",
-            background: "var(--surface-muted)",
-          }}
         >
           <CommandApprovalCard
             action={overlayAction}

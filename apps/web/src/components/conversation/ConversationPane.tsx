@@ -677,7 +677,7 @@ export function ConversationPane({
           </p>
         ) : null}
         <form
-          className="composer"
+          className="composer conversation-dock"
           onSubmit={async (event) => {
             event.preventDefault();
             const submittedDraft = draftRef.current;

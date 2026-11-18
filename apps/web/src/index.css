@@ -2011,10 +2011,19 @@ p {
   overflow-wrap: anywhere;
 }
 
-.composer {
+.conversation-dock {
   border-top: 1px solid var(--border);
   background: var(--surface);
   padding: 12px 16px 16px;
+}
+
+.conversation-dock--approval {
+  flex: 0 0 auto;
+  max-height: min(42vh, 360px);
+  overflow-y: auto;
+}
+
+.composer {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2506,7 +2515,7 @@ p {
 .workspace[data-viewport-mode="mobile"] .content-body--document,
 .workspace[data-viewport-mode="mobile"] .message-list,
 .workspace[data-viewport-mode="mobile"] .timeline-list,
-.workspace[data-viewport-mode="mobile"] .composer {
+.workspace[data-viewport-mode="mobile"] .conversation-dock {
   padding-inline: 12px;
 }
 
