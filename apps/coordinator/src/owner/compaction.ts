@@ -176,9 +176,12 @@ export class CompactionController {
     this.host.assertProjectLifecycleAllowsMutation(owner.projectId);
     this.host.assertOwnerMutationAvailable(ownerId);
     const threadId = owner.threadId;
-    if (owner.status !== "Idle" || owner.activeTurnId) {
+    if (
+      (owner.status !== "Idle" && owner.status !== "Interrupted") ||
+      owner.activeTurnId
+    ) {
       throw new Error(
-        "Context compaction is available only while the Owner is idle",
+        "Context compaction is available only while the Owner is idle or interrupted with no active turn",
       );
     }
     if (this.host.hasPendingActionForOwner(ownerId)) {

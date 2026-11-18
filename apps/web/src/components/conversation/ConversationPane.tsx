@@ -309,10 +309,12 @@ export function ConversationPane({
     agent?.kind === "owner"
       ? getEffortSelectOptions(modelCatalog, agent.model, agent.effort)
       : [];
-  const canChangeModel =
+  const ownerHasNoActiveTurn =
     isLiveOwner &&
     (agent.status === "Idle" || agent.status === "Interrupted") &&
-    !agent.activeTurnId &&
+    !agent.activeTurnId;
+  const canChangeModel =
+    ownerHasNoActiveTurn &&
     !blockingAction &&
     !compactPending &&
     !ownerModelPending &&
@@ -331,9 +333,7 @@ export function ConversationPane({
         agent.status !== "Action required" &&
         agent.status !== "Interrupting"));
   const canCompact =
-    isLiveOwner &&
-    agent.status === "Idle" &&
-    !agent.activeTurnId &&
+    ownerHasNoActiveTurn &&
     !blockingAction &&
     !compactPending &&
     !projectClosePending;

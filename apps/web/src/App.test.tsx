@@ -6514,62 +6514,67 @@ describe("OwnerFlow live shell", () => {
     await waitFor(() => expect(deleteOwnerMock).toHaveBeenCalledTimes(1));
   });
 
-  test("runs compact in the background and locks only the selected Owner send", async () => {
-    const user = userEvent.setup();
-    const project = createLiveProjectWithOwner();
-    const compactDeferred = createDeferred<{
-      accepted: boolean;
-      ownerId: string;
-      threadId: string;
-      clientCompactionId: string;
-    }>();
-    currentEnvelope = createEnvelope([project], project.id);
-    compactOwnerMock.mockReturnValueOnce(compactDeferred.promise);
+  test.each(["Idle", "Interrupted"] as const)(
+    "compacts from %s in the background and locks the selected Owner send",
+    async (status) => {
+      const user = userEvent.setup();
+      const project = createLiveProjectWithOwner({
+        owner: createOwnerAgent({ status }),
+      });
+      const compactDeferred = createDeferred<{
+        accepted: boolean;
+        ownerId: string;
+        threadId: string;
+        clientCompactionId: string;
+      }>();
+      currentEnvelope = createEnvelope([project], project.id);
+      compactOwnerMock.mockReturnValueOnce(compactDeferred.promise);
 
-    render(<App />);
-    await screen.findByRole("tab", { name: /Live Repo/ });
-    const compactButton = screen.getByRole("button", {
-      name: "Compact context",
-    });
-    expect(compactButton).toHaveAttribute("title", "Compact context");
-    expect(
-      screen.getByRole("button", { name: "Delete Owner" }),
-    ).toHaveAttribute("title", "Delete Owner; retain worktree by default");
-    await user.type(screen.getByRole("textbox", { name: "Message" }), "Wait");
-    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
-    expect(compactButton).toBeEnabled();
-    await user.click(compactButton);
-    const compactDialog = screen.getByRole("dialog", {
-      name: "Compact context",
-    });
-    expect(compactOwnerMock).not.toHaveBeenCalled();
-    expect(
-      within(compactDialog).getByText(
-        /visible conversation history remains available/i,
-      ),
-    ).toBeInTheDocument();
-    await user.click(
-      within(compactDialog).getByRole("button", { name: "Compact context" }),
-    );
-    expect(compactButton).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
-    await waitFor(() =>
+      render(<App />);
+      await screen.findByRole("tab", { name: /Live Repo/ });
+      const compactButton = screen.getByRole("button", {
+        name: "Compact context",
+      });
+      expect(compactButton).toHaveAttribute("title", "Compact context");
+      expect(
+        screen.getByRole("button", { name: "Delete Owner" }),
+      ).toHaveAttribute("title", "Delete Owner; retain worktree by default");
+      await user.type(screen.getByRole("textbox", { name: "Message" }), "Wait");
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
+      expect(compactButton).toBeEnabled();
+      await user.click(compactButton);
+      const compactDialog = screen.getByRole("dialog", {
+        name: "Compact context",
+      });
+      expect(compactOwnerMock).not.toHaveBeenCalled();
+      expect(
+        within(compactDialog).getByText(
+          /visible conversation history remains available/i,
+        ),
+      ).toBeInTheDocument();
+      await user.click(
+        within(compactDialog).getByRole("button", { name: "Compact context" }),
+      );
+      expect(compactButton).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "Compact context" }),
+        ).not.toBeInTheDocument(),
+      );
+      compactDeferred.resolve({
+        accepted: true,
+        ownerId: "owner-1",
+        threadId: "thread-1",
+        clientCompactionId: "compact-1",
+      });
+      await waitFor(() => expect(compactOwnerMock).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(compactButton).toBeEnabled());
       expect(
         screen.queryByRole("dialog", { name: "Compact context" }),
-      ).not.toBeInTheDocument(),
-    );
-    compactDeferred.resolve({
-      accepted: true,
-      ownerId: "owner-1",
-      threadId: "thread-1",
-      clientCompactionId: "compact-1",
-    });
-    await waitFor(() => expect(compactOwnerMock).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(compactButton).toBeEnabled());
-    expect(
-      screen.queryByRole("dialog", { name: "Compact context" }),
-    ).not.toBeInTheDocument();
-  });
+      ).not.toBeInTheDocument();
+    },
+  );
 
   test("locks the selected conversation from the runtime compaction state", async () => {
     const user = userEvent.setup();

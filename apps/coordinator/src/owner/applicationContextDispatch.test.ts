@@ -4317,44 +4317,48 @@ test("a definite local failure after reservation releases an unsent first steer"
   expect(setup.durableState.queuedMessages ?? []).toHaveLength(0);
 });
 
-test("manual compaction joins item and turn completion before one durable cycle advance", async () => {
-  const setup = await harness();
-  await setup.send("first");
-  setup.idle();
-  const compact = setup.coordinator.compactOwner("owner-a", {
-    clientCompactionId: "manual",
-  });
-  await vi.waitFor(() =>
-    expect(
-      setup.transport.requestCalls.some(
-        (call) => call.method === "thread/compact/start",
-      ),
-    ).toBe(true),
-  );
-  await setup.compactItem("manual-provider", false);
-  expect(setup.owner().contextLifecycle!.cycle).toBe(0);
-  await setup.compactItem("manual-provider");
-  expect(setup.owner().contextLifecycle!.cycle).toBe(0);
-  await setup.internals.appServerRouter.handleNotification({
-    method: "turn/completed",
-    params: {
-      threadId: "thread-owner-a",
-      turn: { id: "compaction-turn", status: "completed", items: [] },
-    },
-  });
-  await compact;
-  expect(setup.owner().contextLifecycle).toEqual({ cycle: 1 });
-  await vi.waitFor(() =>
-    expect(setup.durableState.projects[0].compactionMarkers).toHaveLength(1),
-  );
-  expect(setup.durableState.projects[0].compactionMarkers![0]).toMatchObject({
-    clientCompactionId: "manual",
-    providerItemId: "manual-provider",
-    completed: true,
-  });
-  await setup.compactItem("manual-provider");
-  expect(setup.owner().contextLifecycle).toEqual({ cycle: 1 });
-});
+test.each(["Idle", "Interrupted"] as const)(
+  "manual compaction from %s joins item and turn completion before one durable cycle advance",
+  async (status) => {
+    const setup = await harness();
+    await setup.send("first");
+    setup.idle();
+    setup.liveOwner().status = status;
+    const compact = setup.coordinator.compactOwner("owner-a", {
+      clientCompactionId: "manual",
+    });
+    await vi.waitFor(() =>
+      expect(
+        setup.transport.requestCalls.some(
+          (call) => call.method === "thread/compact/start",
+        ),
+      ).toBe(true),
+    );
+    await setup.compactItem("manual-provider", false);
+    expect(setup.owner().contextLifecycle!.cycle).toBe(0);
+    await setup.compactItem("manual-provider");
+    expect(setup.owner().contextLifecycle!.cycle).toBe(0);
+    await setup.internals.appServerRouter.handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-owner-a",
+        turn: { id: "compaction-turn", status: "completed", items: [] },
+      },
+    });
+    await compact;
+    expect(setup.owner().contextLifecycle).toEqual({ cycle: 1 });
+    await vi.waitFor(() =>
+      expect(setup.durableState.projects[0].compactionMarkers).toHaveLength(1),
+    );
+    expect(setup.durableState.projects[0].compactionMarkers![0]).toMatchObject({
+      clientCompactionId: "manual",
+      providerItemId: "manual-provider",
+      completed: true,
+    });
+    await setup.compactItem("manual-provider");
+    expect(setup.owner().contextLifecycle).toEqual({ cycle: 1 });
+  },
+);
 
 test.each([
   { ackBeforeTerminal: true, status: "interrupted" },

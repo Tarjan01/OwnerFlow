@@ -16,6 +16,7 @@ import type {
   ApiErrorResponse,
   CompactOwnerRequest,
   CompactOwnerResponse,
+  CoordinatorEvent,
   CloseProjectRequest,
   CloseProjectResponse,
   CloseWorkerRequest,
@@ -916,6 +917,7 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
 
 const MAX_SSE_BUFFERED_BYTES = 1024 * 1024;
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+const SSE_COMMAND_OUTPUT_INTERVAL_MS = 50;
 
 function sendSse(
   response: ServerResponse,
@@ -1429,7 +1431,10 @@ export async function createCoordinatorServer(
         clients.set(clientId, client);
         sendSse(response, "ready", { revision: runtime.snapshot().revision });
 
+        const lazyDetails = url.searchParams.get("activityDetails") === "lazy";
         let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
+        let commandOutputTimer: ReturnType<typeof setTimeout> | undefined;
+        let pendingCommandOutput: CoordinatorEvent | undefined;
         let cleaned = false;
         let unsubscribe = () => {};
         const cleanup = () => {
@@ -1441,8 +1446,23 @@ export async function createCoordinatorServer(
             clearInterval(heartbeatTimer);
             heartbeatTimer = undefined;
           }
+          clearTimeout(commandOutputTimer);
+          pendingCommandOutput = undefined;
           clients.delete(clientId);
           unsubscribe();
+        };
+
+        const writeUpdate = (event: CoordinatorEvent) => {
+          const sent = sendSse(response, "update", event, lazyDetails);
+          if (!sent) cleanup();
+          return sent;
+        };
+        const flushCommandOutput = () => {
+          clearTimeout(commandOutputTimer);
+          commandOutputTimer = undefined;
+          const event = pendingCommandOutput;
+          pendingCommandOutput = undefined;
+          return !event || writeUpdate(event);
         };
 
         unsubscribe = runtime.subscribe((event) => {
@@ -1450,15 +1470,36 @@ export async function createCoordinatorServer(
             return;
           }
 
+          const item = event.item;
+          const isCommandOutput =
+            event.type === "timeline.upserted" &&
+            item?.kind === "activity" &&
+            item.activityType === "command" &&
+            item.status === "inProgress" &&
+            Boolean(item.detail);
+          // Each update already contains the entire output. Retain the latest
+          // one for a short interval and flush before a different event so
+          // browser revisions and timeline insertion order stay consistent.
           if (
-            !sendSse(
-              response,
-              "update",
-              event,
-              url.searchParams.get("activityDetails") === "lazy",
-            )
+            isCommandOutput &&
+            pendingCommandOutput &&
+            pendingCommandOutput.projectId === event.projectId &&
+            pendingCommandOutput.sessionId === event.sessionId &&
+            pendingCommandOutput.conversationId === event.conversationId &&
+            pendingCommandOutput.item?.id === item.id
           ) {
-            cleanup();
+            pendingCommandOutput = event;
+            return;
+          }
+          if (!flushCommandOutput()) return;
+          if (isCommandOutput) {
+            pendingCommandOutput = event;
+            commandOutputTimer = setTimeout(
+              flushCommandOutput,
+              SSE_COMMAND_OUTPUT_INTERVAL_MS,
+            );
+          } else {
+            writeUpdate(event);
           }
         });
 

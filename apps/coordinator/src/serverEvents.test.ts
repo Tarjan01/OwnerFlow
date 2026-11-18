@@ -268,3 +268,76 @@ test("bounds real SSE response buffers when a client stops reading", async () =>
     await server.close();
   }
 });
+
+test("sends only the latest accumulated command output in a burst before later timeline events", async () => {
+  const server = await startServer();
+  const client = await openEvents(server.url);
+  const text = collectFrames(client);
+  const runtime = server.runtime as unknown as {
+    emit(event: CoordinatorEvent): void;
+  };
+  let revision = server.runtime.snapshot().revision;
+  const emitItem = (item: NonNullable<CoordinatorEvent["item"]>) =>
+    runtime.emit({
+      type: "timeline.upserted",
+      revision: ++revision,
+      projectId: "project-a",
+      conversationId: "conversation-a",
+      item,
+    });
+  const command = {
+    kind: "activity",
+    id: "command-a",
+    activityType: "command",
+    title: "Ran command",
+    status: "inProgress",
+  } as const;
+  try {
+    await vi.waitFor(() => expect(text()).toContain(": connected"));
+    const chunk = "output ".repeat(12);
+    for (let index = 1; index <= 240; index += 1) {
+      emitItem({ ...command, detail: chunk.repeat(index) });
+    }
+    const firstOutputRevision = revision;
+    const updates = () =>
+      text()
+        .split("\n\n")
+        .flatMap((frame) =>
+          frame.startsWith("event: update\ndata: ")
+            ? [
+                JSON.parse(
+                  frame.slice("event: update\ndata: ".length),
+                ) as CoordinatorEvent,
+              ]
+            : [],
+        );
+    await vi.waitFor(() => expect(updates()).toHaveLength(1));
+    expect(updates()[0]).toMatchObject({
+      revision: firstOutputRevision,
+      item: { detail: chunk.repeat(240) },
+    });
+
+    const finalOutput = chunk.repeat(241);
+    emitItem({ ...command, detail: finalOutput });
+    emitItem({ ...command, status: "completed", detail: finalOutput });
+    emitItem({
+      kind: "message",
+      id: "reply-a",
+      authorKind: "owner",
+      authorLabel: "Owner",
+      body: "Reply after the command",
+      createdAt: "2026-11-18T00:00:00.000Z",
+      deliveryStatus: "sent",
+    });
+    await vi.waitFor(() => expect(updates()).toHaveLength(4));
+    expect(updates().slice(1)).toMatchObject([
+      { revision: firstOutputRevision + 1, item: { detail: finalOutput } },
+      { revision: firstOutputRevision + 2, item: { status: "completed" } },
+      { revision: firstOutputRevision + 3, item: { id: "reply-a" } },
+    ]);
+    expect(Buffer.byteLength(text())).toBeLessThan(65_536);
+  } finally {
+    client.destroy();
+    await server.close();
+  }
+});
