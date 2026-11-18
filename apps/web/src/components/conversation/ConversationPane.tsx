@@ -1,5 +1,5 @@
 import { Ban, Minimize2, ScanSearch, Send, Trash2 } from "lucide-react";
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { createClientId } from "../../clientIds";
 import { getPresetLabel } from "../../agentCatalog";
 import {
@@ -248,6 +248,10 @@ export function ConversationPane({
   const draftRef = useRef(draft);
   const clientUserMessageIdRef = useRef(clientUserMessageId);
   const dispatchModeRef = useRef(dispatchMode);
+  const [latestSend, setLatestSend] = useState<{
+    conversationId: string;
+    messageId: string;
+  }>();
 
   useEffect(() => {
     draftRef.current = draft;
@@ -652,6 +656,11 @@ export function ConversationPane({
           items={timelineItems}
           onRespondAction={onRespondAction}
           showWorkingIndicator={showWorkingIndicator}
+          followLatestSendId={
+            latestSend?.conversationId === conversation.id
+              ? latestSend.messageId
+              : undefined
+          }
           approvalOverlay={agent?.kind === "worker"}
           approvalDiagnosticContext={
             project?.origin === "live" &&
@@ -715,6 +724,12 @@ export function ConversationPane({
                   dispatchMode: submitMode,
                 }),
               );
+              if (sendOutcome === "accepted" && !showWorkingIndicator) {
+                setLatestSend({
+                  conversationId: conversation.id,
+                  messageId: submittedClientUserMessageId,
+                });
+              }
               if (sendOutcome === "accepted" || sendOutcome === "queued") {
                 onClearDraftIfCurrent?.({
                   clientUserMessageId: submittedClientUserMessageId,

@@ -4840,6 +4840,43 @@ describe("OwnerFlow live shell", () => {
     expect(within(timeline).getByText("Sent")).toBeInTheDocument();
   });
 
+  test("shows the next reply after sending from an older page while idle", async () => {
+    const user = userEvent.setup();
+    const history: Message[] = Array.from({ length: 257 }, (_, index) => ({
+      ...createUserMessage("History " + index, "sent"),
+      id: "history-" + index,
+    }));
+    const conversation = createOwnerConversation({ timelineItems: history });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockImplementationOnce(async (_ownerId, request) => ({
+      accepted: true,
+      outcome: "accepted",
+      turnId: "new-turn",
+      clientUserMessageId: request.clientUserMessageId,
+    }));
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(screen.getByText("Page 2 of 2")).toBeInTheDocument();
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "Next");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await emitEvent({
+      revision: 2,
+      type: "timeline.upserted",
+      projectId: project.id,
+      conversationId: conversation.id,
+      item: {
+        ...createOwnerMessage("Reply for the new turn"),
+        turnId: "new-turn",
+      },
+    });
+
+    expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
+    expect(screen.getByText("Reply for the new turn")).toBeInTheDocument();
+  });
+
   test.each(["accepted", "queued"] as const)(
     "clears the composer after a %s send outcome",
     async (outcome) => {

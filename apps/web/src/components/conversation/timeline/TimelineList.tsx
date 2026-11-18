@@ -74,6 +74,7 @@ export function TimelineList({
   items,
   onRespondAction,
   showWorkingIndicator,
+  followLatestSendId,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
@@ -84,6 +85,7 @@ export function TimelineList({
   items: TimelineItem[];
   onRespondAction: RespondAction;
   showWorkingIndicator?: boolean;
+  followLatestSendId?: string;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
   onSteerQueuedMessage?: MessageAction;
@@ -97,6 +99,7 @@ export function TimelineList({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const approvalRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const followedSendIdRef = useRef(followLatestSendId);
   const previousPageRef = useRef(0);
   const previousHistoryLengthRef = useRef(0);
   const previousHistoryPageRef = useRef(0);
@@ -182,10 +185,24 @@ export function TimelineList({
     }
   }, [currentQueuePageIndex, queuePageIndex]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = containerRef.current;
     if (!element) {
       return;
+    }
+
+    if (
+      followLatestSendId &&
+      followedSendIdRef.current !== followLatestSendId
+    ) {
+      followedSendIdRef.current = followLatestSendId;
+      previousPageRef.current = 0;
+      stickToBottomRef.current = true;
+      setAnchoredHistoryIds(null);
+      setPageIndex(0);
+      if (currentPageIndex !== 0) {
+        return;
+      }
     }
 
     if (previousPageRef.current !== currentPageIndex) {
@@ -204,7 +221,7 @@ export function TimelineList({
     } else {
       element.scrollTop = element.scrollHeight;
     }
-  }, [currentPageIndex, items, showWorkingIndicator]);
+  }, [currentPageIndex, followLatestSendId, items, showWorkingIndicator]);
 
   useLayoutEffect(() => {
     const context = approvalDiagnosticContext;
