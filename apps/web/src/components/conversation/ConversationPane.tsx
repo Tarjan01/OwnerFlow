@@ -307,7 +307,7 @@ export function ConversationPane({
       : [];
   const canChangeModel =
     isLiveOwner &&
-    agent.status === "Idle" &&
+    (agent.status === "Idle" || agent.status === "Interrupted") &&
     !agent.activeTurnId &&
     !blockingAction &&
     !compactPending &&

@@ -156,9 +156,12 @@ export class OwnerModelController {
 
     this.host.assertOwnerMutationAvailable(ownerId);
 
-    if (owner.status !== "Idle" || owner.activeTurnId) {
+    if (
+      (owner.status !== "Idle" && owner.status !== "Interrupted") ||
+      owner.activeTurnId
+    ) {
       throw new Error(
-        "Model changes are available only while the Owner is idle",
+        "Model changes require an Idle or Interrupted Owner with no active turn",
       );
     }
 

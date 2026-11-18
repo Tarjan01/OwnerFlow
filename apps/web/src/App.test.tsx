@@ -4384,67 +4384,74 @@ describe("OwnerFlow live shell", () => {
     ).toBeDisabled();
   });
 
-  test("changes the model from the live Owner header through the Coordinator API", async () => {
-    const project = createLiveProjectWithOwner({
-      owner: createOwnerAgent({ model: "gpt-5-coding", effort: "high" }),
-    });
-    currentEnvelope = createEnvelope([project], project.id);
-    updateOwnerModelMock.mockResolvedValue({
-      accepted: true,
-      project: createLiveProjectWithOwner({
-        owner: createOwnerAgent({ model: "gpt-5", effort: "medium" }),
-      }),
-      owner: {
-        ...project.agents[0],
-        model: "gpt-5",
-        effort: "medium",
-      },
-      clientSetOwnerModelId: "owner-model-1",
-      model: "gpt-5",
-      effort: "medium",
-    });
-
-    const user = userEvent.setup();
-    render(<App />);
-
-    const modelSelect = await screen.findByLabelText("Model");
-    const effortSelect = screen.getByLabelText("Effort");
-    const header = screen
-      .getByRole("heading", { name: "Frontend Owner" })
-      .closest("header");
-    expect(header).not.toBeNull();
-    const modelControl = header?.querySelector(
-      ".content-header__model-control",
-    );
-    const actionStrip = header?.querySelector(".content-header__actions");
-    expect(modelControl).not.toBeNull();
-    expect(actionStrip).not.toBeNull();
-    expect(actionStrip?.contains(modelControl ?? null)).toBe(true);
-    expect(
-      actionStrip?.querySelectorAll(".icon-button").length,
-    ).toBeGreaterThan(0);
-    expect(modelControl).toContainElement(modelSelect);
-    expect(modelControl).toContainElement(effortSelect);
-    expect(
-      modelControl?.querySelectorAll(".content-header__model-label"),
-    ).toHaveLength(0);
-    expect(modelSelect).toHaveAccessibleName("Model");
-    expect(modelSelect).toHaveAttribute("title", "Model: GPT-5 Coding");
-    expect(effortSelect).toHaveAccessibleName("Effort");
-    expect(effortSelect).toHaveAttribute("title", "Effort: high");
-    await user.selectOptions(modelSelect, "gpt-5");
-
-    await waitFor(() =>
-      expect(updateOwnerModelMock).toHaveBeenCalledWith(
-        project.agents[0].id,
-        expect.objectContaining({
-          clientSetOwnerModelId: expect.any(String),
+  test.each(["Idle", "Interrupted"] as const)(
+    "changes the model from the live %s Owner header through the Coordinator API",
+    async (status) => {
+      const project = createLiveProjectWithOwner({
+        owner: createOwnerAgent({
+          model: "gpt-5-coding",
+          effort: "high",
+          status,
+        }),
+      });
+      currentEnvelope = createEnvelope([project], project.id);
+      updateOwnerModelMock.mockResolvedValue({
+        accepted: true,
+        project: createLiveProjectWithOwner({
+          owner: createOwnerAgent({ model: "gpt-5", effort: "medium" }),
+        }),
+        owner: {
+          ...project.agents[0],
           model: "gpt-5",
           effort: "medium",
-        }),
-      ),
-    );
-  });
+        },
+        clientSetOwnerModelId: "owner-model-1",
+        model: "gpt-5",
+        effort: "medium",
+      });
+
+      const user = userEvent.setup();
+      render(<App />);
+
+      const modelSelect = await screen.findByLabelText("Model");
+      const effortSelect = screen.getByLabelText("Effort");
+      const header = screen
+        .getByRole("heading", { name: "Frontend Owner" })
+        .closest("header");
+      expect(header).not.toBeNull();
+      const modelControl = header?.querySelector(
+        ".content-header__model-control",
+      );
+      const actionStrip = header?.querySelector(".content-header__actions");
+      expect(modelControl).not.toBeNull();
+      expect(actionStrip).not.toBeNull();
+      expect(actionStrip?.contains(modelControl ?? null)).toBe(true);
+      expect(
+        actionStrip?.querySelectorAll(".icon-button").length,
+      ).toBeGreaterThan(0);
+      expect(modelControl).toContainElement(modelSelect);
+      expect(modelControl).toContainElement(effortSelect);
+      expect(
+        modelControl?.querySelectorAll(".content-header__model-label"),
+      ).toHaveLength(0);
+      expect(modelSelect).toHaveAccessibleName("Model");
+      expect(modelSelect).toHaveAttribute("title", "Model: GPT-5 Coding");
+      expect(effortSelect).toHaveAccessibleName("Effort");
+      expect(effortSelect).toHaveAttribute("title", "Effort: high");
+      await user.selectOptions(modelSelect, "gpt-5");
+
+      await waitFor(() =>
+        expect(updateOwnerModelMock).toHaveBeenCalledWith(
+          project.agents[0].id,
+          expect.objectContaining({
+            clientSetOwnerModelId: expect.any(String),
+            model: "gpt-5",
+            effort: "medium",
+          }),
+        ),
+      );
+    },
+  );
 
   test("shows Received for accepted live Owner messages", async () => {
     const project = createLiveProjectWithOwner({
