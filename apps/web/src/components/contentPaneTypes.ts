@@ -1,11 +1,13 @@
 import type {
   ActionResponseRequest,
   Agent,
+  ConversationTimelinePage,
   Conversation,
   MemoryDocument,
   ModelCatalogState,
   Project,
   TemporarySession,
+  TimelinePageAnchor,
   UserDispatchMode,
 } from "../domain";
 
@@ -17,12 +19,29 @@ export interface ConversationDraftState {
 
 export type MessageSendOutcome = "accepted" | "queued";
 
+export interface TimelinePageViewState {
+  page?: ConversationTimelinePage;
+  pageIndex: number;
+  itemIds: string[];
+  anchor?: TimelinePageAnchor;
+  pinnedActionIds?: string[];
+  loading: boolean;
+  requestedPage?: number;
+  requestedAnchor?: TimelinePageAnchor;
+  error?: string;
+}
+
 export interface ContentPaneProps {
   project?: Project;
   temporarySession?: TemporarySession;
   document?: MemoryDocument;
   documentLoading?: boolean;
   conversation?: Conversation;
+  timelinePage?: TimelinePageViewState;
+  onRequestTimelinePage?: (
+    pageIndex: number,
+    anchor?: TimelinePageAnchor,
+  ) => void;
   agent?: Agent;
   modelCatalog?: ModelCatalogState;
   liveSendPhase?: {

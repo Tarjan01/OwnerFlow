@@ -9,6 +9,7 @@ import type {
   CloseProjectResponse,
   CloseTemporarySessionRequest,
   CloseTemporarySessionResponse,
+  ConversationTimelinePage,
   CoordinatorEvent,
   CreateOwnerRequest,
   CreateOwnerResponse,
@@ -24,6 +25,8 @@ import type {
   ProjectResourceContentRequest,
   ProjectResourceConfirmationRequiredResponse,
   ProjectResourceListingResponse,
+  ProjectDevelopmentStage,
+  UpdateProjectDevelopmentStageResponse,
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
   RemoveQueuedMessageResponse,
@@ -37,6 +40,7 @@ import type {
   ResumeTemporarySessionResponse,
   StateEnvelope,
   SystemSettingsEnvelope,
+  TimelinePageAnchor,
   UpdateApprovalRulesRequest,
   UpdateApprovalRulesResponse,
   WorkerApprovalRenderDiagnostic,
@@ -119,10 +123,11 @@ async function getJson<T>(
   fallbackMessage: string,
   signal?: AbortSignal,
   cache?: RequestCache,
+  headers?: Record<string, string>,
 ): ApiResult<T> {
   return parseJsonResponse<T>(
     await fetch(path, {
-      headers: { "x-ownerflow-activity-details": "lazy" },
+      headers: { "x-ownerflow-activity-details": "lazy", ...headers },
       signal,
       ...(cache ? { cache } : {}),
     }),
@@ -134,11 +139,13 @@ async function requestJson<T>(
   path: string,
   body?: unknown,
   method = "POST",
+  headers?: Record<string, string>,
 ): ApiResult<T> {
   const response = await fetch(path, {
     method,
     headers: {
       "x-ownerflow-activity-details": "lazy",
+      ...headers,
       ...(body ? { "content-type": "application/json" } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
@@ -152,6 +159,34 @@ export async function fetchCoordinatorState(): ApiResult<StateEnvelope> {
     "/api/state",
     "Failed to load Coordinator state",
     undefined,
+    "no-cache",
+    { "x-ownerflow-timeline": "paged" },
+  );
+}
+
+export interface FetchConversationTimelineRequest extends TimelinePageAnchor {
+  conversationId: string;
+  projectId?: string;
+  sessionId?: string;
+  page: number;
+}
+
+export async function fetchConversationTimeline(
+  request: FetchConversationTimelineRequest,
+  signal?: AbortSignal,
+): ApiResult<ConversationTimelinePage> {
+  const query = new URLSearchParams({
+    conversationId: request.conversationId,
+    page: String(request.page),
+  });
+  if (request.projectId) query.set("projectId", request.projectId);
+  if (request.sessionId) query.set("sessionId", request.sessionId);
+  if (request.beforeItemId) query.set("beforeItemId", request.beforeItemId);
+  if (request.afterItemId) query.set("afterItemId", request.afterItemId);
+  return getJson<ConversationTimelinePage>(
+    "/api/conversation-timeline?" + query.toString(),
+    "Failed to load conversation page",
+    signal,
     "no-cache",
   );
 }
@@ -177,7 +212,9 @@ export async function fetchActivityDetail(
 }
 
 export async function repairCoordinatorRecovery(): ApiResult<StateEnvelope> {
-  return requestJson<StateEnvelope>("/api/recovery/repair", {});
+  return requestJson<StateEnvelope>("/api/recovery/repair", {}, "POST", {
+    "x-ownerflow-timeline": "paged",
+  });
 }
 
 export async function fetchCoordinatorSettings(): ApiResult<SystemSettingsEnvelope> {
@@ -590,6 +627,17 @@ export async function updateProjectArtifactStorage(
   );
 }
 
+export async function updateProjectDevelopmentStage(
+  projectId: string,
+  developmentStage: ProjectDevelopmentStage | null,
+): ApiResult<UpdateProjectDevelopmentStageResponse> {
+  return requestJson<UpdateProjectDevelopmentStageResponse>(
+    "/api/projects/" + encodeURIComponent(projectId) + "/development-stage",
+    { developmentStage },
+    "PUT",
+  );
+}
+
 export async function fetchArtifact(
   projectId: string,
   ownerId: string,
@@ -701,11 +749,15 @@ export interface CoordinatorStreamHandlers {
   onError: (detail: string) => void;
 }
 
+const STREAM_DISCONNECT_NOTICE_DELAY_MS = 3_000;
+
 export function openCoordinatorEventStream(
   handlers: CoordinatorStreamHandlers,
 ): () => void {
   let source: EventSource | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let disconnectNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+  let disconnectNoticeShown = false;
   let closed = false;
   let reconnectAttempt = 0;
   let streamGeneration = 0;
@@ -715,7 +767,9 @@ export function openCoordinatorEventStream(
       return;
     }
     const generation = ++streamGeneration;
-    const nextSource = new EventSource("/api/events?activityDetails=lazy");
+    const nextSource = new EventSource(
+      "/api/events?activityDetails=lazy&timeline=paged",
+    );
     source = nextSource;
 
     nextSource.addEventListener("ready", (event) => {
@@ -723,6 +777,11 @@ export function openCoordinatorEventStream(
         return;
       }
       reconnectAttempt = 0;
+      if (disconnectNoticeTimer !== undefined) {
+        clearTimeout(disconnectNoticeTimer);
+        disconnectNoticeTimer = undefined;
+      }
+      disconnectNoticeShown = false;
       const detail = JSON.parse((event as MessageEvent<string>).data) as {
         revision?: number;
       };
@@ -748,7 +807,15 @@ export function openCoordinatorEventStream(
       }
       source = null;
       nextSource.close();
-      handlers.onError("Coordinator event stream disconnected");
+      if (!disconnectNoticeShown && disconnectNoticeTimer === undefined) {
+        disconnectNoticeTimer = setTimeout(() => {
+          disconnectNoticeTimer = undefined;
+          if (!closed) {
+            disconnectNoticeShown = true;
+            handlers.onError("Coordinator event stream disconnected");
+          }
+        }, STREAM_DISCONNECT_NOTICE_DELAY_MS);
+      }
       const delay = Math.min(1000 * 2 ** reconnectAttempt, 10_000);
       reconnectAttempt += 1;
       reconnectTimer = setTimeout(() => {
@@ -765,6 +832,10 @@ export function openCoordinatorEventStream(
     if (reconnectTimer !== undefined) {
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
+    }
+    if (disconnectNoticeTimer !== undefined) {
+      clearTimeout(disconnectNoticeTimer);
+      disconnectNoticeTimer = undefined;
     }
     source?.close();
     source = null;

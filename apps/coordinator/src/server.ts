@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import {
   findActivityDetail,
+  projectConversationTimelinePage,
   serializeActivityDetails,
 } from "./activityDetails";
 import {
@@ -14,6 +15,7 @@ import type {
   ActionResponseRequest,
   ActionResponseResult,
   ApiErrorResponse,
+  ConversationTimelinePage,
   CompactOwnerRequest,
   CompactOwnerResponse,
   CoordinatorEvent,
@@ -34,6 +36,9 @@ import type {
   InterruptOwnerResponse,
   InterruptTemporarySessionResponse,
   ProjectMemoryDocumentResponse,
+  ProjectDevelopmentStage,
+  UpdateProjectDevelopmentStageRequest,
+  UpdateProjectDevelopmentStageResponse,
   ProjectResourceContentRequest,
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
@@ -71,6 +76,11 @@ import type {
   ArtifactStorageConfigResponse,
   ArtifactListResponse,
   ArtifactReadResponse,
+} from "@ownerflow/shared";
+import {
+  isProjectDevelopmentStage,
+  selectTimelinePage,
+  TimelinePageAnchorNotFoundError,
 } from "@ownerflow/shared";
 import {
   ArtifactNotFoundError,
@@ -175,6 +185,69 @@ function parseNoQuery(url: URL): void {
   }
 }
 
+interface ConversationTimelineQuery {
+  conversationId: string;
+  projectId?: string;
+  sessionId?: string;
+  page: number;
+  beforeItemId?: string;
+  afterItemId?: string;
+}
+
+function parseConversationTimelineQuery(url: URL): ConversationTimelineQuery {
+  const allowed = new Set([
+    "conversationId",
+    "projectId",
+    "sessionId",
+    "page",
+    "beforeItemId",
+    "afterItemId",
+  ]);
+  for (const key of url.searchParams.keys()) {
+    if (!allowed.has(key)) {
+      throw new RequestValidationError(
+        "Unknown conversation timeline query parameter",
+      );
+    }
+  }
+
+  const conversationId = url.searchParams.get("conversationId")?.trim();
+  const projectId = url.searchParams.get("projectId")?.trim() || undefined;
+  const sessionId = url.searchParams.get("sessionId")?.trim() || undefined;
+  if (!conversationId || Boolean(projectId) === Boolean(sessionId)) {
+    throw new RequestValidationError(
+      "Provide a conversation and exactly one project or session",
+    );
+  }
+
+  const rawPage = url.searchParams.get("page") ?? "0";
+  if (!/^\d+$/.test(rawPage)) {
+    throw new RequestValidationError("page must be a non-negative integer");
+  }
+  const page = Number(rawPage);
+  if (!Number.isSafeInteger(page)) {
+    throw new RequestValidationError("page must be a non-negative integer");
+  }
+
+  const beforeItemId =
+    url.searchParams.get("beforeItemId")?.trim() || undefined;
+  const afterItemId = url.searchParams.get("afterItemId")?.trim() || undefined;
+  if (beforeItemId && afterItemId) {
+    throw new RequestValidationError(
+      "Provide at most one conversation timeline anchor",
+    );
+  }
+
+  return {
+    conversationId,
+    ...(projectId ? { projectId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    page,
+    ...(beforeItemId ? { beforeItemId } : {}),
+    ...(afterItemId ? { afterItemId } : {}),
+  };
+}
+
 function parseEmptyObjectRequest(value: unknown): void {
   if (!isRecord(value) || Object.keys(value).length > 0) {
     throw new RequestValidationError("Request body must be an empty object");
@@ -202,6 +275,31 @@ function parseArtifactStorageModeRequest(value: unknown): ArtifactStorageMode {
     throw new RequestValidationError("mode must be app-data or project-local");
   }
   return mode;
+}
+
+function parseProjectDevelopmentStageRequest(
+  value: unknown,
+): UpdateProjectDevelopmentStageRequest {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some((key) => key !== "developmentStage")
+  ) {
+    throw new RequestValidationError(
+      "Request body must contain developmentStage",
+    );
+  }
+  const developmentStage = value.developmentStage;
+  if (
+    developmentStage !== null &&
+    !isProjectDevelopmentStage(developmentStage)
+  ) {
+    throw new RequestValidationError(
+      "developmentStage must be mvp, mmp, mlp, or null",
+    );
+  }
+  return {
+    developmentStage: developmentStage as ProjectDevelopmentStage | null,
+  };
 }
 
 function parseArtifactListQuery(url: URL): {
@@ -747,17 +845,27 @@ function jsonResponse(
   response: ServerResponse,
   statusCode: number,
   body: unknown,
+  options: { gzip?: boolean; pagedTimeline?: boolean } = {},
 ): void {
-  response.writeHead(statusCode, {
-    "content-type": "application/json; charset=utf-8",
-    vary: "X-OwnerFlow-Activity-Details",
-  });
-  response.end(
+  const identityBody = Buffer.from(
     serializeActivityDetails(
       body,
       response.req.headers["x-ownerflow-activity-details"] === "lazy",
+      options.pagedTimeline === true,
     ),
+    "utf8",
   );
+  const gzip = options.gzip === true && acceptsGzip(response.req);
+  response.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    vary: [
+      ...(options.gzip ? ["Accept-Encoding"] : []),
+      "X-OwnerFlow-Activity-Details",
+      ...(options.pagedTimeline ? ["X-OwnerFlow-Timeline"] : []),
+    ].join(", "),
+    ...(gzip ? { "content-encoding": "gzip" } : {}),
+  });
+  response.end(gzip ? gzipSync(identityBody) : identityBody);
 }
 
 function acceptsGzip(request: IncomingMessage): boolean {
@@ -799,6 +907,7 @@ function stateResponse(
 ): void {
   const lazyDetails =
     request.headers["x-ownerflow-activity-details"] === "lazy";
+  const pagedTimeline = request.headers["x-ownerflow-timeline"] === "paged";
   const etag =
     'W/"' +
     runtimeIdentity +
@@ -806,11 +915,12 @@ function stateResponse(
     String(body.revision) +
     "-" +
     (lazyDetails ? "lazy" : "full") +
+    (pagedTimeline ? "-paged" : "") +
     '"';
   const headers = {
     "cache-control": "private, no-cache",
     etag,
-    vary: "Accept-Encoding, X-OwnerFlow-Activity-Details",
+    vary: "Accept-Encoding, X-OwnerFlow-Activity-Details, X-OwnerFlow-Timeline",
   };
   if (ifNoneMatchMatches(request.headers["if-none-match"], etag)) {
     response.writeHead(304, headers);
@@ -819,7 +929,7 @@ function stateResponse(
   }
 
   const identityBody = Buffer.from(
-    serializeActivityDetails(body, lazyDetails),
+    serializeActivityDetails(body, lazyDetails, pagedTimeline),
     "utf8",
   );
   const gzip = acceptsGzip(request);
@@ -924,6 +1034,7 @@ function sendSse(
   event: string,
   data: unknown,
   lazyDetails = false,
+  pagedTimeline = false,
 ): boolean {
   if (response.destroyed || response.writableEnded) return false;
   // A slow client must not retain an unlimited history of serialized updates.
@@ -937,7 +1048,7 @@ function sendSse(
     "event: " +
       event +
       "\ndata: " +
-      serializeActivityDetails(data, lazyDetails) +
+      serializeActivityDetails(data, lazyDetails, pagedTimeline) +
       "\n\n",
   );
   return true;
@@ -1054,6 +1165,58 @@ export async function createCoordinatorServer(
         return;
       }
 
+      if (
+        request.method === "GET" &&
+        url.pathname === "/api/conversation-timeline"
+      ) {
+        const query = parseConversationTimelineQuery(url);
+        await runtime.start();
+        const snapshot = runtime.snapshot();
+        const project = query.projectId
+          ? snapshot.projects.find((entry) => entry.id === query.projectId)
+          : undefined;
+        const session = query.sessionId
+          ? snapshot.temporarySessions?.find(
+              (entry) => entry.id === query.sessionId,
+            )
+          : undefined;
+        const conversation = query.projectId
+          ? project?.conversations.find(
+              (entry) => entry.id === query.conversationId,
+            )
+          : session?.conversation.id === query.conversationId
+            ? session.conversation
+            : undefined;
+        if (!conversation) {
+          errorResponse(response, 404, "Conversation not found");
+          return;
+        }
+
+        const selectedPage = selectTimelinePage(
+          conversation.timelineItems ?? conversation.messages,
+          query.page,
+          {
+            ...(query.beforeItemId ? { beforeItemId: query.beforeItemId } : {}),
+            ...(query.afterItemId ? { afterItemId: query.afterItemId } : {}),
+          },
+        );
+        const page: ConversationTimelinePage = {
+          revision: snapshot.revision,
+          ...selectedPage,
+        };
+        jsonResponse(
+          response,
+          200,
+          projectConversationTimelinePage(page, {
+            projectId: query.projectId,
+            sessionId: query.sessionId,
+            conversationId: query.conversationId,
+          }),
+          { gzip: true },
+        );
+        return;
+      }
+
       const resourceContentMatch = url.pathname.match(
         /^\/api\/projects\/([^/]+)\/resources\/content$/,
       );
@@ -1097,16 +1260,40 @@ export async function createCoordinatorServer(
         parseEmptyObjectRequest(await readJsonBody(request));
         await runtime.repairRecovery();
         const state = runtime.snapshot();
-        jsonResponse(response, 200, {
-          revision: state.revision,
-          state,
-        } satisfies StateEnvelope);
+        jsonResponse(
+          response,
+          200,
+          {
+            revision: state.revision,
+            state,
+          } satisfies StateEnvelope,
+          {
+            pagedTimeline: request.headers["x-ownerflow-timeline"] === "paged",
+          },
+        );
         return;
       }
 
       const artifactConfigMatch = url.pathname.match(
         /^\/api\/projects\/([^/]+)\/artifacts\/config$/,
       );
+      const developmentStageMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/development-stage$/,
+      );
+      if (request.method === "PUT" && developmentStageMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const body = parseProjectDevelopmentStageRequest(
+          await readJsonBody(request),
+        );
+        const result: UpdateProjectDevelopmentStageResponse =
+          await runtime.setProjectDevelopmentStage(
+            decodeURIComponent(developmentStageMatch[1] ?? ""),
+            body.developmentStage,
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
       if (artifactConfigMatch) {
         parseNoQuery(url);
         await runtime.start();
@@ -1432,6 +1619,7 @@ export async function createCoordinatorServer(
         sendSse(response, "ready", { revision: runtime.snapshot().revision });
 
         const lazyDetails = url.searchParams.get("activityDetails") === "lazy";
+        const pagedTimeline = url.searchParams.get("timeline") === "paged";
         let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
         let commandOutputTimer: ReturnType<typeof setTimeout> | undefined;
         let pendingCommandOutput: CoordinatorEvent | undefined;
@@ -1453,7 +1641,13 @@ export async function createCoordinatorServer(
         };
 
         const writeUpdate = (event: CoordinatorEvent) => {
-          const sent = sendSse(response, "update", event, lazyDetails);
+          const sent = sendSse(
+            response,
+            "update",
+            event,
+            lazyDetails,
+            pagedTimeline,
+          );
           if (!sent) cleanup();
           return sent;
         };
@@ -1971,6 +2165,8 @@ export async function createCoordinatorServer(
         errorResponse(response, 400, "Invalid request body", message);
       } else if (error instanceof URIError) {
         errorResponse(response, 400, "Invalid route parameter");
+      } else if (error instanceof TimelinePageAnchorNotFoundError) {
+        errorResponse(response, 409, "Timeline anchor not found", message);
       } else if (error instanceof ContextTargetNotFoundError) {
         errorResponse(response, 404, "Context target not found");
       } else if (error instanceof ArtifactProjectNotFoundError) {

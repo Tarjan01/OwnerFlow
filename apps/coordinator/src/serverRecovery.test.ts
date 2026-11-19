@@ -1,7 +1,9 @@
 import { request as requestHttp } from "node:http";
 import { gunzipSync } from "node:zlib";
 import type {
+  BrowserState,
   DiagnosticsRecord,
+  Message,
   PersistedQueuedMessageV1,
   PersistedStateV1,
 } from "@ownerflow/shared";
@@ -65,17 +67,21 @@ function request(
   url: string,
   method = "GET",
   body?: unknown,
+  headers?: Record<string, string>,
 ): Promise<{ status: number; body: any }> {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const req = requestHttp(url, {
       method,
-      headers: payload
-        ? {
-            "content-type": "application/json",
-            "content-length": Buffer.byteLength(payload),
-          }
-        : undefined,
+      headers: {
+        ...(payload
+          ? {
+              "content-type": "application/json",
+              "content-length": String(Buffer.byteLength(payload)),
+            }
+          : {}),
+        ...headers,
+      },
     });
     req.on("error", reject);
     req.on("response", (response) => {
@@ -117,6 +123,94 @@ function requestBytes(
     req.end();
   });
 }
+
+test("recovery repair honors the opt-in lightweight timeline snapshot", async () => {
+  const history: Message[] = [
+    {
+      id: "history",
+      authorKind: "owner",
+      authorLabel: "Owner",
+      kind: "message",
+      body: "Historical row",
+      createdAt: "2026-11-19T00:00:00.000Z",
+      deliveryStatus: "sent",
+    },
+    {
+      id: "queued",
+      authorKind: "user",
+      authorLabel: "User",
+      kind: "message",
+      body: "Queued row",
+      createdAt: "2026-11-19T00:00:01.000Z",
+      deliveryStatus: "queued",
+      dispatchMode: "queue",
+    },
+  ];
+  const state: BrowserState = {
+    revision: 1,
+    runtime: { status: "ready", message: "Ready" },
+    activeProjectId: "project-repair",
+    projects: [
+      {
+        id: "project-repair",
+        name: "Repair",
+        repoPath: "/repo",
+        origin: "live",
+        badge: "Live",
+        selection: {
+          kind: "conversation",
+          conversationId: "conversation-repair",
+        },
+        memory: [],
+        expandedFolderIds: [],
+        conversations: [
+          {
+            id: "conversation-repair",
+            kind: "owner",
+            title: "Owner",
+            origin: "live",
+            messages: history,
+            timelineItems: history,
+          },
+        ],
+        agents: [],
+        ownerRequests: [],
+      },
+    ],
+  };
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => new RecoveryTransport(),
+    persistedStateReader: async () => ({ version: 1, projects: [] }),
+    persistedStateWriter: async () => {},
+  });
+  try {
+    await server.runtime.start();
+    (server.runtime as unknown as { state: BrowserState }).state = state;
+    vi.spyOn(server.runtime, "repairRecovery").mockResolvedValue(undefined);
+
+    const full = await request(server.url + "/api/recovery/repair", "POST", {});
+    expect(full.status).toBe(200);
+    expect(full.body.state.projects[0].conversations[0].messages).toHaveLength(
+      2,
+    );
+
+    const paged = await request(
+      server.url + "/api/recovery/repair",
+      "POST",
+      {},
+      { "x-ownerflow-timeline": "paged" },
+    );
+    expect(paged.status).toBe(200);
+    expect(paged.body.state.projects[0].conversations[0].messages).toEqual([]);
+    expect(paged.body.state.projects[0].conversations[0].timelineItems).toEqual(
+      [expect.objectContaining({ id: "queued" })],
+    );
+  } finally {
+    await server.close();
+  }
+});
 
 function acceptedState(): PersistedStateV1 {
   const member = {
@@ -226,7 +320,7 @@ test("revalidates state after refresh with instance, revision, and detail-specif
     expect(firstEtag).toMatch(/^W\/"[^"]+"$/);
     expect(first.headers["cache-control"]).toBe("private, no-cache");
     expect(first.headers.vary).toBe(
-      "Accept-Encoding, X-OwnerFlow-Activity-Details",
+      "Accept-Encoding, X-OwnerFlow-Activity-Details, X-OwnerFlow-Timeline",
     );
 
     const refreshOrder: string[] = [];
@@ -252,7 +346,7 @@ test("revalidates state after refresh with instance, revision, and detail-specif
     expect(listedMatch.headers.etag).toBe(firstEtag);
     expect(listedMatch.headers["cache-control"]).toBe("private, no-cache");
     expect(listedMatch.headers.vary).toBe(
-      "Accept-Encoding, X-OwnerFlow-Activity-Details",
+      "Accept-Encoding, X-OwnerFlow-Activity-Details, X-OwnerFlow-Timeline",
     );
     expect(refreshOrder).toEqual(["git-memory", "model"]);
     expect(refreshGit).toHaveBeenCalledTimes(1);
@@ -347,7 +441,7 @@ test("negotiates gzip for state snapshots without changing entity bytes", async 
     );
     expect(identity.headers["content-encoding"]).toBeUndefined();
     expect(identity.headers.vary).toBe(
-      "Accept-Encoding, X-OwnerFlow-Activity-Details",
+      "Accept-Encoding, X-OwnerFlow-Activity-Details, X-OwnerFlow-Timeline",
     );
     expect(gzip.status).toBe(200);
     expect(gzip.headers["content-type"]).toBe(
@@ -355,7 +449,7 @@ test("negotiates gzip for state snapshots without changing entity bytes", async 
     );
     expect(gzip.headers["content-encoding"]).toBe("gzip");
     expect(gzip.headers.vary).toBe(
-      "Accept-Encoding, X-OwnerFlow-Activity-Details",
+      "Accept-Encoding, X-OwnerFlow-Activity-Details, X-OwnerFlow-Timeline",
     );
     expect(decompressed.equals(identity.body)).toBe(true);
     expect(gzip.body.length).toBeLessThan(identity.body.length);

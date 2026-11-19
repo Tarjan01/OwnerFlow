@@ -84,6 +84,8 @@ export function ContentPane({
   document,
   documentLoading,
   conversation,
+  timelinePage,
+  onRequestTimelinePage,
   draftState,
   onDraftChange,
   onClearDraftIfCurrent,
@@ -117,6 +119,8 @@ export function ContentPane({
           project={undefined}
           temporarySession={temporarySession}
           conversation={conversation}
+          timelinePage={timelinePage}
+          onRequestTimelinePage={onRequestTimelinePage}
           draftState={draftState}
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}
@@ -159,6 +163,8 @@ export function ContentPane({
         <ConversationPane
           project={project}
           conversation={conversation}
+          timelinePage={timelinePage}
+          onRequestTimelinePage={onRequestTimelinePage}
           draftState={draftState}
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}

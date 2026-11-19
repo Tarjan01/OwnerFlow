@@ -10,11 +10,13 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { Agent, MemoryNode, Project } from "../domain";
+import { PROJECT_DEVELOPMENT_STAGES } from "../domain";
 import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentMetadata,
   ArtifactStorageMode,
   PromptCatalogSnapshot,
+  ProjectDevelopmentStage,
   ProjectResourceFileEntry,
   ProjectResourceListingResponse,
 } from "../domain";
@@ -46,6 +48,11 @@ interface SidebarProps {
   onStorageModeChange?: (mode: ArtifactStorageMode) => Promise<void> | void;
   storageModePending?: boolean;
   storageModeError?: string;
+  developmentStagePending?: boolean;
+  developmentStageError?: string;
+  onDevelopmentStageChange?: (
+    stage: ProjectDevelopmentStage | null,
+  ) => Promise<void> | void;
   selectedResourcePath?: string;
   onSelectResource?: (resource: ProjectResourceFileEntry) => void;
 }
@@ -429,6 +436,9 @@ export function Sidebar({
   onStorageModeChange,
   storageModePending = false,
   storageModeError,
+  developmentStagePending = false,
+  developmentStageError,
+  onDevelopmentStageChange,
   selectedResourcePath,
   onSelectResource,
 }: SidebarProps) {
@@ -841,6 +851,49 @@ export function Sidebar({
           )}
         </div>
       </section>
+      {project.origin === "live" ? (
+        <section className="sidebar-section">
+          <details className="sidebar-details">
+            <summary className="section-header">
+              <h2>Project settings</h2>
+            </summary>
+            <div className="section-body" aria-label="Project settings">
+              <label className="sidebar-setting">
+                <span className="tree-row__meta">Development stage</span>
+                <select
+                  className="text-field"
+                  value={project.developmentStage ?? ""}
+                  disabled={
+                    !onDevelopmentStageChange || developmentStagePending
+                  }
+                  onChange={(event) =>
+                    void onDevelopmentStageChange?.(
+                      event.target.value === ""
+                        ? null
+                        : (event.target.value as ProjectDevelopmentStage),
+                    )
+                  }
+                >
+                  <option value="">Unset</option>
+                  {PROJECT_DEVELOPMENT_STAGES.map((stage) => (
+                    <option key={stage} value={stage}>
+                      {stage.toUpperCase()}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {developmentStagePending ? (
+                <p className="sidebar-empty">Saving development stage...</p>
+              ) : null}
+              {developmentStageError ? (
+                <p className="sidebar-empty" role="alert">
+                  {developmentStageError}
+                </p>
+              ) : null}
+            </div>
+          </details>
+        </section>
+      ) : null}
       <section className="sidebar-section">
         <details className="sidebar-details">
           <summary className="section-header">

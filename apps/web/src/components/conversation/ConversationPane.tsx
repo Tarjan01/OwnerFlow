@@ -198,6 +198,8 @@ export function ConversationPane({
   draftState,
   onDraftChange,
   onClearDraftIfCurrent,
+  timelinePage,
+  onRequestTimelinePage,
   onOpenDeleteOwner,
   deleteOwnerPending,
   projectClosePending,
@@ -225,6 +227,8 @@ export function ConversationPane({
   draftState?: ContentPaneProps["draftState"];
   onDraftChange?: ContentPaneProps["onDraftChange"];
   onClearDraftIfCurrent?: ContentPaneProps["onClearDraftIfCurrent"];
+  timelinePage?: ContentPaneProps["timelinePage"];
+  onRequestTimelinePage?: ContentPaneProps["onRequestTimelinePage"];
   onOpenDeleteOwner: () => void;
   deleteOwnerPending?: boolean;
   projectClosePending?: boolean;
@@ -259,6 +263,10 @@ export function ConversationPane({
   }, [clientUserMessageId, dispatchMode, draft]);
 
   const timelineItems = timelineItemsForConversation(conversation);
+  const serverPagingEnabled = Boolean(
+    onRequestTimelinePage &&
+    (temporarySession !== undefined || project?.origin === "live"),
+  );
   const blockingAction = timelineItems.find(
     (item) =>
       item.kind === "action" &&
@@ -650,6 +658,9 @@ export function ConversationPane({
         <TimelineList
           key={conversation.id}
           items={timelineItems}
+          serverPagingEnabled={serverPagingEnabled}
+          serverPage={serverPagingEnabled ? timelinePage : undefined}
+          onRequestServerPage={onRequestTimelinePage}
           onRespondAction={onRespondAction}
           showWorkingIndicator={showWorkingIndicator}
           followLatestSendId={

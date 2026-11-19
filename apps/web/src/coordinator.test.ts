@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   CoordinatorApiError,
+  fetchConversationTimeline,
   fetchCoordinatorState,
   fetchCoordinatorSettings,
   reportWorkerApprovalRender,
@@ -62,6 +63,7 @@ describe("Coordinator HTTP client", () => {
       headers: {
         "content-type": "application/json",
         "x-ownerflow-activity-details": "lazy",
+        "x-ownerflow-timeline": "paged",
       },
       body: "{}",
     });
@@ -80,7 +82,10 @@ describe("Coordinator HTTP client", () => {
     await expect(fetchCoordinatorState()).resolves.toEqual(result);
     await expect(fetchCoordinatorSettings()).resolves.toEqual(result);
     expect(fetchMock).toHaveBeenCalledWith("/api/state", {
-      headers: { "x-ownerflow-activity-details": "lazy" },
+      headers: {
+        "x-ownerflow-activity-details": "lazy",
+        "x-ownerflow-timeline": "paged",
+      },
       signal: undefined,
       cache: "no-cache",
     });
@@ -88,6 +93,40 @@ describe("Coordinator HTTP client", () => {
       headers: { "x-ownerflow-activity-details": "lazy" },
       signal: undefined,
     });
+  });
+
+  test("fetches a conversation page with its scope, anchor, and lazy details", async () => {
+    const result = {
+      revision: 8,
+      page: 0,
+      pageCount: 2,
+      items: [],
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => result });
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+
+    await expect(
+      fetchConversationTimeline(
+        {
+          projectId: "project-1",
+          conversationId: "conversation-1",
+          page: 1,
+          beforeItemId: "message-256",
+        },
+        controller.signal,
+      ),
+    ).resolves.toEqual(result);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/conversation-timeline?conversationId=conversation-1&page=1&projectId=project-1&beforeItemId=message-256",
+      {
+        headers: { "x-ownerflow-activity-details": "lazy" },
+        signal: controller.signal,
+        cache: "no-cache",
+      },
+    );
   });
 
   test("preserves an API error detail in the rejected request", async () => {
@@ -132,16 +171,18 @@ describe("Coordinator HTTP client", () => {
     } satisfies Partial<CoordinatorApiError>);
   });
 
-  test("reconnects with backoff and closes the prior stream without duplicate listeners", async () => {
+  test("reconnects with backoff and delays disconnect notices during recovery", async () => {
     vi.useFakeTimers();
     type Listener = (event: Event) => void;
     class FakeEventSource {
       static instances: FakeEventSource[] = [];
+      static urls: string[] = [];
       readonly listeners = new Map<string, Listener[]>();
       onerror: (() => void) | null = null;
       close = vi.fn();
 
-      constructor() {
+      constructor(url: string) {
+        FakeEventSource.urls.push(url);
         FakeEventSource.instances.push(this);
       }
 
@@ -168,6 +209,9 @@ describe("Coordinator HTTP client", () => {
     const close = openCoordinatorEventStream({ onReady, onEvent, onError });
 
     expect(FakeEventSource.instances).toHaveLength(1);
+    expect(FakeEventSource.urls[0]).toBe(
+      "/api/events?activityDetails=lazy&timeline=paged",
+    );
     const first = FakeEventSource.instances[0]!;
     first.emit("ready", JSON.stringify({ revision: 4 }));
     first.emit("update", JSON.stringify({ revision: 5, type: "noop" }));
@@ -176,7 +220,7 @@ describe("Coordinator HTTP client", () => {
 
     first.fail();
     expect(first.close).toHaveBeenCalledTimes(1);
-    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(999);
     expect(FakeEventSource.instances).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(1);
@@ -187,12 +231,22 @@ describe("Coordinator HTTP client", () => {
     expect(onReady).toHaveBeenCalledTimes(2);
     expect(onReady).toHaveBeenLastCalledWith(6, 2);
     expect(onEvent).toHaveBeenCalledTimes(2);
+    expect(onError).not.toHaveBeenCalled();
+
+    second.fail();
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(onError).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onError).toHaveBeenCalledTimes(1);
 
     close();
-    second.emit("update", JSON.stringify({ revision: 8, type: "noop" }));
-    second.fail();
+    FakeEventSource.instances[2]?.emit(
+      "update",
+      JSON.stringify({ revision: 8, type: "noop" }),
+    );
+    FakeEventSource.instances[2]?.fail();
     await vi.advanceTimersByTimeAsync(10_000);
-    expect(FakeEventSource.instances).toHaveLength(2);
+    expect(FakeEventSource.instances).toHaveLength(3);
     expect(onEvent).toHaveBeenCalledTimes(2);
     vi.useRealTimers();
   });

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
 import type { ActivityItem, Message } from "../../../domain";
@@ -36,6 +36,160 @@ function commandApproval(): CommandApprovalAction {
 }
 
 describe("TimelineList pagination", () => {
+  test("adds an older page when live history crosses the loaded page boundary", () => {
+    const initialItems = messages(256);
+    const requestPage = vi.fn();
+    const page = {
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: initialItems,
+    };
+    const serverPage = {
+      page,
+      pageIndex: 0,
+      itemIds: initialItems.map((item) => item.id),
+      loading: false,
+    };
+    const { rerender } = render(
+      <TimelineList
+        items={initialItems}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={serverPage}
+        onRequestServerPage={requestPage}
+      />,
+    );
+
+    expect(
+      screen.queryByRole("button", { name: "Older messages" }),
+    ).not.toBeInTheDocument();
+    const nextMessage = messages(1, 256)[0]!;
+    rerender(
+      <TimelineList
+        items={[...initialItems, nextMessage]}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={serverPage}
+        onRequestServerPage={requestPage}
+      />,
+    );
+
+    expect(screen.getByText("Page 1 of 2")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Older messages" }),
+    ).toBeEnabled();
+    expect(requestPage).not.toHaveBeenCalled();
+    expect(screen.queryByText("Timeline message 0")).not.toBeInTheDocument();
+    expect(screen.getByText("Timeline message 256")).toBeInTheDocument();
+  }, 10_000);
+
+  test("scrolls an older server page to the top", () => {
+    const newest = messages(1, 10)[0]!;
+    const older = messages(1, 0)[0]!;
+    const { rerender } = render(
+      <TimelineList
+        items={[newest]}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={{
+          page: { revision: 1, page: 0, pageCount: 2, items: [newest] },
+          pageIndex: 0,
+          itemIds: [newest.id],
+          loading: false,
+        }}
+      />,
+    );
+    const timeline = screen.getByLabelText("Conversation timeline");
+    Object.defineProperties(timeline, {
+      scrollHeight: { configurable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: { configurable: true, writable: true, value: 500 },
+    });
+    fireEvent.scroll(timeline);
+
+    rerender(
+      <TimelineList
+        items={[older]}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={{
+          page: { revision: 1, page: 0, pageCount: 2, items: [older] },
+          pageIndex: 1,
+          itemIds: [older.id],
+          loading: false,
+        }}
+      />,
+    );
+
+    expect(timeline.scrollTop).toBe(0);
+  });
+
+  test("uses only page history rows for the newer anchor when a pinned action resolved", async () => {
+    const user = userEvent.setup();
+    const olderMessage = messages(1)[0]!;
+    const resolvedAction: CommandApprovalAction = {
+      ...commandApproval(),
+      status: "resolved",
+    };
+    const requestPage = vi.fn();
+    render(
+      <TimelineList
+        items={[olderMessage, resolvedAction]}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={{
+          page: {
+            revision: 1,
+            page: 0,
+            pageCount: 2,
+            items: [olderMessage],
+          },
+          pageIndex: 1,
+          itemIds: [olderMessage.id],
+          pinnedActionIds: [resolvedAction.id],
+          loading: false,
+        }}
+        onRequestServerPage={requestPage}
+      />,
+    );
+
+    expect(screen.getByText("Resolved")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Newer messages" }));
+    expect(requestPage).toHaveBeenCalledWith(0, {
+      afterItemId: olderMessage.id,
+    });
+  });
+
+  test("retries the same failed server page and anchor", async () => {
+    const user = userEvent.setup();
+    const requestPage = vi.fn();
+    render(
+      <TimelineList
+        items={[]}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={{
+          pageIndex: 1,
+          itemIds: [],
+          loading: false,
+          requestedPage: 2,
+          requestedAnchor: { beforeItemId: "oldest-loaded" },
+          error: "Conversation page unavailable",
+        }}
+        onRequestServerPage={requestPage}
+      />,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Conversation page unavailable",
+    );
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(requestPage).toHaveBeenCalledWith(2, {
+      beforeItemId: "oldest-loaded",
+    });
+  });
+
   test("renders the newest 256 entries first and exposes the older page", async () => {
     const user = userEvent.setup();
     render(

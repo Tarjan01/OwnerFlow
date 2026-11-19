@@ -8,6 +8,19 @@ export type Origin = "fixture" | "session" | "live";
 
 export type ProjectBadge = "Demo" | "Live";
 
+export type ProjectDevelopmentStage = "mvp" | "mmp" | "mlp";
+
+export const PROJECT_DEVELOPMENT_STAGES = ["mvp", "mmp", "mlp"] as const;
+
+export function isProjectDevelopmentStage(
+  value: unknown,
+): value is ProjectDevelopmentStage {
+  return (
+    typeof value === "string" &&
+    (PROJECT_DEVELOPMENT_STAGES as readonly string[]).includes(value)
+  );
+}
+
 export type Selection =
   | { kind: "empty" }
   | { kind: "document"; documentId: string }
@@ -767,6 +780,7 @@ export interface Project {
   agents: Agent[];
   workers?: Worker[];
   ownerRequests: OwnerRequest[];
+  developmentStage?: ProjectDevelopmentStage | null;
   open?: boolean;
   gitCommonDir?: string;
   baseCommit?: string;

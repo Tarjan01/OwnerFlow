@@ -238,6 +238,92 @@ describe("app reducer", () => {
 });
 
 describe("coordinator timeline reconciliation", () => {
+  test("appends text deltas to only the addressed live message", () => {
+    const assistantMessage = {
+      id: "assistant-message",
+      kind: "message" as const,
+      authorKind: "owner" as const,
+      authorLabel: "Owner",
+      body: "Hello",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      deliveryStatus: "sent" as const,
+    };
+    const conversation = {
+      id: "conversation",
+      kind: "owner" as const,
+      title: "Owner",
+      origin: "live" as const,
+      messages: [assistantMessage],
+      timelineItems: [assistantMessage],
+    };
+    let state: BrowserState = {
+      revision: 0,
+      runtime: { status: "ready", message: "Ready" },
+      activeProjectId: "project",
+      projects: [
+        {
+          id: "project",
+          name: "Project",
+          repoPath: "/project",
+          origin: "live",
+          badge: "Live",
+          selection: { kind: "conversation", conversationId: "conversation" },
+          memory: [],
+          expandedFolderIds: [],
+          conversations: [conversation],
+          agents: [],
+          ownerRequests: [],
+        },
+      ],
+      temporarySessions: [
+        {
+          id: "session",
+          title: "Temporary",
+          threadId: "temporary-thread",
+          scratchPath: "/tmp/session",
+          presetKind: "owner",
+          presetId: "owner",
+          model: "model",
+          permissions: { network: false, localRead: true, localWrite: false },
+          createdAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          open: true,
+          status: "Idle",
+          conversation: {
+            ...conversation,
+            id: "temporary-conversation",
+            kind: "temporary",
+            title: "Temporary",
+          },
+        },
+      ],
+    };
+
+    state = applyCoordinatorEvent(state, {
+      revision: 1,
+      type: "timeline.delta",
+      projectId: "project",
+      conversationId: "conversation",
+      itemId: "assistant-message",
+      delta: " world",
+    });
+    state = applyCoordinatorEvent(state, {
+      revision: 2,
+      type: "timeline.delta",
+      sessionId: "session",
+      conversationId: "temporary-conversation",
+      itemId: "assistant-message",
+      delta: " again",
+    });
+
+    expect(state.projects[0]?.conversations[0]?.messages[0]?.body).toBe(
+      "Hello world",
+    );
+    expect(state.temporarySessions?.[0]?.conversation.messages[0]?.body).toBe(
+      "Hello again",
+    );
+  });
+
   test("keeps queued messages visible at the end as stream events arrive", () => {
     const baseConversation = {
       id: "conversation",

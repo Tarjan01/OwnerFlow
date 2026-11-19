@@ -5,9 +5,11 @@ import type {
   ActionResponseRequest,
   Agent,
   BrowserState,
+  CoordinatorEvent,
   Conversation,
   DiagnosticsRecord,
   DeleteOwnerRequest,
+  Message,
   PersistedStateV1,
   PersistedOwnerV1,
   PersistedQueuedMessageV1,
@@ -16,9 +18,11 @@ import type {
   PersistedTemporarySessionV1,
   Project,
   TemporarySession,
+  TimelineItem,
   Worker,
   WorkerPreset,
 } from "@ownerflow/shared";
+import { applyCoordinatorEvent } from "@ownerflow/shared";
 import { afterEach, expect, test, vi } from "vitest";
 import { Coordinator, type AppServerTransport } from "../coordinator";
 import { AppServerRequestError } from "../app-server/client";
@@ -27,6 +31,7 @@ import { removePersistedWorker } from "../worker/closeState";
 import { TemporaryDocumentStore } from "../storage/temporaryDocuments";
 import type { MessageDispatchController } from "../messaging/dispatch";
 import type { CompactionController } from "./compaction";
+import { OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY } from "../project/developmentStage";
 
 class TestTransport implements AppServerTransport {
   readonly requestCalls: Array<{ method: string; params: unknown }> = [];
@@ -329,6 +334,13 @@ async function harness(
         onProtocolError(detail: string): void;
       };
     };
+    temporarySessionController: {
+      applyThreadSnapshot(
+        sessionId: string,
+        thread: Record<string, unknown>,
+        recoveryFailed?: boolean,
+      ): void;
+    };
     workerController: {
       enqueueWorkerOperation<T>(
         workerId: string,
@@ -458,6 +470,111 @@ async function harness(
       return structuredClone(durableState);
     },
   };
+}
+
+async function exerciseStageSaveOrdering(input: {
+  initialStage: "mvp" | undefined;
+  failPreparation?: boolean;
+}): Promise<void> {
+  const releaseAttemptPersist = deferred<void>();
+  let blockedAttemptWrite = false;
+  let failAttemptWrite = input.failPreparation ?? false;
+  const setup = await harness({
+    write: async (state) => {
+      if (
+        !blockedAttemptWrite &&
+        state.userMessageAttempts?.some((attempt) =>
+          attempt.members.some(
+            (member) => member.clientUserMessageId === "stage-ordering",
+          ),
+        )
+      ) {
+        blockedAttemptWrite = true;
+        await releaseAttemptPersist.promise;
+        if (failAttemptWrite) {
+          failAttemptWrite = false;
+          throw new Error("injected prepared attempt persistence failure");
+        }
+      }
+    },
+  });
+  setup.internals.state.projects[0].developmentStage = input.initialStage;
+  setup.liveOwner().activeTurnId = "stage-ordering-active";
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "stage-ordering",
+      body: "stage ordering",
+    }),
+  ).resolves.toMatchObject({ outcome: "queued" });
+
+  const startResponse = deferred<unknown>();
+  setup.transport.response = async () => startResponse.promise;
+  setup.idle();
+  const dispatch =
+    setup.internals.messageDispatchController.maybeDispatchNextQueuedMessage({
+      kind: "agent",
+      projectId: "project-a",
+      agentId: "owner-a",
+    });
+  await vi.waitFor(() => expect(blockedAttemptWrite).toBe(true));
+
+  let stageSaveFinished = false;
+  const stageSave = setup.coordinator
+    .setProjectDevelopmentStage("project-a", "mmp")
+    .then(() => {
+      stageSaveFinished = true;
+    });
+  await flush();
+  expect(stageSaveFinished).toBe(false);
+
+  releaseAttemptPersist.resolve();
+  if (input.failPreparation) {
+    await stageSave;
+    await dispatch;
+    expect(stageSaveFinished).toBe(true);
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(0);
+    expect(setup.internals.state.projects[0].developmentStage).toBe("mmp");
+    return;
+  }
+
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/start",
+      ),
+    ).toHaveLength(1),
+  );
+  await stageSave;
+  expect(stageSaveFinished).toBe(true);
+  expect(setup.internals.state.projects[0].developmentStage).toBe("mmp");
+
+  const start = setup.transport.requestCalls.find(
+    (call) => call.method === "turn/start",
+  )!;
+  const params = start.params as Record<string, unknown>;
+  const context = params.additionalContext as
+    Record<string, { kind: string; value: string }> | undefined;
+  if (input.initialStage === undefined) {
+    expect(
+      context?.[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY],
+    ).toBeUndefined();
+  } else {
+    expect(
+      context?.[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY]?.value,
+    ).toContain("Current project development stage: MVP.");
+  }
+  expect(
+    setup.durableState.userMessageAttempts?.[0]?.additionalContext,
+  ).toEqual(context);
+
+  startResponse.resolve({
+    turn: { id: "stage-ordering-turn", status: "inProgress", items: [] },
+  });
+  await dispatch;
 }
 
 afterEach(async () => {
@@ -2393,6 +2510,237 @@ test("freezes at actual FIFO dispatch, not enqueue", async () => {
   );
 });
 
+test("attaches a project stage once and omits it from unchanged ordinary starts", async () => {
+  const setup = await harness();
+  setup.internals.state.projects[0].developmentStage = "mvp";
+
+  await setup.send("stage-first");
+  const firstStart = setup.transport.requestCalls.find(
+    (call) => call.method === "turn/start",
+  )!;
+  const firstParams = firstStart.params as Record<string, unknown>;
+  const firstContext = firstParams.additionalContext as Record<
+    string,
+    { kind: string; value: string }
+  >;
+  expect(firstContext[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY]).toEqual(
+    expect.objectContaining({
+      value: expect.stringContaining("Current project development stage: MVP."),
+    }),
+  );
+  expect(
+    firstContext[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY].value,
+  ).toMatch(
+    /Stage update id: [0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\./i,
+  );
+  expect(
+    firstContext[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY].value,
+  ).not.toContain(String(firstParams.clientUserMessageId));
+  expect(
+    setup.durableState.userMessageAttempts?.[0]?.additionalContext,
+  ).toEqual(firstContext);
+
+  setup.idle();
+  await setup.send("stage-second");
+  const secondStart = setup.transport.requestCalls.filter(
+    (call) => call.method === "turn/start",
+  )[1]!;
+  const secondParams = secondStart.params as Record<string, unknown>;
+  expect(
+    (secondParams.additionalContext as Record<string, unknown> | undefined)?.[
+      OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY
+    ],
+  ).toBeUndefined();
+  expect(
+    setup.durableState.userMessageAttempts?.[1]?.additionalContext?.[
+      OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY
+    ],
+  ).toBeUndefined();
+});
+
+test("reads the current stage at FIFO dispatch and persists the exact stage payload", async () => {
+  const setup = await harness();
+  setup.liveOwner().activeTurnId = "stage-queue-active";
+  await setup.coordinator.setProjectDevelopmentStage("project-a", "mvp");
+
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "stage-queued",
+      body: "queued stage",
+    }),
+  ).resolves.toMatchObject({ outcome: "queued" });
+  await setup.coordinator.setProjectDevelopmentStage("project-a", "mmp");
+  setup.idle();
+  await setup.internals.messageDispatchController.maybeDispatchNextQueuedMessage(
+    { kind: "agent", projectId: "project-a", agentId: "owner-a" },
+  );
+  await flush();
+
+  const start = setup.transport.requestCalls.find(
+    (call) => call.method === "turn/start",
+  )!;
+  const params = start.params as Record<string, unknown>;
+  const context = params.additionalContext as Record<
+    string,
+    { kind: string; value: string }
+  >;
+  expect(
+    context[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY].value,
+  ).toContain("Current project development stage: MMP.");
+  expect(
+    setup.durableState.userMessageAttempts?.[0]?.additionalContext,
+  ).toEqual(context);
+  expect(setup.durableState.userMessageOutcomes?.[0]?.latestAttemptId).toBe(
+    setup.durableState.userMessageAttempts?.[0]?.wireRequestId,
+  );
+});
+
+test("attaches the current project stage to a Worker creation FIFO start", async () => {
+  const setup = await harness();
+  setup.internals.state.projects[0].developmentStage = "mlp";
+
+  await setup.coordinator.sendWorkerMessage("worker-a", {
+    clientUserMessageId: "worker-stage-first",
+    body: "worker initial stage task",
+  });
+  const start = setup.transport.requestCalls.find(
+    (call) =>
+      call.method === "turn/start" &&
+      (call.params as Record<string, unknown>).threadId === "thread-worker-a",
+  )!;
+  const params = start.params as Record<string, unknown>;
+  const context = params.additionalContext as Record<
+    string,
+    { kind: string; value: string }
+  >;
+  expect(
+    context[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY].value,
+  ).toContain("Current project development stage: MLP.");
+  expect(
+    setup.durableState.userMessageAttempts?.at(-1)?.additionalContext,
+  ).toEqual(context);
+});
+
+test("does not attach project stage to Owner or Worker Steer", async () => {
+  const setup = await harness();
+  setup.internals.state.projects[0].developmentStage = "mvp";
+  setup.liveOwner().activeTurnId = "owner-stage-steer";
+  setup.liveOwner().status = "Running";
+  await setup.coordinator.sendMessage("owner-a", {
+    clientUserMessageId: "owner-stage-steer-message",
+    body: "owner steer",
+    dispatchMode: "steer",
+  });
+  const ownerSteer = setup.transport.requestCalls.find(
+    (call) => call.method === "turn/steer",
+  )!;
+  expect(
+    (ownerSteer.params as Record<string, Record<string, unknown>>)
+      .additionalContext?.[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY],
+  ).toBeUndefined();
+
+  const worker = setup.internals.state.projects[0].agents.find(
+    (agent) => agent.id === "worker-a",
+  )!;
+  worker.activeTurnId = "worker-stage-steer";
+  worker.status = "Running";
+  await setup.coordinator.sendWorkerMessage("worker-a", {
+    clientUserMessageId: "worker-stage-steer-message",
+    body: "worker steer",
+    dispatchMode: "steer",
+  });
+  const workerSteer = setup.transport.requestCalls.find(
+    (call) =>
+      call.method === "turn/steer" &&
+      (call.params as Record<string, unknown>).threadId === "thread-worker-a",
+  )!;
+  expect(
+    (workerSteer.params as Record<string, Record<string, unknown>>)
+      .additionalContext?.[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY],
+  ).toBeUndefined();
+});
+
+test("explicit retry uses a fresh wire attempt and current project stage", async () => {
+  const setup = await harness();
+  setup.liveOwner().activeTurnId = "retry-stage-active";
+  setup.internals.state.projects[0].developmentStage = "mvp";
+  await setup.coordinator.sendMessage("owner-a", {
+    clientUserMessageId: "stage-retry",
+    body: "retry stage",
+  });
+  setup.internals.state.projects[0].developmentStage = "mmp";
+  setup.idle();
+  setup.transport.response = async () => {
+    throw new AppServerRequestError({ message: "retry stage failed" });
+  };
+  await setup.internals.messageDispatchController.maybeDispatchNextQueuedMessage(
+    { kind: "agent", projectId: "project-a", agentId: "owner-a" },
+  );
+  await flush();
+  const firstAttemptId =
+    setup.durableState.userMessageAttempts?.[0]?.wireRequestId;
+  setup.transport.response = async () => ({
+    turn: { id: "stage-retry-turn", status: "inProgress", items: [] },
+  });
+  await setup.coordinator.retryQueuedMessage(
+    "agent",
+    "owner-a",
+    "stage-retry",
+    "project-a",
+  );
+  const attempts = setup.durableState.userMessageAttempts ?? [];
+  const retryAttempt = attempts.at(-1)!;
+  expect(retryAttempt.wireRequestId).not.toBe(firstAttemptId);
+  expect(
+    retryAttempt.additionalContext?.[
+      OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY
+    ],
+  ).toMatchObject({
+    value: expect.stringContaining("Current project development stage: MMP."),
+  });
+});
+
+test("a start response without turn id invalidates the stage delivery cache", async () => {
+  const setup = await harness();
+  setup.internals.state.projects[0].developmentStage = "mvp";
+  await setup.send("stage-seed");
+  setup.idle();
+  setup.transport.response = async () => ({
+    turn: { status: "inProgress", items: [] },
+  });
+  await expect(setup.send("stage-missing-turn-id")).rejects.toThrow(
+    "turn/start did not return a turn id",
+  );
+
+  setup.transport.response = undefined;
+  setup.idle();
+  await setup.send("stage-after-missing-turn-id");
+  const starts = setup.transport.requestCalls.filter(
+    (call) => call.method === "turn/start",
+  );
+  const retryParams = starts.at(-1)?.params as Record<string, unknown>;
+  expect(
+    (retryParams.additionalContext as Record<string, unknown>)[
+      OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY
+    ],
+  ).toBeDefined();
+});
+
+test("orders a stage save behind prepared FIFO start submission", async () => {
+  await exerciseStageSaveOrdering({ initialStage: "mvp" });
+});
+
+test("holds ordering for an Unset stage until FIFO start submission", async () => {
+  await exerciseStageSaveOrdering({ initialStage: undefined });
+});
+
+test("releases stage ordering after prepared FIFO attempt persistence fails", async () => {
+  await exerciseStageSaveOrdering({
+    initialStage: "mvp",
+    failPreparation: true,
+  });
+});
+
 test("one router echo projects every FIFO member live and after thread restore", async () => {
   const setup = await harness();
   setup.liveOwner().activeTurnId = "previous-turn";
@@ -4199,6 +4547,7 @@ test.each(["ack", "reject"])(
   "an old %s cannot consume the post-compaction cycle",
   async (outcome) => {
     const setup = await harness();
+    setup.internals.state.projects[0].developmentStage = "mvp";
     const response = deferred<unknown>();
     setup.transport.response = () => response.promise;
     const pending = setup.send("old").then(
@@ -4224,6 +4573,13 @@ test.each(["ack", "reject"])(
       "new",
     );
     expect(requestContext(setup.transport, "turn/start", 1)).toBeDefined();
+    expect(
+      requestContext(setup.transport, "turn/start", 1)?.[
+        OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY
+      ],
+    ).toMatchObject({
+      value: expect.stringContaining("Current project development stage: MVP."),
+    });
   },
 );
 
@@ -5658,4 +6014,371 @@ test("real router only merges MCP notices for known MCP items in temporary sessi
     error: { message: "unknown temporary item" },
   });
   expect(readItem("temporary-unknown")).toBeUndefined();
+});
+
+test("turn updates carry only changed Owner timeline rows and replay atomically", async () => {
+  const setup = await harness();
+  const project = setup.internals.state.projects[0]!;
+  const ownerConversation = project.conversations.find(
+    (entry) => entry.id === "owner-a-conversation",
+  )!;
+  const siblingConversation = project.conversations.find(
+    (entry) => entry.id === "worker-a-conversation",
+  )!;
+  const historicItem: TimelineItem = {
+    kind: "activity",
+    id: "owner-history",
+    activityType: "other",
+    title: "Old activity",
+  };
+  const staleQueuedMessage: TimelineItem = {
+    kind: "message",
+    id: "stale-owner-queue",
+    authorKind: "user",
+    authorLabel: "You",
+    body: "already accepted",
+    createdAt: "2026-11-18T00:00:00.000Z",
+    deliveryStatus: "queued",
+  };
+  const siblingItem: TimelineItem = {
+    kind: "activity",
+    id: "sibling-history",
+    activityType: "other",
+    title: "Sibling activity",
+  };
+  ownerConversation.timelineItems = [historicItem, staleQueuedMessage];
+  siblingConversation.timelineItems = [siblingItem];
+  const before = structuredClone(setup.internals.state);
+  const events: CoordinatorEvent[] = [];
+  setup.coordinator.subscribe((event) => events.push(event));
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "turn/started",
+    params: {
+      threadId: "thread-owner-a",
+      turn: {
+        id: "owner-incremental-turn",
+        status: "inProgress",
+        items: [
+          {
+            id: "owner-turn-message",
+            type: "agentMessage",
+            text: "New turn output",
+          },
+        ],
+      },
+    },
+  });
+
+  expect(events).toHaveLength(1);
+  const event = events[0]!;
+  expect(event).toMatchObject({
+    type: "turn.updated",
+    projectId: "project-a",
+    conversationId: "owner-a-conversation",
+    agent: {
+      id: "owner-a",
+      status: "Running",
+      activeTurnId: "owner-incremental-turn",
+    },
+    items: [expect.objectContaining({ id: "owner-turn-message" })],
+    removedItemIds: ["stale-owner-queue"],
+  });
+  expect(event).not.toHaveProperty("project");
+  expect(event.items?.map((item) => item.id)).not.toContain("owner-history");
+  expect(event.items?.map((item) => item.id)).not.toContain("sibling-history");
+  expect(applyCoordinatorEvent(before, event)).toEqual(setup.internals.state);
+  const finalProject = setup.internals.state.projects[0]!;
+  expect(
+    finalProject.conversations.find(
+      (entry) => entry.id === "worker-a-conversation",
+    )?.timelineItems,
+  ).toEqual([siblingItem]);
+});
+
+test("turn updates include the Worker row and replay its duplicated status", async () => {
+  const setup = await harness();
+  const before = structuredClone(setup.internals.state);
+  const events: CoordinatorEvent[] = [];
+  setup.coordinator.subscribe((event) => events.push(event));
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "turn/started",
+    params: {
+      threadId: "thread-worker-a",
+      turn: {
+        id: "worker-incremental-turn",
+        status: "inProgress",
+        items: [],
+      },
+    },
+  });
+
+  expect(events).toHaveLength(1);
+  const event = events[0]!;
+  expect(event).toMatchObject({
+    type: "turn.updated",
+    conversationId: "worker-a-conversation",
+    agent: {
+      id: "worker-a",
+      status: "Running",
+      activeTurnId: "worker-incremental-turn",
+    },
+    worker: { id: "worker-a", status: "Running" },
+    items: [],
+    removedItemIds: [],
+  });
+  expect(applyCoordinatorEvent(before, event)).toEqual(setup.internals.state);
+});
+
+test("assistant text notifications emit scoped deltas without accumulated message bodies", async () => {
+  const setup = await harness();
+  const project = setup.internals.state.projects[0]!;
+  const conversation = project.conversations.find(
+    (entry) => entry.id === "owner-a-conversation",
+  )!;
+  const streamingMessage: Message = {
+    id: "streaming-owner-message",
+    kind: "message",
+    authorKind: "owner",
+    authorLabel: "Owner A",
+    body: "Already received ",
+    createdAt: "2026-11-18T00:00:00.000Z",
+    deliveryStatus: "sent",
+  };
+  conversation.timelineItems = [streamingMessage];
+  conversation.messages = [streamingMessage];
+  const before = structuredClone(setup.internals.state);
+  const events: CoordinatorEvent[] = [];
+  setup.coordinator.subscribe((event) => events.push(event));
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "item/agentMessage/delta",
+    params: {
+      threadId: "thread-owner-a",
+      turnId: "owner-streaming-turn",
+      itemId: "streaming-owner-message",
+      delta: "new text only",
+    },
+  });
+
+  expect(events).toEqual([
+    {
+      revision: before.revision + 1,
+      type: "timeline.delta",
+      projectId: "project-a",
+      conversationId: "owner-a-conversation",
+      itemId: "streaming-owner-message",
+      delta: "new text only",
+      turnId: "owner-streaming-turn",
+    },
+  ]);
+  expect(
+    setup.internals.state.projects[0]?.conversations.find(
+      (entry) => entry.id === "owner-a-conversation",
+    )?.messages[0]?.body,
+  ).toBe("Already received new text only");
+  expect(applyCoordinatorEvent(before, events[0]!)).toEqual(
+    setup.internals.state,
+  );
+});
+
+test("authoritative Owner thread rebuild emits a scoped history invalidation after the wide event", async () => {
+  const setup = await harness();
+  const before = structuredClone(setup.internals.state);
+  const events: CoordinatorEvent[] = [];
+  setup.coordinator.subscribe((event) => events.push(event));
+
+  setup.internals.applyThreadSnapshot(
+    "project-a",
+    "owner-a",
+    {
+      id: "thread-owner-a",
+      status: { type: "idle" },
+      turns: [
+        {
+          id: "history-rebuild-turn",
+          status: "completed",
+          items: [
+            {
+              id: "history-rebuild-message",
+              type: "agentMessage",
+              text: "Authoritative history",
+            },
+          ],
+        },
+      ],
+    },
+    false,
+  );
+
+  expect(events).toHaveLength(2);
+  expect(events[0]).toMatchObject({ type: "project.upserted" });
+  const invalidation = events[1]!;
+  expect(invalidation).toMatchObject({
+    type: "conversation.historyReplaced",
+    projectId: "project-a",
+    conversationId: "owner-a-conversation",
+    scopedRevision: invalidation.revision,
+  });
+  expect(invalidation).not.toHaveProperty("project");
+  expect(invalidation).not.toHaveProperty("items");
+  const reduced = applyCoordinatorEvent(before, invalidation);
+  expect(reduced.revision).toBe(invalidation.revision);
+  expect(reduced.projects).toEqual(before.projects);
+});
+
+test("authoritative Temporary thread rebuild scopes history invalidation to its session", async () => {
+  const setup = await harness();
+  const sessionId = "temporary-history-rebuild";
+  setup.internals.state.temporarySessions = [
+    {
+      id: sessionId,
+      title: "Temporary history",
+      threadId: "thread-temporary-history-rebuild",
+      scratchPath: "/tmp/temporary-history-rebuild",
+      presetKind: "owner",
+      presetId: "frontend-owner",
+      model: "gpt-5",
+      permissions: { network: false, localRead: true, localWrite: false },
+      createdAt: "2026-11-18T00:00:00.000Z",
+      updatedAt: "2026-11-18T00:00:00.000Z",
+      open: true,
+      status: "Idle",
+      conversation: {
+        id: sessionId + "-conversation",
+        kind: "temporary",
+        title: "Temporary history",
+        origin: "live",
+        agentId: sessionId,
+        messages: [],
+        timelineItems: [],
+      },
+    },
+  ];
+  const events: CoordinatorEvent[] = [];
+  setup.coordinator.subscribe((event) => events.push(event));
+
+  setup.internals.temporarySessionController.applyThreadSnapshot(
+    sessionId,
+    {
+      id: "thread-temporary-history-rebuild",
+      status: { type: "idle" },
+      turns: [],
+    },
+    false,
+  );
+
+  const invalidation = events.at(-1)!;
+  expect(invalidation).toMatchObject({
+    type: "conversation.historyReplaced",
+    sessionId,
+    conversationId: sessionId + "-conversation",
+    scopedRevision: invalidation.revision,
+  });
+  expect(invalidation).not.toHaveProperty("projectId");
+  expect(invalidation).not.toHaveProperty("session");
+});
+
+test("Temporary turn completion emits a delta for snapshot-only final rows", async () => {
+  const setup = await harness();
+  const sessionId = "temporary-turn-snapshot";
+  const session: TemporarySession = {
+    id: sessionId,
+    title: "Temporary snapshot",
+    threadId: "thread-temporary-turn-snapshot",
+    scratchPath: "/tmp/temporary-turn-snapshot",
+    presetKind: "owner",
+    presetId: "frontend-owner",
+    model: "gpt-5",
+    permissions: { network: false, localRead: true, localWrite: false },
+    createdAt: "2026-11-18T00:00:00.000Z",
+    updatedAt: "2026-11-18T00:00:00.000Z",
+    open: true,
+    status: "Running",
+    activeTurnId: "temporary-completed-turn",
+    conversation: {
+      id: sessionId + "-conversation",
+      kind: "temporary",
+      title: "Temporary snapshot",
+      origin: "live",
+      agentId: sessionId,
+      messages: [],
+      timelineItems: [],
+    },
+  };
+  setup.internals.state.temporarySessions = [session];
+  const before = structuredClone(setup.internals.state);
+  const events: CoordinatorEvent[] = [];
+  setup.coordinator.subscribe((event) => events.push(event));
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "turn/completed",
+    params: {
+      threadId: session.threadId,
+      turn: {
+        id: session.activeTurnId,
+        status: "completed",
+        items: [
+          {
+            id: "temporary-snapshot-final",
+            type: "agentMessage",
+            text: "Final row arrived only in the completed snapshot",
+          },
+        ],
+      },
+    },
+  });
+
+  const delta = events.find((event) => event.type === "turn.updated");
+  expect(delta).toMatchObject({
+    type: "turn.updated",
+    sessionId,
+    conversationId: sessionId + "-conversation",
+    temporarySession: {
+      id: sessionId,
+      status: "Idle",
+    },
+    items: [expect.objectContaining({ id: "temporary-snapshot-final" })],
+    removedItemIds: [],
+  });
+  expect(delta?.temporarySession).toMatchObject({
+    activeTurnId: null,
+    runtimeError: null,
+  });
+  expect(events.filter((event) => event.type === "turn.updated")).toHaveLength(
+    1,
+  );
+  expect(applyCoordinatorEvent(before, delta!)).toEqual(setup.internals.state);
+});
+
+test("identical thread status echoes do not bump revision or emit an event", async () => {
+  const setup = await harness();
+  setup.liveOwner().status = "Idle";
+  const revision = setup.internals.state.revision;
+  const events: CoordinatorEvent[] = [];
+  setup.coordinator.subscribe((event) => events.push(event));
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "thread/status/changed",
+    params: {
+      threadId: "thread-owner-a",
+      status: { type: "idle" },
+    },
+  });
+
+  expect(setup.internals.state.revision).toBe(revision);
+  expect(events).toEqual([]);
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "thread/status/changed",
+    params: {
+      threadId: "thread-owner-a",
+      status: { type: "active" },
+    },
+  });
+
+  expect(setup.liveOwner().status).toBe("Running");
+  expect(setup.internals.state.revision).toBe(revision + 1);
+  expect(events).toMatchObject([{ type: "project.upserted" }]);
 });

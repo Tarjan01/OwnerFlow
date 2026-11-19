@@ -11,7 +11,24 @@ import {
   rebuildTimelineConversation,
   upsertTimelineItem as upsertSharedTimelineItem,
 } from "@ownerflow/shared";
-import { getRecord, getString, type JsonRecord } from "../support/json";
+import {
+  getRecord,
+  getString,
+  sameJsonValue,
+  type JsonRecord,
+} from "../support/json";
+
+export function sameSnapshotTimelineItem(
+  left: TimelineItem,
+  right: TimelineItem,
+): boolean {
+  if (left.kind !== "message" || right.kind !== "message") {
+    return sameJsonValue(left, right);
+  }
+  const { createdAt: _leftCreatedAt, ...leftWithoutCreatedAt } = left;
+  const { createdAt: _rightCreatedAt, ...rightWithoutCreatedAt } = right;
+  return sameJsonValue(leftWithoutCreatedAt, rightWithoutCreatedAt);
+}
 
 function mergeMcpValues(previous: unknown, next: unknown): unknown {
   const previousRecord =

@@ -50,6 +50,7 @@ describe("persistence", () => {
           baseCommit: "0123456789abcdef0123456789abcdef01234567",
           importedAt: "2026-08-18T00:00:00.000Z",
           trust: "trusted",
+          developmentStage: null,
           owners: [
             {
               id: "owner-1",
@@ -120,5 +121,47 @@ describe("persistence", () => {
     await expect(readPersistedState()).rejects.toThrow(
       "Persisted Worker modelContextWindow must be a positive integer",
     );
+  });
+
+  test("rejects invalid persisted project development stages", async () => {
+    await writeFile(
+      getStateFilePath(),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          {
+            id: "project-a",
+            developmentStage: "invalid",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    await expect(readPersistedState()).rejects.toThrow(
+      "Persisted Project developmentStage must be mvp, mmp, mlp, null, or absent",
+    );
+  });
+
+  test("round-trips an explicit development-stage clear", async () => {
+    const state: PersistedStateV1 = {
+      version: 1,
+      projects: [
+        {
+          id: "project-stage-clear",
+          name: "Stage Clear",
+          repoRoot: "/work/repos/stage-clear",
+          gitCommonDir: "/work/repos/stage-clear/.git",
+          importedAt: "2026-11-18T00:00:00.000Z",
+          trust: "trusted",
+          owners: [],
+          developmentStage: null,
+        },
+      ],
+    };
+
+    await writePersistedState(state);
+
+    await expect(readPersistedState()).resolves.toEqual(state);
   });
 });

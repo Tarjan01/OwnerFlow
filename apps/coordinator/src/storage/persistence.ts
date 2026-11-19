@@ -2,7 +2,10 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
-import type { PersistedStateV1 } from "@ownerflow/shared";
+import {
+  isProjectDevelopmentStage,
+  type PersistedStateV1,
+} from "@ownerflow/shared";
 
 export function getOwnerFlowDataDir(): string {
   if (process.env.OWNERFLOW_DATA_DIR?.trim()) {
@@ -57,6 +60,15 @@ export async function readPersistedState(): Promise<PersistedStateV1> {
     }
 
     for (const project of parsed.projects) {
+      if (
+        project.developmentStage !== undefined &&
+        project.developmentStage !== null &&
+        !isProjectDevelopmentStage(project.developmentStage)
+      ) {
+        throw new Error(
+          "Persisted Project developmentStage must be mvp, mmp, mlp, null, or absent",
+        );
+      }
       for (const worker of project.workers ?? []) {
         for (const field of [
           "modelContextWindow",

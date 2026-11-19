@@ -6,7 +6,7 @@ import type {
   TimelineActionItem,
   TimelineItem,
 } from "./api";
-import { upsertTimelineItem } from "./timeline";
+import { rebuildTimelineConversation, upsertTimelineItem } from "./timeline";
 
 function upsertProject(
   projects: Array<Project>,
@@ -69,6 +69,25 @@ function upsertTemporaryConversation(
   );
 }
 
+function appendConversationMessageText(
+  conversation: Conversation,
+  itemId: string,
+  delta: string,
+  turnId?: string,
+): Conversation {
+  const item = (conversation.timelineItems ?? conversation.messages).find(
+    (entry) => entry.id === itemId,
+  );
+  if (item?.kind !== "message") {
+    return conversation;
+  }
+  return upsertTimelineItem(conversation, {
+    ...item,
+    body: item.body + delta,
+    ...(turnId ? { turnId } : {}),
+  });
+}
+
 export function applyCoordinatorEvent(
   state: BrowserState,
   event: CoordinatorEvent,
@@ -99,6 +118,103 @@ export function applyCoordinatorEvent(
         projects: state.projects.filter(
           (project) => project.id !== event.projectId,
         ),
+      };
+    case "conversation.historyReplaced":
+      return {
+        ...state,
+        revision: Math.max(state.revision, event.revision),
+      };
+    case "turn.updated":
+      if (event.sessionId) {
+        return {
+          ...state,
+          revision: event.revision,
+          temporarySessions: (state.temporarySessions ?? []).map((session) => {
+            if (session.id !== event.sessionId) {
+              return session;
+            }
+            const removedItemIds = new Set(event.removedItemIds ?? []);
+            let conversation =
+              event.conversationId === session.conversation.id
+                ? rebuildTimelineConversation({
+                    ...session.conversation,
+                    timelineItems: (
+                      session.conversation.timelineItems ??
+                      session.conversation.messages
+                    ).filter((item) => !removedItemIds.has(item.id)),
+                  })
+                : session.conversation;
+            for (const item of event.items ?? []) {
+              conversation = upsertTimelineItem(conversation, item);
+            }
+            const temporarySessionState = event.temporarySession;
+            return {
+              ...session,
+              ...(temporarySessionState
+                ? {
+                    open: temporarySessionState.open,
+                    status: temporarySessionState.status,
+                    activeTurnId:
+                      temporarySessionState.activeTurnId ?? undefined,
+                    runtimeError:
+                      temporarySessionState.runtimeError ?? undefined,
+                    updatedAt: temporarySessionState.updatedAt,
+                  }
+                : {}),
+              conversation,
+            };
+          }),
+        };
+      }
+      return {
+        ...state,
+        revision: event.revision,
+        projects: state.projects.map((project) => {
+          if (project.id !== event.projectId) {
+            return project;
+          }
+          const conversation = project.conversations.find(
+            (entry) => entry.id === event.conversationId,
+          );
+          const removedItemIds = new Set(event.removedItemIds ?? []);
+          let updatedConversation = conversation
+            ? rebuildTimelineConversation({
+                ...conversation,
+                timelineItems: (
+                  conversation.timelineItems ?? conversation.messages
+                ).filter((item) => !removedItemIds.has(item.id)),
+              })
+            : undefined;
+          for (const item of event.items ?? []) {
+            if (updatedConversation) {
+              updatedConversation = upsertTimelineItem(
+                updatedConversation,
+                item,
+              );
+            }
+          }
+          return {
+            ...project,
+            agents: event.agent
+              ? project.agents.map((agent) =>
+                  agent.id === event.agent?.id ? event.agent! : agent,
+                )
+              : project.agents,
+            workers: event.worker
+              ? project.workers?.map((worker) =>
+                  worker.id === event.worker?.id ? event.worker! : worker,
+                )
+              : project.workers,
+            conversations:
+              updatedConversation && event.conversationId
+                ? project.conversations.map((entry) =>
+                    entry.id === event.conversationId
+                      ? updatedConversation!
+                      : entry,
+                  )
+                : project.conversations,
+          };
+        }),
       };
     case "selection.changed":
       return {
@@ -150,6 +266,51 @@ export function applyCoordinatorEvent(
           );
         }),
       };
+    case "timeline.delta": {
+      const itemId = event.itemId;
+      const delta = event.delta;
+      if (!itemId || delta === undefined) {
+        return { ...state, revision: event.revision };
+      }
+      if (event.sessionId && event.conversationId) {
+        return {
+          ...state,
+          revision: event.revision,
+          temporarySessions: upsertTemporaryConversation(
+            state.temporarySessions ?? [],
+            event.sessionId,
+            (conversation) =>
+              conversation.id === event.conversationId
+                ? appendConversationMessageText(
+                    conversation,
+                    itemId,
+                    delta,
+                    event.turnId,
+                  )
+                : conversation,
+          ),
+        };
+      }
+      return {
+        ...state,
+        revision: event.revision,
+        projects: state.projects.map((project) =>
+          project.id === event.projectId && event.conversationId
+            ? upsertConversation(
+                project,
+                event.conversationId,
+                (conversation) =>
+                  appendConversationMessageText(
+                    conversation,
+                    itemId,
+                    delta,
+                    event.turnId,
+                  ),
+              )
+            : project,
+        ),
+      };
+    }
     case "conversation.tokenUsage.changed":
       if (event.sessionId && event.conversationId) {
         return {
@@ -174,11 +335,14 @@ export function applyCoordinatorEvent(
         revision: event.revision,
         projects: state.projects.map((project) =>
           project.id === event.projectId && event.conversationId
-            ? upsertConversation(project, event.conversationId, (conversation) =>
-                updateConversationTokenUsage(
-                  conversation,
-                  event.latestTokenUsage,
-                ),
+            ? upsertConversation(
+                project,
+                event.conversationId,
+                (conversation) =>
+                  updateConversationTokenUsage(
+                    conversation,
+                    event.latestTokenUsage,
+                  ),
               )
             : project,
         ),

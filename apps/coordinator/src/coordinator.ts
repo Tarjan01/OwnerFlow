@@ -34,6 +34,8 @@ import type {
   OwnerSyncResult,
   SystemSettingsSnapshot,
   ProjectMemoryDocumentResponse,
+  ProjectDevelopmentStage,
+  UpdateProjectDevelopmentStageResponse,
   ProjectResourceContentRequest,
   ProjectResourceListingResponse,
   PromptCatalogEntry,
@@ -62,6 +64,7 @@ import type {
   ResumeTemporarySessionRequest,
   ResumeTemporarySessionResponse,
   TemporarySession,
+  TemporarySessionTurnState,
   UpdateOwnerModelRequest,
   UpdateOwnerModelResponse,
   TimelineActionItem,
@@ -82,7 +85,7 @@ import type {
   UpdateApprovalRulesResponse,
   WorkerApprovalRenderDiagnostic,
 } from "@ownerflow/shared";
-import { workerNameKey } from "@ownerflow/shared";
+import { isProjectDevelopmentStage, workerNameKey } from "@ownerflow/shared";
 import type {
   PersistedCompactionMarkerV1,
   PersistedOwnerDeletionV1,
@@ -126,6 +129,11 @@ import {
   ownerContextEntries,
   ownerTemporaryDocumentsContextEntry,
 } from "./owner/applicationContext";
+import {
+  ProjectDevelopmentStageDeliveryCache,
+  ProjectDevelopmentStageOrdering,
+  type ProjectDevelopmentStageSelection,
+} from "./project/developmentStage";
 import { MCP_SERVER_NAME } from "./mcp/constants";
 import {
   ContextService,
@@ -181,6 +189,7 @@ import {
   createMessageDraft,
   mergeMcpActivityItems,
   rebuildConversationMessages,
+  sameSnapshotTimelineItem,
   updateTimelineItem,
   upsertTimelineItem,
 } from "./messaging/conversation";
@@ -412,6 +421,15 @@ interface PendingSendOperationRecord {
 
 type ProjectOperationWaiter = ProjectOperationHandle;
 
+interface ProjectStageDispatch {
+  projectId: string;
+  threadId: string;
+  current: ProjectDevelopmentStageSelection;
+  generation: number;
+  context: PersistedUserMessageAttemptV1["additionalContext"];
+  release: () => void;
+}
+
 interface OwnerTurnWaiter {
   projectId: string;
   ownerId: string;
@@ -511,6 +529,10 @@ export class Coordinator {
   private readonly temporaryDocumentStore: TemporaryDocumentStore;
   private readonly settingsService: SettingsService;
   private readonly approvalRulesCatalog: ApprovalRulesCatalog;
+  private readonly projectDevelopmentStageDeliveryCache =
+    new ProjectDevelopmentStageDeliveryCache();
+  private readonly projectDevelopmentStageOrdering =
+    new ProjectDevelopmentStageOrdering();
   private readonly contextService: ContextService;
   private readonly temporarySessionController: TemporarySessionController;
   private readonly projectLifecycleController: ProjectLifecycleController;
@@ -1791,6 +1813,8 @@ export class Coordinator {
                 ? { ...appended, turnId }
                 : appended;
             },
+            delta,
+            turnId,
           );
         },
         updateFileChange: (projectId, conversationId, itemId, changes) => {
@@ -1880,6 +1904,7 @@ export class Coordinator {
               item.kind === "activity" && item.activityType === "mcpTool"
                 ? appendMcpActivityProgress(item, delta)
                 : appendText(item, delta),
+            delta,
           ),
         updateFileChange: (sessionId, itemId, changes) =>
           this.temporarySessionController.updateFileChange(sessionId, {
@@ -3357,9 +3382,23 @@ export class Coordinator {
   private completeAutomaticCompaction(
     identity: AutomaticCompactionIdentity,
   ): void {
-    this.completedAutomaticCompactionItems.add(
-      this.automaticCompactionItemKey(identity),
+    const itemKey = this.automaticCompactionItemKey(identity);
+    if (this.completedAutomaticCompactionItems.has(itemKey)) {
+      return;
+    }
+    const record = this.automaticCompactionsByTarget.get(
+      this.automaticCompactionTargetKey(identity.target),
     );
+    const matchesRecord = Boolean(
+      record &&
+      record.threadId === identity.threadId &&
+      record.turnId === identity.turnId &&
+      record.itemId === identity.itemId,
+    );
+    if (matchesRecord && identity.target.kind === "agent") {
+      this.invalidateProjectDevelopmentStageStart(identity.threadId);
+    }
+    this.completedAutomaticCompactionItems.add(itemKey);
     this.clearAutomaticCompactionRecord(
       identity.target,
       (record) =>
@@ -3372,6 +3411,14 @@ export class Coordinator {
   private completeAutomaticCompactionTurn(
     identity: AutomaticCompactionTerminalIdentity,
   ): void {
+    const turnKey = this.automaticCompactionTurnKey(
+      identity.target,
+      identity.threadId,
+      identity.turnId,
+    );
+    if (this.completedAutomaticCompactionTurns.has(turnKey)) {
+      return;
+    }
     const record = this.automaticCompactionsByTarget.get(
       this.automaticCompactionTargetKey(identity.target),
     );
@@ -3383,13 +3430,15 @@ export class Coordinator {
     ) {
       return;
     }
-    this.completedAutomaticCompactionTurns.add(
-      this.automaticCompactionTurnKey(
-        identity.target,
-        identity.threadId,
-        identity.turnId,
-      ),
-    );
+    if (
+      record &&
+      record.threadId === identity.threadId &&
+      record.turnId === identity.turnId &&
+      identity.target.kind === "agent"
+    ) {
+      this.invalidateProjectDevelopmentStageStart(identity.threadId);
+    }
+    this.completedAutomaticCompactionTurns.add(turnKey);
     if (identity.itemId !== undefined) {
       this.completedAutomaticCompactionItems.add(
         [
@@ -4442,6 +4491,10 @@ export class Coordinator {
       replaceTemporarySessions: (sessions) =>
         this.setTemporarySessions(sessions),
       emitTemporarySession: (sessionId) => this.emitTemporarySession(sessionId),
+      emitTemporaryTurnUpdate: (sessionId, items) =>
+        this.emitTemporaryTurnUpdate(sessionId, items),
+      emitTemporaryHistoryReplaced: (sessionId) =>
+        this.emitTemporaryHistoryReplaced(sessionId),
       updateTemporarySession: (sessionId, patch, emit = true) =>
         this.updateTemporarySession(
           sessionId,
@@ -4485,8 +4538,8 @@ export class Coordinator {
         this.upsertTemporaryConversationItem(sessionId, item),
       projectUserMessageEcho: (sessionId, item) =>
         this.projectTemporaryMessageEcho(sessionId, item),
-      updateTemporaryConversationItem: (sessionId, itemId, updater) =>
-        this.updateTemporaryConversationItem(sessionId, itemId, updater),
+      updateTemporaryConversationItem: (sessionId, itemId, updater, delta) =>
+        this.updateTemporaryConversationItem(sessionId, itemId, updater, delta),
       removeTemporaryConversationItem: (sessionId, itemId) =>
         this.removeTemporaryConversationItem(sessionId, itemId),
       emitTemporaryActionResolved: (sessionId, conversationId, actionId) =>
@@ -4768,6 +4821,46 @@ export class Coordinator {
     });
   }
 
+  private emitTemporaryTurnUpdate(
+    sessionId: string,
+    items: readonly TimelineItem[],
+  ): void {
+    const session = this.findTemporarySessionById(sessionId);
+    if (!session || items.length === 0) {
+      return;
+    }
+    const temporarySession: TemporarySessionTurnState = {
+      id: session.id,
+      open: session.open,
+      status: session.status,
+      activeTurnId: session.activeTurnId ?? null,
+      runtimeError: session.runtimeError ?? null,
+      updatedAt: session.updatedAt,
+    };
+    const revision = this.nextRevision();
+    this.state = { ...this.state, revision };
+    this.emit({
+      revision,
+      type: "turn.updated",
+      sessionId,
+      conversationId: session.conversation.id,
+      temporarySession,
+      items: [...items],
+      removedItemIds: [],
+    });
+  }
+
+  private emitTemporaryHistoryReplaced(sessionId: string): void {
+    const session = this.findTemporarySessionById(sessionId);
+    if (!session) {
+      return;
+    }
+    this.emitConversationHistoryReplaced({
+      sessionId,
+      conversationId: session.conversation.id,
+    });
+  }
+
   private updateTemporarySession(
     sessionId: string,
     updater: (session: TemporarySession) => TemporarySession,
@@ -4850,6 +4943,7 @@ export class Coordinator {
     sessionId: string,
     itemId: string,
     updater: (item: TimelineItem) => TimelineItem,
+    delta?: string,
   ): TimelineItem | undefined {
     let nextItem: TimelineItem | undefined;
     this.updateTemporarySession(
@@ -4870,14 +4964,25 @@ export class Coordinator {
     );
     const session = this.findTemporarySessionById(sessionId);
     if (session && nextItem) {
-      this.emit({
-        revision: this.state.revision,
-        type:
-          nextItem.kind === "action" ? "action.changed" : "timeline.upserted",
-        sessionId,
-        conversationId: session.conversation.id,
-        item: nextItem,
-      });
+      if (nextItem.kind === "message" && delta !== undefined) {
+        this.emit({
+          revision: this.state.revision,
+          type: "timeline.delta",
+          sessionId,
+          conversationId: session.conversation.id,
+          itemId,
+          delta,
+        });
+      } else {
+        this.emit({
+          revision: this.state.revision,
+          type:
+            nextItem.kind === "action" ? "action.changed" : "timeline.upserted",
+          sessionId,
+          conversationId: session.conversation.id,
+          item: nextItem,
+        });
+      }
     }
     return nextItem;
   }
@@ -6646,6 +6751,58 @@ export class Coordinator {
     return artifactStorageConfigForProject(project);
   }
 
+  async setProjectDevelopmentStage(
+    projectId: string,
+    developmentStage: ProjectDevelopmentStage | null,
+  ): Promise<UpdateProjectDevelopmentStageResponse> {
+    this.assertRuntimeAcceptingRequests();
+    if (
+      developmentStage !== null &&
+      !isProjectDevelopmentStage(developmentStage)
+    ) {
+      throw new Error("Development stage is invalid");
+    }
+
+    const operation = this.beginProjectOperation(projectId);
+    const releaseStageOrdering =
+      await this.projectDevelopmentStageOrdering.acquire(projectId);
+    try {
+      this.assertProjectLifecycleAllowsMutation(projectId);
+      const persistedProject = this.persistedState.projects.find(
+        (entry) => entry.id === projectId,
+      );
+      const currentProject = findProjectById(this.state.projects, projectId);
+      if (!persistedProject || !currentProject) {
+        throw new ArtifactProjectNotFoundError();
+      }
+
+      await this.persistStateUpdate((state) => ({
+        ...state,
+        projects: state.projects.map((project) =>
+          project.id === projectId ? { ...project, developmentStage } : project,
+        ),
+      }));
+
+      const latestProject =
+        findProjectById(this.state.projects, projectId) ?? currentProject;
+      const nextProject = { ...latestProject, developmentStage };
+      this.state = {
+        ...this.state,
+        projects: updateProject(
+          this.state.projects,
+          projectId,
+          () => nextProject,
+        ),
+        revision: this.nextRevision(),
+      };
+      this.emitProject(projectId);
+      return { developmentStage };
+    } finally {
+      releaseStageOrdering();
+      this.finishProjectOperation(operation);
+    }
+  }
+
   async setProjectArtifactStorageMode(
     projectId: string,
     mode: ArtifactStorageMode,
@@ -6884,14 +7041,91 @@ export class Coordinator {
     );
   }
 
+  private async prepareProjectDevelopmentStageContext(input: {
+    projectId: string;
+    threadId: string;
+    stageUpdateId: string;
+  }): Promise<ProjectStageDispatch | undefined> {
+    const release = await this.projectDevelopmentStageOrdering.acquire(
+      input.projectId,
+    );
+    const current = findProjectById(
+      this.state.projects,
+      input.projectId,
+    )?.developmentStage;
+    const generation = this.projectDevelopmentStageDeliveryCache.captureStart(
+      input.threadId,
+    );
+    return {
+      projectId: input.projectId,
+      threadId: input.threadId,
+      current,
+      generation,
+      release,
+      context:
+        this.projectDevelopmentStageDeliveryCache.contextForFreshTurnStart({
+          threadId: input.threadId,
+          current,
+          stageUpdateId: input.stageUpdateId,
+        }),
+    };
+  }
+
+  private async sendWithProjectStage(
+    stage: ProjectStageDispatch | undefined,
+    send: (onSubmitted: () => void) => Promise<unknown>,
+  ): Promise<unknown> {
+    if (!stage) return send(() => undefined);
+    let submitted = false;
+    const onSubmitted = () => {
+      if (submitted) {
+        return;
+      }
+      submitted = true;
+      stage.release();
+    };
+    try {
+      const result = await send(onSubmitted);
+      if (getString(getRecord(getRecord(result)?.turn)?.id)) {
+        this.projectDevelopmentStageDeliveryCache.recordAcceptedStart(
+          stage.threadId,
+          stage.current,
+          stage.generation,
+        );
+      } else {
+        this.invalidateProjectDevelopmentStageStart(stage.threadId);
+      }
+      return result;
+    } catch (error) {
+      if (
+        error instanceof AppServerRequestError &&
+        error.requestOutcome === "uncertain"
+      ) {
+        this.invalidateProjectDevelopmentStageStart(stage.threadId);
+      }
+      throw error;
+    } finally {
+      if (!submitted) {
+        stage.release();
+      }
+    }
+  }
+
+  private invalidateProjectDevelopmentStageStart(threadId: string): void {
+    this.projectDevelopmentStageDeliveryCache.invalidateUncertainStart(
+      threadId,
+    );
+  }
+
   private async dispatchOwnerMessageWithContext(
     record: PersistedQueuedMessageV1 & { projectId: string; threadId: string },
     dispatch: (
-      additionalContext: JsonRecord | undefined,
+      additionalContext: PersistedUserMessageAttemptV1["additionalContext"],
       cycle: number,
       persistAttempt?: () => Promise<void>,
-    ) => () => Promise<unknown>,
+    ) => (onSubmitted: () => void) => Promise<unknown>,
     queuedBatch?: QueuedMessageBatchDispatch,
+    stageUpdateId?: string,
   ): Promise<unknown> {
     const persistedOwner = () =>
       this.persistedState.projects
@@ -6931,126 +7165,43 @@ export class Coordinator {
         };
       }
       const frozenSnapshot = snapshot;
-      let additionalContext:
-        Record<string, { kind: "application"; value: string }> | undefined;
-      let nextLifecycle: PersistedOwnerContextLifecycleV1 | undefined;
-      const selectedMemberIds = new Set(
-        queuedBatch?.members.map((member) => member.clientUserMessageId) ?? [],
-      );
-      const bindingMessageId =
-        owner.contextLifecycle?.snapshot?.clientUserMessageId;
-      const contextMemberId = queuedBatch
-        ? bindingMessageId
-          ? selectedMemberIds.has(bindingMessageId)
-            ? bindingMessageId
-            : undefined
-          : queuedBatch.members[0]?.clientUserMessageId
-        : bindingMessageId === undefined ||
-            bindingMessageId === record.clientUserMessageId
-          ? record.clientUserMessageId
-          : undefined;
-      if (contextMemberId) {
-        const contextValues = (
-          owner.contextLifecycle?.snapshot ?? frozenSnapshot
-        ).values;
-        additionalContext = ownerContextEntries(contextValues);
-        if (
-          !contextValues.some((value) =>
-            value.includes(
-              `Temporary document directory: ${temporaryDocumentsPath}`,
-            ),
-          )
-        ) {
-          additionalContext = {
-            ...additionalContext,
-            ...ownerTemporaryDocumentsContextEntry(
-              temporaryDocumentsPath,
-              cycle,
-            ),
-          };
-        }
-      }
-      if (queuedBatch && !bindingMessageId && contextMemberId) {
-        nextLifecycle = {
-          cycle,
-          snapshot: {
-            ...(owner.contextLifecycle?.snapshot ?? frozenSnapshot),
-            clientUserMessageId: contextMemberId,
-          },
-        };
-      }
-
-      const persistAttempt = queuedBatch
-        ? async (): Promise<void> => {
-            const first = queuedBatch.members[0];
-            if (!first) throw new Error("Queued message batch is empty");
-            const attempt: PersistedUserMessageAttemptV1 = {
-              version: 1,
-              wireRequestId: queuedBatch.wireRequestId,
-              targetKind: first.targetKind,
-              targetId: first.targetId,
-              ...(first.projectId ? { projectId: first.projectId } : {}),
-              conversationId: first.conversationId,
+      let stage: ProjectStageDispatch | undefined;
+      try {
+        stage = stageUpdateId
+          ? await this.prepareProjectDevelopmentStageContext({
+              projectId: record.projectId,
               threadId: record.threadId,
-              inputText: record.body,
-              ...(additionalContext ? { additionalContext } : {}),
-              members: queuedBatch.members.map((member) => ({
-                clientUserMessageId: member.clientUserMessageId,
-                body: member.body,
-                ...(member.sender ? { sender: member.sender } : {}),
-                dispatchMode: member.dispatchMode,
-                ...(member.requestedDispatchMode
-                  ? { requestedDispatchMode: member.requestedDispatchMode }
-                  : {}),
-                ...(member.artifactReferences
-                  ? { artifactReferences: [...member.artifactReferences] }
-                  : {}),
-                createdAt: member.createdAt,
-              })),
-              createdAt: nowIso(this.now),
-            };
-            const persisted = await queuedBatch.persistPreparedAttempt(
-              attempt,
-              {
-                projectId: record.projectId,
-                ownerId: record.targetId,
-                threadId: record.threadId,
-                cycle,
-                expectedBindingMessageId: bindingMessageId,
-                ...(nextLifecycle ? { nextLifecycle } : {}),
-              },
-            );
-            if (!persisted) {
-              throw new Error("Owner context changed before batch dispatch");
-            }
-          }
-        : undefined;
-      if (!queuedBatch) {
-        await this.persistStateUpdate((state) => {
-          const project = state.projects.find(
-            (entry) => entry.id === record.projectId,
-          );
-          const currentOwner = project?.owners.find(
-            (entry) => entry.id === record.targetId,
-          );
-          if (!currentOwner || currentOwner.threadId !== record.threadId) {
-            throw new Error("Persisted Owner thread is not available");
-          }
-          if ((currentOwner.contextLifecycle?.cycle ?? 0) !== cycle) {
-            return state;
-          }
-          const currentSnapshot = currentOwner.contextLifecycle?.snapshot;
-          const directSnapshot = currentSnapshot ?? frozenSnapshot;
+              stageUpdateId,
+            })
+          : undefined;
+        let additionalContext = stage?.context;
+        let nextLifecycle: PersistedOwnerContextLifecycleV1 | undefined;
+        const selectedMemberIds = new Set(
+          queuedBatch?.members.map((member) => member.clientUserMessageId) ??
+            [],
+        );
+        const bindingMessageId =
+          owner.contextLifecycle?.snapshot?.clientUserMessageId;
+        const contextMemberId = queuedBatch
+          ? bindingMessageId
+            ? selectedMemberIds.has(bindingMessageId)
+              ? bindingMessageId
+              : undefined
+            : queuedBatch.members[0]?.clientUserMessageId
+          : bindingMessageId === undefined ||
+              bindingMessageId === record.clientUserMessageId
+            ? record.clientUserMessageId
+            : undefined;
+        if (contextMemberId) {
+          const contextValues = (
+            owner.contextLifecycle?.snapshot ?? frozenSnapshot
+          ).values;
+          additionalContext = {
+            ...ownerContextEntries(contextValues),
+            ...(additionalContext ?? {}),
+          };
           if (
-            directSnapshot.clientUserMessageId &&
-            directSnapshot.clientUserMessageId !== record.clientUserMessageId
-          ) {
-            additionalContext = undefined;
-            return state;
-          }
-          additionalContext = ownerContextEntries(directSnapshot.values);
-          if (
-            !directSnapshot.values.some((value) =>
+            !contextValues.some((value) =>
               value.includes(
                 `Temporary document directory: ${temporaryDocumentsPath}`,
               ),
@@ -7064,111 +7215,217 @@ export class Coordinator {
               ),
             };
           }
+        }
+        if (queuedBatch && !bindingMessageId && contextMemberId) {
           nextLifecycle = {
             cycle,
             snapshot: {
-              ...directSnapshot,
-              clientUserMessageId: record.clientUserMessageId,
+              ...(owner.contextLifecycle?.snapshot ?? frozenSnapshot),
+              clientUserMessageId: contextMemberId,
             },
           };
-          return {
-            ...state,
-            projects: state.projects.map((entry) =>
-              entry.id === record.projectId
-                ? {
-                    ...entry,
-                    owners: entry.owners.map((entryOwner) =>
-                      entryOwner.id === record.targetId
-                        ? {
-                            ...entryOwner,
-                            contextLifecycle: nextLifecycle,
-                          }
-                        : entryOwner,
-                    ),
-                  }
-                : entry,
-            ),
-            queuedMessages: state.queuedMessages?.some(
-              (entry) =>
-                entry.clientUserMessageId === record.clientUserMessageId,
-            )
-              ? state.queuedMessages
-              : [
-                  ...(state.queuedMessages ?? []),
-                  { ...record, outcomeUnknown: true },
-                ],
-            ...(additionalContext
-              ? {
-                  userMessageAttempts: [
-                    ...(state.userMessageAttempts ?? []),
-                    {
-                      version: 1,
-                      wireRequestId: record.clientUserMessageId,
-                      targetKind: "agent",
-                      targetId: record.targetId,
-                      projectId: record.projectId,
-                      conversationId: record.conversationId,
-                      threadId: record.threadId,
-                      inputText: this.messageBodyForAgent(
-                        record.body,
-                        record.sender,
+        }
+
+        const persistAttempt = queuedBatch
+          ? async (): Promise<void> => {
+              const first = queuedBatch.members[0];
+              if (!first) throw new Error("Queued message batch is empty");
+              const attempt: PersistedUserMessageAttemptV1 = {
+                version: 1,
+                wireRequestId: queuedBatch.wireRequestId,
+                targetKind: first.targetKind,
+                targetId: first.targetId,
+                ...(first.projectId ? { projectId: first.projectId } : {}),
+                conversationId: first.conversationId,
+                threadId: record.threadId,
+                inputText: record.body,
+                ...(additionalContext ? { additionalContext } : {}),
+                members: queuedBatch.members.map((member) => ({
+                  clientUserMessageId: member.clientUserMessageId,
+                  body: member.body,
+                  ...(member.sender ? { sender: member.sender } : {}),
+                  dispatchMode: member.dispatchMode,
+                  ...(member.requestedDispatchMode
+                    ? { requestedDispatchMode: member.requestedDispatchMode }
+                    : {}),
+                  ...(member.artifactReferences
+                    ? { artifactReferences: [...member.artifactReferences] }
+                    : {}),
+                  createdAt: member.createdAt,
+                })),
+                createdAt: nowIso(this.now),
+              };
+              const persisted = await queuedBatch.persistPreparedAttempt(
+                attempt,
+                {
+                  projectId: record.projectId,
+                  ownerId: record.targetId,
+                  threadId: record.threadId,
+                  cycle,
+                  expectedBindingMessageId: bindingMessageId,
+                  ...(nextLifecycle ? { nextLifecycle } : {}),
+                },
+              );
+              if (!persisted) {
+                throw new Error("Owner context changed before batch dispatch");
+              }
+            }
+          : undefined;
+        if (!queuedBatch) {
+          await this.persistStateUpdate((state) => {
+            const project = state.projects.find(
+              (entry) => entry.id === record.projectId,
+            );
+            const currentOwner = project?.owners.find(
+              (entry) => entry.id === record.targetId,
+            );
+            if (!currentOwner || currentOwner.threadId !== record.threadId) {
+              throw new Error("Persisted Owner thread is not available");
+            }
+            if ((currentOwner.contextLifecycle?.cycle ?? 0) !== cycle) {
+              return state;
+            }
+            const currentSnapshot = currentOwner.contextLifecycle?.snapshot;
+            const directSnapshot = currentSnapshot ?? frozenSnapshot;
+            if (
+              directSnapshot.clientUserMessageId &&
+              directSnapshot.clientUserMessageId !== record.clientUserMessageId
+            ) {
+              additionalContext = stage?.context;
+              return state;
+            }
+            additionalContext = {
+              ...ownerContextEntries(directSnapshot.values),
+              ...(additionalContext ?? {}),
+            };
+            if (
+              !directSnapshot.values.some((value) =>
+                value.includes(
+                  `Temporary document directory: ${temporaryDocumentsPath}`,
+                ),
+              )
+            ) {
+              additionalContext = {
+                ...additionalContext,
+                ...ownerTemporaryDocumentsContextEntry(
+                  temporaryDocumentsPath,
+                  cycle,
+                ),
+              };
+            }
+            nextLifecycle = {
+              cycle,
+              snapshot: {
+                ...directSnapshot,
+                clientUserMessageId: record.clientUserMessageId,
+              },
+            };
+            return {
+              ...state,
+              projects: state.projects.map((entry) =>
+                entry.id === record.projectId
+                  ? {
+                      ...entry,
+                      owners: entry.owners.map((entryOwner) =>
+                        entryOwner.id === record.targetId
+                          ? {
+                              ...entryOwner,
+                              contextLifecycle: nextLifecycle,
+                            }
+                          : entryOwner,
                       ),
-                      additionalContext,
-                      members: [
-                        {
-                          clientUserMessageId: record.clientUserMessageId,
-                          body: record.body,
-                          ...(record.sender ? { sender: record.sender } : {}),
-                          dispatchMode: record.dispatchMode,
-                          ...(record.requestedDispatchMode
-                            ? {
-                                requestedDispatchMode:
-                                  record.requestedDispatchMode,
-                              }
-                            : {}),
-                          ...(record.artifactReferences
-                            ? {
-                                artifactReferences: [
-                                  ...record.artifactReferences,
-                                ],
-                              }
-                            : {}),
-                          createdAt: record.createdAt,
-                        },
-                      ],
-                      createdAt: nowIso(this.now),
-                    },
+                    }
+                  : entry,
+              ),
+              queuedMessages: state.queuedMessages?.some(
+                (entry) =>
+                  entry.clientUserMessageId === record.clientUserMessageId,
+              )
+                ? state.queuedMessages
+                : [
+                    ...(state.queuedMessages ?? []),
+                    { ...record, outcomeUnknown: true },
                   ],
-                }
-              : {}),
-          };
-        }, true);
-      }
-      if (queuedBatch) {
+              ...(additionalContext
+                ? {
+                    userMessageAttempts: [
+                      ...(state.userMessageAttempts ?? []),
+                      {
+                        version: 1,
+                        wireRequestId: record.clientUserMessageId,
+                        targetKind: "agent",
+                        targetId: record.targetId,
+                        projectId: record.projectId,
+                        conversationId: record.conversationId,
+                        threadId: record.threadId,
+                        inputText: this.messageBodyForAgent(
+                          record.body,
+                          record.sender,
+                        ),
+                        additionalContext,
+                        members: [
+                          {
+                            clientUserMessageId: record.clientUserMessageId,
+                            body: record.body,
+                            ...(record.sender ? { sender: record.sender } : {}),
+                            dispatchMode: record.dispatchMode,
+                            ...(record.requestedDispatchMode
+                              ? {
+                                  requestedDispatchMode:
+                                    record.requestedDispatchMode,
+                                }
+                              : {}),
+                            ...(record.artifactReferences
+                              ? {
+                                  artifactReferences: [
+                                    ...record.artifactReferences,
+                                  ],
+                                }
+                              : {}),
+                            createdAt: record.createdAt,
+                          },
+                        ],
+                        createdAt: nowIso(this.now),
+                      },
+                    ],
+                  }
+                : {}),
+            };
+          }, true);
+        }
+        if (queuedBatch) {
+          await this.compactionController.waitForCompletionWrites(
+            record.targetId,
+            record.threadId,
+          );
+          const currentOwner = persistedOwner();
+          if (
+            (currentOwner?.contextLifecycle?.cycle ?? 0) !== cycle ||
+            currentOwner?.contextLifecycle?.snapshot?.clientUserMessageId !==
+              bindingMessageId
+          ) {
+            stage?.release();
+            stage = undefined;
+            continue;
+          }
+          const send = dispatch(additionalContext, cycle, persistAttempt);
+          return await this.sendWithProjectStage(stage, send);
+        }
+        const send = dispatch(additionalContext, cycle);
         await this.compactionController.waitForCompletionWrites(
           record.targetId,
           record.threadId,
         );
-        const currentOwner = persistedOwner();
-        if (
-          (currentOwner?.contextLifecycle?.cycle ?? 0) !== cycle ||
-          currentOwner?.contextLifecycle?.snapshot?.clientUserMessageId !==
-            bindingMessageId
-        ) {
+        if (persistedOwner()?.contextLifecycle?.cycle !== cycle) {
+          stage?.release();
+          stage = undefined;
           continue;
         }
-        const send = dispatch(additionalContext, cycle, persistAttempt);
-        return send();
+        return await this.sendWithProjectStage(stage, send);
+      } catch (error) {
+        stage?.release();
+        throw error;
       }
-      const send = dispatch(additionalContext, cycle);
-      await this.compactionController.waitForCompletionWrites(
-        record.targetId,
-        record.threadId,
-      );
-      if (persistedOwner()?.contextLifecycle?.cycle !== cycle) {
-        continue;
-      }
-      return send();
     }
   }
 
@@ -7360,48 +7617,79 @@ export class Coordinator {
         const method = operationMode === "steer" ? "turn/steer" : "turn/start";
         const dispatch =
           (
-            additionalContext: JsonRecord | undefined,
+            additionalContext: PersistedUserMessageAttemptV1["additionalContext"],
             _cycle: number,
             persistAttempt?: () => Promise<void>,
-          ): (() => Promise<unknown>) =>
-          async () => {
+          ): ((onSubmitted: () => void) => Promise<unknown>) =>
+          async (onSubmitted = () => undefined) => {
             this.assertProjectLifecycleAllowsMutation(currentProject.id);
-            if (persistAttempt) {
-              await persistAttempt();
-            } else {
-              const attempt: PersistedUserMessageAttemptV1 = {
-                version: 1,
-                wireRequestId: batch.wireRequestId,
-                targetKind: first.targetKind,
-                targetId: first.targetId,
-                ...(first.projectId ? { projectId: first.projectId } : {}),
-                conversationId: first.conversationId,
-                threadId: currentOwner.threadId,
-                inputText,
-                members: batch.members.map((member) => ({
-                  clientUserMessageId: member.clientUserMessageId,
-                  body: member.body,
-                  ...(member.sender ? { sender: member.sender } : {}),
-                  dispatchMode: member.dispatchMode,
-                  ...(member.requestedDispatchMode
-                    ? { requestedDispatchMode: member.requestedDispatchMode }
+            let workerStage: ProjectStageDispatch | undefined;
+            try {
+              workerStage =
+                currentOwner.kind === "worker" && operationMode === "start"
+                  ? await this.prepareProjectDevelopmentStageContext({
+                      projectId: currentProject.id,
+                      threadId: currentOwner.threadId!,
+                      stageUpdateId: batch.wireRequestId,
+                    })
+                  : undefined;
+              const requestAdditionalContext =
+                workerStage?.context ?? additionalContext;
+              if (persistAttempt) {
+                await persistAttempt();
+              } else {
+                const attempt: PersistedUserMessageAttemptV1 = {
+                  version: 1,
+                  wireRequestId: batch.wireRequestId,
+                  targetKind: first.targetKind,
+                  targetId: first.targetId,
+                  ...(first.projectId ? { projectId: first.projectId } : {}),
+                  conversationId: first.conversationId,
+                  threadId: currentOwner.threadId,
+                  inputText,
+                  ...(requestAdditionalContext
+                    ? { additionalContext: requestAdditionalContext }
                     : {}),
-                  ...(member.artifactReferences
-                    ? { artifactReferences: [...member.artifactReferences] }
-                    : {}),
-                  createdAt: member.createdAt,
-                })),
-                createdAt: nowIso(this.now),
-              };
-              const persisted = await batch.persistPreparedAttempt(attempt);
-              if (!persisted) {
-                throw new Error("Queued message batch changed before dispatch");
+                  members: batch.members.map((member) => ({
+                    clientUserMessageId: member.clientUserMessageId,
+                    body: member.body,
+                    ...(member.sender ? { sender: member.sender } : {}),
+                    dispatchMode: member.dispatchMode,
+                    ...(member.requestedDispatchMode
+                      ? { requestedDispatchMode: member.requestedDispatchMode }
+                      : {}),
+                    ...(member.artifactReferences
+                      ? { artifactReferences: [...member.artifactReferences] }
+                      : {}),
+                    createdAt: member.createdAt,
+                  })),
+                  createdAt: nowIso(this.now),
+                };
+                const persisted = await batch.persistPreparedAttempt(attempt);
+                if (!persisted) {
+                  throw new Error(
+                    "Queued message batch changed before dispatch",
+                  );
+                }
               }
+              return await this.sendWithProjectStage(
+                workerStage,
+                (stageSubmitted) => {
+                  const request = appServer.request(method, {
+                    ...params,
+                    ...(requestAdditionalContext
+                      ? { additionalContext: requestAdditionalContext }
+                      : {}),
+                  });
+                  onSubmitted();
+                  stageSubmitted();
+                  return request;
+                },
+              );
+            } catch (error) {
+              workerStage?.release();
+              throw error;
             }
-            return appServer.request(method, {
-              ...params,
-              ...(additionalContext ? { additionalContext } : {}),
-            });
           };
         const request = () =>
           currentOwner.kind === "owner"
@@ -7414,8 +7702,9 @@ export class Coordinator {
                 },
                 dispatch,
                 batch,
+                operationMode === "start" ? batch.wireRequestId : undefined,
               )
-            : dispatch(undefined, 0)();
+            : dispatch(undefined, 0)(() => undefined);
         const result = await request();
         const turnId =
           operationMode === "steer"
@@ -7913,12 +8202,27 @@ export class Coordinator {
           findProjectById(this.state.projects, project.id) ?? currentProject;
         currentOwner = findAgentById(currentProject, ownerId) ?? currentOwner;
       }
-      const dispatch = (
+      const dispatch = async (
         method: string,
         params: JsonRecord,
       ): Promise<unknown> => {
         if (currentOwner.kind !== "owner") {
-          return appServer.request(method, params);
+          if (method !== "turn/start" || !currentOwner.threadId) {
+            return appServer.request(method, params);
+          }
+          const stage = await this.prepareProjectDevelopmentStageContext({
+            projectId: currentProject.id,
+            threadId: currentOwner.threadId,
+            stageUpdateId: randomUUID(),
+          });
+          return this.sendWithProjectStage(stage, (onSubmitted) => {
+            const request = appServer.request(method, {
+              ...params,
+              ...(stage?.context ? { additionalContext: stage.context } : {}),
+            });
+            onSubmitted();
+            return request;
+          });
         }
         const threadId = currentOwner.threadId;
         if (!threadId) {
@@ -7945,14 +8249,18 @@ export class Coordinator {
           (additionalContext, cycle) => {
             ownerContextCycle = cycle;
             ownerContextThreadId = threadId;
-            return () => {
+            return (onSubmitted) => {
               this.assertProjectLifecycleAllowsMutation(currentProject.id);
-              return appServer.request(method, {
+              const request = appServer.request(method, {
                 ...params,
                 ...(additionalContext ? { additionalContext } : {}),
               });
+              onSubmitted();
+              return request;
             };
           },
+          undefined,
+          method === "turn/start" ? randomUUID() : undefined,
         );
       };
       let steerWorkerPermission: WorkerPermissionPolicy | undefined;
@@ -8670,6 +8978,10 @@ export class Coordinator {
       type: "project.upserted",
       project: nextProject,
     });
+    this.emitConversationHistoryReplaced({
+      projectId,
+      conversationId: owner.conversationId,
+    });
   }
 
   private applyTurnSnapshot(
@@ -8737,6 +9049,39 @@ export class Coordinator {
       expandMessage: (item) =>
         this.projectAgentMessageEcho(projectId, owner.conversationId, item),
     });
+    const nextConversation = findConversation(
+      snapshot.project,
+      owner.conversationId,
+    );
+    if (!nextConversation) {
+      return;
+    }
+    const previousItems = conversation.timelineItems ?? conversation.messages;
+    const nextItems =
+      nextConversation.timelineItems ?? nextConversation.messages;
+    const previousItemsById = new Map(
+      previousItems.map((item) => [item.id, item]),
+    );
+    const nextItemIds = new Set(nextItems.map((item) => item.id));
+    const items = nextItems.filter((item) => {
+      const previous = previousItemsById.get(item.id);
+      return (
+        previous === undefined || !sameSnapshotTimelineItem(previous, item)
+      );
+    });
+    const removedItemIds = previousItems
+      .filter((item) => !nextItemIds.has(item.id))
+      .map((item) => item.id);
+    const updatedAgent = snapshot.project.agents.find(
+      (agent) => agent.id === ownerId,
+    );
+    if (!updatedAgent) {
+      return;
+    }
+    const updatedWorker =
+      updatedAgent.kind === "worker"
+        ? snapshot.project.workers?.find((worker) => worker.id === ownerId)
+        : undefined;
     this.state = {
       ...this.state,
       projects: updateProject(
@@ -8756,8 +9101,13 @@ export class Coordinator {
     }
     this.emit({
       revision: this.state.revision,
-      type: "project.upserted",
-      project: snapshot.project,
+      type: "turn.updated",
+      projectId,
+      conversationId: owner.conversationId,
+      agent: updatedAgent,
+      ...(updatedWorker ? { worker: updatedWorker } : {}),
+      items,
+      removedItemIds,
     });
   }
 
@@ -8912,6 +9262,28 @@ export class Coordinator {
       return;
     }
 
+    const nextActiveTurnId = activeTurnId ?? currentOwner.activeTurnId;
+    const nextRuntimeError = preserveTerminalPersistenceFailure
+      ? terminalPersistenceFailure?.message
+      : currentOwner.kind === "worker" && currentOwner.runtimeError
+        ? currentOwner.runtimeError
+        : status === "Error" || status === "Recovery failed"
+          ? currentOwner.runtimeError
+          : undefined;
+    const currentWorker = project.workers?.find(
+      (worker) => worker.id === ownerId,
+    );
+    if (
+      currentOwner.status === status &&
+      currentOwner.activeTurnId === nextActiveTurnId &&
+      currentOwner.runtimeError === nextRuntimeError &&
+      (currentOwner.kind !== "worker" ||
+        !currentWorker ||
+        currentWorker.status === status)
+    ) {
+      return;
+    }
+
     const nextProjects = updateProject(
       this.state.projects,
       project.id,
@@ -8925,14 +9297,8 @@ export class Coordinator {
             ? {
                 ...agent,
                 status,
-                activeTurnId: activeTurnId ?? agent.activeTurnId,
-                runtimeError: preserveTerminalPersistenceFailure
-                  ? terminalPersistenceFailure?.message
-                  : currentOwner.kind === "worker" && currentOwner.runtimeError
-                    ? currentOwner.runtimeError
-                    : status === "Error" || status === "Recovery failed"
-                      ? agent.runtimeError
-                      : undefined,
+                activeTurnId: nextActiveTurnId,
+                runtimeError: nextRuntimeError,
               }
             : agent,
         ),
@@ -9259,6 +9625,23 @@ export class Coordinator {
     });
   }
 
+  private emitConversationHistoryReplaced(input: {
+    projectId?: string;
+    sessionId?: string;
+    conversationId: string;
+  }): void {
+    const scopedRevision = this.nextRevision();
+    this.state = { ...this.state, revision: scopedRevision };
+    this.emit({
+      revision: scopedRevision,
+      type: "conversation.historyReplaced",
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      conversationId: input.conversationId,
+      scopedRevision,
+    });
+  }
+
   private upsertConversationItem(
     projectId: string,
     conversationId: string,
@@ -9353,6 +9736,8 @@ export class Coordinator {
     conversationId: string,
     itemId: string,
     updater: (item: TimelineItem) => TimelineItem,
+    delta?: string,
+    turnId?: string,
   ): TimelineItem | undefined {
     let nextItem: TimelineItem | undefined;
 
@@ -9364,7 +9749,19 @@ export class Coordinator {
     );
 
     if (nextItem) {
-      this.emitConversationItem(projectId, conversationId, nextItem);
+      if (nextItem.kind === "message" && delta !== undefined) {
+        this.emit({
+          revision: this.state.revision,
+          type: "timeline.delta",
+          projectId,
+          conversationId,
+          itemId,
+          delta,
+          ...(turnId ? { turnId } : {}),
+        });
+      } else {
+        this.emitConversationItem(projectId, conversationId, nextItem);
+      }
     }
 
     return nextItem;
@@ -9392,6 +9789,9 @@ export class Coordinator {
                 entry.providerItemId === marker.itemId),
           );
           const advanceCycle = marker.completed && !existing?.completed;
+          if (advanceCycle) {
+            this.invalidateProjectDevelopmentStageStart(marker.threadId);
+          }
           return {
             ...project,
             owners: project.owners.map((owner) =>

@@ -1,11 +1,17 @@
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
-  Message,
   TimelineActionItem,
   TimelineItem,
   WorkerApprovalRenderDiagnostic,
 } from "../../../domain";
+import {
+  isPendingTimelineAction,
+  isQueuedTimelineMessage,
+  timelineHistoryItems,
+  TIMELINE_PAGE_SIZE,
+} from "../../../domain";
+import type { TimelinePageViewState } from "../../contentPaneTypes";
 import { reportWorkerApprovalRender } from "../../../coordinator";
 import { TimelineActionCard } from "../actions/TimelineActionCard";
 import { CommandApprovalCard } from "../actions/CommandApprovalCard";
@@ -13,7 +19,6 @@ import type { CommandApprovalAction, RespondAction } from "../actions/types";
 import { ActivityCard } from "./ActivityCard";
 import { MessageCard, type MessageAction } from "./MessageCard";
 
-export const TIMELINE_PAGE_SIZE = 256;
 export const QUEUE_PAGE_SIZE = 32;
 
 function ContextCompactionDivider() {
@@ -81,6 +86,9 @@ export function TimelineList({
   sendActionsDisabled = false,
   approvalOverlay,
   approvalDiagnosticContext,
+  serverPagingEnabled = false,
+  serverPage,
+  onRequestServerPage,
 }: {
   items: TimelineItem[];
   onRespondAction: RespondAction;
@@ -95,6 +103,12 @@ export function TimelineList({
     WorkerApprovalRenderDiagnostic,
     "projectId" | "agentId" | "conversationId" | "activeTurnId" | "agentStatus"
   >;
+  serverPagingEnabled?: boolean;
+  serverPage?: TimelinePageViewState;
+  onRequestServerPage?: (
+    pageIndex: number,
+    anchor?: { beforeItemId?: string; afterItemId?: string },
+  ) => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const approvalRef = useRef<HTMLDivElement | null>(null);
@@ -118,34 +132,83 @@ export function TimelineList({
           (item.status === "pending" || item.status === "responding"),
       )
     : undefined;
-  const queuedItems = items.filter(
-    (item): item is Message =>
-      item.kind === "message" &&
-      item.dispatchMode === "queue" &&
-      item.deliveryStatus !== "sent",
-  );
+  const queuedItems = items.filter(isQueuedTimelineMessage);
   const queuedItemIds = new Set(queuedItems.map((item) => item.id));
-  const historyItems = items.filter(
-    (item) =>
-      !queuedItemIds.has(item.id) &&
-      (!overlayAction || item.id !== overlayAction.id),
-  );
-  const pageCount = Math.max(
+  const pinnedActions = serverPagingEnabled
+    ? items.filter(
+        (item) =>
+          isPendingTimelineAction(item) && item.id !== overlayAction?.id,
+      )
+    : [];
+  const historyItems = serverPagingEnabled
+    ? timelineHistoryItems(items)
+    : items.filter(
+        (item) =>
+          !queuedItemIds.has(item.id) &&
+          (!overlayAction || item.id !== overlayAction.id),
+      );
+  const localPageCount = Math.max(
     1,
     Math.ceil(historyItems.length / TIMELINE_PAGE_SIZE),
   );
+  const serverPageCount = serverPage?.page?.pageCount ?? 1;
+  const serverPageCountEstimate = serverPage?.page
+    ? Math.ceil(
+        Math.max(
+          1,
+          (serverPageCount === 1
+            ? serverPage.page.items.length
+            : (serverPageCount - 1) * TIMELINE_PAGE_SIZE + 1) +
+            historyItems.length -
+            serverPage.page.items.length,
+        ) / TIMELINE_PAGE_SIZE,
+      )
+    : 1;
+  const pageCount = serverPagingEnabled
+    ? Math.max(serverPageCount, serverPageCountEstimate)
+    : localPageCount;
   const currentPageIndex = Math.min(pageIndex, pageCount - 1);
+  const selectedPageIndex = serverPagingEnabled
+    ? Math.min(serverPage?.pageIndex ?? 0, pageCount - 1)
+    : currentPageIndex;
+  const navigationPageIndex = serverPagingEnabled
+    ? selectedPageIndex
+    : currentPageIndex;
   const pageStart = Math.max(
     0,
     historyItems.length - (currentPageIndex + 1) * TIMELINE_PAGE_SIZE,
   );
   const pageEnd = historyItems.length - currentPageIndex * TIMELINE_PAGE_SIZE;
   const pagedItems = historyItems.slice(pageStart, pageEnd);
-  const visibleItems = anchoredHistoryIds
-    ? anchoredHistoryIds
+  const serverVisibleHistoryItems = serverPage?.page
+    ? serverPage.pageIndex === 0
+      ? historyItems.slice(-TIMELINE_PAGE_SIZE)
+      : serverPage.itemIds
+          .map((id) => historyItems.find((item) => item.id === id))
+          .filter((item): item is TimelineItem => item !== undefined)
+    : [];
+  const visibleHistoryIds = new Set(
+    serverVisibleHistoryItems.map((item) => item.id),
+  );
+  const serverVisiblePinnedItems = serverPage?.page
+    ? (serverPage.pinnedActionIds ?? [])
         .map((id) => historyItems.find((item) => item.id === id))
-        .filter((item): item is TimelineItem => item !== undefined)
-    : pagedItems;
+        .filter(
+          (item): item is TimelineItem =>
+            item !== undefined && !visibleHistoryIds.has(item.id),
+        )
+    : [];
+  const serverVisibleItems = [
+    ...serverVisibleHistoryItems,
+    ...serverVisiblePinnedItems,
+  ];
+  const visibleItems = serverPagingEnabled
+    ? serverVisibleItems
+    : anchoredHistoryIds
+      ? anchoredHistoryIds
+          .map((id) => historyItems.find((item) => item.id === id))
+          .filter((item): item is TimelineItem => item !== undefined)
+      : pagedItems;
   const queuePageCount = Math.max(
     1,
     Math.ceil(queuedItems.length / QUEUE_PAGE_SIZE),
@@ -157,15 +220,34 @@ export function TimelineList({
   );
 
   useEffect(() => {
-    if (pageIndex !== currentPageIndex) {
+    if (!serverPagingEnabled && pageIndex !== currentPageIndex) {
       setPageIndex(currentPageIndex);
     }
-  }, [currentPageIndex, pageIndex]);
+  }, [currentPageIndex, pageIndex, serverPagingEnabled]);
+
+  useEffect(() => {
+    if (
+      serverPagingEnabled &&
+      !serverPage?.page &&
+      !serverPage?.loading &&
+      !serverPage?.error
+    ) {
+      onRequestServerPage?.(serverPage?.pageIndex ?? 0);
+    }
+  }, [
+    onRequestServerPage,
+    serverPage?.error,
+    serverPage?.loading,
+    serverPage?.page,
+    serverPage?.pageIndex,
+    serverPagingEnabled,
+  ]);
 
   useLayoutEffect(() => {
     const historyGrew = historyItems.length > previousHistoryLengthRef.current;
-    const pageStayedPut = previousHistoryPageRef.current === currentPageIndex;
+    const pageStayedPut = previousHistoryPageRef.current === selectedPageIndex;
     if (
+      !serverPagingEnabled &&
       historyGrew &&
       pageStayedPut &&
       currentPageIndex > 0 &&
@@ -175,9 +257,16 @@ export function TimelineList({
       setAnchoredHistoryIds(previousVisibleHistoryIdsRef.current);
     }
     previousHistoryLengthRef.current = historyItems.length;
-    previousHistoryPageRef.current = currentPageIndex;
+    previousHistoryPageRef.current = selectedPageIndex;
     previousVisibleHistoryIdsRef.current = visibleItems.map((item) => item.id);
-  }, [anchoredHistoryIds, currentPageIndex, historyItems, visibleItems]);
+  }, [
+    anchoredHistoryIds,
+    currentPageIndex,
+    historyItems,
+    selectedPageIndex,
+    serverPagingEnabled,
+    visibleItems,
+  ]);
 
   useEffect(() => {
     if (queuePageIndex !== currentQueuePageIndex) {
@@ -200,19 +289,22 @@ export function TimelineList({
       stickToBottomRef.current = true;
       setAnchoredHistoryIds(null);
       setPageIndex(0);
-      if (currentPageIndex !== 0) {
+      if (serverPagingEnabled && selectedPageIndex !== 0) {
+        onRequestServerPage?.(0);
+      }
+      if (navigationPageIndex !== 0) {
         return;
       }
     }
 
-    if (previousPageRef.current !== currentPageIndex) {
-      previousPageRef.current = currentPageIndex;
+    if (previousPageRef.current !== navigationPageIndex) {
+      previousPageRef.current = navigationPageIndex;
       stickToBottomRef.current = false;
       element.scrollTop = 0;
       return;
     }
 
-    if (!stickToBottomRef.current || currentPageIndex !== 0) {
+    if (!stickToBottomRef.current || navigationPageIndex !== 0) {
       return;
     }
 
@@ -221,7 +313,15 @@ export function TimelineList({
     } else {
       element.scrollTop = element.scrollHeight;
     }
-  }, [currentPageIndex, followLatestSendId, items, showWorkingIndicator]);
+  }, [
+    followLatestSendId,
+    items,
+    navigationPageIndex,
+    onRequestServerPage,
+    selectedPageIndex,
+    serverPagingEnabled,
+    showWorkingIndicator,
+  ]);
 
   useLayoutEffect(() => {
     const context = approvalDiagnosticContext;
@@ -270,12 +370,38 @@ export function TimelineList({
   }, [approvalDiagnosticContext, approvalOverlay, overlayAction]);
 
   const goToOlderPage = () => {
+    if (serverPagingEnabled) {
+      const oldestItem = serverVisibleHistoryItems[0];
+      onRequestServerPage?.(
+        selectedPageIndex + 1,
+        oldestItem ? { beforeItemId: oldestItem.id } : undefined,
+      );
+      return;
+    }
     setAnchoredHistoryIds(null);
     setPageIndex((current) => Math.min(current + 1, pageCount - 1));
   };
   const goToNewerPage = () => {
+    if (serverPagingEnabled) {
+      const newestItem = serverVisibleHistoryItems.at(-1);
+      onRequestServerPage?.(
+        selectedPageIndex - 1,
+        newestItem ? { afterItemId: newestItem.id } : undefined,
+      );
+      return;
+    }
     setAnchoredHistoryIds(null);
     setPageIndex((current) => Math.max(current - 1, 0));
+  };
+
+  const retryServerPage = () => {
+    if (!serverPagingEnabled || !serverPage?.error) {
+      return;
+    }
+    onRequestServerPage?.(
+      serverPage.requestedPage ?? selectedPageIndex,
+      serverPage.requestedAnchor,
+    );
   };
 
   return (
@@ -291,6 +417,11 @@ export function TimelineList({
           stickToBottomRef.current = distanceFromBottom < 48;
         }}
       >
+        {serverPagingEnabled && !serverPage?.page ? (
+          <p className="timeline-pagination__status" role="status">
+            {serverPage?.loading ? "Loading conversation..." : ""}
+          </p>
+        ) : null}
         {pageCount > 1 ? (
           <nav className="timeline-pagination" aria-label="Conversation pages">
             <button
@@ -298,26 +429,63 @@ export function TimelineList({
               className="icon-button timeline-pagination__button"
               aria-label="Older messages"
               title="Older messages"
-              disabled={currentPageIndex >= pageCount - 1}
+              disabled={
+                serverPagingEnabled
+                  ? selectedPageIndex >= pageCount - 1 ||
+                    serverPage?.loading === true
+                  : currentPageIndex >= pageCount - 1
+              }
               onClick={goToOlderPage}
             >
               <ChevronUp size={16} aria-hidden="true" />
             </button>
             <span className="timeline-pagination__status">
-              Page {currentPageIndex + 1} of {pageCount}
+              Page {selectedPageIndex + 1} of {pageCount}
             </span>
             <button
               type="button"
               className="icon-button timeline-pagination__button"
               aria-label="Newer messages"
               title="Newer messages"
-              disabled={currentPageIndex === 0}
+              disabled={
+                serverPagingEnabled
+                  ? selectedPageIndex === 0 || serverPage?.loading === true
+                  : currentPageIndex === 0
+              }
               onClick={goToNewerPage}
             >
               <ChevronDown size={16} aria-hidden="true" />
             </button>
           </nav>
         ) : null}
+        {serverPagingEnabled && serverPage?.loading ? (
+          <p className="timeline-pagination__status" role="status">
+            Loading conversation page...
+          </p>
+        ) : null}
+        {serverPagingEnabled && serverPage?.error ? (
+          <div className="timeline-page-error" role="alert">
+            <span>{serverPage.error}</span>
+            <button
+              type="button"
+              className="text-button"
+              onClick={retryServerPage}
+            >
+              Retry
+            </button>
+          </div>
+        ) : null}
+        {pinnedActions.map((item) => (
+          <TimelineItemView
+            key={item.id}
+            item={item}
+            onRespondAction={onRespondAction}
+            onRetryQueuedMessage={onRetryQueuedMessage}
+            onRemoveQueuedMessage={onRemoveQueuedMessage}
+            onSteerQueuedMessage={onSteerQueuedMessage}
+            sendActionsDisabled={sendActionsDisabled}
+          />
+        ))}
         {visibleItems.map((item) => (
           <TimelineItemView
             key={item.id}

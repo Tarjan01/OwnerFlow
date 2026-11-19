@@ -41,9 +41,11 @@ import {
   closeTemporarySession,
   createTemporarySession,
   fetchCoordinatorState,
+  fetchConversationTimeline,
   repairCoordinatorRecovery,
   fetchCoordinatorSettings,
   fetchProjectResourceContent,
+  updateProjectDevelopmentStage,
   fetchPromptCatalog,
   fetchWorkerPresetCatalog,
   fetchProjectMemoryDocument,
@@ -76,6 +78,7 @@ import {
 import type { BadgeTone } from "./components/Badge";
 import {
   applyCoordinatorEvent,
+  isPendingTimelineAction,
   type CoordinatorEvent,
   type BrowserState,
   type DeleteOwnerRequest,
@@ -90,16 +93,21 @@ import {
   type ModelCatalogState,
   type Message,
   type Conversation,
+  isPinnedTimelineItem,
+  rebuildTimelineConversation,
   type PromptCatalogEntry,
   type PromptCatalogSnapshot,
   type SystemSettingsSnapshot,
   type Project,
+  type ProjectDevelopmentStage,
   type ProjectResourceConfirmationRequiredResponse,
   type ProjectResourceFileEntry,
   type CreateTemporarySessionRequest,
   type RuntimeState,
   type Selection,
   type TimelineActionItem,
+  type TimelineItem,
+  type TimelinePageAnchor,
   type UserDispatchMode,
   type WorkerPresetCatalogSnapshot,
   type WorkerPresetFields,
@@ -114,6 +122,7 @@ import {
   getSelectedDocument,
 } from "./selectors";
 import { appReducer, createInitialState } from "./state";
+import type { TimelinePageViewState } from "./components/contentPaneTypes";
 
 type MobileScreen = "navigation" | "content";
 
@@ -202,6 +211,367 @@ interface LocalSendTarget {
   projectId?: string;
   sessionId?: string;
   conversationId: string;
+}
+
+interface TimelineScope {
+  projectId?: string;
+  sessionId?: string;
+  conversationId: string;
+}
+
+interface StoredTimelinePageState extends TimelinePageViewState {
+  scope: TimelineScope;
+}
+
+interface TimelinePageRequestContext {
+  scope: TimelineScope;
+  generation: number;
+  controller: AbortController;
+  events: CoordinatorEvent[];
+  pinnedActionIds: string[];
+}
+
+function timelineScopeKey(scope: TimelineScope): string {
+  return [
+    scope.projectId ?? "",
+    scope.sessionId ?? "",
+    scope.conversationId,
+  ].join("\u0000");
+}
+
+function eventMatchesTimelineScope(
+  event: CoordinatorEvent,
+  scope: TimelineScope,
+): boolean {
+  return (
+    event.type === "conversation.historyReplaced" &&
+    eventMatchesConversationScope(event, scope)
+  );
+}
+
+function eventMatchesConversationScope(
+  event: CoordinatorEvent,
+  scope: TimelineScope,
+): boolean {
+  return (
+    event.conversationId === scope.conversationId &&
+    (scope.projectId
+      ? event.projectId === scope.projectId
+      : event.sessionId === scope.sessionId)
+  );
+}
+
+function eventRelevantToTimelineScope(
+  event: CoordinatorEvent,
+  scope: TimelineScope,
+): boolean {
+  if (eventMatchesConversationScope(event, scope)) {
+    return true;
+  }
+  return scope.projectId
+    ? event.type === "project.upserted" && event.project?.id === scope.projectId
+    : event.type === "temporarySession.upserted" &&
+        event.session?.id === scope.sessionId;
+}
+
+function timelineActionIdsFromEvent(
+  event: CoordinatorEvent,
+  scope: TimelineScope,
+): string[] {
+  if (!eventMatchesConversationScope(event, scope)) {
+    return [];
+  }
+  const ids: string[] = [];
+  if (event.type === "action.resolved" && event.actionId) {
+    ids.push(event.actionId);
+  }
+  if (event.item?.kind === "action") {
+    ids.push(event.item.id);
+  }
+  for (const item of event.items ?? []) {
+    if (item.kind === "action") {
+      ids.push(item.id);
+    }
+  }
+  return ids;
+}
+
+function pendingTimelineActionIds(
+  state: BrowserState | null,
+  scope: TimelineScope,
+): string[] {
+  const conversation = state
+    ? findTimelineConversation(state, scope)
+    : undefined;
+  return conversation
+    ? (conversation.timelineItems ?? conversation.messages)
+        .filter(isPendingTimelineAction)
+        .map((item) => item.id)
+    : [];
+}
+
+function findTimelineConversation(
+  state: BrowserState,
+  scope: TimelineScope,
+): Conversation | undefined {
+  if (scope.projectId) {
+    return state.projects
+      .find((project) => project.id === scope.projectId)
+      ?.conversations.find(
+        (conversation) => conversation.id === scope.conversationId,
+      );
+  }
+  if (scope.sessionId) {
+    return state.temporarySessions?.find(
+      (session) => session.id === scope.sessionId,
+    )?.conversation;
+  }
+  return undefined;
+}
+
+function replaceTimelineConversation(
+  state: BrowserState,
+  scope: TimelineScope,
+  conversation: Conversation,
+): BrowserState {
+  if (scope.projectId) {
+    return {
+      ...state,
+      projects: state.projects.map((project) =>
+        project.id === scope.projectId
+          ? {
+              ...project,
+              conversations: project.conversations.map((entry) =>
+                entry.id === scope.conversationId ? conversation : entry,
+              ),
+            }
+          : project,
+      ),
+    };
+  }
+  if (scope.sessionId) {
+    return {
+      ...state,
+      temporarySessions: (state.temporarySessions ?? []).map((session) =>
+        session.id === scope.sessionId &&
+        session.conversation.id === scope.conversationId
+          ? { ...session, conversation }
+          : session,
+      ),
+    };
+  }
+  return state;
+}
+
+function replaceTimelineItems(
+  state: BrowserState,
+  scope: TimelineScope,
+  items: TimelineItem[],
+): BrowserState {
+  const conversation = findTimelineConversation(state, scope);
+  if (!conversation) {
+    return state;
+  }
+  return replaceTimelineConversation(
+    state,
+    scope,
+    rebuildTimelineConversation({ ...conversation, timelineItems: items }),
+  );
+}
+
+function installTimelinePage(
+  state: BrowserState,
+  scope: TimelineScope,
+  pageItems: TimelineItem[],
+  pinnedActionIds: readonly string[] = [],
+): BrowserState {
+  const conversation = findTimelineConversation(state, scope);
+  if (!conversation) {
+    return state;
+  }
+  const currentItems = conversation.timelineItems ?? conversation.messages;
+  const preservedActions = new Set(pinnedActionIds);
+  const seenIds = new Set<string>();
+  const nextItems: TimelineItem[] = [];
+  for (const item of [
+    ...pageItems,
+    ...currentItems.filter((entry) => preservedActions.has(entry.id)),
+    ...currentItems.filter(isPinnedTimelineItem),
+  ]) {
+    if (seenIds.has(item.id)) {
+      continue;
+    }
+    seenIds.add(item.id);
+    nextItems.push(item);
+  }
+  return replaceTimelineItems(state, scope, nextItems);
+}
+
+function preserveLoadedTimelinePages(
+  previousState: BrowserState | null,
+  nextState: BrowserState,
+  pageStates: Record<string, StoredTimelinePageState>,
+  preserveKeys?: ReadonlySet<string>,
+): BrowserState {
+  if (!previousState) {
+    return nextState;
+  }
+  let next = nextState;
+  for (const [key, pageState] of Object.entries(pageStates)) {
+    if (preserveKeys && !preserveKeys.has(key)) {
+      continue;
+    }
+    if (!pageState.page) {
+      continue;
+    }
+    const previousConversation = findTimelineConversation(
+      previousState,
+      pageState.scope,
+    );
+    const nextConversation = findTimelineConversation(next, pageState.scope);
+    if (!previousConversation || !nextConversation) {
+      continue;
+    }
+    const history = (
+      previousConversation.timelineItems ?? previousConversation.messages
+    ).filter((item) => !isPinnedTimelineItem(item));
+    const pinned = (
+      nextConversation.timelineItems ?? nextConversation.messages
+    ).filter(isPinnedTimelineItem);
+    next = replaceTimelineItems(next, pageState.scope, [...history, ...pinned]);
+  }
+  return next;
+}
+
+function invalidateTimelinePage(
+  pageState: StoredTimelinePageState,
+): StoredTimelinePageState {
+  return {
+    ...pageState,
+    page: undefined,
+    itemIds: [],
+    anchor: undefined,
+    pinnedActionIds: [],
+    loading: false,
+    requestedPage: undefined,
+    requestedAnchor: undefined,
+    error: undefined,
+  };
+}
+
+function invalidateInactiveTimelinePages(
+  pageStates: Record<string, StoredTimelinePageState>,
+  activeKey: string | null,
+): Record<string, StoredTimelinePageState> {
+  let next = pageStates;
+  for (const [key, pageState] of Object.entries(pageStates)) {
+    if (key === activeKey || !pageState.page) {
+      continue;
+    }
+    next = { ...next, [key]: invalidateTimelinePage(pageState) };
+  }
+  return next;
+}
+
+function invalidateInactiveHistoryPage(
+  pageStates: Record<string, StoredTimelinePageState>,
+  event: CoordinatorEvent,
+  activeKey: string | null,
+): Record<string, StoredTimelinePageState> {
+  if (event.type !== "conversation.historyReplaced") {
+    return pageStates;
+  }
+  let next = pageStates;
+  for (const [key, pageState] of Object.entries(pageStates)) {
+    if (
+      key !== activeKey &&
+      pageState.page &&
+      eventMatchesTimelineScope(event, pageState.scope)
+    ) {
+      next = { ...next, [key]: invalidateTimelinePage(pageState) };
+    }
+  }
+  return next;
+}
+
+function applyPagedCoordinatorEvent(
+  state: BrowserState,
+  event: CoordinatorEvent,
+  pageStates: Record<string, StoredTimelinePageState>,
+): BrowserState {
+  let next = applyCoordinatorEvent(state, event);
+  if (event.type === "project.upserted" && event.project) {
+    for (const pageState of Object.values(pageStates)) {
+      if (pageState.scope.projectId !== event.project.id || !pageState.page) {
+        continue;
+      }
+      const previous = findTimelineConversation(state, pageState.scope);
+      const updated = findTimelineConversation(next, pageState.scope);
+      if (!previous || !updated) {
+        continue;
+      }
+      const history = (previous.timelineItems ?? previous.messages).filter(
+        (item) => !isPinnedTimelineItem(item),
+      );
+      const pinned = (updated.timelineItems ?? updated.messages).filter(
+        isPinnedTimelineItem,
+      );
+      next = replaceTimelineItems(next, pageState.scope, [
+        ...history,
+        ...pinned,
+      ]);
+    }
+  } else if (event.type === "temporarySession.upserted" && event.session) {
+    for (const pageState of Object.values(pageStates)) {
+      if (pageState.scope.sessionId !== event.session.id || !pageState.page) {
+        continue;
+      }
+      const previous = findTimelineConversation(state, pageState.scope);
+      const updated = findTimelineConversation(next, pageState.scope);
+      if (!previous || !updated) {
+        continue;
+      }
+      const history = (previous.timelineItems ?? previous.messages).filter(
+        (item) => !isPinnedTimelineItem(item),
+      );
+      const pinned = (updated.timelineItems ?? updated.messages).filter(
+        isPinnedTimelineItem,
+      );
+      next = replaceTimelineItems(next, pageState.scope, [
+        ...history,
+        ...pinned,
+      ]);
+    }
+  }
+  return next;
+}
+
+function preservePinnedActionsInPages(
+  pageStates: Record<string, StoredTimelinePageState>,
+  event: CoordinatorEvent,
+): Record<string, StoredTimelinePageState> {
+  let next = pageStates;
+  for (const [key, pageState] of Object.entries(pageStates)) {
+    if (!pageState.page) {
+      continue;
+    }
+    const actionIds = timelineActionIdsFromEvent(event, pageState.scope);
+    if (actionIds.length === 0) {
+      continue;
+    }
+    const pinnedActionIds = new Set(pageState.pinnedActionIds ?? []);
+    for (const id of actionIds) {
+      pinnedActionIds.add(id);
+    }
+    if (pinnedActionIds.size === (pageState.pinnedActionIds ?? []).length) {
+      continue;
+    }
+    next = {
+      ...next,
+      [key]: { ...pageState, pinnedActionIds: [...pinnedActionIds] },
+    };
+  }
+  return next;
 }
 
 interface LocalSendResult {
@@ -399,6 +769,27 @@ function App({ demoMode = false }: AppProps) {
   const [coordinatorState, setCoordinatorState] = useState<BrowserState | null>(
     null,
   );
+  const [timelinePagesByKey, setTimelinePagesByKey] = useState<
+    Record<string, StoredTimelinePageState>
+  >({});
+  const timelinePagesRef = useRef(timelinePagesByKey);
+  timelinePagesRef.current = timelinePagesByKey;
+  const timelinePageRequestsRef = useRef(
+    new Map<string, TimelinePageRequestContext>(),
+  );
+  const activeTimelineKeyRef = useRef<string | null>(null);
+  const activeTimelineScopeRef = useRef<TimelineScope | null>(null);
+  const timelinePageLoaderRef = useRef<
+    | ((
+        scope: TimelineScope,
+        pageIndex: number,
+        anchor?: TimelinePageAnchor,
+      ) => void)
+    | null
+  >(null);
+  const coordinatorStreamUsableRef = useRef(false);
+  const coordinatorStateRef = useRef(coordinatorState);
+  coordinatorStateRef.current = coordinatorState;
   const [notificationPermission, setNotificationPermission] =
     useState<BrowserNotificationPermission>(readBrowserNotificationPermission);
   const [coordinatorError, setCoordinatorError] = useState<string | null>(null);
@@ -524,6 +915,14 @@ function App({ demoMode = false }: AppProps) {
   const [artifactStorageError, setArtifactStorageError] = useState<
     string | null
   >(null);
+  const [
+    developmentStagePendingByProjectId,
+    setDevelopmentStagePendingByProjectId,
+  ] = useState<Record<string, boolean>>({});
+  const [
+    developmentStageErrorByProjectId,
+    setDevelopmentStageErrorByProjectId,
+  ] = useState<Record<string, string>>({});
   const [compactPendingByOwnerId, setCompactPendingByOwnerId] = useState<
     Record<string, boolean>
   >({});
@@ -601,6 +1000,8 @@ function App({ demoMode = false }: AppProps) {
     let cancelled = false;
     let snapshotLoaded = false;
     let activeGeneration = 0;
+    let previousStreamGeneration: number | undefined;
+    let reconnectTimelineRefreshPending = false;
     let snapshotRequestId = 0;
     let snapshotRetryAttempt = 0;
     let snapshotRetryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -649,6 +1050,14 @@ function App({ demoMode = false }: AppProps) {
         snapshotRetryAttempt = 0;
         clearSnapshotRetry();
         let nextState = envelope.state;
+        const selectedKeyAtSnapshot = activeTimelineKeyRef.current;
+        let pageStatesForSnapshot = reconnectTimelineRefreshPending
+          ? Object.fromEntries(
+              Object.entries(timelinePagesRef.current).filter(
+                ([key]) => key === selectedKeyAtSnapshot,
+              ),
+            )
+          : timelinePagesRef.current;
         const pendingEvents = bufferedEvents
           .filter(
             (entry) =>
@@ -659,7 +1068,22 @@ function App({ demoMode = false }: AppProps) {
           .sort((left, right) => left.revision - right.revision);
 
         for (const event of pendingEvents) {
-          nextState = applyCoordinatorEvent(nextState, event);
+          nextState = applyPagedCoordinatorEvent(
+            nextState,
+            event,
+            pageStatesForSnapshot,
+          );
+          const pageStates = preservePinnedActionsInPages(
+            pageStatesForSnapshot,
+            event,
+          );
+          if (pageStates !== pageStatesForSnapshot) {
+            pageStatesForSnapshot = pageStates;
+            timelinePagesRef.current = reconnectTimelineRefreshPending
+              ? { ...timelinePagesRef.current, ...pageStates }
+              : pageStates;
+            setTimelinePagesByKey(timelinePagesRef.current);
+          }
         }
         bufferedEvents = bufferedEvents.filter(
           (entry) => entry.generation !== generation,
@@ -667,11 +1091,39 @@ function App({ demoMode = false }: AppProps) {
 
         // A ready event identifies a new stream generation. Its snapshot is
         // authoritative even when Coordinator revisions restarted lower.
-        setCoordinatorState(
-          mergeLocalSendOverlays(nextState, localSendOverlays.current),
+        nextState = preserveLoadedTimelinePages(
+          coordinatorStateRef.current,
+          nextState,
+          pageStatesForSnapshot,
         );
+        nextState = mergeLocalSendOverlays(
+          nextState,
+          localSendOverlays.current,
+        );
+        coordinatorStateRef.current = nextState;
+        coordinatorStreamUsableRef.current = true;
+        setCoordinatorState(nextState);
         setMemoryDocumentCache({});
         setCoordinatorError(null);
+        if (reconnectTimelineRefreshPending) {
+          reconnectTimelineRefreshPending = false;
+          const scope = activeTimelineScopeRef.current;
+          const activeKey = activeTimelineKeyRef.current;
+          const pageStates = invalidateInactiveTimelinePages(
+            timelinePagesRef.current,
+            activeKey,
+          );
+          timelinePagesRef.current = pageStates;
+          setTimelinePagesByKey(pageStates);
+          if (scope) {
+            const pageState = pageStates[timelineScopeKey(scope)];
+            timelinePageLoaderRef.current?.(
+              scope,
+              pageState?.page ? pageState.pageIndex : 0,
+              pageState?.page ? pageState.anchor : undefined,
+            );
+          }
+        }
       } catch (error) {
         if (
           !cancelled &&
@@ -700,6 +1152,12 @@ function App({ demoMode = false }: AppProps) {
         }
         activeGeneration = nextGeneration;
         streamGenerationRef.current = nextGeneration;
+        coordinatorStreamUsableRef.current = false;
+        const isReconnect =
+          previousStreamGeneration !== undefined &&
+          previousStreamGeneration !== nextGeneration;
+        reconnectTimelineRefreshPending ||= isReconnect;
+        previousStreamGeneration = nextGeneration;
         snapshotLoaded = false;
         snapshotRetryAttempt = 0;
         clearSnapshotRetry();
@@ -710,29 +1168,86 @@ function App({ demoMode = false }: AppProps) {
                 generation: nextGeneration,
               }))
             : [];
+        for (const [key, request] of timelinePageRequestsRef.current) {
+          request.controller.abort();
+          timelinePageRequestsRef.current.delete(key);
+          setTimelinePagesByKey((current) => {
+            const existing = current[key];
+            return existing?.loading
+              ? { ...current, [key]: { ...existing, loading: false } }
+              : current;
+          });
+        }
         await loadSnapshot(activeGeneration);
       },
       onEvent: (event, generation = activeGeneration) => {
         if (generation !== activeGeneration) {
           return;
         }
+        for (const request of timelinePageRequestsRef.current.values()) {
+          if (
+            request.generation === generation &&
+            eventRelevantToTimelineScope(event, request.scope)
+          ) {
+            request.events.push(event);
+          }
+        }
+        const pageStates = invalidateInactiveHistoryPage(
+          preservePinnedActionsInPages(timelinePagesRef.current, event),
+          event,
+          activeTimelineKeyRef.current,
+        );
+        if (pageStates !== timelinePagesRef.current) {
+          timelinePagesRef.current = pageStates;
+          setTimelinePagesByKey(pageStates);
+        }
         if (!snapshotLoaded) {
           bufferedEvents.push({ event, generation });
           return;
         }
 
-        setCoordinatorState((current) =>
-          current
-            ? mergeLocalSendOverlays(
-                applyCoordinatorEvent(current, event),
-                localSendOverlays.current,
-              )
-            : current,
-        );
+        setCoordinatorState((current) => {
+          if (!current) {
+            return current;
+          }
+          const next = mergeLocalSendOverlays(
+            applyPagedCoordinatorEvent(
+              current,
+              event,
+              timelinePagesRef.current,
+            ),
+            localSendOverlays.current,
+          );
+          coordinatorStateRef.current = next;
+          return next;
+        });
+        if (event.type === "conversation.historyReplaced") {
+          const scope = activeTimelineScopeRef.current;
+          if (
+            scope &&
+            eventMatchesTimelineScope(event, scope) &&
+            !timelinePageRequestsRef.current.has(timelineScopeKey(scope))
+          ) {
+            const pageState = timelinePagesRef.current[timelineScopeKey(scope)];
+            const requestedPage =
+              pageState?.requestedPage ?? pageState?.pageIndex;
+            if (
+              pageState &&
+              requestedPage !== undefined &&
+              (pageState.page || pageState.requestedPage !== undefined)
+            ) {
+              timelinePageLoaderRef.current?.(scope, requestedPage);
+              timelinePageRequestsRef.current
+                .get(timelineScopeKey(scope))
+                ?.events.push(event);
+            }
+          }
+        }
       },
       onError: (detail) => {
         if (!cancelled) {
           snapshotLoaded = false;
+          coordinatorStreamUsableRef.current = false;
           streamGenerationRef.current = Math.max(
             streamGenerationRef.current + 1,
             activeGeneration + 1,
@@ -741,6 +1256,16 @@ function App({ demoMode = false }: AppProps) {
           // state that the next stream will reconcile.
           snapshotRequestId += 1;
           clearSnapshotRetry();
+          for (const [key, request] of timelinePageRequestsRef.current) {
+            request.controller.abort();
+            timelinePageRequestsRef.current.delete(key);
+            setTimelinePagesByKey((current) => {
+              const existing = current[key];
+              return existing?.loading
+                ? { ...current, [key]: { ...existing, loading: false } }
+                : current;
+            });
+          }
           setCoordinatorError(detail);
         }
       },
@@ -748,6 +1273,11 @@ function App({ demoMode = false }: AppProps) {
 
     return () => {
       cancelled = true;
+      coordinatorStreamUsableRef.current = false;
+      for (const request of timelinePageRequestsRef.current.values()) {
+        request.controller.abort();
+      }
+      timelinePageRequestsRef.current.clear();
       clearSnapshotRetry();
       closeStream();
     };
@@ -1149,6 +1679,282 @@ function App({ demoMode = false }: AppProps) {
     selectedView === "temporary"
       ? activeTemporarySession?.conversation
       : selectedConversation;
+  const timelineContentVisible =
+    (selectedView === "project" || selectedView === "temporary") &&
+    (!mobileViewport || mobileScreen === "content");
+  const activeTimelineScope: TimelineScope | null =
+    activeConversation && timelineContentVisible
+      ? selectedView === "temporary" && activeTemporarySession
+        ? {
+            sessionId: activeTemporarySession.id,
+            conversationId: activeConversation.id,
+          }
+        : activeProject?.origin === "live"
+          ? {
+              projectId: activeProject.id,
+              conversationId: activeConversation.id,
+            }
+          : null
+      : null;
+  const activeTimelineKey = activeTimelineScope
+    ? timelineScopeKey(activeTimelineScope)
+    : null;
+  activeTimelineKeyRef.current = activeTimelineKey;
+  activeTimelineScopeRef.current = activeTimelineScope;
+  const activeTimelinePage = activeTimelineKey
+    ? timelinePagesByKey[activeTimelineKey]
+    : undefined;
+  const loadTimelinePage = useCallback(
+    (
+      scope: TimelineScope,
+      requestedPageIndex: number,
+      anchor?: TimelinePageAnchor,
+    ) => {
+      const key = timelineScopeKey(scope);
+      if (
+        activeTimelineKeyRef.current !== key ||
+        !coordinatorStreamUsableRef.current
+      ) {
+        return;
+      }
+      timelinePageRequestsRef.current.get(key)?.controller.abort();
+      const generation = streamGenerationRef.current;
+      const controller = new AbortController();
+      const requestContext: TimelinePageRequestContext = {
+        scope,
+        generation,
+        controller,
+        events: [],
+        pinnedActionIds: [
+          ...new Set([
+            ...(timelinePagesRef.current[key]?.pinnedActionIds ?? []),
+            ...pendingTimelineActionIds(coordinatorStateRef.current, scope),
+          ]),
+        ],
+      };
+      timelinePageRequestsRef.current.set(key, requestContext);
+      const existingPageState = timelinePagesRef.current[key];
+      const loadingPageState: StoredTimelinePageState = {
+        scope,
+        page: existingPageState?.page,
+        pageIndex: existingPageState?.pageIndex ?? 0,
+        itemIds: existingPageState?.itemIds ?? [],
+        anchor: existingPageState?.anchor,
+        pinnedActionIds: requestContext.pinnedActionIds,
+        loading: true,
+        requestedPage: requestedPageIndex,
+        requestedAnchor: anchor,
+      };
+      timelinePagesRef.current = {
+        ...timelinePagesRef.current,
+        [key]: loadingPageState,
+      };
+      setTimelinePagesByKey((current) => ({
+        ...current,
+        [key]: loadingPageState,
+      }));
+
+      const hasAnchor = Boolean(anchor?.beforeItemId || anchor?.afterItemId);
+      void fetchConversationTimeline(
+        {
+          ...scope,
+          page: hasAnchor ? 0 : requestedPageIndex,
+          ...(anchor ?? {}),
+        },
+        controller.signal,
+      )
+        .then((page) => {
+          const isCurrentRequest = () =>
+            !controller.signal.aborted &&
+            timelinePageRequestsRef.current.get(key) === requestContext &&
+            streamGenerationRef.current === generation &&
+            activeTimelineKeyRef.current === key;
+          if (!isCurrentRequest()) {
+            return;
+          }
+
+          const bufferedEvents = requestContext.events
+            .slice()
+            .sort((left, right) => left.revision - right.revision);
+          if (
+            bufferedEvents.some(
+              (event) =>
+                eventMatchesTimelineScope(event, scope) &&
+                event.revision > page.revision,
+            )
+          ) {
+            timelinePageRequestsRef.current.delete(key);
+            timelinePageLoaderRef.current?.(scope, requestedPageIndex);
+            return;
+          }
+
+          const pinnedActionIds = new Set(requestContext.pinnedActionIds);
+          for (const event of bufferedEvents) {
+            for (const id of timelineActionIdsFromEvent(event, scope)) {
+              pinnedActionIds.add(id);
+            }
+          }
+          const pinnedActionIdList = [...pinnedActionIds];
+          const logicalPageIndex = hasAnchor
+            ? Math.min(requestedPageIndex, page.pageCount - 1)
+            : page.page;
+          const projectionPageStates = {
+            ...timelinePagesRef.current,
+            [key]: {
+              scope,
+              page,
+              pageIndex: logicalPageIndex,
+              itemIds: page.items.map((item) => item.id),
+              anchor,
+              pinnedActionIds: pinnedActionIdList,
+              loading: false,
+            },
+          };
+          setCoordinatorState((current) => {
+            if (!current) {
+              return current;
+            }
+            let latestState = current;
+            for (const event of bufferedEvents) {
+              if (event.revision > latestState.revision) {
+                latestState = applyPagedCoordinatorEvent(
+                  latestState,
+                  event,
+                  timelinePagesRef.current,
+                );
+              }
+            }
+
+            let pageProjection = installTimelinePage(
+              latestState,
+              scope,
+              page.items,
+              pinnedActionIdList,
+            );
+            pageProjection = { ...pageProjection, revision: page.revision };
+            for (const event of bufferedEvents) {
+              if (event.revision > page.revision) {
+                pageProjection = applyPagedCoordinatorEvent(
+                  pageProjection,
+                  event,
+                  projectionPageStates,
+                );
+              }
+            }
+            const projectedConversation = findTimelineConversation(
+              pageProjection,
+              scope,
+            );
+            return projectedConversation
+              ? mergeLocalSendOverlays(
+                  replaceTimelineItems(
+                    latestState,
+                    scope,
+                    projectedConversation.timelineItems ??
+                      projectedConversation.messages,
+                  ),
+                  localSendOverlays.current,
+                )
+              : latestState;
+          });
+          timelinePageRequestsRef.current.delete(key);
+          const nextPageState: StoredTimelinePageState = {
+            scope,
+            page,
+            pageIndex: logicalPageIndex,
+            itemIds: page.items.map((item) => item.id),
+            anchor,
+            pinnedActionIds: pinnedActionIdList,
+            loading: false,
+          };
+          timelinePagesRef.current = {
+            ...timelinePagesRef.current,
+            [key]: nextPageState,
+          };
+          setTimelinePagesByKey((current) => ({
+            ...current,
+            [key]: nextPageState,
+          }));
+        })
+        .catch((error: unknown) => {
+          if (
+            controller.signal.aborted ||
+            timelinePageRequestsRef.current.get(key) !== requestContext ||
+            streamGenerationRef.current !== generation ||
+            activeTimelineKeyRef.current !== key
+          ) {
+            return;
+          }
+          if (
+            requestContext.events.some((event) =>
+              eventMatchesTimelineScope(event, scope),
+            )
+          ) {
+            timelinePageRequestsRef.current.delete(key);
+            timelinePageLoaderRef.current?.(scope, requestedPageIndex);
+            return;
+          }
+          timelinePageRequestsRef.current.delete(key);
+          const existingPageState = timelinePagesRef.current[key];
+          const errorPageState: StoredTimelinePageState = {
+            scope,
+            page: existingPageState?.page,
+            pageIndex: existingPageState?.pageIndex ?? 0,
+            itemIds: existingPageState?.itemIds ?? [],
+            anchor: existingPageState?.anchor,
+            pinnedActionIds:
+              existingPageState?.pinnedActionIds ??
+              requestContext.pinnedActionIds,
+            loading: false,
+            requestedPage: requestedPageIndex,
+            requestedAnchor: anchor,
+            error:
+              error instanceof Error
+                ? error.message
+                : "Conversation page load failed",
+          };
+          timelinePagesRef.current = {
+            ...timelinePagesRef.current,
+            [key]: errorPageState,
+          };
+          setTimelinePagesByKey((current) => ({
+            ...current,
+            [key]: errorPageState,
+          }));
+        });
+    },
+    [],
+  );
+  timelinePageLoaderRef.current = loadTimelinePage;
+  const requestActiveTimelinePage = useCallback(
+    (pageIndex: number, anchor?: TimelinePageAnchor) => {
+      const scope = activeTimelineScopeRef.current;
+      if (scope) {
+        timelinePageLoaderRef.current?.(scope, pageIndex, anchor);
+      }
+    },
+    [activeTimelineKey],
+  );
+
+  useEffect(() => {
+    for (const [key, request] of timelinePageRequestsRef.current) {
+      if (key === activeTimelineKey) {
+        continue;
+      }
+      request.controller.abort();
+      timelinePageRequestsRef.current.delete(key);
+      setTimelinePagesByKey((current) => {
+        const existing = current[key];
+        return existing?.loading
+          ? {
+              ...current,
+              [key]: { ...existing, loading: false },
+            }
+          : current;
+      });
+    }
+  }, [activeTimelineKey]);
+
   const emptyConversationDraft = useMemo<ConversationDraftState>(
     () => ({
       draft: "",
@@ -1378,10 +2184,16 @@ function App({ demoMode = false }: AppProps) {
         if (current && current.revision > envelope.state.revision) {
           return current;
         }
-        return mergeLocalSendOverlays(
-          envelope.state,
+        const next = mergeLocalSendOverlays(
+          preserveLoadedTimelinePages(
+            current,
+            envelope.state,
+            timelinePagesRef.current,
+          ),
           localSendOverlays.current,
         );
+        coordinatorStateRef.current = next;
+        return next;
       });
       setCoordinatorError(null);
     } catch (error) {
@@ -1405,11 +2217,36 @@ function App({ demoMode = false }: AppProps) {
     setRepairingRecovery(true);
     try {
       const envelope = await repairCoordinatorRecovery();
-      setCoordinatorState((current) =>
-        current && current.revision > envelope.state.revision
-          ? current
-          : mergeLocalSendOverlays(envelope.state, localSendOverlays.current),
-      );
+      setCoordinatorState((current) => {
+        if (current && current.revision > envelope.state.revision) {
+          return current;
+        }
+        const next = mergeLocalSendOverlays(
+          preserveLoadedTimelinePages(
+            current,
+            envelope.state,
+            timelinePagesRef.current,
+          ),
+          localSendOverlays.current,
+        );
+        coordinatorStateRef.current = next;
+        return next;
+      });
+      const scope = activeTimelineScopeRef.current;
+      if (scope && coordinatorStreamUsableRef.current) {
+        const key = timelineScopeKey(scope);
+        const pageState = timelinePagesRef.current[key];
+        if (
+          !timelinePageRequestsRef.current.has(key) &&
+          (!pageState?.page || pageState.page.revision < envelope.revision)
+        ) {
+          timelinePageLoaderRef.current?.(
+            scope,
+            pageState?.pageIndex ?? 0,
+            pageState?.page ? pageState.anchor : undefined,
+          );
+        }
+      }
       setCoordinatorError(null);
     } catch (error) {
       await refreshCoordinatorState();
@@ -2420,15 +3257,20 @@ function App({ demoMode = false }: AppProps) {
     actionId: string,
     request: Parameters<typeof respondAction>[1],
   ) => {
+    let refreshAfterResponse = true;
     try {
-      await respondAction(actionId, request);
+      const result = await respondAction(actionId, request);
+      refreshAfterResponse =
+        !result.accepted || !coordinatorStreamUsableRef.current;
     } catch (error) {
       setCoordinatorError(
         error instanceof Error ? error.message : "Action response failed",
       );
       throw error;
     } finally {
-      await refreshCoordinatorState();
+      if (refreshAfterResponse) {
+        await refreshCoordinatorState();
+      }
     }
   };
 
@@ -2526,6 +3368,40 @@ function App({ demoMode = false }: AppProps) {
       throw error;
     } finally {
       setArtifactStoragePending(false);
+    }
+  };
+
+  const handleDevelopmentStageChange = async (
+    developmentStage: ProjectDevelopmentStage | null,
+  ) => {
+    if (!activeProject || activeProject.origin !== "live") {
+      return;
+    }
+    const projectId = activeProject.id;
+    setDevelopmentStagePendingByProjectId((current) => ({
+      ...current,
+      [projectId]: true,
+    }));
+    setDevelopmentStageErrorByProjectId((current) => {
+      const next = { ...current };
+      delete next[projectId];
+      return next;
+    });
+    try {
+      await updateProjectDevelopmentStage(projectId, developmentStage);
+    } catch (error) {
+      setDevelopmentStageErrorByProjectId((current) => ({
+        ...current,
+        [projectId]:
+          error instanceof Error
+            ? error.message
+            : "Development stage update failed",
+      }));
+    } finally {
+      setDevelopmentStagePendingByProjectId((current) => ({
+        ...current,
+        [projectId]: false,
+      }));
     }
   };
 
@@ -2765,6 +3641,13 @@ function App({ demoMode = false }: AppProps) {
             onStorageModeChange={handleArtifactStorageModeChange}
             storageModePending={artifactStoragePending}
             storageModeError={artifactStorageError ?? undefined}
+            developmentStagePending={
+              developmentStagePendingByProjectId[activeProject.id] === true
+            }
+            developmentStageError={
+              developmentStageErrorByProjectId[activeProject.id]
+            }
+            onDevelopmentStageChange={handleDevelopmentStageChange}
             projectClosePending={
               pendingProjectCloses[activeProject.id] === true
             }
@@ -2820,6 +3703,8 @@ function App({ demoMode = false }: AppProps) {
               memoryDocumentLoadingKey === selectedDocumentCacheKey
             }
             conversation={activeConversation}
+            timelinePage={activeTimelinePage}
+            onRequestTimelinePage={requestActiveTimelinePage}
             draftState={activeDraftState}
             onDraftChange={updateActiveDraft}
             onClearDraftIfCurrent={clearActiveDraftIfCurrent}

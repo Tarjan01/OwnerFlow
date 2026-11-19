@@ -7,6 +7,7 @@ import type {
   WorkerWorkspaceAccess,
   UserDispatchMode,
   MessageSource,
+  ProjectDevelopmentStage,
 } from "./domain";
 import type {
   ArtifactDocumentMetadata,
@@ -198,6 +199,7 @@ export interface PersistedProjectV1 {
   trust: "trusted";
   selection?: Selection;
   owners: Array<PersistedOwnerV1>;
+  developmentStage?: ProjectDevelopmentStage | null;
   workers?: Array<PersistedWorkerV1>;
   retainedWorktrees?: Array<PersistedRetainedWorktreeV1>;
   compactionMarkers?: Array<PersistedCompactionMarkerV1>;

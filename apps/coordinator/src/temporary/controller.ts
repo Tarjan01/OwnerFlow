@@ -50,6 +50,7 @@ import {
   sameTemporarySessionRequest,
   shortId,
 } from "../support/identity";
+import { sameSnapshotTimelineItem } from "../messaging/conversation";
 import {
   assertTemporarySessionScratchPath,
   temporarySessionScratchPath,
@@ -177,6 +178,11 @@ export interface TemporarySessionControllerHost {
 
   replaceTemporarySessions(sessions: TemporarySession[]): void;
   emitTemporarySession(sessionId: string): void;
+  emitTemporaryTurnUpdate(
+    sessionId: string,
+    items: readonly TimelineItem[],
+  ): void;
+  emitTemporaryHistoryReplaced(sessionId: string): void;
   updateTemporarySession(
     sessionId: string,
     patch: TemporarySessionViewPatch,
@@ -188,6 +194,7 @@ export interface TemporarySessionControllerHost {
     sessionId: string,
     itemId: string,
     updater: (item: TimelineItem) => TimelineItem,
+    delta?: string,
   ): TimelineItem | undefined;
   removeTemporaryConversationItem(sessionId: string, itemId: string): void;
   emitTemporaryActionResolved(
@@ -965,6 +972,7 @@ export class TemporarySessionController {
         status === "Error" || status === "Recovery failed" ? undefined : null,
       mergeTimelineItems: snapshotItems,
     });
+    this.host.emitTemporaryHistoryReplaced(sessionId);
   }
 
   private applyTemporaryTurnSnapshot(
@@ -993,7 +1001,27 @@ export class TemporarySessionController {
     } else {
       nextStatus = session.open ? "Idle" : "Closed";
     }
-    this.updateSession(sessionId, {
+    const previousItems =
+      session.conversation.timelineItems ?? session.conversation.messages;
+    const previousById = new Map(previousItems.map((item) => [item.id, item]));
+    const hasChangedItems = items.some((item) => {
+      const previousItem = previousById.get(item.id);
+      return (
+        previousItem === undefined ||
+        !sameSnapshotTimelineItem(previousItem, item)
+      );
+    });
+    const nextActiveTurnId = turnStatus === "inProgress" ? turnId : undefined;
+    const clearsRuntimeError =
+      nextStatus !== "Error" && nextStatus !== "Recovery failed";
+    const changesState =
+      session.status !== (session.open ? nextStatus : "Closed") ||
+      session.activeTurnId !== nextActiveTurnId ||
+      (clearsRuntimeError && session.runtimeError !== undefined);
+    if (!hasChangedItems && !changesState) {
+      return;
+    }
+    const nextSession = this.updateSession(sessionId, {
       status: session.open ? nextStatus : "Closed",
       activeTurnId: turnStatus === "inProgress" ? turnId : null,
       runtimeError:
@@ -1002,6 +1030,27 @@ export class TemporarySessionController {
           : null,
       mergeTimelineItems: items,
     });
+    if (!nextSession) {
+      return;
+    }
+    const nextById = new Map(
+      (
+        nextSession.conversation.timelineItems ??
+        nextSession.conversation.messages
+      ).map((item) => [item.id, item]),
+    );
+    const changedItems = items.flatMap((item) => {
+      const nextItem = nextById.get(item.id);
+      const previousItem = previousById.get(item.id);
+      return nextItem &&
+        (previousItem === undefined ||
+          !sameSnapshotTimelineItem(previousItem, nextItem))
+        ? [nextItem]
+        : [];
+    });
+    if (changedItems.length > 0) {
+      this.host.emitTemporaryTurnUpdate(sessionId, changedItems);
+    }
   }
 
   private resolveTurnWaiterInternal(
@@ -2239,11 +2288,13 @@ export class TemporarySessionController {
     sessionId: string,
     itemId: string,
     updater: (item: TimelineItem) => TimelineItem,
+    delta?: string,
   ): TimelineItem | undefined {
     return this.host.updateTemporaryConversationItem(
       sessionId,
       itemId,
       updater,
+      delta,
     );
   }
 

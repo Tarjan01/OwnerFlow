@@ -91,6 +91,8 @@ function createRouterFixture() {
   let ownerSample: unknown;
   let workerSample: unknown;
   let temporarySample: unknown;
+  const appendedOwnerText: unknown[][] = [];
+  const appendedTemporaryText: unknown[][] = [];
   const invalidated: string[] = [];
   const automaticStarts: AutomaticCompactionIdentity[] = [];
   const automaticCompletions: AutomaticCompactionIdentity[] = [];
@@ -148,7 +150,9 @@ function createRouterFixture() {
       clearTerminalError: () => undefined,
       setError: () => undefined,
       upsertItem: () => undefined,
-      appendItemText: () => undefined,
+      appendItemText: (...args: unknown[]) => {
+        appendedOwnerText.push(args);
+      },
       updateFileChange: () => undefined,
       refreshGitStatus: async () => undefined,
       resolveTurnWaiter: () => undefined,
@@ -170,7 +174,9 @@ function createRouterFixture() {
       completeTurn: async () => undefined,
       applyThreadStatusChanged: () => undefined,
       upsertItem: () => undefined,
-      appendItemText: () => undefined,
+      appendItemText: (...args: unknown[]) => {
+        appendedTemporaryText.push(args);
+      },
       updateFileChange: () => undefined,
       recordNotice: async () => undefined,
       failActiveSessions: () => undefined,
@@ -216,6 +222,8 @@ function createRouterFixture() {
         return temporarySample;
       },
       invalidated,
+      appendedOwnerText,
+      appendedTemporaryText,
       automaticStarts,
       automaticCompletions,
       automaticTerminalCompletions,
@@ -604,4 +612,41 @@ describe("AppServerRouter token usage notifications", () => {
       freshness: "fresh",
     });
   });
+});
+
+test("routes only incoming agent-message text deltas to their conversation", async () => {
+  const fixture = createRouterFixture();
+  const notify = fixture.handlers.onNotification;
+
+  notify({
+    method: "item/agentMessage/delta",
+    params: {
+      threadId: "owner-thread",
+      turnId: "owner-turn",
+      itemId: "owner-message",
+      delta: "one chunk",
+    },
+  });
+  notify({
+    method: "item/agentMessage/delta",
+    params: {
+      threadId: "temporary-thread",
+      itemId: "temporary-message",
+      delta: "another chunk",
+    },
+  });
+  await flushNotification();
+
+  expect(fixture.values.appendedOwnerText).toEqual([
+    [
+      "project",
+      "owner-conversation",
+      "owner-message",
+      "one chunk",
+      "owner-turn",
+    ],
+  ]);
+  expect(fixture.values.appendedTemporaryText).toEqual([
+    ["temporary-session", "temporary-message", "another chunk"],
+  ]);
 });

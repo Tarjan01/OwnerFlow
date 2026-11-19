@@ -11,6 +11,7 @@ import type {
   ModelCatalogState,
   PermissionsApprovalResponse,
   Project,
+  ProjectDevelopmentStage,
   PromptCatalogEntry,
   PromptCatalogSnapshot,
   Worker,
@@ -245,6 +246,14 @@ export interface ProjectMemoryDocumentResponse {
   id: string;
   title: string;
   markdown: string;
+}
+
+export interface UpdateProjectDevelopmentStageRequest {
+  developmentStage: ProjectDevelopmentStage | null;
+}
+
+export interface UpdateProjectDevelopmentStageResponse {
+  developmentStage: ProjectDevelopmentStage | null;
 }
 
 export const PROJECT_RESOURCE_CONFIRMATION_THRESHOLD_BYTES = 1_000_000;
@@ -659,8 +668,11 @@ export interface CoordinatorEvent {
     | "runtime.changed"
     | "project.upserted"
     | "project.removed"
+    | "turn.updated"
+    | "conversation.historyReplaced"
     | "selection.changed"
     | "timeline.upserted"
+    | "timeline.delta"
     | "conversation.tokenUsage.changed"
     | "action.changed"
     | "action.resolved"
@@ -670,6 +682,16 @@ export interface CoordinatorEvent {
   sessionId?: string;
   conversationId?: string;
   item?: TimelineItem;
+  itemId?: string;
+  delta?: string;
+  turnId?: string;
+  agent?: Agent;
+  worker?: Worker;
+  temporarySession?: TemporarySessionTurnState;
+  items?: TimelineItem[];
+  removedItemIds?: string[];
+  /** Revision of the scoped conversation history after an authoritative rebuild. */
+  scopedRevision?: number;
   latestTokenUsage?: ConversationTokenUsageSample | null;
   actionId?: string;
   runtime?: RuntimeState;
@@ -679,6 +701,15 @@ export interface CoordinatorEvent {
     projectId: string;
     selection: Project["selection"];
   };
+}
+
+export interface TemporarySessionTurnState {
+  id: string;
+  open: boolean;
+  status: TemporarySession["status"];
+  activeTurnId: string | null;
+  runtimeError: string | null;
+  updatedAt: string;
 }
 
 export type {

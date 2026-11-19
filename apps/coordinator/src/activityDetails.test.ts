@@ -110,6 +110,18 @@ test("projects finalized details consistently without changing runtime state or 
       ),
     ).item,
   ).toEqual(summary);
+  const projectedTurn = JSON.parse(
+    serializeActivityDetails(
+      {
+        type: "turn.updated",
+        projectId: project.id,
+        conversationId: project.conversations[0]!.id,
+        items: [item],
+      },
+      true,
+    ),
+  );
+  expect(projectedTurn.items[0]).toEqual(summary);
   const nonCollapsible = { ...item, activityType: "other" };
   expect(
     JSON.parse(

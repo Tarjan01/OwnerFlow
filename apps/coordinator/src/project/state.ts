@@ -260,6 +260,9 @@ export function createLiveProjectSkeleton(
     agents,
     workers,
     ownerRequests: [],
+    ...(project.developmentStage === undefined
+      ? {}
+      : { developmentStage: project.developmentStage }),
     gitCommonDir: project.gitCommonDir,
     baseCommit: project.baseCommit,
     shortCommit: project.baseCommit?.slice(0, 7),
