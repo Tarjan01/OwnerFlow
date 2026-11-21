@@ -7,6 +7,7 @@ import {
   reportWorkerApprovalRender,
   repairCoordinatorRecovery,
   openCoordinatorEventStream,
+  revertOwnerConversation,
   sendMessage,
 } from "./coordinator";
 
@@ -15,6 +16,66 @@ afterEach(() => {
 });
 
 describe("Coordinator HTTP client", () => {
+  test("posts the scoped Owner conversation revert request", async () => {
+    const request = {
+      conversationId: "conversation-1",
+      threadId: "thread-1",
+      clientUserMessageId: "message-1",
+    };
+    const response = {
+      accepted: true,
+      ...request,
+      beforeTurnId: "turn-1",
+      restoredInput: "Original input",
+      revision: 12,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => response });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(revertOwnerConversation("owner/1", request)).resolves.toEqual(
+      response,
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/owners/owner%2F1/conversation/revert",
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-ownerflow-activity-details": "lazy",
+        },
+        body: JSON.stringify(request),
+      },
+    );
+  });
+
+  test("preserves revert service errors and uncertain outcomes", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        json: async () => ({
+          error: "Conversation revert failed",
+          detail: "History changed but refresh failed",
+          requestOutcome: "uncertain",
+        }),
+      }),
+    );
+
+    await expect(
+      revertOwnerConversation("owner-1", {
+        conversationId: "conversation-1",
+        threadId: "thread-1",
+        clientUserMessageId: "message-1",
+      }),
+    ).rejects.toMatchObject({
+      name: "CoordinatorApiError",
+      message: "Conversation revert failed: History changed but refresh failed",
+      requestOutcome: "uncertain",
+    } satisfies Partial<CoordinatorApiError>);
+  });
+
   test("reports Worker approval visibility without command content", async () => {
     const fetchMock = vi
       .fn()

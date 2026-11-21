@@ -86,6 +86,11 @@ export function ContentPane({
   conversation,
   timelinePage,
   onRequestTimelinePage,
+  asyncChoiceStates,
+  onChangeAsyncChoiceAnswer,
+  onSubmitAsyncChoice,
+  onRevertMessage,
+  revertVerificationPending,
   draftState,
   onDraftChange,
   onClearDraftIfCurrent,
@@ -121,6 +126,11 @@ export function ContentPane({
           conversation={conversation}
           timelinePage={timelinePage}
           onRequestTimelinePage={onRequestTimelinePage}
+          asyncChoiceStates={asyncChoiceStates}
+          onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+          onSubmitAsyncChoice={onSubmitAsyncChoice}
+          onRevertMessage={onRevertMessage}
+          revertVerificationPending={revertVerificationPending}
           draftState={draftState}
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}
@@ -165,6 +175,11 @@ export function ContentPane({
           conversation={conversation}
           timelinePage={timelinePage}
           onRequestTimelinePage={onRequestTimelinePage}
+          asyncChoiceStates={asyncChoiceStates}
+          onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+          onSubmitAsyncChoice={onSubmitAsyncChoice}
+          onRevertMessage={onRevertMessage}
+          revertVerificationPending={revertVerificationPending}
           draftState={draftState}
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}

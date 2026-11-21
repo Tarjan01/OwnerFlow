@@ -1,14 +1,17 @@
 import type {
   ActionResponseRequest,
   Agent,
+  AsyncChoiceQuestion,
   ConversationTimelinePage,
   Conversation,
   MemoryDocument,
+  Message,
   ModelCatalogState,
   Project,
   TemporarySession,
   TimelinePageAnchor,
   UserDispatchMode,
+  UserMessageInputKind,
 } from "../domain";
 
 export interface ConversationDraftState {
@@ -31,6 +34,13 @@ export interface TimelinePageViewState {
   error?: string;
 }
 
+export interface AsyncChoiceQuestionViewState {
+  answer?: string;
+  touched?: boolean;
+  dismissed?: boolean;
+  error?: string;
+}
+
 export interface ContentPaneProps {
   project?: Project;
   temporarySession?: TemporarySession;
@@ -42,6 +52,16 @@ export interface ContentPaneProps {
     pageIndex: number,
     anchor?: TimelinePageAnchor,
   ) => void;
+  asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
+  onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
+  onSubmitAsyncChoice?: (
+    question: AsyncChoiceQuestion,
+    answer: string,
+    dispatchMode: UserDispatchMode,
+    inputKind: UserMessageInputKind,
+  ) => Promise<void>;
+  onRevertMessage?: (message: Message) => Promise<void>;
+  revertVerificationPending?: boolean;
   agent?: Agent;
   modelCatalog?: ModelCatalogState;
   liveSendPhase?: {
@@ -70,6 +90,7 @@ export interface ContentPaneProps {
     body: string;
     clientUserMessageId: string;
     dispatchMode: UserDispatchMode;
+    inputKind?: UserMessageInputKind;
   }) => Promise<MessageSendOutcome | undefined> | void;
   onInterruptAgent: () => void;
   onRespondAction: (

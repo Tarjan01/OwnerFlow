@@ -261,6 +261,7 @@ export interface AppServerRouterHost {
     ): void;
   };
   owner: {
+    revertedThread?(threadId: string): void;
     applyThreadSnapshot(
       context: AppServerOwnerContext,
       thread: JsonRecord,
@@ -744,6 +745,14 @@ export class AppServerRouter {
       return;
     }
 
+    if (method === "thread/reverted") {
+      const threadId = getString(params.threadId);
+      if (threadId) {
+        this.host.owner.revertedThread?.(threadId);
+      }
+      return;
+    }
+
     if (method === "thread/tokenUsage/updated") {
       const threadId = getString(params.threadId);
       const turnId = getString(params.turnId);
@@ -1162,9 +1171,12 @@ export class AppServerRouter {
           );
         }
         if (temporaryItem) {
+          const turnId = getString(params.turnId) ?? getString(rawItem?.turnId);
           this.host.temporary.upsertItem(
             temporaryContext.session.id,
-            temporaryItem,
+            temporaryItem.kind === "message" && turnId
+              ? { ...temporaryItem, turnId }
+              : temporaryItem,
           );
         }
         if (
@@ -1561,6 +1573,7 @@ export class AppServerRouter {
     const isLifecycleNotification =
       method === "turn/started" ||
       method === "turn/completed" ||
+      method === "thread/reverted" ||
       method === "thread/status/changed" ||
       method === "hook/started" ||
       method === "hook/completed" ||

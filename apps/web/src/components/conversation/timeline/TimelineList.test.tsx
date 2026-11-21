@@ -2,7 +2,10 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
 import type { ActivityItem, Message } from "../../../domain";
-import type { CommandApprovalAction } from "../actions/types";
+import type {
+  CommandApprovalAction,
+  FileChangeApprovalAction,
+} from "../actions/types";
 import { TimelineList } from "./TimelineList";
 
 function messages(count: number, offset = 0): Message[] {
@@ -35,7 +38,50 @@ function commandApproval(): CommandApprovalAction {
   };
 }
 
+function fileChangeApproval(
+  status: FileChangeApprovalAction["status"] = "pending",
+): FileChangeApprovalAction {
+  return {
+    kind: "action",
+    id: "file-change-approval",
+    actionKind: "item/fileChange/requestApproval",
+    title: "File change approval",
+    status,
+    threadId: "thread",
+    turnId: "turn",
+    itemId: "file-change-item",
+    startedAtMs: 2,
+    reason: "The edit changes a protected file",
+  };
+}
+
 describe("TimelineList pagination", () => {
+  test("does not show an async choice when there is no active turn identity", () => {
+    const message: Message = {
+      ...messages(1)[0]!,
+      turnId: undefined,
+      asyncQuestions: [
+        {
+          id: "orphan-question",
+          title: "Question from an old turn",
+          options: ["A"],
+        },
+      ],
+    };
+
+    render(
+      <TimelineList
+        items={[message]}
+        onRespondAction={async () => {}}
+        onSubmitAsyncChoice={async () => {}}
+      />,
+    );
+
+    expect(
+      screen.queryByRole("article", { name: "Question from an old turn" }),
+    ).not.toBeInTheDocument();
+  });
+
   test("adds an older page when live history crosses the loaded page boundary", () => {
     const initialItems = messages(256);
     const requestPage = vi.fn();
@@ -161,6 +207,66 @@ describe("TimelineList pagination", () => {
     });
   });
 
+  test("keeps the same pending action in the dock during first-page loading", () => {
+    const message = messages(1)[0]!;
+    const action = commandApproval();
+    const { rerender } = render(
+      <TimelineList
+        items={[message, action]}
+        onRespondAction={async () => {}}
+        actionDockEnabled
+        approvalOverlay
+        serverPagingEnabled
+        serverPage={{ pageIndex: 0, itemIds: [], loading: true }}
+      />,
+    );
+
+    const dock = screen.getByRole("region", {
+      name: "Pending conversation actions",
+    });
+    expect(
+      within(dock).getByRole("article", { name: action.title }),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByLabelText("Conversation timeline")).queryByRole(
+        "article",
+        { name: action.title },
+      ),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <TimelineList
+        items={[message, action]}
+        onRespondAction={async () => {}}
+        actionDockEnabled
+        approvalOverlay
+        serverPagingEnabled
+        serverPage={{
+          page: {
+            revision: 1,
+            page: 0,
+            pageCount: 1,
+            items: [message],
+          },
+          pageIndex: 0,
+          itemIds: [message.id],
+          pinnedActionIds: [action.id],
+          loading: false,
+        }}
+      />,
+    );
+
+    expect(
+      within(dock).getAllByRole("article", { name: action.title }),
+    ).toHaveLength(1);
+    expect(
+      within(screen.getByLabelText("Conversation timeline")).queryByRole(
+        "article",
+        { name: action.title },
+      ),
+    ).not.toBeInTheDocument();
+  });
+
   test("retries the same failed server page and anchor", async () => {
     const user = userEvent.setup();
     const requestPage = vi.fn();
@@ -223,11 +329,11 @@ describe("TimelineList pagination", () => {
   });
 
   test.each([
-    { mode: "standalone", approvalOverlay: false },
-    { mode: "paired overlay", approvalOverlay: true },
+    { mode: "standalone", actionDockEnabled: false, approvalOverlay: false },
+    { mode: "paired overlay", actionDockEnabled: true, approvalOverlay: true },
   ])(
     "renders command approval content once in $mode mode",
-    ({ approvalOverlay }) => {
+    ({ actionDockEnabled, approvalOverlay }) => {
       const action = commandApproval();
       const commandActivity: ActivityItem = {
         kind: "activity",
@@ -244,15 +350,17 @@ describe("TimelineList pagination", () => {
         <TimelineList
           items={items}
           onRespondAction={async () => {}}
+          actionDockEnabled={actionDockEnabled}
           approvalOverlay={approvalOverlay}
         />,
       );
 
-      const approval = approvalOverlay
-        ? within(screen.getByLabelText("Command approval overlay")).getByRole(
-            "article",
-            { name: "Command execution approval" },
-          )
+      const approval = actionDockEnabled
+        ? within(
+            screen.getByRole("region", {
+              name: "Pending conversation actions",
+            }),
+          ).getByRole("article", { name: "Command execution approval" })
         : screen.getByRole("article", { name: "Command execution approval" });
       expect(
         within(approval).getAllByText("pnpm test", { exact: true }),
@@ -271,7 +379,7 @@ describe("TimelineList pagination", () => {
         within(approval).getByRole("button", { name: "Accept" }),
       ).toBeEnabled();
 
-      if (approvalOverlay) {
+      if (actionDockEnabled) {
         expect(
           screen.getAllByRole("article", {
             name: "Command execution approval",
@@ -282,11 +390,101 @@ describe("TimelineList pagination", () => {
         ).toBeInTheDocument();
       } else {
         expect(
-          screen.queryByLabelText("Command approval overlay"),
+          screen.queryByRole("region", {
+            name: "Pending conversation actions",
+          }),
         ).not.toBeInTheDocument();
       }
     },
   );
+
+  test("uses the Running command parser for approval display", () => {
+    const action = {
+      ...commandApproval(),
+      command: "/usr/bin/zsh -lc 'pnpm test --run'",
+    };
+
+    render(
+      <TimelineList
+        items={[action]}
+        onRespondAction={async () => {}}
+        actionDockEnabled
+      />,
+    );
+
+    const dock = screen.getByRole("region", {
+      name: "Pending conversation actions",
+    });
+    const approval = within(dock).getByRole("article", {
+      name: action.title,
+    });
+    expect(
+      within(approval).getByText("'pnpm test --run'", { selector: "pre" }),
+    ).toBeInTheDocument();
+    expect(
+      within(approval).queryByText(action.command, { selector: "pre" }),
+    ).not.toBeInTheDocument();
+  });
+
+  test("moves pending actions out of history and preserves failed/resolved cards", () => {
+    const pending = commandApproval();
+    const responding = fileChangeApproval("responding");
+    const resolved: CommandApprovalAction = {
+      ...commandApproval(),
+      id: "resolved-command-approval",
+      title: "Resolved command approval",
+      status: "resolved",
+    };
+    const failed: CommandApprovalAction = {
+      ...commandApproval(),
+      id: "failed-command-approval",
+      title: "Failed command approval",
+      status: "failed",
+      error: "Approval service unavailable",
+    };
+
+    render(
+      <TimelineList
+        items={[pending, responding, resolved, failed]}
+        onRespondAction={async () => {}}
+        actionDockEnabled
+        approvalOverlay
+      />,
+    );
+
+    const dock = screen.getByRole("region", {
+      name: "Pending conversation actions",
+    });
+    const timeline = screen.getByLabelText("Conversation timeline");
+    expect(
+      within(dock).getAllByRole("article", { name: pending.title }),
+    ).toHaveLength(1);
+    expect(
+      within(dock).getAllByRole("article", { name: responding.title }),
+    ).toHaveLength(1);
+    expect(
+      within(
+        within(dock).getByRole("article", { name: pending.title }),
+      ).getByRole("button", { name: "Accept" }),
+    ).toBeEnabled();
+    expect(
+      within(
+        within(dock).getByRole("article", { name: responding.title }),
+      ).getByRole("button", { name: "Accept" }),
+    ).toBeDisabled();
+    expect(
+      within(timeline).queryByRole("article", { name: pending.title }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(timeline).queryByRole("article", { name: responding.title }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(timeline).getByRole("article", { name: resolved.title }),
+    ).toHaveTextContent("Resolved");
+    expect(
+      within(timeline).getByRole("article", { name: failed.title }),
+    ).toHaveTextContent("Approval service unavailable");
+  });
 
   test("starts every explicitly selected page at its top", async () => {
     const user = userEvent.setup();

@@ -93,6 +93,7 @@ function createRouterFixture() {
   let temporarySample: unknown;
   const appendedOwnerText: unknown[][] = [];
   const appendedTemporaryText: unknown[][] = [];
+  const temporaryItems: unknown[][] = [];
   const invalidated: string[] = [];
   const automaticStarts: AutomaticCompactionIdentity[] = [];
   const automaticCompletions: AutomaticCompactionIdentity[] = [];
@@ -173,7 +174,7 @@ function createRouterFixture() {
       applyTurnSnapshot: () => undefined,
       completeTurn: async () => undefined,
       applyThreadStatusChanged: () => undefined,
-      upsertItem: () => undefined,
+      upsertItem: (...args: unknown[]) => temporaryItems.push(args),
       appendItemText: (...args: unknown[]) => {
         appendedTemporaryText.push(args);
       },
@@ -224,6 +225,7 @@ function createRouterFixture() {
       invalidated,
       appendedOwnerText,
       appendedTemporaryText,
+      temporaryItems,
       automaticStarts,
       automaticCompletions,
       automaticTerminalCompletions,
@@ -648,5 +650,38 @@ test("routes only incoming agent-message text deltas to their conversation", asy
   ]);
   expect(fixture.values.appendedTemporaryText).toEqual([
     ["temporary-session", "temporary-message", "another chunk"],
+  ]);
+});
+
+test("associates a live Temporary async choice with its provider turn", async () => {
+  const fixture = createRouterFixture();
+
+  fixture.handlers.onNotification({
+    method: "item/completed",
+    params: {
+      threadId: "temporary-thread",
+      turnId: "temporary-turn",
+      item: {
+        type: "agentMessage",
+        id: "question-item",
+        text: "Choose a route",
+        delivery: "async",
+        questions: [{ title: "Which route?", options: ["A", "B"] }],
+      },
+    },
+  });
+  await flushNotification();
+
+  expect(fixture.values.temporaryItems).toMatchObject([
+    [
+      "temporary-session",
+      {
+        kind: "message",
+        turnId: "temporary-turn",
+        asyncQuestions: [
+          { id: '["request_user_input_async","question-item",0]' },
+        ],
+      },
+    ],
   ]);
 });

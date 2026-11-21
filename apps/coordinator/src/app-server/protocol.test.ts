@@ -70,6 +70,39 @@ test("normalizes image view records to a path-only activity", () => {
 const now = () => new Date("2026-11-10T00:00:00.000Z");
 
 describe("app-server protocol timeline normalization", () => {
+  test("normalizes agentMessage async questions with stable Codex question IDs", () => {
+    const item = normalizeThreadItem(
+      {
+        id: "agent-message-async",
+        type: "agentMessage",
+        text: "Choose a direction",
+        questions: [
+          { title: "Pick one", options: ["A", "B"] },
+          { title: "Add detail", options: null },
+        ],
+      },
+      "Owner",
+      now,
+    );
+
+    expect(item).toMatchObject({
+      id: "agent-message-async",
+      kind: "message",
+      asyncQuestions: [
+        {
+          id: '["request_user_input_async","agent-message-async",0]',
+          title: "Pick one",
+          options: ["A", "B"],
+        },
+        {
+          id: '["request_user_input_async","agent-message-async",1]',
+          title: "Add detail",
+          options: null,
+        },
+      ],
+    });
+  });
+
   test("preserves arbitrary nested MCP request fields when an item has no result", () => {
     const item = normalizeThreadItem(
       {

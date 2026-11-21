@@ -323,11 +323,14 @@ p {
   min-height: 0;
   min-width: 0;
   position: relative;
+  --workspace-sidebar-width: 304px;
+  --workspace-panel-width: 0px;
   display: grid;
-  grid-template-columns: 304px minmax(0, 1fr);
+  grid-template-columns: var(--workspace-sidebar-width) minmax(0, 1fr);
 }
 
 .workspace[data-has-sidebar="false"] {
+  --workspace-sidebar-width: 0px;
   grid-template-columns: minmax(0, 1fr);
 }
 
@@ -335,19 +338,20 @@ p {
 .workspace[data-has-resource-preview="true"],
 .workspace[data-has-artifact-preview="true"],
 .workspace[data-has-context-inspector="true"] {
-  grid-template-columns: 304px minmax(280px, 1fr) minmax(
-      var(--panel-min-width, 260px),
-      var(--panel-width, 420px)
-    );
+  --workspace-panel-width: var(--panel-width, 420px);
+  grid-template-columns:
+    var(--workspace-sidebar-width) minmax(280px, 1fr)
+    minmax(var(--panel-min-width, 260px), var(--workspace-panel-width));
 }
 
 .workspace[data-has-sidebar="false"][data-has-memory-preview="true"],
 .workspace[data-has-sidebar="false"][data-has-resource-preview="true"],
 .workspace[data-has-sidebar="false"][data-has-artifact-preview="true"],
 .workspace[data-has-sidebar="false"][data-has-context-inspector="true"] {
+  --workspace-panel-width: var(--panel-width, 420px);
   grid-template-columns: minmax(280px, 1fr) minmax(
       var(--panel-min-width, 260px),
-      var(--panel-width, 420px)
+      var(--workspace-panel-width)
     );
 }
 
@@ -356,9 +360,11 @@ p {
   .workspace[data-viewport-mode="desktop"][data-has-sidebar="true"][data-has-resource-preview="true"],
   .workspace[data-viewport-mode="desktop"][data-has-sidebar="true"][data-has-artifact-preview="true"],
   .workspace[data-viewport-mode="desktop"][data-has-sidebar="true"][data-has-context-inspector="true"] {
-    grid-template-columns: minmax(220px, 32vw) minmax(0, 1fr) minmax(
+    --workspace-sidebar-width: max(220px, 32vw);
+    --workspace-panel-width: var(--panel-width, 260px);
+    grid-template-columns: var(--workspace-sidebar-width) minmax(0, 1fr) minmax(
         var(--panel-min-width, 180px),
-        var(--panel-width, 260px)
+        var(--workspace-panel-width)
       );
   }
 
@@ -366,9 +372,11 @@ p {
   .workspace[data-viewport-mode="desktop"][data-has-sidebar="false"][data-has-resource-preview="true"],
   .workspace[data-viewport-mode="desktop"][data-has-sidebar="false"][data-has-artifact-preview="true"],
   .workspace[data-viewport-mode="desktop"][data-has-sidebar="false"][data-has-context-inspector="true"] {
+    --workspace-sidebar-width: 0px;
+    --workspace-panel-width: var(--panel-width, 260px);
     grid-template-columns: minmax(0, 1fr) minmax(
         var(--panel-min-width, 180px),
-        var(--panel-width, 260px)
+        var(--workspace-panel-width)
       );
   }
 }
@@ -1675,6 +1683,53 @@ p {
   gap: 8px;
 }
 
+.async-choice-card {
+  margin-inline-start: 24px;
+  border-inline-start: 3px solid var(--accent);
+}
+
+.async-choice-card__options {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: 8px;
+}
+
+.async-choice-card__options legend,
+.async-choice-card__answer > span {
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.async-choice-card__option {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.async-choice-card__option input {
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+  flex: 0 0 auto;
+}
+
+.async-choice-card__answer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.async-choice-card__answer textarea {
+  width: 100%;
+  min-width: 0;
+}
+
 .action-card__advanced {
   border-top: 1px solid var(--border);
   padding-top: 12px;
@@ -2027,9 +2082,17 @@ p {
 }
 
 .conversation-dock--approval {
-  flex: 0 0 auto;
-  max-height: min(42vh, 360px);
+  position: fixed;
+  z-index: 2;
+  inset-inline-start: var(--workspace-sidebar-width, 0px);
+  inset-inline-end: var(--workspace-panel-width, 0px);
+  inset-block-end: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: min(42vh, 360px, 100dvh);
   overflow-y: auto;
+  box-shadow: 0 -8px 24px rgb(17 24 39 / 14%);
 }
 
 .composer {
@@ -2174,6 +2237,7 @@ p {
 
 .dialog-backdrop {
   position: fixed;
+  z-index: 20;
   inset: 0;
   padding: 20px;
   background: rgb(17 24 39 / 44%);
@@ -2362,6 +2426,8 @@ p {
 }
 
 .workspace[data-viewport-mode="mobile"] {
+  --workspace-sidebar-width: 0px;
+  --workspace-panel-width: 0px;
   grid-template-columns: 1fr;
 }
 

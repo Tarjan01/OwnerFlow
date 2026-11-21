@@ -30,6 +30,8 @@ import type {
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
   RemoveQueuedMessageResponse,
+  RevertOwnerConversationRequest,
+  RevertOwnerConversationResponse,
   RetryQueuedMessageResponse,
   SendMessageRequest,
   SendMessageResponse,
@@ -672,6 +674,16 @@ export async function deleteOwner(
 ): ApiResult<DeleteOwnerResponse> {
   return requestJson<DeleteOwnerResponse>(
     "/api/owners/" + encodeURIComponent(ownerId) + "/delete",
+    request,
+  );
+}
+
+export async function revertOwnerConversation(
+  ownerId: string,
+  request: RevertOwnerConversationRequest,
+): ApiResult<RevertOwnerConversationResponse> {
+  return requestJson<RevertOwnerConversationResponse>(
+    "/api/owners/" + encodeURIComponent(ownerId) + "/conversation/revert",
     request,
   );
 }

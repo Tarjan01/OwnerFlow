@@ -1,4 +1,7 @@
 import { request as requestHttp } from "node:http";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type {
   BrowserState,
@@ -58,6 +61,56 @@ class SendErrorTransport extends RecoveryTransport {
     }
     if (method === "turn/start" || method === "turn/steer") {
       throw this.sendError;
+    }
+    return super.request<T>(method);
+  }
+}
+
+class CapturingTurnTransport extends RecoveryTransport {
+  readonly turnRequests: Array<{ method: string; params: any }> = [];
+  private turnCounter = 0;
+
+  override async request<T = unknown>(
+    method: string,
+    params?: unknown,
+  ): Promise<T> {
+    if (method === "account/read") {
+      this.calls.push(method);
+      return { account: { type: "apiKey" }, requiresOpenaiAuth: true } as T;
+    }
+    if (method === "model/list") {
+      this.calls.push(method);
+      return { data: [] } as T;
+    }
+    if (method === "thread/resume") {
+      this.calls.push(method);
+      const threadId = (params as { threadId: string }).threadId;
+      return {
+        thread: {
+          id: threadId,
+          status: { type: "idle" },
+          turns: [],
+        },
+        sandbox: { type: "readOnly" },
+      } as T;
+    }
+    if (method === "turn/start") {
+      this.calls.push(method);
+      this.turnRequests.push({ method, params });
+      this.turnCounter += 1;
+      return {
+        turn: {
+          id: "captured-start-turn-" + this.turnCounter,
+          status: "inProgress",
+          items: [],
+        },
+      } as T;
+    }
+    if (method === "turn/steer") {
+      this.calls.push(method);
+      this.turnRequests.push({ method, params });
+      this.turnCounter += 1;
+      return { turnId: "captured-steer-turn-" + this.turnCounter } as T;
     }
     return super.request<T>(method);
   }
@@ -287,6 +340,212 @@ function acceptedState(): PersistedStateV1 {
     ],
   };
 }
+
+test("explicit async-question input reaches Owner, Worker, and Temporary start and steer unchanged", async () => {
+  const taskRoot = await mkdtemp(join(tmpdir(), "ownerflow-async-choice-"));
+  const dataDir = join(taskRoot, "data");
+  const repoRoot = join(taskRoot, "repo");
+  const scratchPath = join(
+    dataDir,
+    "temporary-sessions",
+    "temporary-async-wire",
+    "scratch",
+  );
+  const previousDataDir = process.env.OWNERFLOW_DATA_DIR;
+  process.env.OWNERFLOW_DATA_DIR = dataDir;
+  await mkdir(repoRoot, { recursive: true });
+  await mkdir(scratchPath, { recursive: true });
+
+  const state = acceptedState();
+  state.queuedMessages = [];
+  state.userMessageAttempts = [];
+  state.userMessageOutcomes = [];
+  const project = state.projects[0]!;
+  project.repoRoot = repoRoot;
+  project.gitCommonDir = join(repoRoot, ".git");
+  project.artifactStorage = { mode: "project-local" };
+  project.owners[0]!.worktreePath = repoRoot;
+  project.workers = [
+    {
+      id: "worker-async-wire",
+      clientCreateWorkerId: "create-worker-async-wire",
+      ownerId: "owner-a",
+      name: "Wire Worker",
+      task: "Verify structured input",
+      prompt: "Work carefully",
+      presetId: "implementation-worker",
+      model: "gpt-5",
+      threadId: "worker-async-wire-thread",
+      workspaceAccess: "read-only",
+      createdAt: "2026-11-20T00:00:00.000Z",
+    },
+  ];
+  state.temporarySessions = [
+    {
+      id: "temporary-async-wire",
+      clientCreateTemporarySessionId: "create-temporary-async-wire",
+      title: "Wire Temporary",
+      threadId: "temporary-async-wire-thread",
+      scratchPath,
+      presetKind: "owner",
+      presetId: "frontend-owner",
+      model: "gpt-5",
+      permissions: { network: false, localRead: true, localWrite: false },
+      createdAt: "2026-11-20T00:00:00.000Z",
+      updatedAt: "2026-11-20T00:00:00.000Z",
+      open: false,
+      developerInstructions: "Temporary session instructions",
+    },
+  ];
+  const writes: PersistedStateV1[] = [];
+  const transport = new CapturingTurnTransport();
+  const server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    persistedStateReader: async () => state,
+    persistedStateWriter: async (next) => {
+      writes.push(structuredClone(next));
+    },
+  });
+
+  try {
+    await server.runtime.start();
+    const envelope =
+      '<send_user_message_question_reply>[{"questionItemId":"[\\"request_user_input_async\\",\\"agent-message\\",0]","question":"Pick one","answer":"Option A"}]</send_user_message_question_reply>';
+    const targets = [
+      {
+        path: "/api/owners/owner-a/messages",
+        resumePath: undefined,
+        id: "async-wire-owner",
+      },
+      {
+        path: "/api/workers/worker-async-wire/messages",
+        resumePath: undefined,
+        id: "async-wire-worker",
+      },
+      {
+        path: "/api/temporary-sessions/temporary-async-wire/messages",
+        resumePath: "/api/temporary-sessions/temporary-async-wire/resume",
+        id: "async-wire-temporary",
+      },
+    ];
+
+    for (const target of targets) {
+      if (target.resumePath) {
+        const resumed = await request(
+          server.url + target.resumePath,
+          "POST",
+          { clientResumeTemporarySessionId: target.id + "-resume" },
+        );
+        expect(
+          resumed.status,
+          `${target.resumePath} response: ${JSON.stringify(resumed.body)}`,
+        ).toBe(200);
+        expect(resumed.body, `${target.resumePath} response body`).toMatchObject(
+          { accepted: true, clientResumeTemporarySessionId: target.id + "-resume" },
+        );
+      }
+      const started = await request(server.url + target.path, "POST", {
+        clientUserMessageId: target.id + "-start",
+        body: envelope,
+        inputKind: "codex-async-question-reply",
+        dispatchMode: "queue",
+      });
+      expect(
+        started.status,
+        `${target.path} start response: ${JSON.stringify(started.body)}`,
+      ).toBe(200);
+      expect(started.body, `${target.path} start response body`).toMatchObject({
+        accepted: true,
+        outcome: "accepted",
+      });
+
+      const steered = await request(server.url + target.path, "POST", {
+        clientUserMessageId: target.id + "-steer",
+        body: envelope,
+        inputKind: "codex-async-question-reply",
+        dispatchMode: "steer",
+      });
+      expect(
+        steered.status,
+        `${target.path} steer response: ${JSON.stringify(steered.body)}`,
+      ).toBe(200);
+      expect(steered.body, `${target.path} steer response body`).toMatchObject({
+        accepted: true,
+        outcome: "accepted",
+      });
+    }
+
+    expect(transport.turnRequests.map((entry) => entry.method)).toEqual([
+      "turn/start",
+      "turn/steer",
+      "turn/start",
+      "turn/steer",
+      "turn/start",
+      "turn/steer",
+    ]);
+    expect(
+      transport.turnRequests.map(
+        (entry) => (entry.params as { input: Array<{ text: string }> }).input[0]!.text,
+      ),
+    ).toEqual(Array.from({ length: 6 }, () => envelope));
+
+    const attempts = writes.flatMap((write) => write.userMessageAttempts ?? []);
+    const outcomes = writes.flatMap((write) => write.userMessageOutcomes ?? []);
+    for (const target of targets) {
+      for (const suffix of ["start", "steer"]) {
+        const clientUserMessageId = target.id + "-" + suffix;
+        expect(
+          outcomes.find(
+            (entry) => entry.clientUserMessageId === clientUserMessageId,
+          ),
+        ).toMatchObject({
+          clientUserMessageId,
+          body: envelope,
+          inputKind: "codex-async-question-reply",
+          dispatchMode: suffix === "start" ? "queue" : "steer",
+        });
+        if (suffix === "steer") continue;
+
+        const attempt = attempts.find((entry) =>
+          entry.members.some(
+            (member) => member.clientUserMessageId === clientUserMessageId,
+          ),
+        );
+        expect(attempt).toMatchObject({
+          inputText: envelope,
+          members: [
+            {
+              clientUserMessageId,
+              inputKind: "codex-async-question-reply",
+            },
+          ],
+        });
+      }
+    }
+
+    const invalidKind = await request(
+      server.url + "/api/owners/owner-a/messages",
+      "POST",
+      {
+        clientUserMessageId: "async-wire-invalid",
+        body: envelope,
+        inputKind: "user-prefix-is-not-a-format",
+      },
+    );
+    expect(invalidKind.status).toBe(400);
+    expect(transport.turnRequests).toHaveLength(6);
+  } finally {
+    await server.close();
+    if (previousDataDir === undefined) {
+      delete process.env.OWNERFLOW_DATA_DIR;
+    } else {
+      process.env.OWNERFLOW_DATA_DIR = previousDataDir;
+    }
+    await rm(taskRoot, { recursive: true, force: true });
+  }
+});
 
 async function startEmptyStateServer() {
   const transport = new RecoveryTransport();

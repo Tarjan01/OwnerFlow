@@ -140,6 +140,7 @@ export interface TemporarySessionQueueAdapter {
     target: {
       sessionId: string;
       body: string;
+      inputKind?: SendTemporarySessionMessageRequest["inputKind"];
       dispatchMode?: UserDispatchMode;
     },
   ): boolean;
@@ -654,6 +655,7 @@ export class TemporarySessionController {
             members: batch.members.map((member) => ({
               clientUserMessageId: member.clientUserMessageId,
               body: member.body,
+              ...(member.inputKind ? { inputKind: member.inputKind } : {}),
               ...(member.sender ? { sender: member.sender } : {}),
               dispatchMode: member.dispatchMode,
               ...(member.requestedDispatchMode
@@ -742,8 +744,9 @@ export class TemporarySessionController {
   private messageBodyForAgent(
     body: string,
     sender?: PersistedMessageSenderV1,
+    inputKind?: SendTemporarySessionMessageRequest["inputKind"],
   ): string {
-    return renderSingleMessageInput(body, sender);
+    return renderSingleMessageInput(body, sender, inputKind);
   }
 
   private track<T>(promise: Promise<T>): Promise<T> {
@@ -1590,6 +1593,7 @@ export class TemporarySessionController {
     const target = {
       sessionId,
       body: request.body,
+      inputKind: request.inputKind,
       dispatchMode: request.dispatchMode,
     };
     const persistedQueued = this.host.queue.findPersistedQueuedMessage(
@@ -1663,12 +1667,14 @@ export class TemporarySessionController {
             body: existing.message.body,
             clientUserMessageId: request.clientUserMessageId,
             dispatchMode: existing.message.dispatchMode,
+            inputKind: existing.message.inputKind,
           },
           {
             sessionId,
             body: request.body,
             clientUserMessageId: request.clientUserMessageId,
             dispatchMode: request.dispatchMode,
+            inputKind: request.inputKind,
           },
         )
       ) {
@@ -1704,7 +1710,8 @@ export class TemporarySessionController {
       if (
         pending.sessionId !== sessionId ||
         pending.request.body !== request.body ||
-        (pending.request.dispatchMode ?? "queue") !== dispatchMode
+        (pending.request.dispatchMode ?? "queue") !== dispatchMode ||
+        pending.request.inputKind !== request.inputKind
       ) {
         throw new Error(
           "clientUserMessageId conflicts with another in-flight temporary message",
@@ -1726,6 +1733,7 @@ export class TemporarySessionController {
         conversationId: session.conversation.id,
         ...(session.threadId ? { threadId: session.threadId } : {}),
         body: request.body,
+        ...(request.inputKind ? { inputKind: request.inputKind } : {}),
         ...(context.sender ? { sender: context.sender } : {}),
         dispatchMode: "queue",
         requestedDispatchMode: dispatchMode,
@@ -1754,6 +1762,7 @@ export class TemporarySessionController {
       deliveryStatus: "sending",
       clientUserMessageId: request.clientUserMessageId,
       dispatchMode,
+      ...(request.inputKind ? { inputKind: request.inputKind } : {}),
     });
     this.pendingMessages.set(request.clientUserMessageId, {
       sessionId,
@@ -1801,7 +1810,11 @@ export class TemporarySessionController {
               input: [
                 {
                   type: "text",
-                  text: this.messageBodyForAgent(request.body, context.sender),
+                  text: this.messageBodyForAgent(
+                    request.body,
+                    context.sender,
+                    request.inputKind,
+                  ),
                   text_elements: [],
                 },
               ],
@@ -1820,7 +1833,11 @@ export class TemporarySessionController {
               input: [
                 {
                   type: "text",
-                  text: this.messageBodyForAgent(request.body, context.sender),
+                  text: this.messageBodyForAgent(
+                    request.body,
+                    context.sender,
+                    request.inputKind,
+                  ),
                   text_elements: [],
                 },
               ],
@@ -1851,6 +1868,7 @@ export class TemporarySessionController {
             targetKind: "temporary-session",
             targetId: sessionId,
             body: request.body,
+            ...(request.inputKind ? { inputKind: request.inputKind } : {}),
             ...(context.sender ? { sender: context.sender } : {}),
             dispatchMode,
             requestedDispatchMode,

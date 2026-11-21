@@ -1,7 +1,8 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
-import type { Conversation, TemporarySession } from "../../domain";
+import type { Agent, Conversation, TemporarySession } from "../../domain";
+import type { CommandApprovalAction } from "./actions/types";
 import { ConversationPane } from "./ConversationPane";
 
 type ConversationPaneProps = Parameters<typeof ConversationPane>[0];
@@ -30,11 +31,34 @@ function buildSession(): TemporarySession {
   };
 }
 
+function commandApproval(
+  status: CommandApprovalAction["status"] = "pending",
+): CommandApprovalAction {
+  return {
+    kind: "action",
+    id: "command-approval",
+    actionKind: "item/commandExecution/requestApproval",
+    title: "Command execution approval",
+    status,
+    threadId: "thread",
+    turnId: "turn",
+    itemId: "command-item",
+    startedAtMs: 1,
+    command: "pnpm test",
+    cwd: "/workspace/project",
+    reason: "The command matches a restricted operation",
+    availableDecisions: ["accept", "decline"],
+  };
+}
+
 function renderPane(
   conversation: Conversation,
   overrides: Partial<ConversationPaneProps> = {},
 ) {
-  const session = overrides.temporarySession ?? buildSession();
+  const session =
+    "temporarySession" in overrides
+      ? overrides.temporarySession
+      : buildSession();
   return render(
     <ConversationPane
       temporarySession={session}
@@ -183,6 +207,58 @@ describe("ConversationPane token usage meter", () => {
 });
 
 describe("ConversationPane dispatch controls", () => {
+  test.each(["pending", "responding"] as const)(
+    "renders a live %s Worker approval in the dock and blocks sending",
+    (status) => {
+      const action = commandApproval(status);
+      const onSendMessage = vi.fn(() => undefined);
+      const conversation: Conversation = {
+        ...buildSession().conversation,
+        id: "worker-conversation",
+        kind: "worker",
+        title: "Worker",
+        timelineItems: [action],
+      };
+      const agent: Agent = {
+        id: "worker",
+        kind: "worker",
+        name: "Worker",
+        prompt: "",
+        status: "Action required",
+        origin: "live",
+        conversationId: conversation.id,
+      };
+
+      renderPane(conversation, {
+        temporarySession: undefined,
+        agent,
+        draftState: {
+          draft: "Blocked while approval is pending",
+          clientUserMessageId: "blocked-client",
+          dispatchMode: "queue",
+        },
+        onSendMessage,
+      });
+
+      const dock = screen.getByRole("region", {
+        name: "Pending conversation actions",
+      });
+      expect(
+        within(dock).getByRole("article", { name: action.title }),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+        "Blocked while approval is pending",
+      );
+      const composer = screen
+        .getByRole("textbox", { name: "Message" })
+        .closest("form");
+      expect(composer).not.toBeNull();
+      fireEvent.submit(composer as HTMLFormElement);
+      expect(onSendMessage).not.toHaveBeenCalled();
+    },
+  );
+
   test("submits active turns with the clicked mode and keyboard Queue", async () => {
     const user = userEvent.setup();
     const session = { ...buildSession(), status: "Running" as const };

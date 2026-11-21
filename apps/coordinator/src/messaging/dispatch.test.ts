@@ -1,12 +1,15 @@
 import { describe, expect, test, vi } from "vitest";
 import type {
   PersistedQueuedMessageV1,
+  PersistedUserMessageAttemptV1,
   SendMessageResponse,
 } from "@ownerflow/shared";
 import {
   MessageDispatchController,
+  splitQueuedMessageBatchMembers,
   type MessageDispatchControllerHost,
 } from "./dispatch";
+import { renderMessageInput } from "./render";
 
 function queuedRecord(id: string): PersistedQueuedMessageV1 {
   return {
@@ -23,6 +26,193 @@ function queuedRecord(id: string): PersistedQueuedMessageV1 {
     createdAt: "2026-01-01T00:00:00.000Z",
   };
 }
+
+test("dispatch batching keeps structured user inputs singleton between FIFO runs", () => {
+  const tagged = {
+    ...queuedRecord("answer-1"),
+    inputKind: "codex-async-question-reply" as const,
+  };
+  const taggedAfter = {
+    ...queuedRecord("answer-2"),
+    inputKind: "codex-async-question-reply" as const,
+  };
+  expect(
+    splitQueuedMessageBatchMembers([
+      queuedRecord("before-1"),
+      queuedRecord("before-2"),
+      tagged,
+      queuedRecord("after-1"),
+      taggedAfter,
+    ]).map((batch) => batch.map((record) => record.clientUserMessageId)),
+  ).toEqual([
+    ["before-1", "before-2"],
+    ["answer-1"],
+    ["after-1"],
+    ["answer-2"],
+  ]);
+});
+
+test("retry restores structured input kind from the prepared attempt", async () => {
+  const envelope =
+    '<send_user_message_question_reply>[{"questionItemId":"q","question":"Where?","answer":"Use main"}]</send_user_message_question_reply>';
+  const record: PersistedQueuedMessageV1 = {
+    ...queuedRecord("answer"),
+    latestAttemptId: "previous-attempt",
+    requiresRetry: true,
+    error: "previous attempt failed",
+  };
+  const previousAttempt: PersistedUserMessageAttemptV1 = {
+    version: 1,
+    wireRequestId: "previous-attempt",
+    targetKind: "agent",
+    targetId: "owner",
+    projectId: "project",
+    conversationId: "conversation",
+    threadId: "thread",
+    inputText: envelope,
+    members: [
+      {
+        clientUserMessageId: record.clientUserMessageId,
+        body: envelope,
+        inputKind: "codex-async-question-reply",
+        dispatchMode: "queue",
+        requestedDispatchMode: "queue",
+        createdAt: record.createdAt,
+      },
+    ],
+    createdAt: record.createdAt,
+  };
+  const target = {
+    kind: "agent" as const,
+    projectId: "project",
+    agentId: "owner",
+  };
+  const attempts = new Map([[previousAttempt.wireRequestId, previousAttempt]]);
+  const acceptedOutcomes = new Map<string, unknown>();
+  const dispatchedInputs: string[] = [];
+  const dispatchedMembers: string[][] = [];
+  const host = {
+    assertAcceptingRequests: vi.fn(),
+    assertAppServerAvailable: vi.fn(),
+    isShuttingDown: () => false,
+    getTargetSnapshot: () => ({
+      target,
+      exists: true,
+      open: true,
+      status: "Idle",
+      activeTurnId: undefined,
+      runtimeError: undefined,
+      closePending: false,
+      pendingAction: false,
+      pendingCompaction: false,
+      ownerMutationBusy: false,
+    }),
+    getDispatchReadiness: () => ({ ready: true }),
+    getRetryReadiness: () => ({ ready: true }),
+    clearTerminalErrorIfUnchanged: async () => true,
+    beginProjectQueueOperation: () => ({
+      projectId: "project",
+      promise: Promise.resolve(),
+    }),
+    finishProjectQueueOperation: vi.fn(),
+    findQueuedMessage: (id: string) =>
+      id === record.clientUserMessageId ? record : undefined,
+    findUserMessageOutcome: (id: string) => acceptedOutcomes.get(id),
+    findUserMessageAttempt: (id: string) => attempts.get(id),
+    listQueuedMessages: () => [record],
+    persistQueuedMessage: async () => undefined,
+    persistQueuedMessageAttempt: async (
+      attempt: PersistedUserMessageAttemptV1,
+    ) => {
+      attempts.set(attempt.wireRequestId, attempt);
+      record.latestAttemptId = attempt.wireRequestId;
+      return true;
+    },
+    persistAcceptedUserMessageOutcomes: async (next: unknown[]) => {
+      for (const outcome of next as Array<{
+        clientUserMessageId: string;
+      }>) {
+        acceptedOutcomes.set(outcome.clientUserMessageId, outcome);
+      }
+    },
+    persistAcceptedQueuedMessageMarkers: async () => undefined,
+    updateQueuedMessagesRetryState: async () => undefined,
+    updateQueuedMessageRetryState: async (
+      _current: PersistedQueuedMessageV1,
+      patch: Record<string, unknown>,
+    ) => {
+      Object.assign(record, patch);
+    },
+    removeQueuedMessage: async () => undefined,
+    restoreQueuedAgentMessage: vi.fn(),
+    restoreQueuedTemporaryMessage: vi.fn(),
+    updateQueuedAgentMessageTimeline: vi.fn(),
+    updateQueuedTemporaryMessageTimeline: vi.fn(),
+    recordQueuedAgentMessageTimeline: vi.fn(),
+    recordQueuedTemporaryMessageTimeline: vi.fn(),
+    removeQueuedAgentMessageTimeline: vi.fn(),
+    removeQueuedTemporaryMessageTimeline: vi.fn(),
+    markQueuedMessagesSending: vi.fn(),
+    markQueuedMessagesAccepted: vi.fn(),
+    dispatchQueuedMessages: async (batch: {
+      wireRequestId: string;
+      members: readonly PersistedQueuedMessageV1[];
+      persistPreparedAttempt(
+        attempt: PersistedUserMessageAttemptV1,
+      ): Promise<boolean>;
+    }) => {
+      const inputText = renderMessageInput(batch.members);
+      dispatchedInputs.push(inputText);
+      dispatchedMembers.push(
+        batch.members.map((member) => member.clientUserMessageId),
+      );
+      const first = batch.members[0]!;
+      const attempt: PersistedUserMessageAttemptV1 = {
+        version: 1,
+        wireRequestId: batch.wireRequestId,
+        targetKind: first.targetKind,
+        targetId: first.targetId,
+        projectId: first.projectId,
+        conversationId: first.conversationId,
+        threadId: first.threadId,
+        inputText,
+        members: batch.members.map((member) => ({
+          clientUserMessageId: member.clientUserMessageId,
+          body: member.body,
+          ...(member.inputKind ? { inputKind: member.inputKind } : {}),
+          dispatchMode: member.dispatchMode,
+          requestedDispatchMode: member.requestedDispatchMode,
+          createdAt: member.createdAt,
+        })),
+        createdAt: first.createdAt,
+      };
+      await batch.persistPreparedAttempt(attempt);
+      return { turnId: "retried-turn" };
+    },
+    dispatchQueuedMessage: async () => undefined,
+    dispatchSteeredQueuedMessage: async (): Promise<SendMessageResponse> => ({
+      accepted: true,
+      clientUserMessageId: record.clientUserMessageId,
+    }),
+    now: () => new Date(record.createdAt),
+    log: async () => undefined,
+  } as unknown as MessageDispatchControllerHost;
+  const controller = new MessageDispatchController(host);
+
+  await expect(
+    controller.retryQueuedMessage(target, record.clientUserMessageId),
+  ).resolves.toMatchObject({
+    accepted: true,
+    clientUserMessageId: "answer",
+    outcome: "accepted",
+  });
+
+  expect(dispatchedMembers).toEqual([["answer"]]);
+  expect(dispatchedInputs).toEqual([envelope]);
+  expect(attempts.get(record.latestAttemptId!)?.members[0]?.inputKind).toBe(
+    "codex-async-question-reply",
+  );
+});
 
 describe("MessageDispatchController queue visibility", () => {
   test("records the queued timeline item before the queued response resolves", async () => {

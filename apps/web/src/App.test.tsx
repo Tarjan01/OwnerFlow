@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { CoordinatorStreamHandlers } from "./coordinator";
 import * as coordinator from "./coordinator";
 import { selectTimelinePage } from "@ownerflow/shared";
+import { missingApprovals } from "./approvalTimeline";
 import type {
   ActivityItem,
   Agent,
@@ -89,6 +90,7 @@ vi.mock("./coordinator", () => ({
   respondAction: vi.fn(),
   removeQueuedMessage: vi.fn(),
   retryQueuedMessage: vi.fn(),
+  revertOwnerConversation: vi.fn(),
   sendMessage: vi.fn(),
   sendWorkerMessage: vi.fn(),
   sendTemporarySessionMessage: vi.fn(),
@@ -140,6 +142,9 @@ const closeTemporarySessionMock = vi.mocked(coordinator.closeTemporarySession);
 const deleteOwnerMock = vi.mocked(coordinator.deleteOwner);
 const compactOwnerMock = vi.mocked(coordinator.compactOwner);
 const sendMessageMock = vi.mocked(coordinator.sendMessage);
+const revertOwnerConversationMock = vi.mocked(
+  coordinator.revertOwnerConversation,
+);
 const sendWorkerMessageMock = vi.mocked(coordinator.sendWorkerMessage);
 const interruptWorkerMock = vi.mocked(coordinator.interruptWorker);
 const sendTemporarySessionMessageMock = vi.mocked(
@@ -1056,7 +1061,7 @@ describe("OwnerFlow live shell", () => {
     const metadataOnlyConversation = {
       ...conversation,
       messages: [],
-      timelineItems: [pendingAction, queuedMessage],
+      timelineItems: [queuedMessage],
     };
     await emitEvent({
       revision: 3,
@@ -1067,6 +1072,12 @@ describe("OwnerFlow live shell", () => {
       },
     });
     expect(screen.getByText("Paged reply 0")).toBeInTheDocument();
+    expect(
+      screen.getByText("Approval request is no longer available."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Accept" }),
+    ).not.toBeInTheDocument();
     await emitEvent({
       revision: 4,
       type: "action.resolved",
@@ -1109,6 +1120,60 @@ describe("OwnerFlow live shell", () => {
       },
       expect.any(AbortSignal),
     );
+  });
+
+  test("keeps a missing Temporary approval failed across first-page loading and session updates", async () => {
+    const action = createCommandApprovalAction({ status: "responding" });
+    const session = createTemporarySession();
+    currentEnvelope = createEnvelope([], "", 1, [session]);
+    const pageResponse = createDeferred<ConversationTimelinePage>();
+    fetchConversationTimelineMock.mockReturnValueOnce(pageResponse.promise);
+
+    render(<App />);
+    expect(
+      await screen.findByText("Loading conversation page..."),
+    ).toBeVisible();
+    await emitEvent({
+      revision: 2,
+      type: "temporarySession.upserted",
+      session: {
+        ...session,
+        conversation: { ...session.conversation, timelineItems: [action] },
+      },
+    });
+    expect(
+      within(
+        screen.getByRole("region", { name: "Pending conversation actions" }),
+      ).getByRole("article", { name: action.title }),
+    ).toBeVisible();
+
+    await emitEvent({
+      revision: 3,
+      type: "temporarySession.upserted",
+      session,
+    });
+    const reply = createOwnerMessage("Temporary history page");
+    pageResponse.resolve({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [reply],
+    });
+    expect(await screen.findByText(reply.body)).toBeVisible();
+    await emitEvent({
+      revision: 4,
+      type: "temporarySession.upserted",
+      session,
+    });
+
+    const card = screen.getByRole("article", { name: action.title });
+    expect(within(card).getByText("Failed")).toBeVisible();
+    expect(
+      within(card).getByText("Approval request is no longer available."),
+    ).toBeVisible();
+    expect(
+      within(card).queryByRole("button", { name: "Accept" }),
+    ).not.toBeInTheDocument();
   });
 
   test("does not request conversation pages while the mobile conversation view is hidden", async () => {
@@ -1401,6 +1466,56 @@ describe("OwnerFlow live shell", () => {
     expect(fetchCoordinatorStateMock).toHaveBeenCalledTimes(3);
   }, 10_000);
 
+  test("marks a missing pending approval failed when reconnect snapshot omits it", async () => {
+    const reply = createOwnerMessage("History after reconnect");
+    const pendingAction = createCommandApprovalAction({
+      id: "approval-reconnect-action",
+    });
+    const conversation = createOwnerConversation({
+      timelineItems: [pendingAction],
+    });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [],
+    });
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 2,
+      page: 0,
+      pageCount: 1,
+      items: [reply],
+    });
+
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "Accept" })).toBeEnabled();
+
+    currentEnvelope = createEnvelope(
+      [
+        {
+          ...project,
+          conversations: [{ ...conversation, messages: [], timelineItems: [] }],
+        },
+      ],
+      project.id,
+      2,
+    );
+    await act(async () => {
+      await streamHandlers?.onReady(2, 2);
+    });
+
+    expect(
+      await screen.findByText("Approval request is no longer available."),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Accept" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText("Failed")).toBeInTheDocument();
+    expect(await screen.findByText(reply.body)).toBeInTheDocument();
+  });
+
   test("refreshes only the selected page after conversation history is replaced", async () => {
     const initialMessage = {
       ...createOwnerMessage("Before history rebuild"),
@@ -1455,6 +1570,649 @@ describe("OwnerFlow live shell", () => {
       },
       expect.any(AbortSignal),
     );
+  });
+
+  test("restores the selected Owner message as the new draft and drops unavailable approvals", async () => {
+    const olderMessage = {
+      ...createOwnerMessage("History before selected turn"),
+      id: "history-before-selected-turn",
+    };
+    const selectedMessage = {
+      ...createUserMessage("Original Owner input", "sent"),
+      id: "selected-user-message",
+      clientUserMessageId: "selected-client-id",
+      turnId: "selected-turn-id",
+      itemId: "selected-provider-item",
+    };
+    const laterMessage = {
+      ...createOwnerMessage("Later Owner reply"),
+      id: "later-owner-reply",
+    };
+    const unavailableApproval = missingApprovals(
+      [createCommandApprovalAction({ id: "missing-before-revert" })],
+      [],
+    )[0]!;
+    const conversation = createOwnerConversation({
+      timelineItems: [
+        olderMessage,
+        selectedMessage,
+        unavailableApproval,
+        laterMessage,
+      ],
+    });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [olderMessage, selectedMessage, unavailableApproval, laterMessage],
+    });
+    revertOwnerConversationMock.mockImplementationOnce(async () => {
+      const rebuiltConversation = createOwnerConversation({
+        timelineItems: [olderMessage],
+      });
+      currentEnvelope = createEnvelope(
+        [
+          {
+            ...project,
+            conversations: [rebuiltConversation],
+          },
+        ],
+        project.id,
+        2,
+      );
+      return {
+        accepted: true,
+        conversationId: conversation.id,
+        threadId: "thread-1",
+        clientUserMessageId: selectedMessage.clientUserMessageId!,
+        beforeTurnId: selectedMessage.turnId!,
+        restoredInput: selectedMessage.body,
+        revision: 2,
+      };
+    });
+    const user = userEvent.setup();
+
+    render(<App />);
+    expect(await screen.findByText("Later Owner reply")).toBeInTheDocument();
+    await user.type(
+      screen.getByRole("textbox", { name: "Message" }),
+      "An existing unsent draft",
+    );
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = screen.getByRole("dialog", {
+      name: "Edit conversation message",
+    });
+    expect(dialog).toHaveTextContent(
+      "remove its turn and all later conversation history",
+    );
+    await user.click(
+      within(dialog).getByRole("button", { name: "Revert and edit" }),
+    );
+
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+        "Original Owner input",
+      ),
+    );
+    expect(revertOwnerConversationMock).toHaveBeenCalledWith("owner-1", {
+      conversationId: conversation.id,
+      threadId: "thread-1",
+      clientUserMessageId: "selected-client-id",
+    });
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(screen.queryByText("Later Owner reply")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Approval request is no longer available."),
+    ).not.toBeInTheDocument();
+    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+      { conversationId: conversation.id, page: 0, projectId: project.id },
+      expect.any(AbortSignal),
+    );
+  });
+
+  test("restores a reverted message to its original conversation when selection changes in flight", async () => {
+    const selectedMessage = {
+      ...createUserMessage("Restored in the original conversation", "sent"),
+      id: "selection-change-message",
+      clientUserMessageId: "selection-change-client",
+      turnId: "selection-change-turn",
+      itemId: "selection-change-item",
+    };
+    const firstConversation = createOwnerConversation({
+      id: "selection-change-conversation-a",
+      title: "Owner A",
+      timelineItems: [selectedMessage],
+    });
+    const secondConversation = createOwnerConversation({
+      id: "selection-change-conversation-b",
+      title: "Owner B",
+      timelineItems: [],
+    });
+    const firstProject = createLiveProjectWithOwner({
+      id: "selection-change-project-a",
+      name: "Revert project A",
+      conversation: firstConversation,
+      owner: createOwnerAgent({
+        id: "owner-a",
+        conversationId: firstConversation.id,
+        threadId: "thread-a",
+      }),
+    });
+    const secondProject = createLiveProjectWithOwner({
+      id: "selection-change-project-b",
+      name: "Revert project B",
+      conversation: secondConversation,
+      owner: createOwnerAgent({
+        id: "owner-b",
+        conversationId: secondConversation.id,
+        threadId: "thread-b",
+      }),
+    });
+    currentEnvelope = createEnvelope(
+      [firstProject, secondProject],
+      firstProject.id,
+      1,
+    );
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [selectedMessage],
+    });
+    const revertResponse = createDeferred<{
+      accepted: boolean;
+      conversationId: string;
+      threadId: string;
+      clientUserMessageId: string;
+      beforeTurnId: string;
+      restoredInput: string;
+      revision: number;
+    }>();
+    revertOwnerConversationMock.mockReturnValueOnce(revertResponse.promise);
+    const user = userEvent.setup();
+
+    render(<App />);
+    expect(
+      await screen.findByRole("button", { name: "Edit" }),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Revert and edit" }));
+    await waitFor(() => expect(revertOwnerConversationMock).toHaveBeenCalled());
+
+    await user.click(screen.getByRole("tab", { name: /Revert project B/ }));
+    await user.type(
+      await screen.findByRole("textbox", { name: "Message" }),
+      "Draft for Owner B",
+    );
+    currentEnvelope = createEnvelope(
+      [
+        {
+          ...firstProject,
+          conversations: [
+            createOwnerConversation({
+              id: firstConversation.id,
+              title: firstConversation.title,
+              timelineItems: [],
+            }),
+          ],
+        },
+        secondProject,
+      ],
+      secondProject.id,
+      2,
+    );
+    revertResponse.resolve({
+      accepted: true,
+      conversationId: firstConversation.id,
+      threadId: "thread-a",
+      clientUserMessageId: selectedMessage.clientUserMessageId!,
+      beforeTurnId: selectedMessage.turnId!,
+      restoredInput: selectedMessage.body,
+      revision: 2,
+    });
+
+    expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue(
+      "Draft for Owner B",
+    );
+    await user.click(screen.getByRole("tab", { name: /Revert project A/ }));
+    expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue(
+      "Restored in the original conversation",
+    );
+  });
+
+  test("closes only current-turn async questions after an ordinary queued send and skips their answer recovery", async () => {
+    const activeTurnId = "async-choice-active-turn";
+    const questionMessage: Message = {
+      ...createOwnerMessage("Please provide one detail"),
+      id: "async-choice-message",
+      turnId: activeTurnId,
+      asyncQuestions: [
+        {
+          id: "async-choice-question",
+          title: "What should the Owner inspect?",
+          options: null,
+        },
+      ],
+    };
+    const conversation = createOwnerConversation({
+      timelineItems: [questionMessage],
+    });
+    const owner = createOwnerAgent({
+      status: "Running",
+      activeTurnId,
+    });
+    const project = createLiveProjectWithOwner({ conversation, owner });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [questionMessage],
+    });
+    sendMessageMock.mockResolvedValueOnce({
+      accepted: true,
+      clientUserMessageId: "ordinary-reply-client",
+      outcome: "queued",
+    });
+    const user = userEvent.setup();
+
+    render(<App />);
+    const question = await screen.findByRole("article", {
+      name: "What should the Owner inspect?",
+    });
+    await user.type(
+      within(question).getByRole("textbox", {
+        name: "Answer: What should the Owner inspect?",
+      }),
+      "Inspect the request handler",
+    );
+    await user.type(
+      screen.getByRole("textbox", { name: "Message" }),
+      "Continue with the review",
+    );
+    const composer = screen
+      .getByRole("textbox", { name: "Message" })
+      .closest("form");
+    expect(composer).not.toBeNull();
+    await user.click(
+      within(composer as HTMLFormElement).getByRole("button", {
+        name: "Queue",
+      }),
+    );
+
+    expect(sendMessageMock).toHaveBeenCalledWith("owner-1", {
+      body: "Continue with the review",
+      clientUserMessageId: expect.any(String),
+      dispatchMode: "queue",
+    });
+    expect(
+      screen.queryByRole("article", {
+        name: "What should the Owner inspect?",
+      }),
+    ).not.toBeInTheDocument();
+
+    await emitEvent({
+      revision: 2,
+      type: "turn.updated",
+      projectId: project.id,
+      conversationId: conversation.id,
+      agent: { ...owner, status: "Idle", activeTurnId: undefined },
+      items: [],
+      removedItemIds: [],
+    });
+
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
+    expect(
+      screen.queryByText("> What should the Owner inspect?"),
+    ).not.toBeInTheDocument();
+  });
+
+  test("sends async-choice replies with the Shared inputKind marker", async () => {
+    const activeTurnId = "async-choice-input-kind-turn";
+    const questionMessage: Message = {
+      ...createOwnerMessage("Choose one value"),
+      id: "async-choice-input-kind-message",
+      turnId: activeTurnId,
+      asyncQuestions: [
+        {
+          id: "async-choice-input-kind-question",
+          title: "Which mode?",
+          options: ["Fast", "Thorough"],
+        },
+      ],
+    };
+    const conversation = createOwnerConversation({
+      timelineItems: [questionMessage],
+    });
+    const owner = createOwnerAgent({
+      status: "Running",
+      activeTurnId,
+    });
+    const project = createLiveProjectWithOwner({ conversation, owner });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [questionMessage],
+    });
+    sendMessageMock.mockResolvedValueOnce({
+      accepted: true,
+      clientUserMessageId: "async-answer-client",
+      outcome: "accepted",
+      turnId: "answer-turn",
+    });
+    const user = userEvent.setup();
+
+    render(<App />);
+    const question = await screen.findByRole("article", {
+      name: "Which mode?",
+    });
+    await user.click(within(question).getByRole("button", { name: "Queue" }));
+
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      "owner-1",
+      expect.objectContaining({
+        inputKind: "codex-async-question-reply",
+        dispatchMode: "queue",
+      }),
+    );
+    expect(
+      screen.queryByRole("article", { name: "Which mode?" }),
+    ).not.toBeInTheDocument();
+  });
+
+  test("discards an in-flight older page when history replacement arrives before revert response", async () => {
+    const olderMessages: Message[] = Array.from(
+      { length: 256 },
+      (_, index) => ({
+        ...createOwnerMessage("Existing history " + index),
+        id: "existing-history-" + index,
+      }),
+    );
+    const selectedMessage = {
+      ...createUserMessage("Selected latest input", "sent"),
+      id: "selected-latest-input",
+      clientUserMessageId: "selected-latest-client",
+      turnId: "selected-latest-turn",
+      itemId: "selected-latest-provider-item",
+    };
+    const oldHistory = [...olderMessages, selectedMessage];
+    const rebuiltMessage = {
+      ...createOwnerMessage("Latest history after revert"),
+      id: "latest-history-after-revert",
+    };
+    const staleOlderMessage = {
+      ...createOwnerMessage("Stale older page result"),
+      id: "stale-older-page-result",
+    };
+    const conversation = createOwnerConversation({ timelineItems: oldHistory });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 2,
+      items: oldHistory.slice(1),
+    });
+    const staleOlderPage = createDeferred<ConversationTimelinePage>();
+    fetchConversationTimelineMock.mockImplementationOnce(
+      async () => staleOlderPage.promise,
+    );
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 3,
+      page: 0,
+      pageCount: 1,
+      items: [rebuiltMessage],
+    });
+    const revertResponse = createDeferred<{
+      accepted: boolean;
+      conversationId: string;
+      threadId: string;
+      clientUserMessageId: string;
+      beforeTurnId: string;
+      restoredInput: string;
+      revision: number;
+    }>();
+    revertOwnerConversationMock.mockReturnValueOnce(revertResponse.promise);
+    const user = userEvent.setup();
+
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Older messages" }),
+    );
+    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2);
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Revert and edit" }));
+    await waitFor(() => expect(revertOwnerConversationMock).toHaveBeenCalled());
+
+    const rebuiltConversation = createOwnerConversation({
+      timelineItems: [rebuiltMessage],
+    });
+    currentEnvelope = createEnvelope(
+      [{ ...project, conversations: [rebuiltConversation] }],
+      project.id,
+      3,
+    );
+    await emitEvent({
+      revision: 2,
+      type: "conversation.historyReplaced",
+      projectId: project.id,
+      conversationId: conversation.id,
+      scopedRevision: 2,
+    });
+    revertResponse.resolve({
+      accepted: true,
+      conversationId: conversation.id,
+      threadId: "thread-1",
+      clientUserMessageId: selectedMessage.clientUserMessageId!,
+      beforeTurnId: selectedMessage.turnId!,
+      restoredInput: selectedMessage.body,
+      revision: 3,
+    });
+
+    expect(
+      await screen.findByText("Latest history after revert"),
+    ).toBeInTheDocument();
+    staleOlderPage.resolve({
+      revision: 2,
+      page: 1,
+      pageCount: 2,
+      items: [staleOlderMessage],
+    });
+    expect(
+      screen.queryByText("Stale older page result"),
+    ).not.toBeInTheDocument();
+    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+      { conversationId: conversation.id, page: 0, projectId: project.id },
+      expect.any(AbortSignal),
+    );
+  });
+
+  test("reloads the latest page when replacement SSE follows a successful revert response", async () => {
+    const selectedMessage = {
+      ...createUserMessage("Selected input before response", "sent"),
+      id: "selected-before-response",
+      clientUserMessageId: "selected-before-response-client",
+      turnId: "selected-before-response-turn",
+      itemId: "selected-before-response-provider-item",
+    };
+    const oldReply = {
+      ...createOwnerMessage("Old reply after selected input"),
+      id: "old-reply-after-selected-input",
+    };
+    const staleTail = {
+      ...createOwnerMessage("Stale tail page"),
+      id: "stale-tail-page",
+    };
+    const rebuiltMessage = {
+      ...createOwnerMessage("Authoritative latest page"),
+      id: "authoritative-latest-page",
+    };
+    const conversation = createOwnerConversation({
+      timelineItems: [selectedMessage, oldReply],
+    });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [selectedMessage, oldReply],
+    });
+    const staleTailPage = createDeferred<ConversationTimelinePage>();
+    fetchConversationTimelineMock.mockImplementationOnce(
+      async () => staleTailPage.promise,
+    );
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 3,
+      page: 0,
+      pageCount: 1,
+      items: [rebuiltMessage],
+    });
+    revertOwnerConversationMock.mockResolvedValueOnce({
+      accepted: true,
+      conversationId: conversation.id,
+      threadId: "thread-1",
+      clientUserMessageId: selectedMessage.clientUserMessageId!,
+      beforeTurnId: selectedMessage.turnId!,
+      restoredInput: selectedMessage.body,
+      revision: 2,
+    });
+    const user = userEvent.setup();
+
+    render(<App />);
+    expect(
+      await screen.findByText("Old reply after selected input"),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Revert and edit" }));
+    expect(await screen.findByRole("textbox", { name: "Message" })).toHaveValue(
+      "Selected input before response",
+    );
+    await waitFor(() =>
+      expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2),
+    );
+
+    const rebuiltConversation = createOwnerConversation({
+      timelineItems: [rebuiltMessage],
+    });
+    currentEnvelope = createEnvelope(
+      [{ ...project, conversations: [rebuiltConversation] }],
+      project.id,
+      3,
+    );
+    await emitEvent({
+      revision: 3,
+      type: "conversation.historyReplaced",
+      projectId: project.id,
+      conversationId: conversation.id,
+      scopedRevision: 3,
+    });
+    staleTailPage.resolve({
+      revision: 2,
+      page: 0,
+      pageCount: 1,
+      items: [staleTail],
+    });
+
+    expect(
+      await screen.findByText("Authoritative latest page"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Stale tail page")).not.toBeInTheDocument();
+    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+      { conversationId: conversation.id, page: 0, projectId: project.id },
+      expect.any(AbortSignal),
+    );
+  });
+
+  test("keeps Send blocked after an uncertain revert until replacement history is verified", async () => {
+    const selectedMessage = {
+      ...createUserMessage("Selected input may have been reverted", "sent"),
+      id: "uncertain-revert-message",
+      clientUserMessageId: "uncertain-revert-client",
+      turnId: "uncertain-revert-turn",
+      itemId: "uncertain-revert-item",
+    };
+    const oldReply = {
+      ...createOwnerMessage("Reply after uncertain revert"),
+      id: "uncertain-revert-old-reply",
+    };
+    const rebuiltMessage = {
+      ...createOwnerMessage("History verified after uncertain revert"),
+      id: "uncertain-revert-rebuilt-message",
+    };
+    const conversation = createOwnerConversation({
+      timelineItems: [selectedMessage, oldReply],
+    });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [selectedMessage, oldReply],
+    });
+    const firstVerificationPage = createDeferred<ConversationTimelinePage>();
+    fetchConversationTimelineMock.mockImplementationOnce(
+      async () => firstVerificationPage.promise,
+    );
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 2,
+      page: 0,
+      pageCount: 1,
+      items: [rebuiltMessage],
+    });
+    revertOwnerConversationMock.mockRejectedValueOnce(
+      Object.assign(new Error("History changed but refresh failed"), {
+        requestOutcome: "uncertain",
+      }),
+    );
+    const user = userEvent.setup();
+
+    render(<App />);
+    await user.type(
+      await screen.findByRole("textbox", { name: "Message" }),
+      "Keep this draft after uncertain revert",
+    );
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    await user.click(screen.getByRole("button", { name: "Revert and edit" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "History changed but refresh failed",
+    );
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+
+    const rebuiltConversation = createOwnerConversation({
+      timelineItems: [rebuiltMessage],
+    });
+    currentEnvelope = createEnvelope(
+      [{ ...project, conversations: [rebuiltConversation] }],
+      project.id,
+      2,
+    );
+    await emitEvent({
+      revision: 2,
+      type: "conversation.historyReplaced",
+      projectId: project.id,
+      conversationId: conversation.id,
+      scopedRevision: 2,
+    });
+    firstVerificationPage.resolve({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [selectedMessage, oldReply],
+    });
+
+    expect(
+      await screen.findByText("History verified after uncertain revert"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "Keep this draft after uncertain revert",
+    );
+    expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
   });
 
   test("invalidates an inactive page when that conversation history is replaced", async () => {

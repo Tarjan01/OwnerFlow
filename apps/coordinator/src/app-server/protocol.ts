@@ -17,6 +17,7 @@ import { getAppServerErrorInfo, redactAppServerErrorText } from "./client";
 
 import {
   type Agent,
+  type AsyncChoiceQuestion,
   type CommandExecutionApprovalDecisionName,
   type PermissionsApprovalRequest,
   type TemporarySessionStatus,
@@ -199,6 +200,35 @@ function mcpActivityDetail(
     : JSON.stringify(detail);
 }
 
+function normalizeAsyncChoiceQuestions(
+  itemId: string,
+  rawQuestions: unknown,
+): AsyncChoiceQuestion[] | undefined {
+  if (!Array.isArray(rawQuestions)) {
+    return undefined;
+  }
+  return rawQuestions.flatMap((rawQuestion, index) => {
+    if (!isRecord(rawQuestion)) {
+      return [];
+    }
+    const options =
+      rawQuestion.options === null || rawQuestion.options === undefined
+        ? null
+        : Array.isArray(rawQuestion.options)
+          ? rawQuestion.options.filter(
+              (option): option is string => typeof option === "string",
+            )
+          : null;
+    return [
+      {
+        id: JSON.stringify(["request_user_input_async", itemId, index]),
+        title: getString(rawQuestion.title) ?? "",
+        options,
+      },
+    ];
+  });
+}
+
 export function normalizeThreadItem(
   rawItem: unknown,
   ownerName: string,
@@ -234,7 +264,11 @@ export function normalizeThreadItem(
         itemId: id,
       };
     }
-    case "agentMessage":
+    case "agentMessage": {
+      const asyncQuestions = normalizeAsyncChoiceQuestions(
+        id,
+        rawItem.questions,
+      );
       return {
         id,
         kind: "message",
@@ -244,7 +278,9 @@ export function normalizeThreadItem(
         createdAt: nowIso(now),
         deliveryStatus: "sent",
         itemId: id,
+        ...(asyncQuestions ? { asyncQuestions } : {}),
       };
+    }
     case "reasoning": {
       const summary = getArray(rawItem.summary)
         ?.map((entry) => (typeof entry === "string" ? entry : ""))

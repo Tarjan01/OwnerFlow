@@ -12,20 +12,12 @@ import {
 } from "react";
 import type { ActivityItem } from "../../../domain";
 import { fetchActivityDetail } from "../../../coordinator";
+import { displayCommand } from "../commandDisplay";
 import { Badge, type BadgeTone } from "../../Badge";
 import { TimelineCardFrame } from "../TimelineCardFrame";
 import "./ActivityCard.css";
 
-const COMMAND_WRAPPER_PREFIX = "/usr/bin/zsh -lc ";
 const COMMAND_DETAILS_CLICK_DELAY_MS = 500;
-
-function displayedCommand(command?: string): string {
-  if (!command || !command.startsWith(COMMAND_WRAPPER_PREFIX)) {
-    return command ?? "";
-  }
-
-  return command.slice(COMMAND_WRAPPER_PREFIX.length);
-}
 
 type ActivityStatusMeta = {
   label: string;
@@ -229,7 +221,7 @@ function CommandActivityCard({ activity }: { activity: ActivityItem }) {
   const detailsId = useId();
   const pendingToggleRef = useRef<number | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
-  const command = displayedCommand(activity.body);
+  const command = displayCommand(activity.body);
   const verb = statusMeta?.isRunning ? "Running" : "Ran";
 
   const clearPendingToggle = () => {

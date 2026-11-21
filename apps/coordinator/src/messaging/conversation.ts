@@ -6,6 +6,7 @@ import type {
   PersistedMessageSenderV1,
   TimelineItem,
   UserDispatchMode,
+  UserMessageInputKind,
 } from "@ownerflow/shared";
 import {
   rebuildTimelineConversation,
@@ -176,6 +177,7 @@ export function createMessageDraft(
   createdAt = "Now",
   requiresRetry = false,
   sender?: PersistedMessageSenderV1,
+  inputKind?: UserMessageInputKind,
 ): Message {
   return {
     id,
@@ -193,5 +195,6 @@ export function createMessageDraft(
     ...(requiresRetry ? { requiresRetry: true } : {}),
     clientUserMessageId: id,
     dispatchMode,
+    ...(inputKind ? { inputKind } : {}),
   };
 }

@@ -1,12 +1,16 @@
-import { RefreshCw, Send, Trash2 } from "lucide-react";
+import { Pencil, RefreshCw, Send, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { parseAsyncQuestionReplies } from "../../../asyncQuestionReply";
 import type { Message } from "../../../domain";
 import { Badge, type BadgeTone } from "../../Badge";
 import { MarkdownContent } from "../../MarkdownContent";
+import { DialogFrame } from "../../dialogs/DialogFrame";
 
 export type MessageAction = (
   clientUserMessageId: string,
 ) => Promise<void> | void;
+
+export type RevertMessageAction = (message: Message) => Promise<void> | void;
 
 function deliveryStatusMeta(message: Message): {
   label: string;
@@ -44,6 +48,7 @@ export function MessageCard({
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
+  onRevertMessage,
   sendActionsDisabled = false,
   presentation = "timeline",
 }: {
@@ -51,14 +56,16 @@ export function MessageCard({
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
   onSteerQueuedMessage?: MessageAction;
+  onRevertMessage?: RevertMessageAction;
   sendActionsDisabled?: boolean;
   presentation?: "timeline" | "queue";
 }) {
   const delivery = deliveryStatusMeta(message);
   const [pendingAction, setPendingAction] = useState<
-    "retry" | "remove" | "steer" | null
+    "retry" | "remove" | "steer" | "revert" | null
   >(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [revertDialogOpen, setRevertDialogOpen] = useState(false);
   const retryable =
     ((message.deliveryStatus === "queued" ||
       message.deliveryStatus === "failed") &&
@@ -70,6 +77,17 @@ export function MessageCard({
     (message.deliveryStatus === "failed" && message.requiresRetry === true);
   const steerable =
     message.deliveryStatus === "queued" && onSteerQueuedMessage !== undefined;
+  const revertable = Boolean(
+    presentation === "timeline" &&
+    message.kind === "message" &&
+    message.authorKind === "user" &&
+    message.deliveryStatus === "sent" &&
+    message.clientUserMessageId &&
+    message.turnId &&
+    message.itemId &&
+    message.dispatchMode !== "steer" &&
+    onRevertMessage,
+  );
   const runQueueAction = async (action: "retry" | "remove" | "steer") => {
     if (!message.clientUserMessageId) {
       return;
@@ -137,6 +155,78 @@ export function MessageCard({
         ) : null}
       </div>
     ) : null;
+  const confirmRevert = async () => {
+    if (!revertable || !onRevertMessage || pendingAction !== null) {
+      return;
+    }
+    setPendingAction("revert");
+    setActionError(null);
+    try {
+      await onRevertMessage(message);
+      setRevertDialogOpen(false);
+    } catch (error) {
+      setActionError(
+        error instanceof Error ? error.message : "Conversation revert failed",
+      );
+    } finally {
+      setPendingAction(null);
+    }
+  };
+  const closeRevertDialog = () => {
+    if (pendingAction !== "revert") {
+      setRevertDialogOpen(false);
+      setActionError(null);
+    }
+  };
+  const revertControl = revertable ? (
+    <div className="message__queue-actions">
+      <button
+        type="button"
+        className="text-button"
+        disabled={pendingAction !== null}
+        onClick={() => {
+          setActionError(null);
+          setRevertDialogOpen(true);
+        }}
+      >
+        <Pencil size={14} />
+        <span>Edit</span>
+      </button>
+    </div>
+  ) : null;
+  const revertDialog = revertDialogOpen ? (
+    <DialogFrame title="Edit conversation message" onClose={closeRevertDialog}>
+      <div className="dialog__body">
+        <p>
+          Reverting this message will remove its turn and all later conversation
+          history. The original text will replace the current composer draft.
+        </p>
+        {actionError ? (
+          <small className="dialog__error" role="alert">
+            {actionError}
+          </small>
+        ) : null}
+      </div>
+      <footer className="dialog__footer">
+        <button
+          type="button"
+          className="command-button"
+          onClick={closeRevertDialog}
+          disabled={pendingAction === "revert"}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          className="command-button command-button--primary"
+          onClick={() => void confirmRevert()}
+          disabled={pendingAction !== null}
+        >
+          {pendingAction === "revert" ? "Reverting..." : "Revert and edit"}
+        </button>
+      </footer>
+    </DialogFrame>
+  ) : null;
   const messageClassName =
     message.kind === "event"
       ? "message message--event"
@@ -149,37 +239,56 @@ export function MessageCard({
       : presentation === "queue"
         ? message.authorLabel + " queued message"
         : message.authorLabel + " message";
-  return message.kind === "event" ? (
-    <article className={messageClassName} aria-label={messageLabel}>
-      <div className="message__top">
-        <div className="message__author">{message.authorLabel}</div>
-        <Badge label={delivery.label} tone={delivery.tone} />
-      </div>
-      <div className="message__body message__markdown">
-        <MarkdownContent>{message.body}</MarkdownContent>
-      </div>
-      {queueControls}
-      {actionError ? (
-        <p className="timeline-card__error">{actionError}</p>
-      ) : null}
-    </article>
-  ) : (
-    <article
-      className={messageClassName}
-      data-author={message.authorKind}
-      aria-label={messageLabel}
-    >
-      <div className="message__top">
-        <div className="message__author">{message.authorLabel}</div>
-        <Badge label={delivery.label} tone={delivery.tone} />
-      </div>
-      <div className="message__body message__markdown">
-        <MarkdownContent>{message.body}</MarkdownContent>
-      </div>
-      {queueControls}
-      {actionError ? (
-        <p className="timeline-card__error">{actionError}</p>
-      ) : null}
-    </article>
+  const replies =
+    message.authorKind === "user"
+      ? parseAsyncQuestionReplies(message.body)
+      : undefined;
+  const body = replies
+    ? replies
+        .map(({ question, answer }) => `> ${question}\n\n${answer}`)
+        .join("\n\n")
+    : message.body;
+  const card =
+    message.kind === "event" ? (
+      <article className={messageClassName} aria-label={messageLabel}>
+        <div className="message__top">
+          <div className="message__author">{message.authorLabel}</div>
+          <Badge label={delivery.label} tone={delivery.tone} />
+        </div>
+        <div className="message__body message__markdown">
+          <MarkdownContent>{body}</MarkdownContent>
+        </div>
+        {queueControls}
+        {revertControl}
+        {actionError ? (
+          <p className="timeline-card__error">{actionError}</p>
+        ) : null}
+      </article>
+    ) : (
+      <article
+        className={messageClassName}
+        data-author={message.authorKind}
+        aria-label={messageLabel}
+      >
+        <div className="message__top">
+          <div className="message__author">{message.authorLabel}</div>
+          <Badge label={delivery.label} tone={delivery.tone} />
+        </div>
+        <div className="message__body message__markdown">
+          <MarkdownContent>{body}</MarkdownContent>
+        </div>
+        {queueControls}
+        {revertControl}
+        {actionError ? (
+          <p className="timeline-card__error">{actionError}</p>
+        ) : null}
+      </article>
+    );
+
+  return (
+    <>
+      {card}
+      {revertDialog}
+    </>
   );
 }

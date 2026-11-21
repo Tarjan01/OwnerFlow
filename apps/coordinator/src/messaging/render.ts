@@ -6,9 +6,18 @@ import type {
 export function renderMessageInput(
   messages: readonly Pick<
     PersistedUserMessageAttemptMemberV1,
-    "body" | "sender"
+    "body" | "sender" | "inputKind"
   >[],
 ): string {
+  const structuredMessages = messages.filter((message) => message.inputKind);
+  if (structuredMessages.length > 0) {
+    if (messages.length !== 1 || structuredMessages.length !== 1) {
+      throw new Error(
+        "Structured message input must be dispatched as a singleton batch",
+      );
+    }
+    return messages[0]!.body;
+  }
   return messages
     .map((message, index) => {
       const role = message.sender?.kind ?? "user";
@@ -24,7 +33,11 @@ export function renderMessageInput(
 export function renderSingleMessageInput(
   body: string,
   sender?: PersistedMessageSenderV1,
+  inputKind?: PersistedUserMessageAttemptMemberV1["inputKind"],
 ): string {
+  if (inputKind) {
+    return body;
+  }
   return renderMessageInput([{ body, sender }]);
 }
 

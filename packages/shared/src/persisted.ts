@@ -6,6 +6,7 @@ import type {
   TemporarySessionEffectivePolicy,
   WorkerWorkspaceAccess,
   UserDispatchMode,
+  UserMessageInputKind,
   MessageSource,
   ProjectDevelopmentStage,
 } from "./domain";
@@ -28,6 +29,7 @@ export interface PersistedQueuedMessageV1 {
   conversationId: string;
   threadId?: string;
   body: string;
+  inputKind?: UserMessageInputKind;
   sender?: PersistedMessageSenderV1;
   dispatchMode: "queue";
   requestedDispatchMode?: UserDispatchMode;
@@ -44,6 +46,7 @@ export interface PersistedUserMessageAttemptMemberV1 extends Pick<
   PersistedQueuedMessageV1,
   | "clientUserMessageId"
   | "body"
+  | "inputKind"
   | "sender"
   | "dispatchMode"
   | "requestedDispatchMode"
@@ -72,6 +75,7 @@ export interface PersistedUserMessageOutcomeV1 {
   targetId: string;
   projectId?: string;
   body: string;
+  inputKind?: UserMessageInputKind;
   sender?: PersistedMessageSenderV1;
   dispatchMode: UserDispatchMode;
   requestedDispatchMode?: UserDispatchMode;

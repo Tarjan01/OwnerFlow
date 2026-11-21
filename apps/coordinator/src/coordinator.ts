@@ -50,6 +50,8 @@ import type {
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
   RemoveQueuedMessageResponse,
+  RevertOwnerConversationRequest,
+  RevertOwnerConversationResponse,
   RetryQueuedMessageResponse,
   RuntimeState,
   SendMessageRequest,
@@ -151,6 +153,7 @@ import {
   sameModelCatalog,
 } from "./settings/modelSelection";
 import {
+  getArray,
   getString,
   getRecord,
   sameJsonValue,
@@ -405,6 +408,7 @@ interface PendingMessageRecord {
   conversationId: string;
   ownerId: string;
   body: string;
+  inputKind?: SendMessageRequest["inputKind"];
   dispatchMode: UserDispatchMode;
   sender?: PersistedMessageSenderV1;
   expectedTurnId?: string;
@@ -415,6 +419,7 @@ interface PendingSendOperationRecord {
   ownerId: string;
   clientUserMessageId: string;
   body: string;
+  inputKind?: SendMessageRequest["inputKind"];
   dispatchMode: UserDispatchMode;
   promise: Promise<SendMessageResponse>;
 }
@@ -436,6 +441,13 @@ interface OwnerTurnWaiter {
   turnId: string;
   deferred: DeferredPromise<void>;
 }
+
+interface PendingOwnerRevert {
+  threadId: string;
+  deferred: DeferredPromise<void>;
+}
+
+const OWNER_REVERT_NOTIFICATION_TIMEOUT_MS = 10_000;
 
 interface AutomaticCompactionRecord {
   target: AutomaticCompactionTarget;
@@ -607,6 +619,11 @@ export class Coordinator {
     string,
     PendingSendOperationRecord
   >();
+  private readonly pendingOwnerRevertsByThreadId = new Map<
+    string,
+    PendingOwnerRevert
+  >();
+  private readonly ownerRevertRecoveryRequired = new Set<string>();
   private readonly ownerTurnWaiters = new Map<string, OwnerTurnWaiter>();
   private readonly terminalErrorByOwnerId = new Map<
     string,
@@ -662,7 +679,7 @@ export class Coordinator {
           ),
           revision: this.nextRevision(),
         };
-        this.emitProject(projectId);
+        this.emitAgentTurnUpdate(projectId, workerId);
       },
     });
     this.artifactService = new ArtifactService({
@@ -1226,6 +1243,7 @@ export class Coordinator {
           revision: this.nextRevision(),
         };
         this.emitProject(projectId);
+        this.ownerRevertRecoveryRequired.delete(threadId);
       },
       persistOwnerRecoveryFailure: (projectId, ownerId, message) =>
         this.persistStateUpdate((state) => ({
@@ -1773,6 +1791,10 @@ export class Coordinator {
         },
       },
       owner: {
+        revertedThread: (threadId) => {
+          const pending = this.pendingOwnerRevertsByThreadId.get(threadId);
+          pending?.deferred.resolve();
+        },
         applyThreadSnapshot: (context, thread) =>
           this.applyThreadSnapshot(
             context.projectId,
@@ -2856,6 +2878,7 @@ export class Coordinator {
             record.createdAt,
             !record.acceptedTurnId && record.requiresRetry === true,
             record.sender,
+            record.inputKind,
           ),
         );
         if (error && !record.acceptedTurnId) {
@@ -2904,6 +2927,7 @@ export class Coordinator {
             record.createdAt,
             !record.acceptedTurnId && record.requiresRetry === true,
             record.sender,
+            record.inputKind,
           ),
         );
         if (error && !record.acceptedTurnId) {
@@ -3082,6 +3106,7 @@ export class Coordinator {
             record.createdAt,
             false,
             record.sender,
+            record.inputKind,
           ),
         );
       },
@@ -3099,6 +3124,7 @@ export class Coordinator {
             record.createdAt,
             false,
             record.sender,
+            record.inputKind,
           ),
         );
       },
@@ -3151,6 +3177,7 @@ export class Coordinator {
             {
               clientUserMessageId: batch.wireRequestId,
               body,
+              ...(first.inputKind ? { inputKind: first.inputKind } : {}),
               dispatchMode: "queue",
             },
             { dispatchQueued: true, queuedBatch: batch },
@@ -3165,6 +3192,7 @@ export class Coordinator {
           {
             clientUserMessageId: batch.wireRequestId,
             body,
+            ...(first.inputKind ? { inputKind: first.inputKind } : {}),
             dispatchMode: "queue",
           },
           { dispatchQueued: true, queuedBatch: batch },
@@ -3181,6 +3209,7 @@ export class Coordinator {
             {
               clientUserMessageId: record.clientUserMessageId,
               body: record.body,
+              ...(record.inputKind ? { inputKind: record.inputKind } : {}),
               dispatchMode: "steer",
             },
             {
@@ -3196,6 +3225,7 @@ export class Coordinator {
           {
             clientUserMessageId: record.clientUserMessageId,
             body: record.body,
+            ...(record.inputKind ? { inputKind: record.inputKind } : {}),
             dispatchMode: "steer",
           },
           {
@@ -4431,6 +4461,7 @@ export class Coordinator {
             sessionId: target.sessionId,
           },
           body: target.body,
+          inputKind: target.inputKind,
           dispatchMode: target.dispatchMode,
         }),
       restoreQueuedTemporaryMessage: (record, error) =>
@@ -6510,7 +6541,15 @@ export class Coordinator {
   }
 
   private isOwnerMutationBusy(ownerId: string): boolean {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    const threadId = project?.agents.find(
+      (agent) => agent.id === ownerId,
+    )?.threadId;
     return (
+      (threadId !== undefined &&
+        this.ownerRevertRecoveryRequired.has(threadId)) ||
+      (threadId !== undefined &&
+        this.pendingOwnerRevertsByThreadId.has(threadId)) ||
       Array.from(this.pendingSendOperationsById.values()).some(
         (entry) => entry.ownerId === ownerId,
       ) ||
@@ -6627,6 +6666,7 @@ export class Coordinator {
       !this.messageDispatchController.messageTargetMatches(source, {
         target,
         body: source.body,
+        inputKind: source.inputKind,
         sender: source.sender,
         dispatchMode: source.requestedDispatchMode ?? source.dispatchMode,
       })
@@ -6660,6 +6700,7 @@ export class Coordinator {
         conversationId: conversation.id,
         threadId: agent.threadId,
         body: source.body,
+        ...(source.inputKind ? { inputKind: source.inputKind } : {}),
         ...(source.sender ? { sender: source.sender } : {}),
         dispatchMode: "queue",
         requestedDispatchMode: "queue",
@@ -6683,6 +6724,7 @@ export class Coordinator {
         conversationId: session.conversation.id,
         ...(session.threadId ? { threadId: session.threadId } : {}),
         body: source.body,
+        ...(source.inputKind ? { inputKind: source.inputKind } : {}),
         ...(source.sender ? { sender: source.sender } : {}),
         dispatchMode: "queue",
         requestedDispatchMode: "queue",
@@ -7243,6 +7285,7 @@ export class Coordinator {
                 members: queuedBatch.members.map((member) => ({
                   clientUserMessageId: member.clientUserMessageId,
                   body: member.body,
+                  ...(member.inputKind ? { inputKind: member.inputKind } : {}),
                   ...(member.sender ? { sender: member.sender } : {}),
                   dispatchMode: member.dispatchMode,
                   ...(member.requestedDispatchMode
@@ -7361,12 +7404,16 @@ export class Coordinator {
                         inputText: this.messageBodyForAgent(
                           record.body,
                           record.sender,
+                          record.inputKind,
                         ),
                         additionalContext,
                         members: [
                           {
                             clientUserMessageId: record.clientUserMessageId,
                             body: record.body,
+                            ...(record.inputKind
+                              ? { inputKind: record.inputKind }
+                              : {}),
                             ...(record.sender ? { sender: record.sender } : {}),
                             dispatchMode: record.dispatchMode,
                             ...(record.requestedDispatchMode
@@ -7653,6 +7700,9 @@ export class Coordinator {
                   members: batch.members.map((member) => ({
                     clientUserMessageId: member.clientUserMessageId,
                     body: member.body,
+                    ...(member.inputKind
+                      ? { inputKind: member.inputKind }
+                      : {}),
                     ...(member.sender ? { sender: member.sender } : {}),
                     dispatchMode: member.dispatchMode,
                     ...(member.requestedDispatchMode
@@ -7899,8 +7949,302 @@ export class Coordinator {
   private messageBodyForAgent(
     body: string,
     sender?: PersistedMessageSenderV1,
+    inputKind?: PersistedQueuedMessageV1["inputKind"],
   ): string {
-    return renderSingleMessageInput(body, sender);
+    return renderSingleMessageInput(body, sender, inputKind);
+  }
+
+  async revertOwnerConversation(
+    ownerId: string,
+    request: RevertOwnerConversationRequest,
+  ): Promise<RevertOwnerConversationResponse> {
+    this.assertBootstrapDispatchReady();
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    const conversation = owner
+      ? findConversation(project!, owner.conversationId)
+      : undefined;
+    if (!project || !owner || !conversation) {
+      throw new Error("Owner conversation is not available");
+    }
+    if (request.conversationId !== conversation.id) {
+      throw new Error("Conversation does not belong to this Owner");
+    }
+    if (!owner.threadId || request.threadId !== owner.threadId) {
+      throw new Error("Owner thread changed; reload the conversation");
+    }
+    if (owner.status !== "Idle" || owner.activeTurnId) {
+      throw new Error("Conversation revert requires an idle Owner turn");
+    }
+    if (this.findPendingActionForOwner(ownerId)) {
+      throw new Error("Resolve the pending action before reverting history");
+    }
+    const target: MessageDispatchTarget = {
+      kind: "agent",
+      projectId: project.id,
+      agentId: ownerId,
+    };
+    if (this.messageDispatchController.queuedMessagesForTarget(target).length) {
+      throw new Error(
+        "Remove or send queued messages before reverting history",
+      );
+    }
+    if (this.compactionController.hasPendingForOwner(ownerId)) {
+      throw new Error(
+        "Wait for context compaction to finish before reverting history",
+      );
+    }
+    this.assertOwnerThreadMutationAvailable(ownerId);
+
+    const outcome = this.persistedState.userMessageOutcomes?.find(
+      (entry) =>
+        entry.clientUserMessageId === request.clientUserMessageId &&
+        entry.targetKind === "agent" &&
+        entry.targetId === ownerId &&
+        entry.projectId === project.id,
+    );
+    if (!outcome) {
+      throw new Error("Only an accepted Owner message can be reverted");
+    }
+    const attempt = outcome.latestAttemptId
+      ? this.persistedState.userMessageAttempts?.find(
+          (entry) => entry.wireRequestId === outcome.latestAttemptId,
+        )
+      : this.persistedState.userMessageAttempts?.find((entry) =>
+          entry.members.some(
+            (member) =>
+              member.clientUserMessageId === request.clientUserMessageId,
+          ),
+        );
+    if (
+      !attempt ||
+      attempt.targetKind !== "agent" ||
+      attempt.targetId !== ownerId ||
+      attempt.projectId !== project.id ||
+      attempt.conversationId !== conversation.id ||
+      attempt.threadId !== owner.threadId ||
+      attempt.members.length !== 1 ||
+      attempt.members[0]?.clientUserMessageId !== request.clientUserMessageId
+    ) {
+      throw new Error("Revert requires a single-message persisted attempt");
+    }
+    const localMessage = (
+      conversation.timelineItems ?? conversation.messages
+    ).find(
+      (item) =>
+        item.kind === "message" &&
+        (item.id === request.clientUserMessageId ||
+          item.clientUserMessageId === request.clientUserMessageId),
+    );
+    if (
+      !localMessage ||
+      localMessage.kind !== "message" ||
+      localMessage.authorKind !== "user" ||
+      localMessage.deliveryStatus !== "sent" ||
+      !localMessage.turnId ||
+      !localMessage.itemId
+    ) {
+      throw new Error(
+        "The selected message has no authoritative provider identity",
+      );
+    }
+
+    const pendingRevert = {
+      threadId: owner.threadId,
+      deferred: createDeferredPromise<void>(),
+    };
+    if (this.pendingOwnerRevertsByThreadId.has(owner.threadId)) {
+      throw new Error("Owner history revert is already in progress");
+    }
+    this.pendingOwnerRevertsByThreadId.set(owner.threadId, pendingRevert);
+    const projectOperation = this.beginProjectOperation(project.id);
+    let revertRequestSubmitted = false;
+    let mutationMayHaveCommitted = false;
+    try {
+      const appServer = await this.ensureAppServer();
+      const readResponse = await appServer.request("thread/read", {
+        threadId: owner.threadId,
+        includeTurns: true,
+      });
+      const readThread = getRecord(getRecord(readResponse)?.thread);
+      if (!readThread || getString(readThread.id) !== owner.threadId) {
+        throw new Error("thread/read did not return the Owner thread");
+      }
+      if (
+        readThread.ephemeral === true ||
+        getString(readThread.historyMode) !== "paginated"
+      ) {
+        throw new Error(
+          "Conversation history is not a paginated persistent thread",
+        );
+      }
+      const rawTurns = (getArray(readThread.turns) ?? []).map(getRecord);
+      const turnIndex = rawTurns.findIndex(
+        (turn) => getString(turn?.id) === localMessage.turnId,
+      );
+      const rawTurn = rawTurns[turnIndex];
+      const rawItems = rawTurn ? (getArray(rawTurn.items) ?? []) : [];
+      const rawItemIndex = rawItems.findIndex(
+        (item) => getString(getRecord(item)?.id) === localMessage.itemId,
+      );
+      const firstUserItemIndex = rawItems.findIndex(
+        (item) => getString(getRecord(item)?.type) === "userMessage",
+      );
+      if (
+        !rawTurn ||
+        rawTurn.status === "inProgress" ||
+        rawItemIndex === -1 ||
+        firstUserItemIndex !== rawItemIndex
+      ) {
+        throw new Error(
+          "The selected message is not the first input of a completed turn",
+        );
+      }
+      let revertResponse: Promise<unknown> | undefined;
+      await this.appServerRouter.runOwnerThreadRequestBarrier(
+        owner.threadId,
+        () => {
+          const currentOwner = findProjectById(
+            this.state.projects,
+            project.id,
+          )?.agents.find((agent) => agent.id === ownerId);
+          if (
+            !currentOwner ||
+            currentOwner.activeTurnId ||
+            currentOwner.status !== "Idle"
+          ) {
+            throw new Error("Owner changed while preparing history revert");
+          }
+          revertRequestSubmitted = true;
+          revertResponse = appServer.request("thread/revert", {
+            threadId: owner.threadId,
+            beforeTurnId: localMessage.turnId,
+          });
+        },
+      );
+      await revertResponse;
+      mutationMayHaveCommitted = true;
+      this.invalidateProjectDevelopmentStageStart(owner.threadId);
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          pendingRevert.deferred.promise,
+          new Promise<never>((_, reject) => {
+            timeout = setTimeout(
+              () => reject(new Error("Timed out waiting for thread/reverted")),
+              OWNER_REVERT_NOTIFICATION_TIMEOUT_MS,
+            );
+          }),
+        ]);
+      } finally {
+        if (timeout) clearTimeout(timeout);
+      }
+      const refreshedResponse = await appServer.request("thread/read", {
+        threadId: owner.threadId,
+        includeTurns: true,
+      });
+      const refreshedThread = getRecord(getRecord(refreshedResponse)?.thread);
+      const refreshedTurns = getArray(refreshedThread?.turns);
+      if (
+        !refreshedThread ||
+        getString(refreshedThread.id) !== owner.threadId ||
+        !refreshedTurns ||
+        refreshedTurns.length !== turnIndex ||
+        refreshedTurns.some(
+          (turn, index) => getRecord(turn)?.id !== rawTurns[index]?.id,
+        )
+      ) {
+        throw new Error("Could not verify the retained Owner conversation history");
+      }
+      const retainedTurnIds = new Set(
+        refreshedTurns
+          .map(getRecord)
+          .flatMap((turn) => {
+            const turnId = getString(turn?.id);
+            return turnId ? [turnId] : [];
+          }),
+      );
+      const retainedItemIds = new Set(
+        refreshedTurns.flatMap((rawTurn) =>
+          (getArray(getRecord(rawTurn)?.items) ?? []).flatMap((rawItem) => {
+            const itemId = getString(getRecord(rawItem)?.id);
+            return itemId ? [itemId] : [];
+          }),
+        ),
+      );
+      await this.persistStateUpdate((state) => ({
+        ...state,
+        projects: state.projects.map((entry) =>
+          entry.id === project.id
+            ? {
+                ...entry,
+                compactionMarkers: (entry.compactionMarkers ?? []).filter(
+                  (marker) =>
+                    marker.ownerId !== ownerId ||
+                    marker.threadId !== owner.threadId ||
+                    retainedItemIds.has(marker.itemId) ||
+                    (marker.providerItemId !== undefined &&
+                      retainedItemIds.has(marker.providerItemId)),
+                ),
+                owners: entry.owners.map((entryOwner) =>
+                  entryOwner.id === ownerId
+                    ? {
+                        ...entryOwner,
+                        contextLifecycle: {
+                          cycle: (entryOwner.contextLifecycle?.cycle ?? 0) + 1,
+                        },
+                      }
+                    : entryOwner,
+                ),
+              }
+            : entry,
+        ),
+      }));
+      this.applyThreadSnapshot(project.id, ownerId, refreshedThread, false, {
+        preserveTransientItems: false,
+        retainedTurnIds,
+        retainedItemIds,
+      });
+      this.ownerRevertRecoveryRequired.delete(owner.threadId);
+      return {
+        accepted: true,
+        conversationId: conversation.id,
+        threadId: owner.threadId,
+        clientUserMessageId: request.clientUserMessageId,
+        beforeTurnId: localMessage.turnId,
+        restoredInput: outcome.body,
+        revision: this.state.revision,
+      };
+    } catch (error) {
+      const appServerCode =
+        error instanceof AppServerRequestError
+          ? error.info.appServerCode
+          : undefined;
+      const definiteRejection =
+        appServerCode !== undefined &&
+        appServerCode >= -32602 &&
+        appServerCode <= -32600;
+      const mayHaveCommitted =
+        mutationMayHaveCommitted ||
+        (revertRequestSubmitted && !definiteRejection);
+      if (mayHaveCommitted) {
+        if (!mutationMayHaveCommitted) {
+          this.invalidateProjectDevelopmentStageStart(owner.threadId);
+        }
+        this.ownerRevertRecoveryRequired.add(owner.threadId);
+        throw new AppServerRequestError(
+          {
+            message:
+              "Conversation history may have changed; reload it before sending",
+          },
+          "uncertain",
+        );
+      }
+      throw error;
+    } finally {
+      this.pendingOwnerRevertsByThreadId.delete(owner.threadId);
+      this.finishProjectOperation(projectOperation);
+    }
   }
 
   async sendMessage(
@@ -7929,6 +8273,7 @@ export class Coordinator {
         agentId: ownerId,
       },
       body: request.body,
+      inputKind: request.inputKind,
       sender: context.sender,
       dispatchMode: request.dispatchMode,
     };
@@ -8015,6 +8360,19 @@ export class Coordinator {
           agentId: ownerId,
         }),
       );
+    const ownerRevertPending =
+      owner.threadId !== undefined &&
+      (this.pendingOwnerRevertsByThreadId.has(owner.threadId) ||
+        this.ownerRevertRecoveryRequired.has(owner.threadId));
+    if (ownerRevertPending) {
+      throw new AppServerRequestError(
+        {
+          message:
+            "Conversation history may have changed; reload it before sending",
+        },
+        "uncertain",
+      );
+    }
     if (pendingCompaction) {
       throw new Error(
         "Wait for context compaction to finish before sending a message",
@@ -8048,12 +8406,14 @@ export class Coordinator {
             body: existingMessage.message.body,
             clientUserMessageId: request.clientUserMessageId,
             dispatchMode: existingMessage.message.dispatchMode,
+            inputKind: existingMessage.message.inputKind,
           },
           {
             ownerId,
             body: request.body,
             clientUserMessageId: request.clientUserMessageId,
             dispatchMode: request.dispatchMode,
+            inputKind: request.inputKind,
           },
         )
       ) {
@@ -8096,6 +8456,7 @@ export class Coordinator {
           body: request.body,
           clientUserMessageId: request.clientUserMessageId,
           dispatchMode: request.dispatchMode,
+          inputKind: request.inputKind,
         })
       ) {
         throw new Error(
@@ -8120,6 +8481,7 @@ export class Coordinator {
         conversationId: conversation.id,
         threadId: owner.threadId,
         body: request.body,
+        ...(request.inputKind ? { inputKind: request.inputKind } : {}),
         ...(context.sender ? { sender: context.sender } : {}),
         dispatchMode: "queue",
         requestedDispatchMode: dispatchMode,
@@ -8144,6 +8506,7 @@ export class Coordinator {
       "Now",
       false,
       context.sender,
+      request.inputKind,
     );
     this.upsertConversationItem(project.id, conversation.id, draft);
     this.pendingMessagesByClientId.set(request.clientUserMessageId, {
@@ -8152,6 +8515,7 @@ export class Coordinator {
       conversationId: conversation.id,
       ownerId,
       body: request.body,
+      inputKind: request.inputKind,
       dispatchMode,
       sender: context.sender,
       expectedTurnId: owner.activeTurnId,
@@ -8162,6 +8526,7 @@ export class Coordinator {
       ownerId,
       clientUserMessageId: request.clientUserMessageId,
       body: request.body,
+      inputKind: request.inputKind,
       dispatchMode,
       promise: deferred.promise,
     });
@@ -8238,6 +8603,7 @@ export class Coordinator {
             conversationId: conversation.id,
             threadId,
             body: request.body,
+            ...(request.inputKind ? { inputKind: request.inputKind } : {}),
             ...(context.sender ? { sender: context.sender } : {}),
             dispatchMode: "queue",
             requestedDispatchMode,
@@ -8311,7 +8677,11 @@ export class Coordinator {
           input: [
             {
               type: "text",
-              text: this.messageBodyForAgent(request.body, context.sender),
+              text: this.messageBodyForAgent(
+                request.body,
+                context.sender,
+                request.inputKind,
+              ),
               text_elements: [],
             },
           ],
@@ -8342,6 +8712,7 @@ export class Coordinator {
           targetId: ownerId,
           projectId: project.id,
           body: request.body,
+          ...(request.inputKind ? { inputKind: request.inputKind } : {}),
           ...(context.sender ? { sender: context.sender } : {}),
           dispatchMode,
           requestedDispatchMode,
@@ -8418,7 +8789,11 @@ export class Coordinator {
         input: [
           {
             type: "text",
-            text: this.messageBodyForAgent(request.body, context.sender),
+            text: this.messageBodyForAgent(
+              request.body,
+              context.sender,
+              request.inputKind,
+            ),
             text_elements: [],
           },
         ],
@@ -8467,6 +8842,7 @@ export class Coordinator {
         targetId: ownerId,
         projectId: project.id,
         body: request.body,
+        ...(request.inputKind ? { inputKind: request.inputKind } : {}),
         ...(context.sender ? { sender: context.sender } : {}),
         dispatchMode,
         requestedDispatchMode,
@@ -8527,6 +8903,7 @@ export class Coordinator {
                   clientUserMessageId: request.clientUserMessageId,
                   body: request.body,
                   dispatchMode: request.dispatchMode,
+                  inputKind: request.inputKind,
                   sender: context.sender,
                   error: visibleMessage,
                 },
@@ -8905,6 +9282,11 @@ export class Coordinator {
     ownerId: string,
     thread: JsonRecord,
     recoveryFailed: boolean,
+    options: {
+      preserveTransientItems?: boolean;
+      retainedTurnIds?: ReadonlySet<string>;
+      retainedItemIds?: ReadonlySet<string>;
+    } = {},
   ): void {
     const project = findProjectById(this.state.projects, projectId);
     const owner = project?.agents.find((agent) => agent.id === ownerId);
@@ -8918,17 +9300,31 @@ export class Coordinator {
       thread,
       recoveryFailed,
       now: this.now,
-      terminalError: this.terminalErrorByOwnerId.get(ownerId),
+      terminalError: (() => {
+        const current = this.terminalErrorByOwnerId.get(ownerId);
+        return current &&
+          (!options.retainedTurnIds ||
+            options.retainedTurnIds.has(current.turnId))
+          ? current
+          : undefined;
+      })(),
       terminalPersistenceFailure: this.workerTerminalAttention.get(ownerId),
       rejectedCompaction: this.compactionController.getRejectedOwnerState(
         ownerId,
         threadId,
       ),
-      compactionMarkers:
+      compactionMarkers: (
         this.compactionController.persistedMarkersForOwner(
           projectId,
           ownerId,
-        ) ?? [],
+        ) ?? []
+      ).filter(
+        (marker) =>
+          !options.retainedItemIds ||
+          options.retainedItemIds.has(marker.itemId) ||
+          (marker.providerItemId !== undefined &&
+            options.retainedItemIds.has(marker.providerItemId)),
+      ),
       pendingCompaction:
         this.compactionController.hasPendingForOwnerThread(ownerId, threadId) ||
         this.automaticCompactionsByTarget.has(
@@ -8952,12 +9348,28 @@ export class Coordinator {
       attributeMessage: (item) => this.messageWithPersistedSource(item),
       expandMessage: (item) =>
         this.projectAgentMessageEcho(projectId, owner.conversationId, item),
+      preserveTransientItems: options.preserveTransientItems,
     });
-    const nextProject = this.markProjectTokenUsageLastKnown(
+    let nextProject = this.markProjectTokenUsageLastKnown(
       snapshot.project,
       owner.conversationId,
       threadId,
     );
+    if (options.retainedTurnIds) {
+      const nextConversation = findConversation(
+        nextProject,
+        owner.conversationId,
+      );
+      if (
+        nextConversation?.latestTokenUsage &&
+        !options.retainedTurnIds.has(nextConversation.latestTokenUsage.turnId)
+      ) {
+        nextProject = this.clearProjectTokenUsage(
+          nextProject,
+          owner.conversationId,
+        );
+      }
+    }
     if (snapshot.terminalError) {
       this.terminalErrorByOwnerId.set(ownerId, snapshot.terminalError);
     } else {
@@ -9209,7 +9621,11 @@ export class Coordinator {
       projects: nextProjects,
       revision: this.nextRevision(),
     };
-    this.emitProject(projectId);
+    if (!hasPersistedUpdate) {
+      this.emitAgentTurnUpdate(projectId, workerId);
+    } else {
+      this.emitProject(projectId);
+    }
     return true;
   }
 
@@ -9310,7 +9726,7 @@ export class Coordinator {
       projects: nextProjects,
       revision: this.nextRevision(),
     };
-    this.emitProject(project.id);
+    this.emitAgentTurnUpdate(project.id, ownerId);
   }
 
   private restoreInterruptedAgentStatus(
@@ -9604,6 +10020,28 @@ export class Coordinator {
       revision: this.state.revision,
       type: "project.upserted",
       project,
+    });
+  }
+
+  private emitAgentTurnUpdate(projectId: string, agentId: string): void {
+    const project = findProjectById(this.state.projects, projectId);
+    const agent = project?.agents.find((entry) => entry.id === agentId);
+    if (!project || !agent) {
+      return;
+    }
+    const worker =
+      agent.kind === "worker"
+        ? project.workers?.find((entry) => entry.id === agentId)
+        : undefined;
+    this.emit({
+      revision: this.state.revision,
+      type: "turn.updated",
+      projectId,
+      conversationId: agent.conversationId,
+      agent,
+      ...(worker ? { worker } : {}),
+      items: [],
+      removedItemIds: [],
     });
   }
 

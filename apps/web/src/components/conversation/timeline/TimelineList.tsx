@@ -1,8 +1,11 @@
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
+  AsyncChoiceQuestion,
   TimelineActionItem,
   TimelineItem,
+  Message,
+  UserMessageInputKind,
   WorkerApprovalRenderDiagnostic,
 } from "../../../domain";
 import {
@@ -11,12 +14,16 @@ import {
   timelineHistoryItems,
   TIMELINE_PAGE_SIZE,
 } from "../../../domain";
-import type { TimelinePageViewState } from "../../contentPaneTypes";
+import type {
+  AsyncChoiceQuestionViewState,
+  TimelinePageViewState,
+} from "../../contentPaneTypes";
+import { isUnavailableApproval } from "../../../approvalTimeline";
 import { reportWorkerApprovalRender } from "../../../coordinator";
 import { TimelineActionCard } from "../actions/TimelineActionCard";
-import { CommandApprovalCard } from "../actions/CommandApprovalCard";
 import type { CommandApprovalAction, RespondAction } from "../actions/types";
 import { ActivityCard } from "./ActivityCard";
+import { AsyncChoiceCard } from "./AsyncChoiceCard";
 import { MessageCard, type MessageAction } from "./MessageCard";
 
 export const QUEUE_PAGE_SIZE = 32;
@@ -40,6 +47,12 @@ function TimelineItemView({
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
   sendActionsDisabled,
+  showWorkingIndicator,
+  activeTurnId,
+  asyncChoiceStates,
+  onChangeAsyncChoiceAnswer,
+  onSubmitAsyncChoice,
+  onRevertMessage,
 }: {
   item: TimelineItem;
   onRespondAction: RespondAction;
@@ -47,16 +60,58 @@ function TimelineItemView({
   onRemoveQueuedMessage?: MessageAction;
   onSteerQueuedMessage?: MessageAction;
   sendActionsDisabled?: boolean;
+  showWorkingIndicator?: boolean;
+  activeTurnId?: string;
+  asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
+  onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
+  onSubmitAsyncChoice?: (
+    question: AsyncChoiceQuestion,
+    answer: string,
+    dispatchMode: "queue" | "steer",
+    inputKind: UserMessageInputKind,
+  ) => Promise<void>;
+  onRevertMessage?: (message: Message) => Promise<void>;
 }) {
   if (item.kind === "message" || item.kind === "event") {
     return (
-      <MessageCard
-        message={item}
-        onRetryQueuedMessage={onRetryQueuedMessage}
-        onRemoveQueuedMessage={onRemoveQueuedMessage}
-        onSteerQueuedMessage={onSteerQueuedMessage}
-        sendActionsDisabled={sendActionsDisabled}
-      />
+      <>
+        <MessageCard
+          message={item}
+          onRetryQueuedMessage={onRetryQueuedMessage}
+          onRemoveQueuedMessage={onRemoveQueuedMessage}
+          onSteerQueuedMessage={onSteerQueuedMessage}
+          sendActionsDisabled={sendActionsDisabled}
+          onRevertMessage={onRevertMessage}
+        />
+        {activeTurnId && item.turnId && item.turnId === activeTurnId
+          ? item.asyncQuestions?.map((question) => {
+              const state = asyncChoiceStates?.[question.id];
+              if (state?.dismissed || !onSubmitAsyncChoice) {
+                return null;
+              }
+              return (
+                <AsyncChoiceCard
+                  key={question.id}
+                  question={question}
+                  answer={state?.answer}
+                  showWorkingIndicator={showWorkingIndicator === true}
+                  error={state?.error}
+                  onAnswerChange={(answer) =>
+                    onChangeAsyncChoiceAnswer?.(question.id, answer)
+                  }
+                  onSubmit={(answer, dispatchMode) =>
+                    onSubmitAsyncChoice(
+                      question,
+                      answer,
+                      dispatchMode,
+                      "codex-async-question-reply",
+                    )
+                  }
+                />
+              );
+            })
+          : null}
+      </>
     );
   }
 
@@ -79,11 +134,17 @@ export function TimelineList({
   items,
   onRespondAction,
   showWorkingIndicator,
+  activeTurnId,
   followLatestSendId,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
   sendActionsDisabled = false,
+  asyncChoiceStates,
+  onChangeAsyncChoiceAnswer,
+  onSubmitAsyncChoice,
+  onRevertMessage,
+  actionDockEnabled = false,
   approvalOverlay,
   approvalDiagnosticContext,
   serverPagingEnabled = false,
@@ -93,11 +154,22 @@ export function TimelineList({
   items: TimelineItem[];
   onRespondAction: RespondAction;
   showWorkingIndicator?: boolean;
+  activeTurnId?: string;
   followLatestSendId?: string;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
   onSteerQueuedMessage?: MessageAction;
   sendActionsDisabled?: boolean;
+  asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
+  onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
+  onSubmitAsyncChoice?: (
+    question: AsyncChoiceQuestion,
+    answer: string,
+    dispatchMode: "queue" | "steer",
+    inputKind: UserMessageInputKind,
+  ) => Promise<void>;
+  onRevertMessage?: (message: Message) => Promise<void>;
+  actionDockEnabled?: boolean;
   approvalOverlay?: boolean;
   approvalDiagnosticContext?: Pick<
     WorkerApprovalRenderDiagnostic,
@@ -112,6 +184,7 @@ export function TimelineList({
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const approvalRef = useRef<HTMLDivElement | null>(null);
+  const commandApprovalRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
   const followedSendIdRef = useRef(followLatestSendId);
   const previousPageRef = useRef(0);
@@ -124,12 +197,16 @@ export function TimelineList({
     null,
   );
   const [queuePageIndex, setQueuePageIndex] = useState(0);
-  const overlayAction = approvalOverlay
-    ? items.find(
+  const pendingActions = items.filter(
+    (item): item is TimelineActionItem =>
+      item.kind === "action" && isPendingTimelineAction(item),
+  );
+  const overlayActions = actionDockEnabled ? pendingActions : [];
+  const overlayActionIds = new Set(overlayActions.map((item) => item.id));
+  const workerCommandAction = approvalOverlay
+    ? overlayActions.find(
         (item): item is CommandApprovalAction =>
-          item.kind === "action" &&
-          item.actionKind === "item/commandExecution/requestApproval" &&
-          (item.status === "pending" || item.status === "responding"),
+          item.actionKind === "item/commandExecution/requestApproval",
       )
     : undefined;
   const queuedItems = items.filter(isQueuedTimelineMessage);
@@ -137,15 +214,13 @@ export function TimelineList({
   const pinnedActions = serverPagingEnabled
     ? items.filter(
         (item) =>
-          isPendingTimelineAction(item) && item.id !== overlayAction?.id,
+          isPendingTimelineAction(item) && !overlayActionIds.has(item.id),
       )
     : [];
   const historyItems = serverPagingEnabled
-    ? timelineHistoryItems(items)
+    ? timelineHistoryItems(items).filter((item) => !isUnavailableApproval(item))
     : items.filter(
-        (item) =>
-          !queuedItemIds.has(item.id) &&
-          (!overlayAction || item.id !== overlayAction.id),
+        (item) => !queuedItemIds.has(item.id) && !overlayActionIds.has(item.id),
       );
   const localPageCount = Math.max(
     1,
@@ -201,6 +276,7 @@ export function TimelineList({
   const serverVisibleItems = [
     ...serverVisibleHistoryItems,
     ...serverVisiblePinnedItems,
+    ...items.filter(isUnavailableApproval),
   ];
   const visibleItems = serverPagingEnabled
     ? serverVisibleItems
@@ -330,12 +406,13 @@ export function TimelineList({
       return;
     }
     const overlay = approvalRef.current;
-    const acceptButtons = overlay
-      ? Array.from(overlay.querySelectorAll("button")).filter(
+    const commandApproval = commandApprovalRef.current;
+    const acceptButtons = commandApproval
+      ? Array.from(commandApproval.querySelectorAll("button")).filter(
           (button) => button.textContent?.trim() === "Accept",
         )
       : [];
-    const action = overlayAction;
+    const action = workerCommandAction;
     const reportKey =
       context.conversationId +
       "\u0000" +
@@ -363,11 +440,11 @@ export function TimelineList({
     void reportWorkerApprovalRender({
       ...context,
       ...(action ? { actionId: action.id, actionStatus: action.status } : {}),
-      overlay: Boolean(overlay),
+      overlay: Boolean(commandApproval),
       visible,
       acceptButtonCount: acceptButtons.length,
     });
-  }, [approvalDiagnosticContext, approvalOverlay, overlayAction]);
+  }, [approvalDiagnosticContext, approvalOverlay, workerCommandAction]);
 
   const goToOlderPage = () => {
     if (serverPagingEnabled) {
@@ -484,6 +561,12 @@ export function TimelineList({
             onRemoveQueuedMessage={onRemoveQueuedMessage}
             onSteerQueuedMessage={onSteerQueuedMessage}
             sendActionsDisabled={sendActionsDisabled}
+            showWorkingIndicator={showWorkingIndicator}
+            activeTurnId={activeTurnId}
+            asyncChoiceStates={asyncChoiceStates}
+            onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+            onSubmitAsyncChoice={onSubmitAsyncChoice}
+            onRevertMessage={onRevertMessage}
           />
         ))}
         {visibleItems.map((item) => (
@@ -495,6 +578,12 @@ export function TimelineList({
             onRemoveQueuedMessage={onRemoveQueuedMessage}
             onSteerQueuedMessage={onSteerQueuedMessage}
             sendActionsDisabled={sendActionsDisabled}
+            showWorkingIndicator={showWorkingIndicator}
+            activeTurnId={activeTurnId}
+            asyncChoiceStates={asyncChoiceStates}
+            onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+            onSubmitAsyncChoice={onSubmitAsyncChoice}
+            onRevertMessage={onRevertMessage}
           />
         ))}
         {queuedItems.length > 0 ? (
@@ -571,16 +660,28 @@ export function TimelineList({
         ) : null}
         {showWorkingIndicator ? <TimelineWorkingIndicator /> : null}
       </div>
-      {overlayAction ? (
+      {overlayActions.length > 0 ? (
         <div
           ref={approvalRef}
           className="conversation-dock conversation-dock--approval"
-          aria-label="Command approval overlay"
+          role="region"
+          aria-label="Pending conversation actions"
         >
-          <CommandApprovalCard
-            action={overlayAction}
-            onRespondAction={onRespondAction}
-          />
+          {overlayActions.map((action) => (
+            <div
+              key={action.id}
+              ref={
+                action.id === workerCommandAction?.id
+                  ? commandApprovalRef
+                  : undefined
+              }
+            >
+              <TimelineActionCard
+                action={action}
+                onRespondAction={onRespondAction}
+              />
+            </div>
+          ))}
         </div>
       ) : null}
     </>

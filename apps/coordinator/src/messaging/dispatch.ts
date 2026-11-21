@@ -43,8 +43,31 @@ export type QueuePauseSource =
 export interface MessageDispatchMessageTarget {
   target: MessageDispatchTarget;
   body: string;
+  inputKind?: PersistedQueuedMessageV1["inputKind"];
   sender?: PersistedMessageSenderV1;
   dispatchMode?: UserDispatchMode;
+}
+
+export function splitQueuedMessageBatchMembers(
+  records: readonly PersistedQueuedMessageV1[],
+): PersistedQueuedMessageV1[][] {
+  const batches: PersistedQueuedMessageV1[][] = [];
+  let ordinaryBatch: PersistedQueuedMessageV1[] = [];
+  for (const record of records) {
+    if (record.inputKind) {
+      if (ordinaryBatch.length > 0) {
+        batches.push(ordinaryBatch);
+        ordinaryBatch = [];
+      }
+      batches.push([record]);
+    } else {
+      ordinaryBatch.push(record);
+    }
+  }
+  if (ordinaryBatch.length > 0) {
+    batches.push(ordinaryBatch);
+  }
+  return batches;
 }
 
 export interface QueueTargetSnapshot {
@@ -240,6 +263,7 @@ export class MessageDispatchController {
     clientUserMessageId: string;
     body: string;
     dispatchMode?: UserDispatchMode;
+    inputKind?: PersistedQueuedMessageV1["inputKind"];
     sender?: PersistedMessageSenderV1;
     error: string;
   }): Promise<void> {
@@ -281,6 +305,7 @@ export class MessageDispatchController {
       conversationId: input.conversationId,
       threadId: input.owner.threadId,
       body: input.body,
+      ...(input.inputKind ? { inputKind: input.inputKind } : {}),
       ...(input.sender ? { sender: input.sender } : {}),
       dispatchMode: "queue",
       requestedDispatchMode: input.dispatchMode ?? "queue",
@@ -386,6 +411,7 @@ export class MessageDispatchController {
       targetId: string;
       projectId?: string;
       body: string;
+      inputKind?: PersistedQueuedMessageV1["inputKind"];
       sender?: PersistedMessageSenderV1;
       dispatchMode: UserDispatchMode;
       requestedDispatchMode?: UserDispatchMode;
@@ -398,6 +424,7 @@ export class MessageDispatchController {
       persistedTarget &&
       this.sameTarget(persistedTarget, target.target) &&
       record.body === target.body &&
+      record.inputKind === target.inputKind &&
       this.sameSender(record.sender, target.sender) &&
       (record.requestedDispatchMode ?? record.dispatchMode) ===
         (target.dispatchMode ?? "queue"),
@@ -737,6 +764,7 @@ export class MessageDispatchController {
       targetId: attempt.targetId,
       ...(attempt.projectId ? { projectId: attempt.projectId } : {}),
       body: member.body,
+      ...(member.inputKind ? { inputKind: member.inputKind } : {}),
       ...(member.sender ? { sender: member.sender } : {}),
       dispatchMode: "queue" as const,
       ...(member.requestedDispatchMode
@@ -1314,13 +1342,14 @@ export class MessageDispatchController {
       this.logDispatchSkipped(target, head, "fifo-barrier");
       return;
     }
-    const members: PersistedQueuedMessageV1[] = [];
+    const availableMembers: PersistedQueuedMessageV1[] = [];
     for (const record of queued) {
       if (this.isQueueBlocked(record)) {
         break;
       }
-      members.push(record);
+      availableMembers.push(record);
     }
+    const members = splitQueuedMessageBatchMembers(availableMembers)[0] ?? [];
     if (members.length === 0) {
       this.logDispatchSkipped(target, head, "fifo-barrier");
       return;
@@ -1715,6 +1744,7 @@ export class MessageDispatchController {
       ...(member
         ? {
             body: member.body,
+            inputKind: member.inputKind,
             sender: member.sender,
             dispatchMode: member.dispatchMode,
             requestedDispatchMode: member.requestedDispatchMode,

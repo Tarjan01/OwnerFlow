@@ -10,6 +10,7 @@ import {
   type CreateTemporarySessionRequest,
   type UpdateOwnerModelRequest,
   type UserDispatchMode,
+  type UserMessageInputKind,
 } from "@ownerflow/shared";
 
 export function nowIso(now: () => Date): string {
@@ -123,19 +124,22 @@ export function sameSendIdentity(
     body: string;
     clientUserMessageId: string;
     dispatchMode?: UserDispatchMode;
+    inputKind?: UserMessageInputKind;
   },
   right: {
     ownerId: string;
     body: string;
     clientUserMessageId: string;
     dispatchMode?: UserDispatchMode;
+    inputKind?: UserMessageInputKind;
   },
 ): boolean {
   return (
     left.ownerId === right.ownerId &&
     left.body === right.body &&
     left.clientUserMessageId === right.clientUserMessageId &&
-    (left.dispatchMode ?? "queue") === (right.dispatchMode ?? "queue")
+    (left.dispatchMode ?? "queue") === (right.dispatchMode ?? "queue") &&
+    left.inputKind === right.inputKind
   );
 }
 
@@ -161,18 +165,21 @@ export function sameTemporarySendIdentity(
     body: string;
     clientUserMessageId: string;
     dispatchMode?: UserDispatchMode;
+    inputKind?: UserMessageInputKind;
   },
   right: {
     sessionId: string;
     body: string;
     clientUserMessageId: string;
     dispatchMode?: UserDispatchMode;
+    inputKind?: UserMessageInputKind;
   },
 ): boolean {
   return (
     left.sessionId === right.sessionId &&
     left.body === right.body &&
     left.clientUserMessageId === right.clientUserMessageId &&
-    (left.dispatchMode ?? "queue") === (right.dispatchMode ?? "queue")
+    (left.dispatchMode ?? "queue") === (right.dispatchMode ?? "queue") &&
+    left.inputKind === right.inputKind
   );
 }

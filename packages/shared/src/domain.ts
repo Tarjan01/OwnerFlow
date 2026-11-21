@@ -69,6 +69,7 @@ export type ConversationKind = "group" | "owner" | "worker" | "temporary";
 export type MessageAuthorKind = "user" | "owner" | "worker" | "system";
 export type MessageKind = "message" | "event";
 export type UserDispatchMode = "queue" | "steer";
+export type UserMessageInputKind = "codex-async-question-reply";
 export type DeliveryStatus =
   | "sample"
   | "not-sent"
@@ -83,6 +84,12 @@ export interface MessageSource {
   name: string;
   workerId?: string;
   workerError?: boolean;
+}
+
+export interface AsyncChoiceQuestion {
+  id: string;
+  title: string;
+  options: string[] | null;
 }
 
 export type ModelCatalogStatus = "loading" | "ready" | "empty" | "error";
@@ -336,7 +343,9 @@ export interface Message {
   clientUserMessageId?: string;
   turnId?: string;
   dispatchMode?: UserDispatchMode;
+  inputKind?: UserMessageInputKind;
   itemId?: string;
+  asyncQuestions?: AsyncChoiceQuestion[];
 }
 
 export interface ActivityItem {

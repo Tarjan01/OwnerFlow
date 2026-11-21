@@ -577,6 +577,113 @@ async function exerciseStageSaveOrdering(input: {
   await dispatch;
 }
 
+type DispatchHarness = Awaited<ReturnType<typeof harness>>;
+
+async function configureSingleRevertFixture(
+  setup: DispatchHarness,
+  mode: "success" | "lost-notification" | "json-error",
+): Promise<void> {
+  setup.liveOwner().status = "Idle";
+  setup.liveOwner().activeTurnId = undefined;
+  const conversation = setup.internals.state.projects[0]!.conversations.find(
+    (entry) => entry.id === "owner-a-conversation",
+  )!;
+  const message = {
+    kind: "message" as const,
+    id: "revert-message",
+    authorKind: "user" as const,
+    authorLabel: "User",
+    body: "Original prompt",
+    createdAt: "2026-11-18T00:00:00.000Z",
+    deliveryStatus: "sent" as const,
+    clientUserMessageId: "revert-message",
+    turnId: "revert-turn",
+    itemId: "revert-provider-user",
+  };
+  conversation.timelineItems = [message];
+  conversation.messages = [message];
+  setup.internals.persistedState.userMessageAttempts = [
+    {
+      version: 1,
+      wireRequestId: message.id,
+      targetKind: "agent",
+      targetId: "owner-a",
+      projectId: "project-a",
+      conversationId: conversation.id,
+      threadId: "thread-owner-a",
+      inputText: message.body,
+      members: [
+        {
+          clientUserMessageId: message.id,
+          body: message.body,
+          dispatchMode: "queue",
+          createdAt: message.createdAt,
+        },
+      ],
+      createdAt: message.createdAt,
+    },
+  ];
+  setup.internals.persistedState.userMessageOutcomes = [
+    {
+      version: 1,
+      clientUserMessageId: message.id,
+      targetKind: "agent",
+      targetId: "owner-a",
+      projectId: "project-a",
+      body: message.body,
+      dispatchMode: "queue",
+      outcome: "accepted",
+      turnId: message.turnId,
+      createdAt: message.createdAt,
+      latestAttemptId: message.id,
+    },
+  ];
+  setup.transport.response = async (method) => {
+    if (method === "thread/read") {
+      return {
+        thread: {
+          id: "thread-owner-a",
+          historyMode: "paginated",
+          ephemeral: false,
+          status: { type: "idle" },
+          turns: [
+            {
+              id: "revert-turn",
+              status: "completed",
+              items: [
+                {
+                  id: "revert-provider-user",
+                  type: "userMessage",
+                  clientId: message.id,
+                  content: [{ text: message.body }],
+                },
+              ],
+            },
+          ],
+        },
+      };
+    }
+    if (method === "thread/revert") {
+      if (mode === "json-error") {
+        throw new AppServerRequestError(
+          { message: "provider internal error", appServerCode: -32603 },
+          "rejected",
+        );
+      }
+      if (mode === "success") {
+        queueMicrotask(() => {
+          void setup.internals.appServerRouter.handleNotification({
+            method: "thread/reverted",
+            params: { threadId: "thread-owner-a" },
+          });
+        });
+      }
+      return { thread: { id: "thread-owner-a", turns: [] } };
+    }
+    return {};
+  };
+}
+
 afterEach(async () => {
   for (const coordinator of coordinators.splice(0)) {
     await coordinator.shutdown();
@@ -6356,6 +6463,7 @@ test("identical thread status echoes do not bump revision or emit an event", asy
   const setup = await harness();
   setup.liveOwner().status = "Idle";
   const revision = setup.internals.state.revision;
+  const beforeStatusChange = structuredClone(setup.internals.state);
   const events: CoordinatorEvent[] = [];
   setup.coordinator.subscribe((event) => events.push(event));
 
@@ -6380,5 +6488,317 @@ test("identical thread status echoes do not bump revision or emit an event", asy
 
   expect(setup.liveOwner().status).toBe("Running");
   expect(setup.internals.state.revision).toBe(revision + 1);
-  expect(events).toMatchObject([{ type: "project.upserted" }]);
+  expect(events).toMatchObject([{ type: "turn.updated" }]);
+  expect(applyCoordinatorEvent(beforeStatusChange, events[0]!)).toEqual(
+    setup.internals.state,
+  );
+});
+
+test("reverts an accepted middle Owner turn on the same paginated thread and rebuilds the retained prefix", async () => {
+  const setup = await harness();
+  setup.liveOwner().status = "Idle";
+  setup.liveOwner().activeTurnId = undefined;
+  const project = setup.internals.state.projects[0]!;
+  const ownerConversation = project.conversations.find(
+    (entry) => entry.id === "owner-a-conversation",
+  )!;
+  const makeMessage = (
+    id: string,
+    turnId: string,
+    itemId: string,
+    body: string,
+  ) => ({
+    kind: "message" as const,
+    id,
+    authorKind: "user" as const,
+    authorLabel: "User",
+    body,
+    createdAt: "2026-11-18T00:00:00.000Z",
+    deliveryStatus: "sent" as const,
+    clientUserMessageId: id,
+    turnId,
+    itemId,
+  });
+  ownerConversation.timelineItems = [
+    makeMessage("message-0", "turn-0", "provider-user-0", "Before"),
+    makeMessage("message-1", "turn-1", "provider-user-1", "Edit this"),
+    makeMessage("message-2", "turn-2", "provider-user-2", "After"),
+  ];
+  ownerConversation.messages = ownerConversation.timelineItems.filter(
+    (item): item is Extract<TimelineItem, { kind: "message" }> =>
+      item.kind === "message",
+  );
+  setup.internals.persistedState.userMessageAttempts = [
+    ...ownerConversation.timelineItems.map((item) => ({
+      version: 1 as const,
+      wireRequestId: item.id,
+      targetKind: "agent" as const,
+      targetId: "owner-a",
+      projectId: "project-a",
+      conversationId: "owner-a-conversation",
+      threadId: "thread-owner-a",
+      inputText: item.kind === "message" ? item.body : "",
+      members: [
+        {
+          clientUserMessageId: item.id,
+          body: item.kind === "message" ? item.body : "",
+          dispatchMode: "queue" as const,
+          createdAt: "2026-11-18T00:00:00.000Z",
+        },
+      ],
+      createdAt: "2026-11-18T00:00:00.000Z",
+    })),
+  ];
+  setup.internals.persistedState.userMessageOutcomes =
+    ownerConversation.timelineItems.map((item) => ({
+      version: 1 as const,
+      clientUserMessageId: item.id,
+      targetKind: "agent" as const,
+      targetId: "owner-a",
+      projectId: "project-a",
+      body: item.kind === "message" ? item.body : "",
+      dispatchMode: "queue" as const,
+      outcome: "accepted" as const,
+      turnId: item.kind === "message" ? item.turnId : undefined,
+      createdAt: "2026-11-18T00:00:00.000Z",
+      latestAttemptId: item.id,
+    }));
+  setup.internals.persistedState.projects[0]!.compactionMarkers = [
+    {
+      clientCompactionId: "removed-owner-marker",
+      itemId: "removed-provider-compaction",
+      ownerId: "owner-a",
+      threadId: "thread-owner-a",
+      createdAt: "2026-11-18T00:00:00.000Z",
+    },
+    {
+      clientCompactionId: "other-owner-marker",
+      itemId: "other-owner-compaction",
+      ownerId: "owner-a",
+      threadId: "thread-other",
+      createdAt: "2026-11-18T00:00:00.000Z",
+    },
+    {
+      clientCompactionId: "other-target-marker",
+      itemId: "other-target-compaction",
+      ownerId: "owner-b",
+      threadId: "thread-other-owner",
+      createdAt: "2026-11-18T00:00:00.000Z",
+    },
+  ];
+
+  let threadReads = 0;
+  setup.transport.response = async (method) => {
+    if (method === "thread/read") {
+      threadReads += 1;
+      const turns = [
+        {
+          id: "turn-0",
+          status: "completed",
+          items: [
+            {
+              id: "provider-user-0",
+              type: "userMessage",
+              clientId: "message-0",
+              content: [{ text: "Before" }],
+            },
+          ],
+        },
+        ...(threadReads === 1
+          ? [
+              {
+                id: "turn-1",
+                status: "completed",
+                items: [
+                  {
+                    id: "provider-user-1",
+                    type: "userMessage",
+                    clientId: "message-1",
+                    content: [{ text: "Edit this" }],
+                  },
+                ],
+              },
+              {
+                id: "turn-2",
+                status: "completed",
+                items: [
+                  {
+                    id: "provider-user-2",
+                    type: "userMessage",
+                    clientId: "message-2",
+                    content: [{ text: "After" }],
+                  },
+                ],
+              },
+            ]
+          : []),
+      ];
+      return {
+        thread: {
+          id: "thread-owner-a",
+          historyMode: "paginated",
+          ephemeral: false,
+          status: { type: "idle" },
+          turns,
+        },
+      };
+    }
+    if (method === "thread/revert") {
+      queueMicrotask(() => {
+        void setup.internals.appServerRouter.handleNotification({
+          method: "thread/reverted",
+          params: { threadId: "thread-owner-a" },
+        });
+      });
+      return { thread: { id: "thread-owner-a", turns: [] } };
+    }
+    return {};
+  };
+
+  const result = await setup.coordinator.revertOwnerConversation("owner-a", {
+    conversationId: "owner-a-conversation",
+    threadId: "thread-owner-a",
+    clientUserMessageId: "message-1",
+  });
+  expect(result).toMatchObject({
+    accepted: true,
+    threadId: "thread-owner-a",
+    beforeTurnId: "turn-1",
+    restoredInput: "Edit this",
+  });
+  expect(threadReads).toBe(2);
+  expect(
+    setup.internals.state.projects[0]?.conversations[0]?.messages.map(
+      (item) => item.id,
+    ),
+  ).toEqual(["message-0"]);
+  expect(setup.transport.requestCalls.map((call) => call.method)).toEqual([
+    "thread/read",
+    "thread/revert",
+    "thread/read",
+  ]);
+  expect(
+    setup.internals.persistedState.projects[0]!.compactionMarkers?.map(
+      (marker) => marker.clientCompactionId,
+    ),
+  ).toEqual(["other-owner-marker", "other-target-marker"]);
+});
+
+test("keeps the Owner recovery gate when revert response succeeds but thread/reverted is lost", async () => {
+  vi.useFakeTimers();
+  try {
+    const setup = await harness();
+    await configureSingleRevertFixture(setup, "lost-notification");
+    const pending = setup.coordinator.revertOwnerConversation("owner-a", {
+      conversationId: "owner-a-conversation",
+      threadId: "thread-owner-a",
+      clientUserMessageId: "revert-message",
+    });
+    const timeoutAssertion = expect(pending).rejects.toMatchObject({
+      requestOutcome: "uncertain",
+      info: {
+        message:
+          "Conversation history may have changed; reload it before sending",
+      },
+    });
+    await vi.waitFor(() =>
+      expect(
+        setup.transport.requestCalls.some(
+          (call) => call.method === "thread/revert",
+        ),
+      ).toBe(true),
+    );
+    for (let index = 0; index < 20 && vi.getTimerCount() === 0; index += 1) {
+      await Promise.resolve();
+    }
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(10_001);
+    await timeoutAssertion;
+    const callsBeforeSend = setup.transport.requestCalls.length;
+    const sendAssertion = expect(
+      setup.coordinator.sendMessage("owner-a", {
+        clientUserMessageId: "blocked-after-uncertain-revert",
+        body: "must wait for recovery",
+      }),
+    ).rejects.toMatchObject({
+      info: {
+        message:
+          "Conversation history may have changed; reload it before sending",
+      },
+      requestOutcome: "uncertain",
+    });
+    await sendAssertion;
+    expect(
+      setup.transport.requestCalls
+        .slice(callsBeforeSend)
+        .some(
+          (call) =>
+            call.method === "turn/start" || call.method === "turn/steer",
+        ),
+    ).toBe(false);
+
+    await setup.internals.enqueueWorkerMessageToOwner({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      workerId: "worker-a",
+      messageId: "worker-notice-during-uncertain-revert",
+      body: "Worker notice waiting behind revert recovery",
+    });
+    await Promise.resolve();
+    expect(
+      setup.durableState.queuedMessages?.some(
+        (record) =>
+          record.clientUserMessageId ===
+          "worker-notice-during-uncertain-revert",
+      ),
+    ).toBe(true);
+    expect(
+      setup.transport.requestCalls
+        .slice(callsBeforeSend)
+        .some(
+          (call) =>
+            call.method === "turn/start" || call.method === "turn/steer",
+        ),
+    ).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("treats a JSON-RPC internal error after revert submission as uncertain", async () => {
+  const setup = await harness();
+  await configureSingleRevertFixture(setup, "json-error");
+  await expect(
+    setup.coordinator.revertOwnerConversation("owner-a", {
+      conversationId: "owner-a-conversation",
+      threadId: "thread-owner-a",
+      clientUserMessageId: "revert-message",
+    }),
+  ).rejects.toMatchObject({
+    requestOutcome: "uncertain",
+    info: {
+      message:
+        "Conversation history may have changed; reload it before sending",
+    },
+  });
+  const callsBeforeSend = setup.transport.requestCalls.length;
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId: "blocked-after-json-error",
+      body: "must wait for recovery",
+    }),
+  ).rejects.toMatchObject({
+    info: {
+      message:
+        "Conversation history may have changed; reload it before sending",
+    },
+    requestOutcome: "uncertain",
+  });
+  expect(
+    setup.transport.requestCalls
+      .slice(callsBeforeSend)
+      .some(
+        (call) => call.method === "turn/start" || call.method === "turn/steer",
+      ),
+  ).toBe(false);
 });

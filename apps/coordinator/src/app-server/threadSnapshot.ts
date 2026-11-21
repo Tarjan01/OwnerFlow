@@ -49,6 +49,7 @@ export interface ThreadSnapshotInput {
   isRejectedCompactionItem: (itemId: string) => boolean;
   attributeMessage: (item: TimelineItem) => TimelineItem;
   expandMessage?: (item: TimelineItem) => TimelineItem[];
+  preserveTransientItems?: boolean;
 }
 
 function projectThreadConversation(
@@ -114,26 +115,28 @@ function projectThreadConversation(
   );
   if (conversation) {
     const snapshotItemIds = new Set(timelineItems.map((item) => item.id));
-    timelineItems.push(
-      ...(conversation.timelineItems ?? conversation.messages).filter(
-        (item) =>
-          ((item.kind === "action" &&
-            (item.status === "pending" || item.status === "responding")) ||
-            (item.kind === "activity" &&
-              (item.activityType === "warning" ||
-                item.activityType === "error"))) &&
-          !snapshotItemIds.has(item.id),
-      ),
-    );
-    const preservedItemIds = new Set(timelineItems.map((item) => item.id));
-    timelineItems.push(
-      ...(conversation.timelineItems ?? conversation.messages).filter(
-        (item) =>
-          item.kind === "action" &&
-          (item.status === "pending" || item.status === "responding") &&
-          !preservedItemIds.has(item.id),
-      ),
-    );
+    if (input.preserveTransientItems !== false) {
+      timelineItems.push(
+        ...(conversation.timelineItems ?? conversation.messages).filter(
+          (item) =>
+            ((item.kind === "action" &&
+              (item.status === "pending" || item.status === "responding")) ||
+              (item.kind === "activity" &&
+                (item.activityType === "warning" ||
+                  item.activityType === "error"))) &&
+            !snapshotItemIds.has(item.id),
+        ),
+      );
+      const preservedItemIds = new Set(timelineItems.map((item) => item.id));
+      timelineItems.push(
+        ...(conversation.timelineItems ?? conversation.messages).filter(
+          (item) =>
+            item.kind === "action" &&
+            (item.status === "pending" || item.status === "responding") &&
+            !preservedItemIds.has(item.id),
+        ),
+      );
+    }
     const queuedItemIds = new Set(timelineItems.map((item) => item.id));
     timelineItems.push(
       ...(conversation.timelineItems ?? conversation.messages).filter(

@@ -4,6 +4,7 @@ import type {
   CommandExecutionApprovalDecision,
   CommandExecutionApprovalDecisionName,
 } from "../../../domain";
+import { displayCommand } from "../commandDisplay";
 import { TimelineCardFrame } from "../TimelineCardFrame";
 import { actionStatusMeta, useSubmissionState } from "./shared";
 import type { CommandApprovalAction, RespondAction } from "./types";
@@ -42,6 +43,7 @@ export function CommandApprovalCard({
   const [networkJson, setNetworkJson] = useState("{}");
 
   const disabled = submitting || action.status !== "pending";
+  const command = displayCommand(action.command);
 
   const submitDecision = async (decision: CommandExecutionApprovalDecision) => {
     setSubmitting(true);
@@ -110,8 +112,8 @@ export function CommandApprovalCard({
     >
       <div className="timeline-card__content">
         <div>
-          {action.command ? (
-            <pre className="timeline-card__code">{action.command}</pre>
+          {command ? (
+            <pre className="timeline-card__code">{command}</pre>
           ) : null}
           <div className="timeline-card__meta-grid">
             {action.cwd ? (

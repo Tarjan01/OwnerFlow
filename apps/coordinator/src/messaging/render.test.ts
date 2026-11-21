@@ -20,3 +20,35 @@ test("renders a direct user send without changing the body", () => {
     "user: # heading\n---\nbody",
   );
 });
+
+test("renders an explicitly tagged Codex async-question envelope as a singleton wire input", () => {
+  const envelope =
+    '<send_user_message_question_reply>[{"questionItemId":"q","question":"Where?","answer":"Use main"}]</send_user_message_question_reply>';
+
+  expect(
+    renderSingleMessageInput(
+      envelope,
+      undefined,
+      "codex-async-question-reply",
+    ),
+  ).toBe(envelope);
+  expect(
+    renderMessageInput([
+      {
+        body: envelope,
+        sender: undefined,
+        inputKind: "codex-async-question-reply",
+      },
+    ]),
+  ).toBe(envelope);
+  expect(() =>
+    renderMessageInput([
+      { body: "ordinary", sender: undefined },
+      {
+        body: envelope,
+        sender: undefined,
+        inputKind: "codex-async-question-reply",
+      },
+    ]),
+  ).toThrow("Structured message input must be dispatched as a singleton batch");
+});

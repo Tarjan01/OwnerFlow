@@ -30,6 +30,7 @@ import type {
   TimelineItem,
   ToolRequestUserInputAnswer,
   UserDispatchMode,
+  UserMessageInputKind,
 } from "./domain";
 import type {
   OwnerDeleteWorktreeMode,
@@ -473,6 +474,7 @@ export interface CloseWorkerResponse {
 export interface SendMessageRequest {
   clientUserMessageId: string;
   body: string;
+  inputKind?: UserMessageInputKind;
   /** Optional only for legacy callers; Web and CLI always send it. */
   dispatchMode?: UserDispatchMode;
 }
@@ -484,6 +486,23 @@ export interface SendMessageResponse {
   dispatchMode?: UserDispatchMode;
   outcome?: "queued" | "accepted";
   queued?: boolean;
+  error?: string;
+}
+
+export interface RevertOwnerConversationRequest {
+  conversationId: string;
+  threadId: string;
+  clientUserMessageId: string;
+}
+
+export interface RevertOwnerConversationResponse {
+  accepted: boolean;
+  conversationId: string;
+  threadId: string;
+  clientUserMessageId: string;
+  beforeTurnId: string;
+  restoredInput: string;
+  revision: number;
   error?: string;
 }
 
@@ -572,6 +591,7 @@ export interface CreateTemporarySessionResponse {
 export interface SendTemporarySessionMessageRequest {
   clientUserMessageId: string;
   body: string;
+  inputKind?: UserMessageInputKind;
   /** Optional only for legacy callers; Web and CLI always send it. */
   dispatchMode?: UserDispatchMode;
 }

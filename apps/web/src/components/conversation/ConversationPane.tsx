@@ -200,6 +200,11 @@ export function ConversationPane({
   onClearDraftIfCurrent,
   timelinePage,
   onRequestTimelinePage,
+  asyncChoiceStates,
+  onChangeAsyncChoiceAnswer,
+  onSubmitAsyncChoice,
+  onRevertMessage,
+  revertVerificationPending = false,
   onOpenDeleteOwner,
   deleteOwnerPending,
   projectClosePending,
@@ -229,6 +234,11 @@ export function ConversationPane({
   onClearDraftIfCurrent?: ContentPaneProps["onClearDraftIfCurrent"];
   timelinePage?: ContentPaneProps["timelinePage"];
   onRequestTimelinePage?: ContentPaneProps["onRequestTimelinePage"];
+  asyncChoiceStates?: ContentPaneProps["asyncChoiceStates"];
+  onChangeAsyncChoiceAnswer?: ContentPaneProps["onChangeAsyncChoiceAnswer"];
+  onSubmitAsyncChoice?: ContentPaneProps["onSubmitAsyncChoice"];
+  onRevertMessage?: ContentPaneProps["onRevertMessage"];
+  revertVerificationPending?: ContentPaneProps["revertVerificationPending"];
   onOpenDeleteOwner: () => void;
   deleteOwnerPending?: boolean;
   projectClosePending?: boolean;
@@ -405,9 +415,11 @@ export function ConversationPane({
     isWorkingOwner(agent) ||
     (agent?.kind === "worker" && agent.status === "Running") ||
     temporarySession?.status === "Running";
+  const activeTurnId = temporarySession?.activeTurnId ?? agent?.activeTurnId;
   const sendDisabled =
     !draft.trim() ||
     projectClosePending ||
+    revertVerificationPending ||
     compactPending ||
     liveSendPhase?.phase === "requesting" ||
     Boolean(blockingAction) ||
@@ -419,6 +431,23 @@ export function ConversationPane({
     (temporarySession?.status === "Error" &&
       temporarySession.activeTurnId !== undefined) ||
     temporarySession?.status === "Recovery failed";
+  const hasQueuedMessages = timelineItems.some(
+    (item) =>
+      item.kind === "message" &&
+      item.dispatchMode === "queue" &&
+      item.deliveryStatus !== "sent",
+  );
+  const canRevertConversation = Boolean(
+    isLiveOwner &&
+    agent?.status === "Idle" &&
+    !agent?.activeTurnId &&
+    !blockingAction &&
+    !hasQueuedMessages &&
+    !revertVerificationPending &&
+    !compactPending &&
+    !ownerModelPending &&
+    !projectClosePending,
+  );
 
   return (
     <>
@@ -668,6 +697,7 @@ export function ConversationPane({
               ? latestSend.messageId
               : undefined
           }
+          actionDockEnabled={conversation.origin === "live"}
           approvalOverlay={agent?.kind === "worker"}
           approvalDiagnosticContext={
             project?.origin === "live" &&
@@ -686,6 +716,11 @@ export function ConversationPane({
           onRemoveQueuedMessage={onRemoveQueuedMessage}
           onSteerQueuedMessage={onSteerQueuedMessage}
           sendActionsDisabled={compactPending}
+          onRevertMessage={canRevertConversation ? onRevertMessage : undefined}
+          activeTurnId={activeTurnId}
+          asyncChoiceStates={asyncChoiceStates}
+          onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+          onSubmitAsyncChoice={onSubmitAsyncChoice}
         />
         {projectClosePending ? (
           <p className="composer__notice" role="status">
@@ -709,6 +744,7 @@ export function ConversationPane({
             if (
               !nextMessage ||
               projectClosePending ||
+              revertVerificationPending ||
               compactPending ||
               liveSendPhase?.phase === "requesting" ||
               blockingAction ||

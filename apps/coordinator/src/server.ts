@@ -43,6 +43,8 @@ import type {
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
   RemoveQueuedMessageResponse,
+  RevertOwnerConversationRequest,
+  RevertOwnerConversationResponse,
   RetryQueuedMessageResponse,
   SendMessageRequest,
   SendMessageResponse,
@@ -687,11 +689,37 @@ function parseSendMessageRequest(value: unknown): SendMessageRequest {
   ) {
     throw new RequestValidationError("dispatchMode must be queue or steer");
   }
+  const inputKind = value.inputKind;
+  if (
+    inputKind !== undefined &&
+    inputKind !== "codex-async-question-reply"
+  ) {
+    throw new RequestValidationError(
+      "inputKind must be codex-async-question-reply",
+    );
+  }
 
   return {
     clientUserMessageId: requireNonEmptyString(value, "clientUserMessageId"),
     body: requireNonEmptyString(value, "body"),
+    ...(inputKind === undefined ? {} : { inputKind }),
     ...(dispatchMode === undefined ? {} : { dispatchMode }),
+  };
+}
+
+function parseRevertOwnerConversationRequest(
+  value: unknown,
+): RevertOwnerConversationRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  return {
+    conversationId: requireNonEmptyString(value, "conversationId"),
+    threadId: requireNonEmptyString(value, "threadId"),
+    clientUserMessageId: requireNonEmptyString(
+      value,
+      "clientUserMessageId",
+    ),
   };
 }
 
@@ -1926,6 +1954,22 @@ export async function createCoordinatorServer(
       const ownerSteerQueueMatch = url.pathname.match(
         /^\/api\/owners\/([^/]+)\/messages\/steer-queue$/,
       );
+      const ownerConversationRevertMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/conversation\/revert$/,
+      );
+      if (request.method === "POST" && ownerConversationRevertMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const body = parseRevertOwnerConversationRequest(
+          await readJsonBody(request),
+        );
+        const result = await runtime.revertOwnerConversation(
+          decodeURIComponent(ownerConversationRevertMatch[1] ?? ""),
+          body,
+        );
+        jsonResponse(response, 200, result as RevertOwnerConversationResponse);
+        return;
+      }
       if (request.method === "POST" && ownerSteerQueueMatch) {
         parseNoQuery(url);
         await runtime.start();

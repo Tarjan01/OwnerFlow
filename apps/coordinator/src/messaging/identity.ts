@@ -10,6 +10,7 @@ type MessageIdentity = Pick<
   | "targetId"
   | "projectId"
   | "body"
+  | "inputKind"
   | "sender"
   | "requestedDispatchMode"
   | "artifactReferences"
@@ -25,6 +26,7 @@ export function samePersistedMessageIdentity(
     (left.targetKind !== "agent" ||
       (Boolean(left.projectId) && left.projectId === right.projectId)) &&
     left.body === right.body &&
+    left.inputKind === right.inputKind &&
     left.sender?.kind === right.sender?.kind &&
     left.sender?.name === right.sender?.name &&
     left.sender?.workerId === right.sender?.workerId &&
@@ -55,6 +57,7 @@ export function acceptedOutcomeFromQueuedMessage(
     targetId: record.targetId,
     ...(record.projectId ? { projectId: record.projectId } : {}),
     body: evidence.body,
+    ...(evidence.inputKind ? { inputKind: evidence.inputKind } : {}),
     ...(evidence.sender ? { sender: evidence.sender } : {}),
     dispatchMode: "queue",
     ...(evidence.requestedDispatchMode
