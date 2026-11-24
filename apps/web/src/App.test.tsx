@@ -1,5 +1,6 @@
 import {
   act,
+  cleanup,
   fireEvent,
   render,
   screen,
@@ -4107,6 +4108,76 @@ describe("OwnerFlow live shell", () => {
         path: "docs/notes.txt",
       },
     );
+  });
+
+  test("opens a project-local Owner image reference in the file preview", async () => {
+    const user = userEvent.setup();
+    const message: Message = {
+      id: "owner-image-message",
+      authorKind: "owner",
+      authorLabel: "Gameplay Owner",
+      kind: "message",
+      body: "![Gameplay](assets/gameplay.png)",
+      createdAt: "2026-11-25T00:00:00.000Z",
+      deliveryStatus: "sent",
+    };
+    const conversation = createOwnerConversation({ timelineItems: [message] });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id);
+    fetchProjectResourceContentMock.mockResolvedValue({
+      kind: "content",
+      blob: new Blob([new Uint8Array([137, 80, 78, 71])], {
+        type: "image/png",
+      }),
+    });
+    const originalCreateObjectUrl = URL.createObjectURL;
+    const originalRevokeObjectUrl = URL.revokeObjectURL;
+    const createObjectUrl = vi.fn(() => "blob:gameplay-image");
+    const revokeObjectUrl = vi.fn();
+    Object.defineProperty(URL, "createObjectURL", {
+      configurable: true,
+      value: createObjectUrl,
+    });
+    Object.defineProperty(URL, "revokeObjectURL", {
+      configurable: true,
+      value: revokeObjectUrl,
+    });
+
+    try {
+      render(<App />);
+      await user.click(
+        await screen.findByRole("button", { name: "Open image Gameplay" }),
+      );
+
+      expect(
+        await screen.findByRole("dialog", { name: "Project file preview" }),
+      ).toBeInTheDocument();
+      expect(
+        await screen.findByRole("img", { name: "gameplay.png" }),
+      ).toHaveAttribute("src", "blob:gameplay-image");
+      expect(fetchProjectResourceContentMock).toHaveBeenCalledWith(project.id, {
+        path: "assets/gameplay.png",
+      });
+      expect(createObjectUrl).toHaveBeenCalledTimes(1);
+    } finally {
+      cleanup();
+      if (originalCreateObjectUrl) {
+        Object.defineProperty(URL, "createObjectURL", {
+          configurable: true,
+          value: originalCreateObjectUrl,
+        });
+      } else {
+        Reflect.deleteProperty(URL, "createObjectURL");
+      }
+      if (originalRevokeObjectUrl) {
+        Object.defineProperty(URL, "revokeObjectURL", {
+          configurable: true,
+          value: originalRevokeObjectUrl,
+        });
+      } else {
+        Reflect.deleteProperty(URL, "revokeObjectURL");
+      }
+    }
   });
 
   test("reconfirms the server's new exact size before reading a changed file", async () => {

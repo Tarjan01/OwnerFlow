@@ -102,4 +102,5 @@ export interface ContentPaneProps {
   onRetryQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
   onRemoveQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
   onSteerQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
+  onOpenImageReference?: (source: string) => boolean;
 }

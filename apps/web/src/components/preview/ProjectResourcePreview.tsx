@@ -47,6 +47,7 @@ export function ProjectResourcePreview({
   const isImage = blob?.type.startsWith("image/") === true;
   const isMarkdown = blob?.type === "text/markdown";
   const isPlainText = blob?.type === "text/plain";
+  const sizeIsUnknown = resource.sizeBytes === 0 && !blob && !confirmation;
 
   useEffect(() => {
     if (!blob || !blob.type.startsWith("image/")) {
@@ -108,7 +109,13 @@ export function ProjectResourcePreview({
           <span className="memory-preview__eyebrow">Project file</span>
           <h2>{resource.name}</h2>
           <p className="memory-preview__path">{resource.path}</p>
-          <span className="tree-row__meta">{resource.sizeBytes} bytes</span>
+          <span className="tree-row__meta">
+            {sizeIsUnknown
+              ? loading
+                ? "Checking size..."
+                : "Size unavailable"
+              : `${confirmation?.sizeBytes ?? blob?.size ?? resource.sizeBytes} bytes`}
+          </span>
         </div>
         <button
           type="button"

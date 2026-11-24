@@ -49,6 +49,7 @@ export function MessageCard({
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
   onRevertMessage,
+  onOpenImageReference,
   sendActionsDisabled = false,
   presentation = "timeline",
 }: {
@@ -57,6 +58,7 @@ export function MessageCard({
   onRemoveQueuedMessage?: MessageAction;
   onSteerQueuedMessage?: MessageAction;
   onRevertMessage?: RevertMessageAction;
+  onOpenImageReference?: (source: string) => boolean;
   sendActionsDisabled?: boolean;
   presentation?: "timeline" | "queue";
 }) {
@@ -256,7 +258,9 @@ export function MessageCard({
           <Badge label={delivery.label} tone={delivery.tone} />
         </div>
         <div className="message__body message__markdown">
-          <MarkdownContent>{body}</MarkdownContent>
+          <MarkdownContent onOpenImageReference={onOpenImageReference}>
+            {body}
+          </MarkdownContent>
         </div>
         {queueControls}
         {revertControl}
@@ -275,7 +279,9 @@ export function MessageCard({
           <Badge label={delivery.label} tone={delivery.tone} />
         </div>
         <div className="message__body message__markdown">
-          <MarkdownContent>{body}</MarkdownContent>
+          <MarkdownContent onOpenImageReference={onOpenImageReference}>
+            {body}
+          </MarkdownContent>
         </div>
         {queueControls}
         {revertControl}

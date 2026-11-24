@@ -53,6 +53,7 @@ function TimelineItemView({
   onChangeAsyncChoiceAnswer,
   onSubmitAsyncChoice,
   onRevertMessage,
+  onOpenImageReference,
 }: {
   item: TimelineItem;
   onRespondAction: RespondAction;
@@ -71,6 +72,7 @@ function TimelineItemView({
     inputKind: UserMessageInputKind,
   ) => Promise<void>;
   onRevertMessage?: (message: Message) => Promise<void>;
+  onOpenImageReference?: (source: string) => boolean;
 }) {
   if (item.kind === "message" || item.kind === "event") {
     return (
@@ -82,6 +84,7 @@ function TimelineItemView({
           onSteerQueuedMessage={onSteerQueuedMessage}
           sendActionsDisabled={sendActionsDisabled}
           onRevertMessage={onRevertMessage}
+          onOpenImageReference={onOpenImageReference}
         />
         {activeTurnId && item.turnId && item.turnId === activeTurnId
           ? item.asyncQuestions?.map((question) => {
@@ -150,6 +153,7 @@ export function TimelineList({
   serverPagingEnabled = false,
   serverPage,
   onRequestServerPage,
+  onOpenImageReference,
 }: {
   items: TimelineItem[];
   onRespondAction: RespondAction;
@@ -181,6 +185,7 @@ export function TimelineList({
     pageIndex: number,
     anchor?: { beforeItemId?: string; afterItemId?: string },
   ) => void;
+  onOpenImageReference?: (source: string) => boolean;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const approvalRef = useRef<HTMLDivElement | null>(null);
@@ -567,6 +572,7 @@ export function TimelineList({
             onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
             onSubmitAsyncChoice={onSubmitAsyncChoice}
             onRevertMessage={onRevertMessage}
+            onOpenImageReference={onOpenImageReference}
           />
         ))}
         {visibleItems.map((item) => (
@@ -584,6 +590,7 @@ export function TimelineList({
             onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
             onSubmitAsyncChoice={onSubmitAsyncChoice}
             onRevertMessage={onRevertMessage}
+            onOpenImageReference={onOpenImageReference}
           />
         ))}
         {queuedItems.length > 0 ? (
@@ -653,6 +660,7 @@ export function TimelineList({
                 onRetryQueuedMessage={onRetryQueuedMessage}
                 onRemoveQueuedMessage={onRemoveQueuedMessage}
                 onSteerQueuedMessage={onSteerQueuedMessage}
+                onOpenImageReference={onOpenImageReference}
                 sendActionsDisabled={sendActionsDisabled}
               />
             ))}

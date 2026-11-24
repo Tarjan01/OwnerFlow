@@ -134,3 +134,39 @@ describe("MessageCard conversation revert", () => {
     ).not.toBeInTheDocument();
   });
 });
+
+test("opens local Markdown image references through the project preview", async () => {
+  const user = userEvent.setup();
+  const onOpenImageReference = vi.fn(() => true);
+  const message = {
+    ...sentUserMessage(),
+    authorKind: "owner" as const,
+    body: "![Gameplay](assets/gameplay.png)",
+  };
+
+  render(
+    <MessageCard
+      message={message}
+      onOpenImageReference={onOpenImageReference}
+    />,
+  );
+
+  expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Open image Gameplay" }));
+  expect(onOpenImageReference).toHaveBeenCalledWith("assets/gameplay.png");
+});
+
+test("keeps HTTP Markdown images browser-rendered", () => {
+  const message = {
+    ...sentUserMessage(),
+    authorKind: "owner" as const,
+    body: "![Remote](https://example.com/gameplay.png)",
+  };
+
+  render(<MessageCard message={message} onOpenImageReference={() => true} />);
+
+  expect(screen.getByRole("img", { name: "Remote" })).toHaveAttribute(
+    "src",
+    "https://example.com/gameplay.png",
+  );
+});

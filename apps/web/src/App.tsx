@@ -133,6 +133,7 @@ import {
 } from "./selectors";
 import { appReducer, createInitialState } from "./state";
 import type { TimelinePageViewState } from "./components/contentPaneTypes";
+import { projectResourcePathFromImageSource } from "./projectImageReference";
 
 type MobileScreen = "navigation" | "content";
 
@@ -3179,6 +3180,22 @@ function App({ demoMode = false }: AppProps) {
     setMobileScreen("content");
   };
 
+  const openProjectImageReference = (source: string) => {
+    if (!activeProject || activeProject.origin !== "live") return false;
+    const path = projectResourcePathFromImageSource(
+      source,
+      activeProject.repoPath,
+    );
+    if (!path) return false;
+    selectProjectResource(activeProject.id, {
+      kind: "file",
+      name: path.split("/").at(-1) ?? path,
+      path,
+      sizeBytes: 0,
+    });
+    return true;
+  };
+
   const handleInspectRepository = async (repoPath: string) => {
     return inspectRepository({ repoPath });
   };
@@ -4247,6 +4264,9 @@ function App({ demoMode = false }: AppProps) {
             conversation={activeConversation}
             timelinePage={activeTimelinePage}
             onRequestTimelinePage={requestActiveTimelinePage}
+            onOpenImageReference={
+              selectedView === "project" ? openProjectImageReference : undefined
+            }
             asyncChoiceStates={activeAsyncChoiceStates}
             onChangeAsyncChoiceAnswer={handleChangeAsyncChoiceAnswer}
             onSubmitAsyncChoice={handleSubmitAsyncChoice}

@@ -1511,6 +1511,31 @@ p {
   margin: 0;
 }
 
+.message__image-reference {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface-muted);
+  color: var(--text);
+  font-size: 0.84rem;
+}
+
+.message__image-reference-wrap {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.message__image-reference-error {
+  color: var(--danger);
+  font-size: 0.8rem;
+}
+
 .message__markdown ul,
 .message__markdown ol {
   padding-inline-start: 20px;
