@@ -12,7 +12,12 @@ export type ProjectDevelopmentStageContextEntry = {
 };
 
 const stageGuidance: Record<ProjectDevelopmentStage, string> = {
-  mvp: "Keep work to the smallest end-to-end loop needed for the current hypothesis. Reuse existing interfaces and keep the feature's state and logic easy to replace or remove. Check whether removing it would require edits to unrelated modules. Stop once the agreed result is verified and record the actual technical debt.",
+  mvp: [
+    "Treat each new feature as a module with a clear responsibility. Reuse existing interfaces and implement the smallest end-to-end flow the user has agreed to. Check whether removing the feature would require edits to unrelated modules.",
+    "Limit input validation to what the agreed flow and existing safety and data-integrity requirements need. Confirm extra input restrictions with the user through the Owner before implementing them. Record concrete deferred checks and their impact in MVP_TECH_DEBT.md.",
+    "Use the agreed flow and required rejection paths as the acceptance criteria. Stop once they are verified and leave other scenarios for later product stages.",
+    "Example: For a project-name filter, verify matching results, an empty result, and restoring the full list when the input is cleared. Defer query length and character restrictions unless the user confirms them for the first release.",
+  ].join(" "),
   mmp: "Prioritize the promises made to first users. Complete the checks and documentation needed to support those promises, then stop once the agreed delivery evidence is present.",
   mlp: "Focus on an observed user friction or reliability problem. Validate the change in the affected user flow and tie operations work to that observed problem.",
 };

@@ -42,8 +42,18 @@ describe("project development stage context", () => {
     ).toContain("explicit user agreement through the Owner");
     expect(
       context?.[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY].value,
-    ).toMatch(
-      /removing (?:this feature|it) would require edits to unrelated modules/,
+    ).toContain(
+      "removing the feature would require edits to unrelated modules",
+    );
+    expect(
+      context?.[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY].value,
+    ).toContain(
+      "Confirm extra input restrictions with the user through the Owner before implementing them.",
+    );
+    expect(
+      context?.[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY].value,
+    ).toContain(
+      "Record concrete deferred checks and their impact in MVP_TECH_DEBT.md.",
     );
     expect(
       context?.[OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY].value,
