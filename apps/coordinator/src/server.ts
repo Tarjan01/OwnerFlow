@@ -58,6 +58,7 @@ import type {
   SystemSettingsEnvelope,
   UpdateApprovalRulesRequest,
   UpdateApprovalRulesResponse,
+  UpdateAutomaticCommandApprovalRequest,
   ContextHistoryResponse,
   ContextSnapshotResponse,
   DiagnosticsResponse,
@@ -261,6 +262,34 @@ function parseApprovalRulesRequest(value: unknown): UpdateApprovalRulesRequest {
     throw new RequestValidationError("rules must be an array");
   }
   return { rules: value.rules as UpdateApprovalRulesRequest["rules"] };
+}
+
+function parseAutomaticCommandApprovalRequest(
+  value: unknown,
+): UpdateAutomaticCommandApprovalRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  if (value.mode === "off" || value.mode === "until-disabled") {
+    if (Object.keys(value).some((key) => key !== "mode")) {
+      throw new RequestValidationError("Unknown command approval mode field");
+    }
+    return { mode: value.mode };
+  }
+  if (value.mode === "timed") {
+    if (
+      Object.keys(value).some((key) => key !== "mode" && key !== "hours") ||
+      typeof value.hours !== "number" ||
+      !Number.isFinite(value.hours) ||
+      value.hours <= 0
+    ) {
+      throw new RequestValidationError(
+        "hours must be a positive finite number",
+      );
+    }
+    return { mode: "timed", hours: value.hours };
+  }
+  throw new RequestValidationError("Unsupported command approval mode");
 }
 
 function parseArtifactStorageModeRequest(value: unknown): ArtifactStorageMode {
@@ -1401,6 +1430,19 @@ export async function createCoordinatorServer(
           parseApprovalRulesRequest(await readJsonBody(request)),
         );
         jsonResponse(response, 200, result as UpdateApprovalRulesResponse);
+        return;
+      }
+
+      if (
+        request.method === "PUT" &&
+        url.pathname === "/api/settings/command-approval-mode"
+      ) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result = await runtime.updateAutomaticCommandApproval(
+          parseAutomaticCommandApprovalRequest(await readJsonBody(request)),
+        );
+        jsonResponse(response, 200, result);
         return;
       }
 

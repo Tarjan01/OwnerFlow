@@ -21,6 +21,7 @@ export interface ApprovalRuleMatch {
 
 export interface ApprovalRuleEvaluation {
   match?: ApprovalRuleMatch;
+  decision?: "accept" | "decline";
   error?: string;
 }
 
@@ -156,8 +157,17 @@ function isRuleKind(value: unknown): value is ApprovalRuleKind {
 }
 
 function isDecision(value: unknown): value is ApprovalRuleDecision {
-  return value === "accept" || value === "decline";
+  return value === "accept" || value === "decline" || value === "manual";
 }
+
+const commandDecisionNames = new Set<CommandExecutionApprovalDecisionName>([
+  "accept",
+  "acceptForSession",
+  "acceptWithExecpolicyAmendment",
+  "applyNetworkPolicyAmendment",
+  "decline",
+  "cancel",
+]);
 
 export function validateApprovalRules(value: unknown): GlobalApprovalRule[] {
   if (!Array.isArray(value)) {
@@ -263,8 +273,14 @@ export class ApprovalRulesCatalog {
     command: string | undefined,
     availableDecisions:
       readonly CommandExecutionApprovalDecisionName[] | undefined,
+    automaticAcceptEnabled = false,
   ): Promise<ApprovalRuleEvaluation> {
-    if (!command || !availableDecisions) {
+    if (
+      !command?.trim() ||
+      !Array.isArray(availableDecisions) ||
+      availableDecisions.length === 0 ||
+      availableDecisions.some((decision) => !commandDecisionNames.has(decision))
+    ) {
       return {};
     }
     const snapshot = await this.snapshot();
@@ -273,7 +289,6 @@ export class ApprovalRulesCatalog {
     }
     const rules = snapshot.rules.filter((rule) => rule.kind === "command");
     const deny = rules.filter((rule) => rule.decision === "decline");
-    const accept = rules.filter((rule) => rule.decision === "accept");
     const matchingDeny = deny.find((rule) =>
       new RegExp(rule.pattern).test(command),
     );
@@ -282,12 +297,23 @@ export class ApprovalRulesCatalog {
         ? { match: { rule: matchingDeny } }
         : {};
     }
-    const matchingAccept = accept.find((rule) =>
-      new RegExp(rule.pattern).test(command),
-    );
-    return matchingAccept && availableDecisions.includes("accept")
-      ? { match: { rule: matchingAccept } }
-      : {};
+    const matchingManual = rules
+      .filter((rule) => rule.decision === "manual")
+      .find((rule) => new RegExp(rule.pattern).test(command));
+    if (matchingManual) {
+      return {};
+    }
+    if (!automaticAcceptEnabled || !availableDecisions.includes("accept")) {
+      return {};
+    }
+
+    const matchingAccept = rules
+      .filter((rule) => rule.decision === "accept")
+      .find((rule) => new RegExp(rule.pattern).test(command));
+    return {
+      decision: "accept",
+      ...(matchingAccept ? { match: { rule: matchingAccept } } : {}),
+    };
   }
 
   private async readRules(): Promise<GlobalApprovalRule[]> {

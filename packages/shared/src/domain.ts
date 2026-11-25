@@ -180,7 +180,7 @@ export interface SystemSettingsConfigSection {
 }
 
 export type ApprovalRuleKind = "command" | "file-path";
-export type ApprovalRuleDecision = "accept" | "decline";
+export type ApprovalRuleDecision = "accept" | "decline" | "manual";
 
 export interface GlobalApprovalRule {
   id: string;
@@ -194,6 +194,13 @@ export interface ApprovalRulesSnapshot {
   status: SystemSettingsSectionStatus;
   rules: GlobalApprovalRule[];
   error?: string;
+}
+
+export type AutomaticCommandApprovalMode = "off" | "until-disabled" | "timed";
+
+export interface AutomaticCommandApprovalSettings {
+  mode: AutomaticCommandApprovalMode;
+  expiresAt?: string;
 }
 
 export interface AgentPreset {
@@ -841,6 +848,7 @@ export interface SystemSettingsSnapshot {
   mcpServers: SystemSettingsMcpSection;
   effectiveConfig: SystemSettingsConfigSection;
   approvalRules?: ApprovalRulesSnapshot;
+  automaticCommandApproval: AutomaticCommandApprovalSettings;
 }
 
 export interface BrowserState {

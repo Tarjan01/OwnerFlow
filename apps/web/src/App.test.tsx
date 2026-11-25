@@ -77,6 +77,7 @@ vi.mock("./coordinator", () => ({
   fetchProjectResourceListing: vi.fn(),
   fetchProjectResourceContent: vi.fn(),
   updateProjectDevelopmentStage: vi.fn(),
+  updateAutomaticCommandApproval: vi.fn(),
   reportWorkerApprovalRender: vi.fn(),
   fetchArtifact: vi.fn(),
   fetchProjectMemoryDocument: vi.fn(),
@@ -121,6 +122,19 @@ const fetchProjectResourceContentMock = vi.mocked(
 );
 const updateProjectDevelopmentStageMock = vi.mocked(
   coordinator.updateProjectDevelopmentStage,
+);
+const updateAutomaticCommandApprovalMock = vi.mocked(
+  coordinator.updateAutomaticCommandApproval,
+);
+const fetchProjectGitBranchesMock = vi.mocked(
+  coordinator.fetchProjectGitBranches,
+);
+const updateProjectDefaultBranchMock = vi.mocked(
+  coordinator.updateProjectDefaultBranch,
+);
+const fetchOwnerDiffPreviewMock = vi.mocked(coordinator.fetchOwnerDiffPreview);
+const mergeOwnerToDefaultBranchMock = vi.mocked(
+  coordinator.mergeOwnerToDefaultBranch,
 );
 const reportWorkerApprovalRenderMock = vi.mocked(
   coordinator.reportWorkerApprovalRender,
@@ -498,6 +512,7 @@ function createSettingsSnapshot(): SystemSettingsSnapshot {
         { key: "Sandbox mode", value: "workspace-write", source: "user" },
       ],
     },
+    automaticCommandApproval: { mode: "off" },
   };
 }
 
@@ -5535,6 +5550,68 @@ describe("OwnerFlow live shell", () => {
     expect(await screen.findByText("Saved")).toBeInTheDocument();
   });
 
+  test("sets runtime command approval mode and displays its timed expiry", async () => {
+    const user = userEvent.setup();
+    updateAutomaticCommandApprovalMock
+      .mockResolvedValueOnce({
+        automaticCommandApproval: {
+          mode: "timed",
+          expiresAt: "2030-01-02T03:04:05.000Z",
+        },
+      })
+      .mockResolvedValueOnce({
+        automaticCommandApproval: { mode: "off" },
+      });
+    currentEnvelope = createEnvelope([], "");
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    const account = await openSettingsSection(
+      "Account and Authentication",
+      user,
+    );
+    await within(account).findByText("Readiness");
+    const section = await openSettingsSection("Global Approval Rules", user);
+    expect(
+      within(section).getByText(/Decline rules always win/),
+    ).toBeInTheDocument();
+
+    const mode = within(section).getByLabelText("Automatic command approvals");
+    await user.selectOptions(mode, "timed");
+    await user.clear(
+      within(section).getByLabelText("Automatic approval hours"),
+    );
+    await user.type(
+      within(section).getByLabelText("Automatic approval hours"),
+      "2.5",
+    );
+    await user.click(
+      within(section).getByRole("button", {
+        name: "Apply command approval mode",
+      }),
+    );
+    await waitFor(() =>
+      expect(updateAutomaticCommandApprovalMock).toHaveBeenNthCalledWith(1, {
+        mode: "timed",
+        hours: 2.5,
+      }),
+    );
+    expect(await within(section).findByText(/Expires at/)).toBeInTheDocument();
+
+    await user.selectOptions(mode, "off");
+    await user.click(
+      within(section).getByRole("button", {
+        name: "Apply command approval mode",
+      }),
+    );
+    await waitFor(() =>
+      expect(updateAutomaticCommandApprovalMock).toHaveBeenNthCalledWith(2, {
+        mode: "off",
+      }),
+    );
+  });
+
   test("groups runtime prompts and saves a selected entry with its expected text", async () => {
     const user = userEvent.setup();
     currentEnvelope = createEnvelope([], "");
@@ -5682,6 +5759,7 @@ describe("OwnerFlow live shell", () => {
           items: [],
           message: "No approved config values were returned.",
         },
+        automaticCommandApproval: { mode: "off" },
       },
     });
 

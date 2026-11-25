@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
@@ -33,7 +33,11 @@ describe("ApprovalRulesCatalog", () => {
     expect(snapshot.status).toBe("available");
     expect(snapshot.rules).toEqual(defaultApprovalRules);
     await expect(
-      catalog.evaluateCommand("git -C /tmp/repo status --short", ["accept"]),
+      catalog.evaluateCommand(
+        "git -C /tmp/repo status --short",
+        ["accept"],
+        true,
+      ),
     ).resolves.toMatchObject({ match: { rule: { id: "git-status" } } });
   });
 
@@ -41,9 +45,11 @@ describe("ApprovalRulesCatalog", () => {
     const catalog = new ApprovalRulesCatalog();
 
     await expect(
-      catalog.evaluateCommand("git --no-pager -C /tmp/repo log --oneline", [
-        "accept",
-      ]),
+      catalog.evaluateCommand(
+        "git --no-pager -C /tmp/repo log --oneline",
+        ["accept"],
+        true,
+      ),
     ).resolves.toMatchObject({ match: { rule: { id: "git-log" } } });
     await expect(
       catalog.evaluateCommand("git -C /tmp/repo status; git reset --hard", [
@@ -102,10 +108,11 @@ describe("ApprovalRulesCatalog", () => {
     ];
 
     for (const command of readOnlyCommands) {
-      const evaluation = await catalog.evaluateCommand(command, [
-        "accept",
-        "decline",
-      ]);
+      const evaluation = await catalog.evaluateCommand(
+        command,
+        ["accept", "decline"],
+        true,
+      );
       expect(evaluation, command).toMatchObject({
         match: { rule: { decision: "accept" } },
       });
@@ -238,7 +245,7 @@ describe("ApprovalRulesCatalog", () => {
     ]);
 
     await expect(
-      catalog.evaluateCommand("danger", ["accept", "decline"]),
+      catalog.evaluateCommand("danger", ["accept", "decline"], true),
     ).resolves.toMatchObject({ match: { rule: { id: "decline-second" } } });
     await expect(
       catalog.evaluateCommand("danger", ["accept"]),
@@ -247,6 +254,98 @@ describe("ApprovalRulesCatalog", () => {
     await expect(catalog.evaluateCommand("danger", undefined)).resolves.toEqual(
       {},
     );
+  });
+
+  test("decline rules outrank Always ask and automatic acceptance", async () => {
+    const catalog = new ApprovalRulesCatalog();
+    await catalog.replace([
+      {
+        id: "broad-accept",
+        kind: "command",
+        pattern: ".*",
+        decision: "accept",
+        reason: "legacy accept rule",
+      },
+      {
+        id: "manual-rule",
+        kind: "command",
+        pattern: "^danger$",
+        decision: "manual",
+        reason: "Always ask for this command",
+      },
+      {
+        id: "deny-rule",
+        kind: "command",
+        pattern: "^danger$",
+        decision: "decline",
+        reason: "Deny this command",
+      },
+    ]);
+
+    await expect(
+      catalog.evaluateCommand("danger", ["accept", "decline"], true),
+    ).resolves.toMatchObject({ match: { rule: { id: "deny-rule" } } });
+    await expect(
+      catalog.evaluateCommand("danger", ["accept"], true),
+    ).resolves.toEqual({});
+
+    await catalog.replace([
+      {
+        id: "broad-accept",
+        kind: "command",
+        pattern: ".*",
+        decision: "accept",
+        reason: "legacy accept rule",
+      },
+      {
+        id: "manual-rule",
+        kind: "command",
+        pattern: "^danger$",
+        decision: "manual",
+        reason: "Always ask for this command",
+      },
+    ]);
+    await expect(
+      catalog.evaluateCommand("danger", ["accept"], true),
+    ).resolves.toEqual({});
+  });
+
+  test("automatic acceptance is broad only when enabled and accept is offered", async () => {
+    const catalog = new ApprovalRulesCatalog();
+    await catalog.replace([
+      {
+        id: "legacy-accept",
+        kind: "command",
+        pattern: "^git status$",
+        decision: "accept",
+        reason: "Existing rule remains readable",
+      },
+    ]);
+
+    await expect(
+      catalog.evaluateCommand("git status", ["accept"]),
+    ).resolves.toEqual({});
+    await expect(
+      catalog.evaluateCommand("curl https://example.test", ["accept"], true),
+    ).resolves.toEqual({ decision: "accept" });
+    await expect(
+      catalog.evaluateCommand("curl https://example.test", ["decline"], true),
+    ).resolves.toEqual({});
+    await expect(
+      catalog.evaluateCommand(" ", ["accept"], true),
+    ).resolves.toEqual({});
+    await expect(
+      catalog.evaluateCommand("curl https://example.test", undefined, true),
+    ).resolves.toEqual({});
+  });
+
+  test("an unreadable rules catalog cannot auto-accept a command", async () => {
+    await writeFile(join(dataDir, "approval-rules.json"), "not-json");
+    const catalog = new ApprovalRulesCatalog();
+
+    await expect(
+      catalog.evaluateCommand("curl https://example.test", ["accept"], true),
+    ).resolves.toMatchObject({ error: expect.any(String) });
   });
 
   test("keeps file rules manual and rejects invalid replacements atomically", async () => {

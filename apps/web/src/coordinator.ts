@@ -45,6 +45,8 @@ import type {
   TimelinePageAnchor,
   UpdateApprovalRulesRequest,
   UpdateApprovalRulesResponse,
+  UpdateAutomaticCommandApprovalRequest,
+  UpdateAutomaticCommandApprovalResponse,
   WorkerApprovalRenderDiagnostic,
   UpdateOwnerModelRequest,
   UpdateOwnerModelResponse,
@@ -231,6 +233,16 @@ export async function updateApprovalRules(
 ): ApiResult<UpdateApprovalRulesResponse> {
   return requestJson<UpdateApprovalRulesResponse>(
     "/api/settings/approval-rules",
+    request,
+    "PUT",
+  );
+}
+
+export async function updateAutomaticCommandApproval(
+  request: UpdateAutomaticCommandApprovalRequest,
+): ApiResult<UpdateAutomaticCommandApprovalResponse> {
+  return requestJson<UpdateAutomaticCommandApprovalResponse>(
+    "/api/settings/command-approval-mode",
     request,
     "PUT",
   );

@@ -669,6 +669,15 @@ export interface UpdateApprovalRulesResponse {
   approvalRules: ApprovalRulesSnapshot;
 }
 
+export type UpdateAutomaticCommandApprovalRequest =
+  | { mode: "off" }
+  | { mode: "until-disabled" }
+  | { mode: "timed"; hours: number };
+
+export interface UpdateAutomaticCommandApprovalResponse {
+  automaticCommandApproval: SystemSettingsSnapshot["automaticCommandApproval"];
+}
+
 export interface PromptCatalogEnvelope {
   prompts: PromptCatalogSnapshot;
 }

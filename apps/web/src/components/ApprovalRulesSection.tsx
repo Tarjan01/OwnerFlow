@@ -1,22 +1,44 @@
 import { Plus, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createClientId } from "../clientIds";
-import type { ApprovalRulesSnapshot, GlobalApprovalRule } from "../domain";
+import type {
+  ApprovalRulesSnapshot,
+  AutomaticCommandApprovalMode,
+  AutomaticCommandApprovalSettings,
+  GlobalApprovalRule,
+  UpdateAutomaticCommandApprovalRequest,
+} from "../domain";
 import { Badge } from "./Badge";
 import { SettingsCollapsibleSection } from "./SettingsCollapsibleSection";
 
+const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
+
 export function ApprovalRulesSection({
   snapshot,
+  automaticCommandApproval,
   onSave,
+  onUpdateAutomaticCommandApproval,
 }: {
   snapshot: ApprovalRulesSnapshot | null;
+  automaticCommandApproval: AutomaticCommandApprovalSettings | null;
   onSave: (rules: GlobalApprovalRule[]) => Promise<ApprovalRulesSnapshot>;
+  onUpdateAutomaticCommandApproval: (
+    request: UpdateAutomaticCommandApprovalRequest,
+  ) => Promise<AutomaticCommandApprovalSettings>;
 }) {
   const [rules, setRules] = useState<GlobalApprovalRule[]>([]);
   const [savedRules, setSavedRules] = useState<GlobalApprovalRule[]>([]);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
+  const [effectiveApprovalSettings, setEffectiveApprovalSettings] =
+    useState<AutomaticCommandApprovalSettings | null>(automaticCommandApproval);
+  const [approvalMode, setApprovalMode] =
+    useState<AutomaticCommandApprovalMode>("off");
+  const [approvalHours, setApprovalHours] = useState("1");
+  const [modeSaving, setModeSaving] = useState(false);
+  const [modeError, setModeError] = useState<string | null>(null);
+  const [modeSaved, setModeSaved] = useState(false);
 
   useEffect(() => {
     const next = snapshot?.rules ?? [];
@@ -24,6 +46,51 @@ export function ApprovalRulesSection({
     setSavedRules(next);
     setSaveError(snapshot?.error ?? null);
   }, [snapshot]);
+
+  useEffect(() => {
+    setEffectiveApprovalSettings(automaticCommandApproval);
+    setApprovalMode(automaticCommandApproval?.mode ?? "off");
+    setApprovalHours("1");
+    setModeError(null);
+  }, [automaticCommandApproval?.expiresAt, automaticCommandApproval?.mode]);
+
+  useEffect(() => {
+    if (
+      effectiveApprovalSettings?.mode !== "timed" ||
+      !effectiveApprovalSettings.expiresAt
+    ) {
+      return;
+    }
+
+    const deadline = Date.parse(effectiveApprovalSettings.expiresAt);
+    if (!Number.isFinite(deadline)) {
+      return;
+    }
+    const showOff = () => {
+      setEffectiveApprovalSettings({ mode: "off" });
+      setApprovalMode("off");
+      setModeSaved(false);
+      setModeError(null);
+    };
+    let timeoutId: number | undefined;
+    const checkDeadline = () => {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        showOff();
+      } else {
+        timeoutId = window.setTimeout(
+          checkDeadline,
+          Math.min(remaining, MAX_TIMEOUT_DELAY_MS),
+        );
+      }
+    };
+    checkDeadline();
+    return () => {
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+    };
+  }, [effectiveApprovalSettings?.expiresAt, effectiveApprovalSettings?.mode]);
 
   const changed = JSON.stringify(rules) !== JSON.stringify(savedRules);
   const updateRule = (index: number, patch: Partial<GlobalApprovalRule>) => {
@@ -54,12 +121,112 @@ export function ApprovalRulesSection({
     }
   };
 
+  const saveAutomaticApprovalMode = async () => {
+    let request: UpdateAutomaticCommandApprovalRequest;
+    if (approvalMode === "timed") {
+      const hours = Number(approvalHours);
+      if (!Number.isFinite(hours) || hours <= 0) {
+        setModeError("Enter a positive number of hours.");
+        setModeSaved(false);
+        return;
+      }
+      request = { mode: "timed", hours };
+    } else {
+      request = { mode: approvalMode };
+    }
+
+    setModeSaving(true);
+    setModeError(null);
+    setModeSaved(false);
+    try {
+      const updated = await onUpdateAutomaticCommandApproval(request);
+      setEffectiveApprovalSettings(updated);
+      setApprovalMode(updated.mode);
+      setModeSaved(true);
+    } catch (error) {
+      setModeError(
+        error instanceof Error
+          ? error.message
+          : "Automatic command approval update failed",
+      );
+    } finally {
+      setModeSaving(false);
+    }
+  };
+
   return (
     <SettingsCollapsibleSection
       title="Global Approval Rules"
       status={snapshot?.status ?? "loading"}
-      message="Command rules are evaluated by Coordinator before the approval card. File path rules are stored for later path-aware matching and remain manual."
+      message="Decline rules always win. Always ask rules keep matching commands manual. When enabled, remaining command requests are accepted only if the Provider offers Accept. Off and expiry keep commands manual, including commands matching older Accept rules. Changes apply to new requests. File path rules remain manual."
     >
+      <div className="approval-rules-editor__mode">
+        <label className="dialog__field">
+          <span>Automatic command approvals</span>
+          <select
+            className="text-field"
+            aria-label="Automatic command approvals"
+            value={approvalMode}
+            onChange={(event) => {
+              setApprovalMode(
+                event.target.value as AutomaticCommandApprovalMode,
+              );
+              setModeSaved(false);
+              setModeError(null);
+            }}
+            disabled={modeSaving}
+          >
+            <option value="off">Off</option>
+            <option value="until-disabled">On until turned off</option>
+            <option value="timed">On for a limited time</option>
+          </select>
+        </label>
+        {approvalMode === "timed" ? (
+          <label className="dialog__field approval-rules-editor__hours">
+            <span>Hours</span>
+            <input
+              className="text-field"
+              type="number"
+              min="0.01"
+              step="any"
+              value={approvalHours}
+              onChange={(event) => {
+                setApprovalHours(event.target.value);
+                setModeSaved(false);
+                setModeError(null);
+              }}
+              aria-label="Automatic approval hours"
+              disabled={modeSaving}
+            />
+          </label>
+        ) : null}
+        <button
+          type="button"
+          className="command-button command-button--primary"
+          onClick={() => void saveAutomaticApprovalMode()}
+          disabled={
+            modeSaving ||
+            (approvalMode !== "timed" &&
+              approvalMode === (effectiveApprovalSettings?.mode ?? "off"))
+          }
+        >
+          {modeSaving ? "Applying..." : "Apply command approval mode"}
+        </button>
+        {modeSaved ? <Badge label="Saved" tone="sent" /> : null}
+        {approvalMode === "timed" &&
+        effectiveApprovalSettings?.mode === "timed" &&
+        effectiveApprovalSettings.expiresAt ? (
+          <p className="settings-section__meta" role="status">
+            Expires at{" "}
+            {new Date(effectiveApprovalSettings.expiresAt).toLocaleString()}.
+          </p>
+        ) : null}
+        {modeError ? (
+          <p className="settings-banner settings-banner--error" role="alert">
+            {modeError}
+          </p>
+        ) : null}
+      </div>
       {rules.length === 0 ? (
         <p className="settings-section__empty">No global approval rules.</p>
       ) : (
@@ -98,6 +265,7 @@ export function ApprovalRulesSection({
                   >
                     <option value="accept">Accept</option>
                     <option value="decline">Decline</option>
+                    <option value="manual">Always ask</option>
                   </select>
                 </label>
                 <label className="dialog__field approval-rules-editor__wide">

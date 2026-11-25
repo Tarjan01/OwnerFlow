@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, test } from "vitest";
@@ -113,7 +114,13 @@ function workerFixture(
   return { agent, worker, conversation };
 }
 
-function approvalRequest(id: number, threadId: string, turnId: string) {
+function approvalRequest(
+  id: number,
+  threadId: string,
+  turnId: string,
+  command = "curl https://example.test",
+  availableDecisions = ["accept", "decline"],
+) {
   return {
     id,
     method: "item/commandExecution/requestApproval",
@@ -122,14 +129,14 @@ function approvalRequest(id: number, threadId: string, turnId: string) {
       turnId,
       itemId: "command-" + String(id),
       startedAtMs: 1,
-      command: "curl https://example.test",
+      command,
       cwd: "/worktree",
-      availableDecisions: ["accept", "decline"],
+      availableDecisions,
     },
   };
 }
 
-function createApprovalRuntime(): {
+function createApprovalRuntime(now: () => Date = () => new Date()): {
   runtime: Coordinator;
   transport: ApprovalTransport;
   handlers: AppServerHandlers;
@@ -189,6 +196,7 @@ function createApprovalRuntime(): {
   const logs: Array<Record<string, unknown>> = [];
   const runtime = new Coordinator({
     createAppServer: () => transport,
+    now,
     logger: new CoordinatorLogger({
       writeLine: async (_path, line) => {
         logs.push(JSON.parse(line.trim()) as Record<string, unknown>);
@@ -313,7 +321,7 @@ test("routes Worker approval responses by originating request and clears only th
   ]);
 });
 
-test("automatically accepts a matching command only when the provider allows accept", async () => {
+test("keeps commands matching existing accept rules manual while mode is Off", async () => {
   const { runtime, transport, handlers, projectId } = createApprovalRuntime();
 
   handlers.onRequest({
@@ -335,28 +343,246 @@ test("automatically accepts a matching command only when the provider allows acc
       ?.conversations[1]?.timelineItems?.[0],
   ).toMatchObject({ status: "pending" });
 
-  handlers.onRequest({
-    id: 18,
-    method: "item/commandExecution/requestApproval",
-    params: {
-      threadId: "thread-1",
-      turnId: "turn-1",
-      itemId: "command-18",
-      startedAtMs: 1,
-      command: "git -C /tmp/repo status --short",
-      availableDecisions: ["accept", "decline"],
-    },
-  });
+  handlers.onRequest(
+    approvalRequest(
+      18,
+      "thread-1",
+      "turn-1",
+      "git -C /tmp/repo status --short",
+    ),
+  );
   await flushAutoApproval();
-  expect(transport.responses).toEqual([
-    { id: 18, result: { decision: "accept" } },
-  ]);
+  expect(transport.responses).toEqual([]);
   expect(
     runtime
       .snapshot()
       .projects.find((project) => project.id === projectId)
       ?.conversations[1]?.timelineItems?.find((item) => item.id === "18"),
-  ).toMatchObject({ status: "responding" });
+  ).toMatchObject({ status: "pending" });
+});
+
+test("active runtime mode applies deny, Always ask, and broad accept precedence", async () => {
+  const { runtime, transport, handlers, projectId } = createApprovalRuntime();
+  const privateRuntime = runtime as unknown as {
+    approvalRulesCatalog: {
+      replace(rules: unknown[]): Promise<unknown>;
+    };
+  };
+  await privateRuntime.approvalRulesCatalog.replace([
+    {
+      id: "accept-all",
+      kind: "command",
+      pattern: ".*",
+      decision: "accept",
+      reason: "Legacy broad accept rule",
+    },
+    {
+      id: "always-ask",
+      kind: "command",
+      pattern: "^manual$",
+      decision: "manual",
+      reason: "Ask for this command",
+    },
+    {
+      id: "deny-danger",
+      kind: "command",
+      pattern: "^danger$",
+      decision: "decline",
+      reason: "Dangerous command",
+    },
+  ]);
+  handlers.onRequest(
+    approvalRequest(29, "thread-1", "turn-1", "curl already-pending"),
+  );
+  await flushAutoApproval();
+  expect(transport.responses).toEqual([]);
+
+  await runtime.updateAutomaticCommandApproval({ mode: "until-disabled" });
+
+  handlers.onRequest(approvalRequest(30, "thread-1", "turn-1", "danger"));
+  handlers.onRequest(
+    approvalRequest(31, "thread-1", "turn-1", "danger", ["accept"]),
+  );
+  handlers.onRequest(approvalRequest(32, "thread-1", "turn-1", "manual"));
+  handlers.onRequest(approvalRequest(33, "thread-1", "turn-1", "curl test"));
+  await flushAutoApproval();
+  await runtime.updateAutomaticCommandApproval({ mode: "off" });
+  handlers.onRequest(
+    approvalRequest(34, "thread-1", "turn-1", "curl after disable"),
+  );
+  await flushAutoApproval();
+
+  expect(transport.responses).toEqual([
+    { id: 30, result: { decision: "decline" } },
+    { id: 33, result: { decision: "accept" } },
+  ]);
+  const workerConversation = runtime
+    .snapshot()
+    .projects.find((project) => project.id === projectId)?.conversations[1];
+  expect(
+    workerConversation?.timelineItems?.find((item) => item.id === "31"),
+  ).toMatchObject({ kind: "action", status: "pending" });
+  expect(
+    workerConversation?.timelineItems?.find((item) => item.id === "32"),
+  ).toMatchObject({ kind: "action", status: "pending" });
+  expect(
+    workerConversation?.timelineItems?.find((item) => item.id === "29"),
+  ).toMatchObject({ kind: "action", status: "pending" });
+  expect(
+    workerConversation?.timelineItems?.find((item) => item.id === "34"),
+  ).toMatchObject({ kind: "action", status: "pending" });
+});
+
+test("timed runtime mode expires before the next command decision", async () => {
+  let currentTime = new Date("2026-11-24T10:00:00.000Z");
+  const { runtime, transport, handlers, projectId } = createApprovalRuntime(
+    () => currentTime,
+  );
+  const configured = await runtime.updateAutomaticCommandApproval({
+    mode: "timed",
+    hours: 1,
+  });
+  expect(configured.automaticCommandApproval).toEqual({
+    mode: "timed",
+    expiresAt: "2026-11-24T11:00:00.000Z",
+  });
+
+  handlers.onRequest(approvalRequest(40, "thread-1", "turn-1", "curl first"));
+  await flushAutoApproval();
+  expect(transport.responses).toEqual([
+    { id: 40, result: { decision: "accept" } },
+  ]);
+
+  currentTime = new Date("2026-11-24T11:00:00.000Z");
+  handlers.onRequest(approvalRequest(41, "thread-1", "turn-1", "curl later"));
+  await flushAutoApproval();
+
+  expect(transport.responses).toEqual([
+    { id: 40, result: { decision: "accept" } },
+  ]);
+  expect(
+    runtime
+      .snapshot()
+      .projects.find((project) => project.id === projectId)
+      ?.conversations[1]?.timelineItems?.find((item) => item.id === "41"),
+  ).toMatchObject({ status: "pending" });
+});
+
+test("turning mode off while rules load prevents an in-flight automatic accept", async () => {
+  const { runtime, transport, handlers, projectId } = createApprovalRuntime();
+  await runtime.updateAutomaticCommandApproval({ mode: "until-disabled" });
+  const privateRuntime = runtime as unknown as {
+    approvalRulesCatalog: {
+      evaluateCommand: (
+        ...args: unknown[]
+      ) => Promise<{ decision?: "accept" | "decline" }>;
+    };
+  };
+  let startEvaluation!: () => void;
+  const evaluationStarted = new Promise<void>((resolve) => {
+    startEvaluation = resolve;
+  });
+  let finishEvaluation!: () => void;
+  const evaluationGate = new Promise<void>((resolve) => {
+    finishEvaluation = resolve;
+  });
+  privateRuntime.approvalRulesCatalog.evaluateCommand = async () => {
+    startEvaluation();
+    await evaluationGate;
+    return { decision: "accept" };
+  };
+
+  handlers.onRequest(
+    approvalRequest(46, "thread-1", "turn-1", "curl slow-rules"),
+  );
+  await evaluationStarted;
+  await runtime.updateAutomaticCommandApproval({ mode: "off" });
+  finishEvaluation();
+  await flushAutoApproval();
+
+  expect(transport.responses).toEqual([]);
+  expect(
+    runtime
+      .snapshot()
+      .projects.find((project) => project.id === projectId)
+      ?.conversations[1]?.timelineItems?.find((item) => item.id === "46"),
+  ).toMatchObject({ status: "pending" });
+});
+
+test("Coordinator recreation resets mode to Off while persisted deny rules still apply", async () => {
+  const first = createApprovalRuntime();
+  const privateFirst = first.runtime as unknown as {
+    approvalRulesCatalog: {
+      replace(rules: unknown[]): Promise<unknown>;
+    };
+  };
+  await privateFirst.approvalRulesCatalog.replace([
+    {
+      id: "legacy-accept",
+      kind: "command",
+      pattern: ".*",
+      decision: "accept",
+      reason: "Existing accept rule",
+    },
+    {
+      id: "persisted-deny",
+      kind: "command",
+      pattern: "^danger$",
+      decision: "decline",
+      reason: "Persisted deny rule",
+    },
+  ]);
+  await first.runtime.updateAutomaticCommandApproval({
+    mode: "until-disabled",
+  });
+  first.handlers.onRequest(
+    approvalRequest(42, "thread-1", "turn-1", "curl first"),
+  );
+  await flushAutoApproval();
+  expect(first.transport.responses).toEqual([
+    { id: 42, result: { decision: "accept" } },
+  ]);
+
+  const second = createApprovalRuntime();
+  second.handlers.onRequest(
+    approvalRequest(43, "thread-1", "turn-1", "curl after restart"),
+  );
+  second.handlers.onRequest(
+    approvalRequest(44, "thread-1", "turn-1", "danger"),
+  );
+  await flushAutoApproval();
+
+  expect(second.transport.responses).toEqual([
+    { id: 44, result: { decision: "decline" } },
+  ]);
+  expect(
+    second.runtime
+      .snapshot()
+      .projects[0]?.conversations[1]?.timelineItems?.find(
+        (item) => item.id === "43",
+      ),
+  ).toMatchObject({ status: "pending" });
+});
+
+test("invalid rules catalog cannot auto-accept with active runtime mode", async () => {
+  const { runtime, transport, handlers, logs } = createApprovalRuntime();
+  await runtime.updateAutomaticCommandApproval({ mode: "until-disabled" });
+  await writeFile(join(approvalDataDir, "approval-rules.json"), "not-json");
+
+  handlers.onRequest(
+    approvalRequest(45, "thread-1", "turn-1", "curl invalid-catalog"),
+  );
+  await flushAutoApproval();
+
+  expect(transport.responses).toEqual([]);
+  expect(logs).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        event: "approval.auto.config-error",
+        appServerRequestId: "45",
+      }),
+    ]),
+  );
 });
 
 test("automatically declines with a local warning and leaves the provider payload reason-free", async () => {

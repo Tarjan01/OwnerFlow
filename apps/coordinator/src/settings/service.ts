@@ -711,6 +711,7 @@ export class SettingsService {
       skills,
       mcpServers,
       effectiveConfig,
+      automaticCommandApproval: { mode: "off" },
     };
   }
 }

@@ -16,7 +16,9 @@ import type {
   PromptCatalogSnapshot,
   SystemSettingsAccountSection,
   ApprovalRulesSnapshot,
+  AutomaticCommandApprovalSettings,
   GlobalApprovalRule,
+  UpdateAutomaticCommandApprovalRequest,
   SystemSettingsConfigSection,
   SystemSettingsMcpSection,
   SystemSettingsSnapshot,
@@ -77,6 +79,9 @@ interface SystemSettingsPaneProps {
   onSaveApprovalRules: (
     rules: GlobalApprovalRule[],
   ) => Promise<ApprovalRulesSnapshot>;
+  onUpdateAutomaticCommandApproval: (
+    request: UpdateAutomaticCommandApprovalRequest,
+  ) => Promise<AutomaticCommandApprovalSettings>;
 }
 
 interface PromptOptionGroup {
@@ -655,6 +660,7 @@ export function SystemSettingsPane({
   onDeleteWorkerPreset,
   onResetWorkerPreset,
   onSaveApprovalRules,
+  onUpdateAutomaticCommandApproval,
 }: SystemSettingsPaneProps) {
   const isLoading = status === "loading";
   const account = snapshot?.account ?? null;
@@ -741,7 +747,9 @@ export function SystemSettingsPane({
         <PromptSection state={promptCatalogState} onSave={onSavePrompt} />
         <ApprovalRulesSection
           snapshot={snapshot?.approvalRules ?? null}
+          automaticCommandApproval={snapshot?.automaticCommandApproval ?? null}
           onSave={onSaveApprovalRules}
+          onUpdateAutomaticCommandApproval={onUpdateAutomaticCommandApproval}
         />
         <BrowserNotificationsSection
           permission={notificationPermission}

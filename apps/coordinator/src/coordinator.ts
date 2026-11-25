@@ -32,6 +32,7 @@ import type {
   Message,
   ModelCatalogState,
   OwnerSyncResult,
+  AutomaticCommandApprovalSettings,
   SystemSettingsSnapshot,
   ProjectMemoryDocumentResponse,
   ProjectDevelopmentStage,
@@ -85,6 +86,8 @@ import type {
   UserDispatchMode,
   UpdateApprovalRulesRequest,
   UpdateApprovalRulesResponse,
+  UpdateAutomaticCommandApprovalRequest,
+  UpdateAutomaticCommandApprovalResponse,
   WorkerApprovalRenderDiagnostic,
 } from "@ownerflow/shared";
 import { isProjectDevelopmentStage, workerNameKey } from "@ownerflow/shared";
@@ -143,7 +146,11 @@ import {
   type ContextTargetSnapshot,
 } from "./settings/context";
 import { SettingsService } from "./settings/service";
-import { ApprovalRulesCatalog, type ApprovalRuleMatch } from "./approval/rules";
+import {
+  ApprovalRulesCatalog,
+  ApprovalRulesValidationError,
+  type ApprovalRuleMatch,
+} from "./approval/rules";
 import {
   assertWorkerPresetSettings,
   resolveCreateOwnerSettings,
@@ -402,6 +409,11 @@ type AutomaticApprovalWarningTarget =
   | { kind: "conversation"; projectId: string; conversationId: string }
   | { kind: "temporary-session"; sessionId: string };
 
+type RuntimeAutomaticCommandApproval =
+  | { mode: "off" }
+  | { mode: "until-disabled" }
+  | { mode: "timed"; deadlineMs: number };
+
 interface PendingMessageRecord {
   clientUserMessageId: string;
   projectId: string;
@@ -541,6 +553,9 @@ export class Coordinator {
   private readonly temporaryDocumentStore: TemporaryDocumentStore;
   private readonly settingsService: SettingsService;
   private readonly approvalRulesCatalog: ApprovalRulesCatalog;
+  private automaticCommandApproval: RuntimeAutomaticCommandApproval = {
+    mode: "off",
+  };
   private readonly projectDevelopmentStageDeliveryCache =
     new ProjectDevelopmentStageDeliveryCache();
   private readonly projectDevelopmentStageOrdering =
@@ -6066,7 +6081,11 @@ export class Coordinator {
       this.settingsService.getSystemSettings(),
       this.approvalRulesCatalog.snapshot(),
     ]);
-    return { ...settings, approvalRules };
+    return {
+      ...settings,
+      approvalRules,
+      automaticCommandApproval: this.getAutomaticCommandApprovalSettings(),
+    };
   }
 
   async updateApprovalRules(
@@ -6076,6 +6095,52 @@ export class Coordinator {
     return {
       approvalRules: await this.approvalRulesCatalog.replace(request.rules),
     };
+  }
+
+  async updateAutomaticCommandApproval(
+    request: UpdateAutomaticCommandApprovalRequest,
+  ): Promise<UpdateAutomaticCommandApprovalResponse> {
+    this.assertRuntimeAcceptingRequests();
+    if (request.mode === "off") {
+      this.automaticCommandApproval = { mode: "off" };
+    } else if (request.mode === "until-disabled") {
+      this.automaticCommandApproval = { mode: "until-disabled" };
+    } else {
+      const deadlineMs = this.now().getTime() + request.hours * 60 * 60 * 1000;
+      if (
+        request.hours <= 0 ||
+        !Number.isFinite(new Date(deadlineMs).getTime())
+      ) {
+        throw new ApprovalRulesValidationError(
+          "hours must be positive and produce a valid expiration time",
+        );
+      }
+      this.automaticCommandApproval = {
+        mode: "timed",
+        deadlineMs,
+      };
+    }
+    return {
+      automaticCommandApproval: this.getAutomaticCommandApprovalSettings(),
+    };
+  }
+
+  private getAutomaticCommandApprovalSettings(): AutomaticCommandApprovalSettings {
+    if (
+      this.automaticCommandApproval.mode === "timed" &&
+      this.now().getTime() >= this.automaticCommandApproval.deadlineMs
+    ) {
+      this.automaticCommandApproval = { mode: "off" };
+    }
+    if (this.automaticCommandApproval.mode === "timed") {
+      return {
+        mode: "timed",
+        expiresAt: new Date(
+          this.automaticCommandApproval.deadlineMs,
+        ).toISOString(),
+      };
+    }
+    return { mode: this.automaticCommandApproval.mode };
   }
 
   async getWorkerPresetCatalog(): Promise<WorkerPresetCatalogSnapshot> {
@@ -9160,6 +9225,7 @@ export class Coordinator {
     const evaluation = await this.approvalRulesCatalog.evaluateCommand(
       getString(params.command),
       action.availableDecisions,
+      this.getAutomaticCommandApprovalSettings().mode !== "off",
     );
     if (evaluation.error) {
       await this.log({
@@ -9174,18 +9240,25 @@ export class Coordinator {
       return;
     }
     const match = evaluation.match;
-    if (!match) {
+    const decision = evaluation.decision ?? match?.rule.decision;
+    if (decision !== "accept" && decision !== "decline") {
       return;
     }
     const warningTarget =
-      match.rule.decision === "decline"
+      decision === "decline" && match
         ? this.captureAutomaticApprovalWarningTarget(actionId)
         : undefined;
+    if (
+      decision === "accept" &&
+      this.getAutomaticCommandApprovalSettings().mode === "off"
+    ) {
+      return;
+    }
     let result: ActionResponseResult;
     try {
       result = await this.respondAction(actionId, {
         actionKind: action.actionKind,
-        response: { decision: match.rule.decision },
+        response: { decision },
       });
     } catch (error) {
       await this.logAutomaticApprovalResponseFailure(
@@ -9205,19 +9278,19 @@ export class Coordinator {
       );
       return;
     }
-    if (match.rule.decision === "decline") {
+    if (decision === "decline" && match) {
       this.recordAutomaticApprovalWarning(warningTarget, actionId, match);
     }
     await this.log({
       severity: "info",
       component: "runtime",
       event:
-        match.rule.decision === "decline"
+        decision === "decline"
           ? "approval.auto.declined"
           : "approval.auto.accepted",
       appServerRequestId: String(requestId),
       itemId: actionId,
-      detail: match.rule.reason,
+      detail: match?.rule.reason ?? "Automatic command approval is enabled",
       category: "command",
     });
   }

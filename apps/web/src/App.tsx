@@ -50,6 +50,7 @@ import {
   fetchConversationTimeline,
   repairCoordinatorRecovery,
   fetchCoordinatorSettings,
+  updateAutomaticCommandApproval,
   fetchProjectResourceContent,
   updateProjectDevelopmentStage,
   fetchPromptCatalog,
@@ -96,6 +97,7 @@ import {
   type ArtifactDocumentMetadata,
   type ArtifactStorageMode,
   type ApprovalRulesSnapshot,
+  type AutomaticCommandApprovalSettings,
   type GlobalApprovalRule,
   type MemoryDocument,
   type ModelCatalogState,
@@ -119,6 +121,7 @@ import {
   type TimelinePageAnchor,
   type UserDispatchMode,
   type UserMessageInputKind,
+  type UpdateAutomaticCommandApprovalRequest,
   type WorkerPresetCatalogSnapshot,
   type WorkerPresetFields,
   type WorkerPresetUpdateRequest,
@@ -2830,6 +2833,24 @@ function App({ demoMode = false }: AppProps) {
     return result.approvalRules;
   };
 
+  const handleUpdateAutomaticCommandApproval = async (
+    request: UpdateAutomaticCommandApprovalRequest,
+  ): Promise<AutomaticCommandApprovalSettings> => {
+    const result = await updateAutomaticCommandApproval(request);
+    setSystemSettingsState((current) =>
+      current.snapshot
+        ? {
+            ...current,
+            snapshot: {
+              ...current.snapshot,
+              automaticCommandApproval: result.automaticCommandApproval,
+            },
+          }
+        : current,
+    );
+    return result.automaticCommandApproval;
+  };
+
   const acceptWorkerPresetMutation = async (
     result: Awaited<ReturnType<typeof createWorkerPresetRecord>>,
   ) => {
@@ -4245,6 +4266,9 @@ function App({ demoMode = false }: AppProps) {
             onDeleteWorkerPreset={handleDeleteWorkerPreset}
             onResetWorkerPreset={handleResetWorkerPreset}
             onSaveApprovalRules={handleSaveApprovalRules}
+            onUpdateAutomaticCommandApproval={
+              handleUpdateAutomaticCommandApproval
+            }
           />
         ) : (
           <ContentPane
