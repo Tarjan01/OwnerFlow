@@ -2872,6 +2872,19 @@ p {
   gap: 12px;
 }
 
+.approval-rules-editor__mode {
+  display: grid;
+  grid-template-columns: minmax(220px, 1fr) minmax(100px, 150px) auto auto;
+  gap: 8px;
+  align-items: end;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.approval-rules-editor__hours {
+  min-width: 0;
+}
+
 .approval-rules-editor__row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -2896,6 +2909,10 @@ p {
 
 @media (max-width: 900px) {
   .approval-rules-editor__fields {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .approval-rules-editor__mode {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
 }
