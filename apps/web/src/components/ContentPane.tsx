@@ -28,19 +28,19 @@ function EmptyState({
     );
   }
 
-  const canCreateOwner = project.agents.length === 0;
+  const hasOwner = project.agents.some((agent) => agent.kind === "owner");
 
   return (
     <section className="empty-state">
       <h1>{project.name}</h1>
       <p>
-        {canCreateOwner
+        {!hasOwner
           ? project.retainedWorktrees?.length
-            ? "No live Owner. A retained worktree is ready for adoption."
+            ? "No live Owner. Review retained worktree status below."
             : "No Owner yet."
           : "Select a document or conversation."}
       </p>
-      {canCreateOwner && project.retainedWorktrees?.length ? (
+      {!hasOwner && project.retainedWorktrees?.length ? (
         <div className="empty-state__retained">
           {project.retainedWorktrees.map((worktree) => (
             <div key={worktree.worktreePath}>
@@ -64,16 +64,14 @@ function EmptyState({
           ))}
         </div>
       ) : null}
-      {canCreateOwner ? (
-        <button
-          type="button"
-          className="command-button"
-          onClick={onOpenAddOwner}
-          disabled={projectClosePending}
-        >
-          Add Owner
-        </button>
-      ) : null}
+      <button
+        type="button"
+        className="command-button"
+        onClick={onOpenAddOwner}
+        disabled={projectClosePending}
+      >
+        Add Owner
+      </button>
     </section>
   );
 }

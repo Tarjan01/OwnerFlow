@@ -156,12 +156,7 @@ copied into source `FlowMemory/` by synchronization. Changed branch-local
 Memory paths are explained as neutral information inside the expanded Git
 section; the presentation is not a content-divergence check or evidence that a
 source MCP write failed. The Owner must commit any intended Owner-branch
-changes before synchronization.
-
-Writing directly to source-root `FlowMemory/` makes the source checkout dirty.
-The explicit Owner sync commits only those Memory paths immediately before
-checking ancestry; it never stages unrelated source changes or performs a
-source-side merge commit.
+changes before the user can merge them.
 
 ## Worker order
 
@@ -195,24 +190,29 @@ for Worker execution status.
 Users can inspect a Worker's real thread, send or queue input, interrupt it,
 review its Artifacts, and close it after it is terminal and has no queued
 messages. Worker-to-Owner communication remains serialized by the Owner thread
-FIFO. Worker Git integration and multi-Owner scheduling are not part of this
-slice.
+FIFO. Worker Git integration and Owner-to-Owner collaboration are not part of
+this slice.
 
-Advanced multi-Worker scheduling, multiple Owners, priority policies,
-relevance probes, group alignment, multi-Owner integration, and bounded
-discussion rounds remain future work.
+Advanced multi-Worker scheduling, Owner-to-Owner collaboration, priority
+policies, relevance probes, group alignment, and bounded discussion rounds
+remain future work.
 
 ## Git integration
 
-An Owner works in its managed branch and worktree. The Owner decides when its
-audited, committed work is ready and calls the Owner-only
-`sync_owner_to_source` MCP tool. The Coordinator re-inspects the source and
-Owner checkouts, commits only dirty source `FlowMemory/` paths, requires the
-source HEAD to be an ancestor of the Owner HEAD, and then runs a source-side
-`git merge --ff-only`. If the Owner branch is behind or diverged, the Owner
-merges the current source branch in its own worktree, resolves and commits
-there, then retries. No user approval step or source-side conflict resolution
-is used. Multi-Owner integration remains deferred.
+The project saves a local default branch. The user reviews the Owner worktree
+diff against that branch and approves integration with the Merge button. The
+Coordinator verifies both checkouts are clean, the reviewed HEADs still match,
+and the target HEAD is an ancestor of the Owner HEAD before running
+`git merge --ff-only`. An Owner with a behind or divergent branch brings the
+target branch into its own worktree, resolves conflicts, and commits there
+before the user reviews a fresh diff. The Owner-only `sync_owner_to_source`
+MCP tool is limited to Project Memory commits.
+
+A project may have multiple independent Owners, each with its own thread,
+branch, and managed worktree. Owner creation can continue an available,
+unassigned retained worktree with a new Owner identity and thread, or create a
+new worktree from the selected default branch's current HEAD. Each Owner has
+its own conversation and review.
 
 ## Workflow state machine
 
@@ -240,13 +240,14 @@ never arbitrary shell commands.
 4. Add Coordinator-backed Project Memory list/read/write MCP tools.
 5. Validate the bounded multi-Worker support and Owner/Worker/Memory
    interaction.
-6. Add Owner-triggered single-Owner source fast-forward integration.
-7. Add advanced multi-Worker scheduling and multi-Owner coordination.
-8. Add the configurable workflow state machine and its ephemeral transition
+6. Add user-reviewed source fast-forward integration.
+7. Add independent Owner creation with explicit retained-worktree selection.
+8. Add advanced multi-Worker scheduling and Owner-to-Owner coordination.
+9. Add the configurable workflow state machine and its ephemeral transition
    audit.
 
-The single-Owner Git sync follows Project Memory and bounded multi-Worker
-support. Cross-Agent coordination and the configurable state machine remain
+User-reviewed Git integration follows Project Memory and bounded multi-Worker
+support. Owner-to-Owner coordination and the configurable state machine remain
 later work.
 
 ## First repair boundary

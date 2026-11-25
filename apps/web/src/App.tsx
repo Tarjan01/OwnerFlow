@@ -3311,6 +3311,7 @@ function App({ demoMode = false }: AppProps) {
     presetId?: string;
     name: string;
     prompt: string;
+    worktree: { kind: "new" } | { kind: "retained"; worktreePath: string };
   }) => {
     if (!activeProject) {
       return;
@@ -4603,6 +4604,7 @@ function App({ demoMode = false }: AppProps) {
       <AddOwnerDialog
         open={isOwnerDialogOpen}
         liveMode={activeProject?.origin === "live"}
+        project={activeProject}
         modelCatalog={liveModelCatalog}
         promptCatalog={promptCatalogState.snapshot}
         onClose={() => setOwnerDialogOpen(false)}

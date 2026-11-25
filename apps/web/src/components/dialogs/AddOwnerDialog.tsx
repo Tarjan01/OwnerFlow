@@ -13,12 +13,28 @@ import {
   getModelSelectOptions,
   resolveEffortSelection,
 } from "../../modelCatalog";
-import type { ModelCatalogState, PromptCatalogSnapshot } from "../../domain";
+import type {
+  ModelCatalogState,
+  Project,
+  PromptCatalogSnapshot,
+  RetainedWorktree,
+} from "../../domain";
 import { DialogFrame } from "./DialogFrame";
+
+function retainedWorktreeStatusLabel(worktree: RetainedWorktree): string {
+  if (worktree.removed) return "Removed";
+  if (!worktree.status) return "Status not checked";
+  if (worktree.status.availability !== "available") {
+    return worktree.status.availability;
+  }
+  if (worktree.status.clean === null) return "Status not checked";
+  return worktree.status.clean ? "Clean" : "Changed";
+}
 
 interface AddOwnerDialogProps {
   open: boolean;
   liveMode?: boolean;
+  project?: Project;
   modelCatalog?: ModelCatalogState;
   promptCatalog?: PromptCatalogSnapshot | null;
   onClose: () => void;
@@ -29,12 +45,14 @@ interface AddOwnerDialogProps {
     presetId?: string;
     name: string;
     prompt: string;
+    worktree: { kind: "new" } | { kind: "retained"; worktreePath: string };
   }) => Promise<void> | void;
 }
 
 export function AddOwnerDialog({
   open,
   liveMode = false,
+  project,
   modelCatalog,
   promptCatalog,
   onClose,
@@ -45,9 +63,11 @@ export function AddOwnerDialog({
   const nameId = useId();
   const promptId = useId();
   const effortId = useId();
+  const worktreeId = useId();
   const customPresetId = "custom";
   const [selectedModel, setSelectedModel] = useState("");
   const [selectedEffort, setSelectedEffort] = useState("");
+  const [selectedWorktreePath, setSelectedWorktreePath] = useState("");
   const [name, setName] = useState("");
   const [prompt, setPrompt] = useState("");
   const [selectedPresetId, setSelectedPresetId] = useState(
@@ -78,6 +98,7 @@ export function AddOwnerDialog({
 
     setSelectedModel("");
     setSelectedEffort("");
+    setSelectedWorktreePath("");
     const preset = ownerPresets[0];
     setSelectedPresetId(preset?.id ?? customPresetId);
     setName(preset?.name ?? "");
@@ -136,6 +157,12 @@ export function AddOwnerDialog({
     liveModelStatus === "ready" &&
     Boolean(selectedModel) &&
     selectedEffortSelection.available;
+  const activeOwnerWorktreePaths = new Set(
+    project?.agents
+      .filter((agent) => agent.kind === "owner" && agent.worktreePath)
+      .map((agent) => agent.worktreePath),
+  );
+  const retainedWorktrees = project?.retainedWorktrees ?? [];
 
   const handlePresetChange = (value: string) => {
     setSelectedPresetId(value);
@@ -207,6 +234,9 @@ export function AddOwnerDialog({
             ? { model: selectedModel, effort: selectedEffortSelection.value }
             : {}),
           ...resolved,
+          worktree: selectedWorktreePath
+            ? { kind: "retained", worktreePath: selectedWorktreePath }
+            : { kind: "new" },
         }),
       );
       onClose();
@@ -307,6 +337,45 @@ export function AddOwnerDialog({
             {errors.effort ? (
               <small className="dialog__error">{errors.effort}</small>
             ) : null}
+          </label>
+        ) : null}
+
+        {liveMode ? (
+          <label className="dialog__field" htmlFor={worktreeId}>
+            <span>Worktree</span>
+            <select
+              id={worktreeId}
+              className="text-field"
+              value={selectedWorktreePath}
+              onChange={(event) => {
+                setSelectedWorktreePath(event.target.value);
+                setAttemptId(createClientId("owner-create"));
+              }}
+              disabled={submitting}
+            >
+              <option value="">Create a new worktree</option>
+              {retainedWorktrees.map((worktree) => {
+                const assigned = activeOwnerWorktreePaths.has(
+                  worktree.worktreePath,
+                );
+                const unavailable =
+                  worktree.removed === true ||
+                  assigned ||
+                  worktree.status?.availability === "missing" ||
+                  worktree.status?.availability === "unavailable";
+                const status = retainedWorktreeStatusLabel(worktree);
+                return (
+                  <option
+                    key={worktree.worktreePath}
+                    value={worktree.worktreePath}
+                    disabled={unavailable}
+                  >
+                    {worktree.branch} - {worktree.worktreePath} ({status}
+                    {assigned ? "; assigned to a live Owner" : ""})
+                  </option>
+                );
+              })}
+            </select>
           </label>
         ) : null}
 

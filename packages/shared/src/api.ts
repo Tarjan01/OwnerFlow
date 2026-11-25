@@ -344,6 +344,7 @@ export interface CreateOwnerRequest {
   presetId?: string;
   name: string;
   prompt: string;
+  worktree: { kind: "new" } | { kind: "retained"; worktreePath: string };
 }
 
 export interface CreateOwnerResponse {

@@ -6343,7 +6343,7 @@ describe("OwnerFlow live shell", () => {
     ).not.toBeInTheDocument();
   });
 
-  test("live Add Owner uses the coordinator request and disables a second live Owner", async () => {
+  test("live Add Owner uses the coordinator request and enables a second live Owner", async () => {
     const user = userEvent.setup();
     const blankProject = createBlankLiveProject();
     currentEnvelope = createEnvelope([blankProject], blankProject.id);
@@ -6414,6 +6414,7 @@ describe("OwnerFlow live shell", () => {
         effort: "medium",
         name: "Frontend Owner",
         presetId: "frontend-owner",
+        worktree: { kind: "new" },
       }),
     );
     expect(
@@ -6429,7 +6430,138 @@ describe("OwnerFlow live shell", () => {
           name: "Add Owner",
         },
       )[0],
-    ).toBeDisabled();
+    ).toBeEnabled();
+  });
+
+  test("live Add Owner shows retained worktree status and sends the selected path", async () => {
+    const user = userEvent.setup();
+    const retainedPath = "/tmp/retained-owner";
+    const activePath =
+      "/tmp/ownerflow/projects/project-live-1/worktrees/owner-1";
+    const project = createLiveProjectWithOwner({
+      retainedWorktrees: [
+        {
+          worktreePath: retainedPath,
+          branch: "owner/saved-work",
+          repoRoot: "/work/repos/live-repo",
+          gitCommonDir: "/work/repos/live-repo/.git",
+          status: {
+            path: retainedPath,
+            availability: "available",
+            branch: "owner/saved-work",
+            currentHead: "abcdef1234567890abcdef1234567890abcdef12",
+            shortHead: "abcdef1",
+            clean: false,
+            changedPaths: ["?? notes.txt"],
+          },
+        },
+        {
+          worktreePath: activePath,
+          branch: "owner/active",
+          repoRoot: "/work/repos/live-repo",
+          gitCommonDir: "/work/repos/live-repo/.git",
+          status: {
+            path: activePath,
+            availability: "available",
+            branch: "owner/active",
+            currentHead: "abcdef1234567890abcdef1234567890abcdef12",
+            shortHead: "abcdef1",
+            clean: true,
+            changedPaths: [],
+          },
+        },
+        {
+          worktreePath: "/tmp/removed-owner",
+          branch: "owner/removed",
+          repoRoot: "/work/repos/live-repo",
+          gitCommonDir: "/work/repos/live-repo/.git",
+          removed: true,
+        },
+        {
+          worktreePath: "/tmp/missing-owner",
+          branch: "owner/missing",
+          repoRoot: "/work/repos/live-repo",
+          gitCommonDir: "/work/repos/live-repo/.git",
+          status: {
+            path: "/tmp/missing-owner",
+            availability: "missing",
+            branch: null,
+            currentHead: null,
+            shortHead: null,
+            clean: null,
+            changedPaths: [],
+          },
+        },
+      ],
+    });
+    const secondConversation = createOwnerConversation({
+      id: "owner-2-conversation",
+      title: "Second Owner",
+    });
+    const secondOwner = createOwnerAgent({
+      id: "owner-2",
+      name: "Second Owner",
+      conversationId: secondConversation.id,
+      worktreePath: retainedPath,
+      threadId: "thread-2",
+    });
+    const projectWithSecondOwner = {
+      ...project,
+      selection: {
+        kind: "conversation" as const,
+        conversationId: secondConversation.id,
+      },
+      conversations: [...project.conversations, secondConversation],
+      agents: [...project.agents, secondOwner],
+    };
+    currentEnvelope = createEnvelope([project], project.id);
+    createOwnerMock.mockImplementationOnce(async () => {
+      currentEnvelope = createEnvelope([projectWithSecondOwner], project.id, 2);
+      return {
+        project: projectWithSecondOwner,
+        owner: secondOwner,
+      };
+    });
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    await user.click(
+      within(screen.getByLabelText("Project navigation")).getByRole("button", {
+        name: "Add Owner",
+      }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Add Owner" });
+    const worktreeSelect = within(dialog).getByLabelText("Worktree");
+    const retainedOption = within(dialog).getByRole("option", {
+      name: /owner\/saved-work.*Changed/,
+    });
+    const activeOption = within(dialog).getByRole("option", {
+      name: /owner\/active.*assigned to a live Owner/i,
+    });
+    const removedOption = within(dialog).getByRole("option", {
+      name: /owner\/removed.*Removed/,
+    });
+    const missingOption = within(dialog).getByRole("option", {
+      name: /owner\/missing.*missing/,
+    });
+
+    expect(retainedOption).toBeEnabled();
+    expect(activeOption).toBeDisabled();
+    expect(removedOption).toBeDisabled();
+    expect(missingOption).toBeDisabled();
+    await user.selectOptions(worktreeSelect, retainedPath);
+    await user.click(within(dialog).getByRole("button", { name: "Add Owner" }));
+
+    expect(createOwnerMock).toHaveBeenCalledWith(
+      project.id,
+      expect.objectContaining({
+        name: "Frontend Owner",
+        worktree: { kind: "retained", worktreePath: retainedPath },
+      }),
+    );
+    expect(
+      await screen.findByRole("button", { name: /Second Owner/ }),
+    ).toBeInTheDocument();
   });
 
   test("failed Add Owner keeps form values and reuses its creation id", async () => {

@@ -176,6 +176,7 @@ export function buildRequest(
             : {}),
           name: requiredOption(parsed.options, "name"),
           prompt: requiredOption(parsed.options, "prompt"),
+          worktree: { kind: "new" },
         },
       };
     case "send": {
@@ -628,6 +629,7 @@ export async function runDisposableScenario(
               effort: defaultEffort,
               name: "CLI Fixture Owner",
               prompt: "Validate the disposable CLI fixture.",
+              worktree: { kind: "new" },
             },
           );
           if (printResponse(output, created) === 0) {

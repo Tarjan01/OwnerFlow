@@ -49,7 +49,11 @@ export function sameCreateOwnerRequest(
     left.effort === right.effort &&
     left.presetId === right.presetId &&
     left.name === right.name &&
-    left.prompt === right.prompt
+    left.prompt === right.prompt &&
+    left.worktree.kind === right.worktree.kind &&
+    (left.worktree.kind === "new" ||
+      (right.worktree.kind === "retained" &&
+        left.worktree.worktreePath === right.worktree.worktreePath))
   );
 }
 

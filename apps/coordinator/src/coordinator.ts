@@ -869,6 +869,7 @@ export class Coordinator {
           ? {
               repoRoot: project.repoRoot,
               gitCommonDir: project.gitCommonDir,
+              defaultBranch: project.defaultBranch,
               retainedWorktrees: project.retainedWorktrees,
             }
           : undefined;
@@ -887,6 +888,8 @@ export class Coordinator {
               presetId: owner.presetId,
               name: owner.name,
               prompt: owner.prompt,
+              worktreePath: owner.worktreePath,
+              worktreeOrigin: owner.worktreeOrigin,
             }
           : undefined;
       },
@@ -900,6 +903,8 @@ export class Coordinator {
         resolveOwnerEffort(this.state.runtime.modelCatalog, owner),
       assertProjectLifecycleAllowsMutation: (projectId) =>
         this.assertProjectLifecycleAllowsMutation(projectId),
+      acquireProjectSourceMutation: (projectId) =>
+        this.projectSourceMutationOrdering.acquire(projectId),
       beginProjectOperation: (projectId) =>
         this.beginProjectOperation(projectId),
       finishProjectOperation: (operation) =>

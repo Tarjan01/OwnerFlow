@@ -1,8 +1,19 @@
-import type { Agent, PersistedOwnerV1, Project } from "@ownerflow/shared";
+import type {
+  Agent,
+  PersistedOwnerV1,
+  PersistedRetainedWorktreeV1,
+  Project,
+  RepositoryInspectionResponse,
+} from "@ownerflow/shared";
 import { afterEach, expect, test, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  addManagedWorktree,
+  inspectManagedWorktree,
+  inspectRepository,
+} from "../git/repository";
 import {
   OwnerCreationController,
   type OwnerCreationControllerHost,
@@ -11,47 +22,104 @@ import {
 vi.mock("../git/repository", () => ({
   addManagedWorktree: vi.fn(async () => {}),
   inspectManagedWorktree: vi.fn(),
+  inspectRepository: vi.fn(),
   removeManagedWorktree: vi.fn(),
   GitError: class GitError extends Error {},
 }));
 
 let dataDirectory: string;
 afterEach(async () => {
+  vi.clearAllMocks();
   vi.unstubAllEnvs();
   if (dataDirectory) await rm(dataDirectory, { recursive: true, force: true });
 });
 
-test("creates an Owner with empty static instructions and defers cycle snapshot until dispatch", async () => {
-  dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-"));
-  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
-  const project = {
+function sourceInspection(
+  currentHead: string,
+  currentBranch = "main",
+): RepositoryInspectionResponse {
+  return {
+    repoPath: "/work/project",
+    canonicalRoot: "/work/project",
+    commonDir: "/work/project/.git",
+    currentBranch,
+    currentHead,
+    shortHead: currentHead.slice(0, 7),
+    clean: true,
+    dirtyPaths: [],
+    isBare: false,
+    alreadyTrusted: false,
+    trustKeyPath: 'projects."/work/project".trust_level',
+  };
+}
+
+function createProject(overrides: Partial<Project> = {}): Project {
+  return {
     id: "project-a",
     name: "Project",
     repoPath: "/work/project",
     gitCommonDir: "/work/project/.git",
-    baseCommit: "base",
+    baseCommit: "import-time-base",
+    defaultBranch: "main",
+    selection: { kind: "empty" },
+    memory: [],
+    expandedFolderIds: [],
+    conversations: [],
     agents: [],
-  } as unknown as Project;
-  let persisted: PersistedOwnerV1 | undefined;
-  const startThread = vi.fn(async (_input: unknown) => ({
-    threadId: "thread-a",
-    thread: { id: "thread-a" },
-  }));
+    workers: [],
+    ownerRequests: [],
+    retainedWorktrees: [],
+    ...overrides,
+  } as Project;
+}
+
+function createSetup(
+  options: {
+    project?: Project;
+    retainedWorktrees?: PersistedRetainedWorktreeV1[];
+  } = {},
+) {
+  let currentProject = options.project ?? createProject();
+  let retainedWorktrees = options.retainedWorktrees ?? [];
+  const persistedOwners: PersistedOwnerV1[] = [];
+  let threadCount = 0;
+  let blockThreadStart = false;
+  let signalThreadStart!: () => void;
+  let releaseThreadStart!: () => void;
+  const threadStartStarted = new Promise<void>((resolve) => {
+    signalThreadStart = resolve;
+  });
+  const threadStartGate = new Promise<void>((resolve) => {
+    releaseThreadStart = resolve;
+  });
+  const startThread = vi.fn(async ({ cwd }: { cwd: string }) => {
+    signalThreadStart();
+    if (blockThreadStart) await threadStartGate;
+    threadCount += 1;
+    const threadId = "thread-" + threadCount;
+    return { threadId, thread: { id: threadId, cwd } };
+  });
   const host: OwnerCreationControllerHost = {
-    getProject: () => project,
+    getProject: () => currentProject,
     getPersistedProject: () => ({
-      repoRoot: project.repoPath,
-      gitCommonDir: project.gitCommonDir!,
+      repoRoot: currentProject.repoPath,
+      gitCommonDir: currentProject.gitCommonDir!,
+      defaultBranch: currentProject.defaultBranch,
+      retainedWorktrees,
     }),
-    findPersistedOwnerByCreateId: () => undefined,
+    findPersistedOwnerByCreateId: (_projectId, clientCreateOwnerId) =>
+      persistedOwners.find(
+        (owner) => owner.clientCreateOwnerId === clientCreateOwnerId,
+      ),
     resolveCreateOwnerSettings: (model, effort) => ({
       model,
       effort: effort ?? "medium",
     }),
-    resolveOwnerEffort: () => "medium",
+    resolveOwnerEffort: (owner) => owner.effort ?? "medium",
     assertProjectLifecycleAllowsMutation: () => {},
+    acquireProjectSourceMutation: async () => () => {},
     beginProjectOperation: () => ({
-      projectId: project.id,
+      projectId: currentProject.id,
       promise: Promise.resolve(),
     }),
     finishProjectOperation: () => {},
@@ -62,21 +130,45 @@ test("creates an Owner with empty static instructions and defers cycle snapshot 
       unsubscribeThread: async () => {},
     }),
     createOwnerMcpBinding: () => undefined,
-    persistCreatedOwner: async ({ owner }) => {
-      persisted = owner;
+    persistCreatedOwner: async ({ owner, adoptedWorktreePath }) => {
+      persistedOwners.push(owner);
+      if (adoptedWorktreePath) {
+        retainedWorktrees = retainedWorktrees.filter(
+          (worktree) => worktree.worktreePath !== adoptedWorktreePath,
+        );
+      }
     },
-    publishCreatedOwner: ({ owner }) => ({
-      project,
-      owner: {
+    publishCreatedOwner: ({ baseProject, owner, adoptedWorktreePath }) => {
+      const ownerAgent = {
         ...owner,
         kind: "owner",
         status: "Idle",
         origin: "live",
-        conversationId: "conversation-a",
-      } as Agent,
-    }),
+        conversationId: owner.id + "-conversation",
+      } as Agent;
+      currentProject = {
+        ...baseProject,
+        agents: [...baseProject.agents, ownerAgent],
+        conversations: [
+          ...baseProject.conversations,
+          {
+            id: owner.id + "-conversation",
+            kind: "owner",
+            title: owner.name,
+            origin: "live",
+            agentId: owner.id,
+            messages: [],
+            timelineItems: [],
+          },
+        ],
+        retainedWorktrees: (baseProject.retainedWorktrees ?? []).filter(
+          (worktree) => worktree.worktreePath !== adoptedWorktreePath,
+        ),
+      };
+      return { project: currentProject, owner: ownerAgent };
+    },
     applyOwnerThreadSnapshot: () => {},
-    refreshProjectGitStatus: async () => undefined,
+    refreshProjectGitStatus: async () => currentProject,
     createDeferredPromise: <Value>() => {
       let resolve!: (value: Value) => void;
       let reject!: (error: unknown) => void;
@@ -88,22 +180,444 @@ test("creates an Owner with empty static instructions and defers cycle snapshot 
     },
     log: async () => {},
   };
-  const response = await new OwnerCreationController(host).createOwner(
-    project.id,
-    {
-      clientCreateOwnerId: "create-a",
-      name: "Backend Owner",
-      prompt: "Owner profile",
-      model: "gpt-6.1-sol",
+  return {
+    host,
+    startThread,
+    persistedOwners,
+    blockThreadStart: () => {
+      blockThreadStart = true;
     },
+    threadStartStarted,
+    releaseThreadStart,
+    updateProject: (updater: (project: Project) => Project) => {
+      currentProject = updater(currentProject);
+    },
+    setPersistedRetainedWorktrees: (
+      worktrees: PersistedRetainedWorktreeV1[],
+    ) => {
+      retainedWorktrees = worktrees;
+    },
+    get project() {
+      return currentProject;
+    },
+  };
+}
+
+function createRequest(
+  clientCreateOwnerId: string,
+  name: string,
+  worktree: { kind: "new" } | { kind: "retained"; worktreePath: string },
+) {
+  return {
+    clientCreateOwnerId,
+    name,
+    prompt: "Owner profile",
+    model: "gpt-6.1-sol",
+    worktree,
+  };
+}
+
+test("creates an Owner from current source HEAD with empty static instructions", async () => {
+  dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  vi.mocked(inspectRepository).mockResolvedValue(
+    sourceInspection("current-source-head"),
   );
-  expect(response.owner.threadId).toBe("thread-a");
-  expect(startThread).toHaveBeenCalledWith(
+  const setup = createSetup();
+  const response = await new OwnerCreationController(setup.host).createOwner(
+    "project-a",
+    createRequest("create-a", "Backend Owner", { kind: "new" }),
+  );
+
+  expect(response.owner.threadId).toBe("thread-1");
+  expect(setup.startThread).toHaveBeenCalledWith(
     expect.objectContaining({ developerInstructions: "" }),
   );
-  expect(persisted?.developerContext).toEqual({
+  expect(addManagedWorktree).toHaveBeenCalledWith(
+    "/work/project",
+    expect.stringMatching(/^owner\/backend-owner-/),
+    expect.stringMatching(/owner-[^/]+$/),
+    "current-source-head",
+  );
+  expect(setup.persistedOwners[0]?.developerContext).toEqual({
     developerInstructions: "",
     provenance: "thread-start",
   });
-  expect(persisted?.contextLifecycle).toBeUndefined();
+  expect(setup.persistedOwners[0]?.contextLifecycle).toBeUndefined();
+});
+
+test("Owner creation reads source HEAD only after the source mutation gate releases", async () => {
+  dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  let releaseGate!: () => void;
+  let signalGateAcquired!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  const acquired = new Promise<void>((resolve) => {
+    signalGateAcquired = resolve;
+  });
+  const setup = createSetup();
+  setup.host.acquireProjectSourceMutation = async () => {
+    signalGateAcquired();
+    await gate;
+    return () => {};
+  };
+  vi.mocked(inspectRepository).mockResolvedValueOnce(
+    sourceInspection("alternate-source-head", "alternate"),
+  );
+  const creating = new OwnerCreationController(setup.host).createOwner(
+    "project-a",
+    createRequest("create-a", "Backend Owner", { kind: "new" }),
+  );
+  await acquired;
+
+  expect(inspectRepository).not.toHaveBeenCalled();
+  setup.updateProject((project) => ({
+    ...project,
+    defaultBranch: "alternate",
+  }));
+  releaseGate();
+  await creating;
+
+  expect(addManagedWorktree).toHaveBeenCalledWith(
+    "/work/project",
+    expect.stringMatching(/^owner\/backend-owner-/),
+    expect.stringMatching(/owner-[^/]+$/),
+    "alternate-source-head",
+  );
+});
+
+test("creates multiple Owners with separate branches, worktrees, and threads", async () => {
+  dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  vi.mocked(inspectRepository).mockResolvedValue(
+    sourceInspection("current-source-head"),
+  );
+  const retainedWorktrees = [
+    {
+      worktreePath: "/work/retained-a",
+      branch: "owner/retained-a",
+      repoRoot: "/work/project",
+      gitCommonDir: "/work/project/.git",
+    },
+    {
+      worktreePath: "/work/retained-b",
+      branch: "owner/retained-b",
+      repoRoot: "/work/project",
+      gitCommonDir: "/work/project/.git",
+    },
+  ];
+  const setup = createSetup({ retainedWorktrees });
+  const controller = new OwnerCreationController(setup.host);
+
+  const first = await controller.createOwner(
+    "project-a",
+    createRequest("create-a", "Backend Owner", { kind: "new" }),
+  );
+  const second = await controller.createOwner(
+    "project-a",
+    createRequest("create-b", "Frontend Owner", { kind: "new" }),
+  );
+
+  expect(new Set([first.owner.id, second.owner.id]).size).toBe(2);
+  expect(new Set([first.owner.branch, second.owner.branch]).size).toBe(2);
+  expect(
+    new Set([first.owner.worktreePath, second.owner.worktreePath]).size,
+  ).toBe(2);
+  expect(new Set([first.owner.threadId, second.owner.threadId]).size).toBe(2);
+  expect(
+    setup.project.agents.filter((agent) => agent.kind === "owner"),
+  ).toHaveLength(2);
+  expect(addManagedWorktree).toHaveBeenCalledTimes(2);
+});
+
+test("adopts only the selected retained worktree and starts a new thread", async () => {
+  dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  const retainedWorktrees = [
+    {
+      worktreePath: "/work/retained-a",
+      branch: "owner/retained-a",
+      repoRoot: "/work/project",
+      gitCommonDir: "/work/project/.git",
+    },
+    {
+      worktreePath: "/work/retained-b",
+      branch: "owner/retained-b",
+      repoRoot: "/work/project",
+      gitCommonDir: "/work/project/.git",
+    },
+  ];
+  const activeOwner = {
+    id: "owner-active",
+    kind: "owner",
+    name: "Active Owner",
+    prompt: "",
+    status: "Idle",
+    origin: "live",
+    conversationId: "owner-active-conversation",
+    worktreePath: "/work/active",
+  } as Agent;
+  const setup = createSetup({
+    project: createProject({ agents: [activeOwner] }),
+    retainedWorktrees,
+  });
+  vi.mocked(inspectManagedWorktree).mockResolvedValue(
+    sourceInspection("retained-head", "owner/retained-b"),
+  );
+  const controller = new OwnerCreationController(setup.host);
+  const request = createRequest("create-adopted", "New Owner", {
+    kind: "retained",
+    worktreePath: "/work/retained-b",
+  });
+
+  const response = await controller.createOwner("project-a", request);
+
+  expect(response.owner.id).not.toBe(activeOwner.id);
+  expect(response.owner.worktreePath).toBe("/work/retained-b");
+  expect(response.owner.branch).toBe("owner/retained-b");
+  expect(response.owner.worktreeOrigin).toBe("adopted");
+  expect(response.owner.threadId).toBe("thread-1");
+  expect(setup.startThread).toHaveBeenCalledWith(
+    expect.objectContaining({ cwd: "/work/retained-b" }),
+  );
+  expect(addManagedWorktree).not.toHaveBeenCalled();
+  expect(setup.persistedOwners[0]?.worktreePath).toBe("/work/retained-b");
+  await expect(
+    controller.createOwner("project-a", request),
+  ).resolves.toMatchObject({ owner: { id: response.owner.id } });
+  await expect(
+    controller.createOwner("project-a", {
+      ...request,
+      worktree: { kind: "retained", worktreePath: "/work/retained-a" },
+    }),
+  ).rejects.toThrow("clientCreateOwnerId conflicts with an existing Owner");
+  expect(setup.startThread).toHaveBeenCalledTimes(1);
+});
+
+test("publishes against the latest Project after gated Owner creation", async () => {
+  dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  const retainedWorktrees = [
+    {
+      worktreePath: "/work/retained-a",
+      branch: "owner/retained-a",
+      repoRoot: "/work/project",
+      gitCommonDir: "/work/project/.git",
+    },
+    {
+      worktreePath: "/work/retained-b",
+      branch: "owner/retained-b",
+      repoRoot: "/work/project",
+      gitCommonDir: "/work/project/.git",
+    },
+  ];
+  const originalOwner = {
+    id: "owner-original",
+    kind: "owner",
+    name: "Original Owner",
+    prompt: "",
+    status: "Idle",
+    origin: "live",
+    conversationId: "owner-original-conversation",
+    worktreePath: "/work/original",
+  } as Agent;
+  const originalConversation: Project["conversations"][number] = {
+    id: "owner-original-conversation",
+    kind: "owner",
+    title: "Original Owner",
+    origin: "live",
+    agentId: originalOwner.id,
+    messages: [],
+    timelineItems: [],
+  };
+  const setup = createSetup({
+    project: createProject({
+      agents: [originalOwner],
+      conversations: [originalConversation],
+      selection: {
+        kind: "conversation",
+        conversationId: originalConversation.id,
+      },
+      retainedWorktrees,
+    }),
+    retainedWorktrees,
+  });
+  setup.blockThreadStart();
+  vi.mocked(inspectManagedWorktree).mockResolvedValue(
+    sourceInspection("retained-head", "owner/retained-b"),
+  );
+
+  const creation = new OwnerCreationController(setup.host).createOwner(
+    "project-a",
+    createRequest("create-latest", "New Owner", {
+      kind: "retained",
+      worktreePath: "/work/retained-b",
+    }),
+  );
+  await setup.threadStartStarted;
+
+  const concurrentOwner = {
+    id: "owner-concurrent",
+    kind: "owner",
+    name: "Concurrent Owner",
+    prompt: "",
+    status: "Active",
+    origin: "live",
+    conversationId: "owner-concurrent-conversation",
+    worktreePath: "/work/concurrent",
+  } as Agent;
+  const concurrentConversation: Project["conversations"][number] = {
+    id: concurrentOwner.conversationId,
+    kind: "owner",
+    title: concurrentOwner.name,
+    origin: "live",
+    agentId: concurrentOwner.id,
+    messages: [],
+    timelineItems: [],
+  };
+  const concurrentRetainedWorktree = {
+    worktreePath: "/work/retained-c",
+    branch: "owner/retained-c",
+    repoRoot: "/work/project",
+    gitCommonDir: "/work/project/.git",
+  };
+  setup.updateProject((project) => ({
+    ...project,
+    agents: [
+      ...project.agents.filter((agent) => agent.id !== originalOwner.id),
+      concurrentOwner,
+    ],
+    conversations: [
+      ...project.conversations.filter(
+        (conversation) => conversation.id !== originalConversation.id,
+      ),
+      concurrentConversation,
+    ],
+    selection: {
+      kind: "conversation",
+      conversationId: concurrentConversation.id,
+    },
+    currentBranch: "latest-source-branch",
+    retainedWorktrees: [
+      ...(project.retainedWorktrees ?? []),
+      concurrentRetainedWorktree,
+    ],
+  }));
+  setup.setPersistedRetainedWorktrees([
+    ...retainedWorktrees,
+    concurrentRetainedWorktree,
+  ]);
+  setup.releaseThreadStart();
+
+  const response = await creation;
+
+  expect(response.project.agents.map((agent) => agent.id)).toEqual([
+    concurrentOwner.id,
+    response.owner.id,
+  ]);
+  expect(
+    response.project.agents.find((agent) => agent.id === concurrentOwner.id)
+      ?.status,
+  ).toBe("Active");
+  expect(
+    response.project.conversations.map((conversation) => conversation.id),
+  ).toEqual([concurrentConversation.id, response.owner.conversationId]);
+  expect(response.project.selection).toEqual({
+    kind: "conversation",
+    conversationId: concurrentConversation.id,
+  });
+  expect(response.project.currentBranch).toBe("latest-source-branch");
+  expect(
+    response.project.retainedWorktrees?.map(
+      (worktree) => worktree.worktreePath,
+    ),
+  ).toEqual(["/work/retained-a", "/work/retained-c"]);
+  expect(
+    response.project.agents.some((agent) => agent.id === originalOwner.id),
+  ).toBe(false);
+});
+
+test("rejects an unrecorded retained worktree selector", async () => {
+  const setup = createSetup();
+
+  await expect(
+    new OwnerCreationController(setup.host).createOwner(
+      "project-a",
+      createRequest("create-a", "Owner", {
+        kind: "retained",
+        worktreePath: "/work/unrecorded",
+      }),
+    ),
+  ).rejects.toThrow("not retained by this project");
+  expect(inspectManagedWorktree).not.toHaveBeenCalled();
+});
+
+test("rejects removed and active retained worktrees", async () => {
+  const retainedWorktree = {
+    worktreePath: "/work/retained",
+    branch: "owner/retained",
+    repoRoot: "/work/project",
+    gitCommonDir: "/work/project/.git",
+  };
+  const removedSetup = createSetup({
+    retainedWorktrees: [{ ...retainedWorktree, removed: true }],
+  });
+  await expect(
+    new OwnerCreationController(removedSetup.host).createOwner(
+      "project-a",
+      createRequest("create-removed", "Owner", {
+        kind: "retained",
+        worktreePath: retainedWorktree.worktreePath,
+      }),
+    ),
+  ).rejects.toThrow("worktree was removed");
+
+  const activeOwner = {
+    id: "owner-active",
+    kind: "owner",
+    name: "Active Owner",
+    prompt: "",
+    status: "Idle",
+    origin: "live",
+    conversationId: "owner-active-conversation",
+    worktreePath: retainedWorktree.worktreePath,
+  } as Agent;
+  const activeSetup = createSetup({
+    project: createProject({ agents: [activeOwner] }),
+    retainedWorktrees: [retainedWorktree],
+  });
+  await expect(
+    new OwnerCreationController(activeSetup.host).createOwner(
+      "project-a",
+      createRequest("create-active", "Owner", {
+        kind: "retained",
+        worktreePath: retainedWorktree.worktreePath,
+      }),
+    ),
+  ).rejects.toThrow("already assigned to a live Owner");
+  expect(inspectManagedWorktree).not.toHaveBeenCalled();
+});
+
+test("rejects an unavailable retained worktree", async () => {
+  const retainedWorktree = {
+    worktreePath: "/work/retained",
+    branch: "owner/retained",
+    repoRoot: "/work/project",
+    gitCommonDir: "/work/project/.git",
+  };
+  const setup = createSetup({ retainedWorktrees: [retainedWorktree] });
+  vi.mocked(inspectManagedWorktree).mockRejectedValue(new Error("missing"));
+
+  await expect(
+    new OwnerCreationController(setup.host).createOwner(
+      "project-a",
+      createRequest("create-unavailable", "Owner", {
+        kind: "retained",
+        worktreePath: retainedWorktree.worktreePath,
+      }),
+    ),
+  ).rejects.toThrow("missing or unavailable");
+  expect(addManagedWorktree).not.toHaveBeenCalled();
 });

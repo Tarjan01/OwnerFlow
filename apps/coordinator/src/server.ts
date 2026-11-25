@@ -611,6 +611,24 @@ function parseCreateOwnerRequest(value: unknown): CreateOwnerRequest {
   if (effort !== undefined && (typeof effort !== "string" || !effort.trim())) {
     throw new RequestValidationError("effort must be a non-empty string");
   }
+  const worktree = value.worktree;
+  if (!isRecord(worktree)) {
+    throw new RequestValidationError("worktree must be an object");
+  }
+  const worktreeChoice =
+    worktree.kind === "new"
+      ? { kind: "new" as const }
+      : worktree.kind === "retained"
+        ? {
+            kind: "retained" as const,
+            worktreePath: requireNonEmptyString(worktree, "worktreePath"),
+          }
+        : undefined;
+  if (!worktreeChoice) {
+    throw new RequestValidationError(
+      'worktree.kind must be "new" or "retained"',
+    );
+  }
 
   return {
     clientCreateOwnerId: requireNonEmptyString(value, "clientCreateOwnerId"),
@@ -619,6 +637,7 @@ function parseCreateOwnerRequest(value: unknown): CreateOwnerRequest {
     ...(presetId === undefined ? {} : { presetId }),
     name: requireNonEmptyString(value, "name"),
     prompt: requireNonEmptyString(value, "prompt"),
+    worktree: worktreeChoice,
   };
 }
 

@@ -493,9 +493,7 @@ export function Sidebar({
       ? project.selection.conversationId
       : undefined;
   const ownerAgents = getOwnerAgents(project);
-  const canAddOwner =
-    !projectClosePending &&
-    (project.origin !== "live" || ownerAgents.length === 0);
+  const canAddOwner = !projectClosePending;
   const groupConversation = project.conversations.find(
     (conversation) => conversation.kind === "group",
   );

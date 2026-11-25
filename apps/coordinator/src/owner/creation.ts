@@ -14,13 +14,13 @@ import {
   addManagedWorktree,
   GitError,
   inspectManagedWorktree,
+  inspectRepository,
   removeManagedWorktree,
 } from "../git/repository";
 import { clipText, type JsonRecord } from "../support/json";
 import type { StartedThreadResponse } from "../app-server/protocol";
 import { sameCreateOwnerRequest, shortId } from "../support/identity";
 import { slugify } from "../support/paths";
-import { projectHasOwner } from "../project/state";
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { getOwnerFlowDataDir } from "../storage/persistence";
@@ -50,7 +50,7 @@ export interface OwnerCreationControllerHost {
   ):
     | Pick<
         PersistedProjectV1,
-        "repoRoot" | "gitCommonDir" | "retainedWorktrees"
+        "repoRoot" | "gitCommonDir" | "defaultBranch" | "retainedWorktrees"
       >
     | undefined;
   findPersistedOwnerByCreateId(
@@ -59,7 +59,13 @@ export interface OwnerCreationControllerHost {
   ):
     | Pick<
         PersistedOwnerV1,
-        "id" | "clientCreateOwnerId" | "presetId" | "name" | "prompt"
+        | "id"
+        | "clientCreateOwnerId"
+        | "presetId"
+        | "name"
+        | "prompt"
+        | "worktreePath"
+        | "worktreeOrigin"
       >
     | undefined;
 
@@ -69,6 +75,7 @@ export interface OwnerCreationControllerHost {
   ): { model: string; effort: string };
   resolveOwnerEffort(owner: Agent): string | undefined;
   assertProjectLifecycleAllowsMutation(projectId: string): void;
+  acquireProjectSourceMutation(projectId: string): Promise<() => void>;
   beginProjectOperation(projectId: string): ProjectOperationHandle;
   finishProjectOperation(operation: ProjectOperationHandle): void;
 
@@ -153,6 +160,13 @@ export class OwnerCreationController {
         presetId: existingPersisted.presetId,
         name: existingPersisted.name,
         prompt: existingPersisted.prompt,
+        worktree:
+          existingPersisted.worktreeOrigin === "adopted"
+            ? {
+                kind: "retained",
+                worktreePath: existingPersisted.worktreePath,
+              }
+            : { kind: "new" },
       };
       if (!sameCreateOwnerRequest(existingRequest, request)) {
         throw new Error("clientCreateOwnerId conflicts with an existing Owner");
@@ -192,16 +206,35 @@ export class OwnerCreationController {
     if (!persistedProject) {
       throw new Error("Persisted project missing");
     }
-    const retainedWorktrees = (persistedProject.retainedWorktrees ?? []).filter(
-      (worktree) => !worktree.removed,
-    );
-    if (retainedWorktrees.length > 1) {
-      throw new Error(
-        "Multiple retained Owner worktrees require explicit cleanup before creating a new Owner",
-      );
-    }
-    if (projectHasOwner(project)) {
-      throw new Error("Only one live Owner is supported per project");
+    const requestedRetainedWorktreePath =
+      request.worktree.kind === "retained"
+        ? request.worktree.worktreePath
+        : undefined;
+    const retainedWorktree = requestedRetainedWorktreePath
+      ? (persistedProject.retainedWorktrees ?? []).find(
+          (worktree) => worktree.worktreePath === requestedRetainedWorktreePath,
+        )
+      : undefined;
+    if (request.worktree.kind === "retained") {
+      if (!retainedWorktree) {
+        throw new Error(
+          "Selected Owner worktree is not retained by this project",
+        );
+      }
+      if (retainedWorktree.removed) {
+        throw new Error("The selected Owner worktree was removed");
+      }
+      if (
+        project.agents.some(
+          (agent) =>
+            agent.kind === "owner" &&
+            agent.worktreePath === retainedWorktree.worktreePath,
+        )
+      ) {
+        throw new Error(
+          "Selected Owner worktree is already assigned to a live Owner",
+        );
+      }
     }
     const deferred = this.host.createDeferredPromise<CreateOwnerResponse>();
     this.pendingOwnerCreationsById.set(pendingKey, {
@@ -216,6 +249,13 @@ export class OwnerCreationController {
     let createdWorktree = false;
     let createdWorktreePath: string | undefined;
     let ownerPersisted = false;
+    let projectOperationFinished = false;
+    const finishProjectOperation = () => {
+      if (projectOperationFinished) return;
+      projectOperationFinished = true;
+      this.pendingOwnerCreationsById.delete(pendingKey);
+      this.host.finishProjectOperation(projectOperation);
+    };
 
     void (async (): Promise<void> => {
       this.host.assertProjectLifecycleAllowsMutation(projectId);
@@ -230,7 +270,6 @@ export class OwnerCreationController {
         ownerId,
       );
       let worktreeOrigin: PersistedOwnerV1["worktreeOrigin"] = "created";
-      const retainedWorktree = retainedWorktrees[0];
       createdWorktreePath = worktreePath;
 
       if (retainedWorktree) {
@@ -261,12 +300,32 @@ export class OwnerCreationController {
         worktreeOrigin = "adopted";
       } else {
         await mkdir(dirname(worktreePath), { recursive: true });
-        await addManagedWorktree(
-          project.repoPath,
-          branch,
-          worktreePath,
-          project.baseCommit,
-        );
+        const releaseSourceMutation =
+          await this.host.acquireProjectSourceMutation(projectId);
+        try {
+          const currentPersistedProject =
+            this.host.getPersistedProject(projectId);
+          if (!currentPersistedProject) {
+            throw new Error("Persisted project missing");
+          }
+          const source = await inspectRepository(project.repoPath);
+          if (
+            !currentPersistedProject.defaultBranch ||
+            source.currentBranch !== currentPersistedProject.defaultBranch
+          ) {
+            throw new GitError(
+              "Source checkout is not on the saved default branch; restore it before creating an Owner",
+            );
+          }
+          await addManagedWorktree(
+            project.repoPath,
+            branch,
+            worktreePath,
+            source.currentHead ?? undefined,
+          );
+        } finally {
+          releaseSourceMutation();
+        }
         createdWorktree = true;
       }
 
@@ -316,9 +375,13 @@ export class OwnerCreationController {
       });
       ownerPersisted = true;
 
+      const currentProject = this.host.getProject(projectId);
+      if (!currentProject) {
+        throw new Error("Project not found");
+      }
       const published = this.host.publishCreatedOwner({
         projectId,
-        baseProject: project,
+        baseProject: currentProject,
         owner,
         ...(retainedWorktree
           ? { adoptedWorktreePath: retainedWorktree.worktreePath }
@@ -334,6 +397,7 @@ export class OwnerCreationController {
       const refreshedOwner = refreshedProject?.agents.find(
         (agent) => agent.id === owner.id,
       );
+      finishProjectOperation();
       deferred.resolve({
         project: refreshedProject ?? published.project,
         owner: refreshedOwner ?? published.owner,
@@ -394,11 +458,11 @@ export class OwnerCreationController {
           projectId,
           detail: visibleMessage,
         });
+        finishProjectOperation();
         deferred.reject(new Error(visibleMessage));
       })
       .finally(() => {
-        this.pendingOwnerCreationsById.delete(pendingKey);
-        this.host.finishProjectOperation(projectOperation);
+        finishProjectOperation();
       });
 
     return deferred.promise;

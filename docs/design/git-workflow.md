@@ -1,8 +1,8 @@
 # OwnerFlow Git Workflow
 
 OwnerFlow gives each live Owner one persistent branch and one persistent
-worktree. A committed repository starts that worktree from the imported base
-commit. An empty clean repository starts an orphan branch with no commit.
+worktree. A new worktree starts from the current HEAD of the project default
+branch. An empty clean repository starts an orphan branch with no commit.
 
 Import saves the current local branch as the project default. Project settings
 can select another local branch and switch the source checkout to it. Reopening
@@ -38,9 +38,9 @@ refresh.
 
 Deleting an Owner removes its live conversation and App Server thread while
 preserving the imported project and source checkout. By default the managed
-worktree and its persistent branch are detached and retained for the next
-Owner. A new Owner adopts the retained checkout in place, preserving its files
-and branch.
+worktree and its persistent branch are detached and retained. When creating an
+Owner, the user may select an available, unassigned retained checkout. Adoption
+preserves its files and branch and creates a new Owner identity and thread.
 
 Closing a live project is not deletion. It waits for the active turn to reach a
 terminal state, then unsubscribes the retained App Server thread and persists
@@ -60,9 +60,8 @@ Removing a retained worktree is a separate explicit operation. It verifies the
 checkout belongs to the imported repository, requires confirmation for clean
 worktrees, and requires a second confirmation before discarding dirty files.
 The branch is retained even when its worktree is removed. A removed worktree
-record remains audit-visible but is not adopted by a later Owner; that Owner
-gets a new managed worktree. Automatic branch deletion, multi-retained-worktree
-selection, and multi-Owner integration are deferred.
+record remains audit-visible. The user can choose an available retained
+checkout or create a new managed worktree.
 
 ## Owner audit and source synchronization
 
@@ -92,9 +91,6 @@ Owner code remains on its managed branch until a clean frontend review is
 approved and the reviewed target ref is advanced. MCP results include truthful
 bounded Git details in the Owner timeline, Project Activity, and refreshed Git
 status.
-
-Multi-Owner integration, branch deletion, automatic retries, and temporary
-integration worktrees remain deferred.
 
 ## Shared Project Memory
 
