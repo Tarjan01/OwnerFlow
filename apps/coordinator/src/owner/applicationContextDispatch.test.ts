@@ -367,6 +367,7 @@ async function harness(
     ): Promise<void>;
     compactionController: CompactionController;
     workerPresetCatalog: { list(): Promise<WorkerPreset[]> };
+    ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
     refreshProjectGitStatus(projectId: string): Promise<Project>;
     persistCompactionMarker(
       projectId: string,
@@ -386,6 +387,8 @@ async function harness(
   };
   internals.persistedState = structuredClone(durableState);
   internals.appServer = transport;
+  // Dispatch fixtures use synthetic checkout paths. Branch restore has Git fixtures of its own.
+  internals.ensureProjectDefaultBranch = vi.fn(async () => true);
   internals.refreshProjectGitStatus = vi.fn(
     async () => internals.state.projects[0],
   );

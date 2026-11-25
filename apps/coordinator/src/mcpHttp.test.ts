@@ -131,6 +131,20 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
   execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot });
   await mkdir(join(repoRoot, "FlowMemory"), { recursive: true });
   await writeFile(join(repoRoot, "AGENTS.md"), "# Guidance\n");
+  execFileSync("git", ["add", "AGENTS.md"], { cwd: repoRoot });
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=OwnerFlow Test",
+      "-c",
+      "user.email=ownerflow-test@example.invalid",
+      "commit",
+      "-m",
+      "Add project guidance",
+    ],
+    { cwd: repoRoot },
+  );
   await writePersistedState({
     version: 1,
     activeProjectId: "project-a",
