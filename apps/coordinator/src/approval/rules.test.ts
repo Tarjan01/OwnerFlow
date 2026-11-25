@@ -245,7 +245,7 @@ describe("ApprovalRulesCatalog", () => {
     ]);
 
     await expect(
-      catalog.evaluateCommand("danger", ["accept", "decline"], true),
+      catalog.evaluateCommand("danger", ["accept", "decline"]),
     ).resolves.toMatchObject({ match: { rule: { id: "decline-second" } } });
     await expect(
       catalog.evaluateCommand("danger", ["accept"]),
@@ -308,22 +308,34 @@ describe("ApprovalRulesCatalog", () => {
     await expect(
       catalog.evaluateCommand("danger", ["accept"], true),
     ).resolves.toEqual({});
+    await expect(
+      catalog.evaluateCommand("danger", ["accept"]),
+    ).resolves.toEqual({});
   });
 
-  test("automatic acceptance is broad only when enabled and accept is offered", async () => {
+  test("accepts matching rules with global approval off and unmatched commands with it on", async () => {
     const catalog = new ApprovalRulesCatalog();
     await catalog.replace([
       {
-        id: "legacy-accept",
+        id: "accept-status",
         kind: "command",
         pattern: "^git status$",
         decision: "accept",
-        reason: "Existing rule remains readable",
+        reason: "Accept git status",
       },
     ]);
 
     await expect(
       catalog.evaluateCommand("git status", ["accept"]),
+    ).resolves.toMatchObject({
+      decision: "accept",
+      match: { rule: { id: "accept-status" } },
+    });
+    await expect(
+      catalog.evaluateCommand("git status", ["decline"]),
+    ).resolves.toEqual({});
+    await expect(
+      catalog.evaluateCommand("curl https://example.test", ["accept"]),
     ).resolves.toEqual({});
     await expect(
       catalog.evaluateCommand("curl https://example.test", ["accept"], true),

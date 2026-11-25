@@ -158,7 +158,7 @@ export function ApprovalRulesSection({
     <SettingsCollapsibleSection
       title="Global Approval Rules"
       status={snapshot?.status ?? "loading"}
-      message="Decline rules always win. Always ask rules keep matching commands manual. When enabled, remaining command requests are accepted only if the Provider offers Accept. Off and expiry keep commands manual, including commands matching older Accept rules. Changes apply to new requests. File path rules remain manual."
+      message="Decline rules take priority, then Always ask, then Accept. Global automatic approval also accepts unmatched commands while on. When it is off or expires, saved rules still apply and unmatched commands wait for review. Automatic responses require the provider to offer that decision. Changes apply to new requests. File path rules remain manual."
     >
       <div className="approval-rules-editor__mode">
         <label className="dialog__field">
@@ -176,7 +176,7 @@ export function ApprovalRulesSection({
             }}
             disabled={modeSaving}
           >
-            <option value="off">Off</option>
+            <option value="off">Off (rules only)</option>
             <option value="until-disabled">On until turned off</option>
             <option value="timed">On for a limited time</option>
           </select>

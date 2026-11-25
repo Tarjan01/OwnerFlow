@@ -321,7 +321,7 @@ test("routes Worker approval responses by originating request and clears only th
   ]);
 });
 
-test("keeps commands matching existing accept rules manual while mode is Off", async () => {
+test("applies configured Accept rules with global approval off when the provider offers Accept", async () => {
   const { runtime, transport, handlers, projectId } = createApprovalRuntime();
 
   handlers.onRequest({
@@ -352,13 +352,9 @@ test("keeps commands matching existing accept rules manual while mode is Off", a
     ),
   );
   await flushAutoApproval();
-  expect(transport.responses).toEqual([]);
-  expect(
-    runtime
-      .snapshot()
-      .projects.find((project) => project.id === projectId)
-      ?.conversations[1]?.timelineItems?.find((item) => item.id === "18"),
-  ).toMatchObject({ status: "pending" });
+  expect(transport.responses).toEqual([
+    { id: 18, result: { decision: "accept" } },
+  ]);
 });
 
 test("active runtime mode applies deny, Always ask, and broad accept precedence", async () => {
@@ -370,11 +366,11 @@ test("active runtime mode applies deny, Always ask, and broad accept precedence"
   };
   await privateRuntime.approvalRulesCatalog.replace([
     {
-      id: "accept-all",
+      id: "overlapping-accept",
       kind: "command",
-      pattern: ".*",
+      pattern: "^(?:danger|manual)$",
       decision: "accept",
-      reason: "Legacy broad accept rule",
+      reason: "Accept rule overlapping higher-priority rules",
     },
     {
       id: "always-ask",
@@ -433,11 +429,29 @@ test("active runtime mode applies deny, Always ask, and broad accept precedence"
   ).toMatchObject({ kind: "action", status: "pending" });
 });
 
-test("timed runtime mode expires before the next command decision", async () => {
+test("timed expiry restores rules-only approval for new requests", async () => {
   let currentTime = new Date("2026-11-24T10:00:00.000Z");
   const { runtime, transport, handlers, projectId } = createApprovalRuntime(
     () => currentTime,
   );
+  await runtime.updateApprovalRules({
+    rules: [
+      {
+        id: "accept-write-stdin",
+        kind: "command",
+        pattern: "\\bwrite_stdin\\b",
+        decision: "accept",
+        reason: "Interactive input",
+      },
+      {
+        id: "decline-unwanted-command",
+        kind: "command",
+        pattern: "^unwanted-command$",
+        decision: "decline",
+        reason: "Explicit refusal",
+      },
+    ],
+  });
   const configured = await runtime.updateAutomaticCommandApproval({
     mode: "timed",
     hours: 1,
@@ -447,28 +461,35 @@ test("timed runtime mode expires before the next command decision", async () => 
     expiresAt: "2026-11-24T11:00:00.000Z",
   });
 
-  handlers.onRequest(approvalRequest(40, "thread-1", "turn-1", "curl first"));
+  handlers.onRequest(approvalRequest(40, "thread-1", "turn-1", "unmatched"));
   await flushAutoApproval();
   expect(transport.responses).toEqual([
     { id: 40, result: { decision: "accept" } },
   ]);
 
   currentTime = new Date("2026-11-24T11:00:00.000Z");
-  handlers.onRequest(approvalRequest(41, "thread-1", "turn-1", "curl later"));
+  handlers.onRequest(approvalRequest(41, "thread-1", "turn-1", "write_stdin"));
+  await flushAutoApproval();
+  handlers.onRequest(
+    approvalRequest(47, "thread-1", "turn-1", "unwanted-command"),
+  );
+  handlers.onRequest(approvalRequest(49, "thread-1", "turn-1", "unmatched"));
   await flushAutoApproval();
 
   expect(transport.responses).toEqual([
     { id: 40, result: { decision: "accept" } },
+    { id: 41, result: { decision: "accept" } },
+    { id: 47, result: { decision: "decline" } },
   ]);
   expect(
     runtime
       .snapshot()
       .projects.find((project) => project.id === projectId)
-      ?.conversations[1]?.timelineItems?.find((item) => item.id === "41"),
+      ?.conversations[1]?.timelineItems?.find((item) => item.id === "49"),
   ).toMatchObject({ status: "pending" });
 });
 
-test("turning mode off while rules load prevents an in-flight automatic accept", async () => {
+test("turning global approval off while rules load keeps an unmatched request pending", async () => {
   const { runtime, transport, handlers, projectId } = createApprovalRuntime();
   await runtime.updateAutomaticCommandApproval({ mode: "until-disabled" });
   const privateRuntime = runtime as unknown as {
@@ -509,7 +530,7 @@ test("turning mode off while rules load prevents an in-flight automatic accept",
   ).toMatchObject({ status: "pending" });
 });
 
-test("Coordinator recreation resets mode to Off while persisted deny rules still apply", async () => {
+test("Coordinator recreation resets global approval to Off and keeps saved rules active", async () => {
   const first = createApprovalRuntime();
   const privateFirst = first.runtime as unknown as {
     approvalRulesCatalog: {
@@ -518,11 +539,11 @@ test("Coordinator recreation resets mode to Off while persisted deny rules still
   };
   await privateFirst.approvalRulesCatalog.replace([
     {
-      id: "legacy-accept",
+      id: "persisted-accept",
       kind: "command",
-      pattern: ".*",
+      pattern: "^write_stdin$",
       decision: "accept",
-      reason: "Existing accept rule",
+      reason: "Persisted accept rule",
     },
     {
       id: "persisted-deny",
@@ -545,21 +566,26 @@ test("Coordinator recreation resets mode to Off while persisted deny rules still
 
   const second = createApprovalRuntime();
   second.handlers.onRequest(
-    approvalRequest(43, "thread-1", "turn-1", "curl after restart"),
+    approvalRequest(43, "thread-1", "turn-1", "write_stdin"),
   );
+  await flushAutoApproval();
   second.handlers.onRequest(
     approvalRequest(44, "thread-1", "turn-1", "danger"),
+  );
+  second.handlers.onRequest(
+    approvalRequest(48, "thread-1", "turn-1", "curl after restart"),
   );
   await flushAutoApproval();
 
   expect(second.transport.responses).toEqual([
+    { id: 43, result: { decision: "accept" } },
     { id: 44, result: { decision: "decline" } },
   ]);
   expect(
     second.runtime
       .snapshot()
       .projects[0]?.conversations[1]?.timelineItems?.find(
-        (item) => item.id === "43",
+        (item) => item.id === "48",
       ),
   ).toMatchObject({ status: "pending" });
 });

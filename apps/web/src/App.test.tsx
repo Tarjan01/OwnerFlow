@@ -5990,7 +5990,9 @@ describe("OwnerFlow live shell", () => {
     await within(account).findByText("Readiness");
     const section = await openSettingsSection("Global Approval Rules", user);
     expect(
-      within(section).getByText(/Decline rules always win/),
+      within(section).getByText(
+        /saved rules still apply and unmatched commands wait for review/,
+      ),
     ).toBeInTheDocument();
 
     const mode = within(section).getByLabelText("Automatic command approvals");
@@ -8283,6 +8285,54 @@ describe("OwnerFlow live shell", () => {
     expect(
       screen.queryByText("Coordinator event stream disconnected"),
     ).not.toBeInTheDocument();
+  });
+
+  test("refreshes runtime command approval mode on reconnect without replacing rule drafts", async () => {
+    const user = userEvent.setup();
+    const enabledSettings = createSettingsSnapshot();
+    enabledSettings.approvalRules = {
+      status: "available",
+      rules: [
+        {
+          id: "draft-rule",
+          kind: "command",
+          pattern: "initial",
+          decision: "accept",
+          reason: "Initial rule",
+        },
+      ],
+    };
+    enabledSettings.automaticCommandApproval = { mode: "until-disabled" };
+    const resetSettings = createSettingsSnapshot();
+    resetSettings.approvalRules = enabledSettings.approvalRules;
+    resetSettings.automaticCommandApproval = { mode: "off" };
+    fetchCoordinatorSettingsMock
+      .mockResolvedValueOnce({ revision: 1, settings: enabledSettings })
+      .mockResolvedValueOnce({ revision: 2, settings: resetSettings });
+
+    currentEnvelope = createEnvelope([], "", 1);
+    render(<App />);
+    await waitForCoordinatorReady();
+    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    const section = await openSettingsSection("Global Approval Rules", user);
+    const mode = within(section).getByLabelText("Automatic command approvals");
+    await waitFor(() => expect(mode).toHaveValue("until-disabled"));
+
+    const regularExpression =
+      within(section).getByLabelText("Regular expression");
+    await user.clear(regularExpression);
+    await user.type(regularExpression, "draft rule");
+
+    await act(async () => {
+      streamHandlers?.onError("Coordinator event stream disconnected");
+      await streamHandlers?.onReady(1, 2);
+    });
+
+    await waitFor(() => {
+      expect(fetchCoordinatorSettingsMock).toHaveBeenCalledTimes(2);
+      expect(mode).toHaveValue("off");
+    });
+    expect(regularExpression).toHaveValue("draft rule");
   });
 
   test("accepts lower and equal revisions from a new Coordinator stream and applies its events", async () => {

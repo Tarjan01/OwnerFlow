@@ -273,7 +273,7 @@ export class ApprovalRulesCatalog {
     command: string | undefined,
     availableDecisions:
       readonly CommandExecutionApprovalDecisionName[] | undefined,
-    automaticAcceptEnabled = false,
+    globalAcceptEnabled = false,
   ): Promise<ApprovalRuleEvaluation> {
     if (
       !command?.trim() ||
@@ -303,17 +303,17 @@ export class ApprovalRulesCatalog {
     if (matchingManual) {
       return {};
     }
-    if (!automaticAcceptEnabled || !availableDecisions.includes("accept")) {
+    if (!availableDecisions.includes("accept")) {
       return {};
     }
 
     const matchingAccept = rules
       .filter((rule) => rule.decision === "accept")
       .find((rule) => new RegExp(rule.pattern).test(command));
-    return {
-      decision: "accept",
-      ...(matchingAccept ? { match: { rule: matchingAccept } } : {}),
-    };
+    if (matchingAccept) {
+      return { decision: "accept", match: { rule: matchingAccept } };
+    }
+    return globalAcceptEnabled ? { decision: "accept" } : {};
   }
 
   private async readRules(): Promise<GlobalApprovalRule[]> {

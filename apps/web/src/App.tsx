@@ -978,6 +978,8 @@ function App({ demoMode = false }: AppProps) {
     error: null,
     lastRefreshedAt: null,
   });
+  const [coordinatorReconnectVersion, setCoordinatorReconnectVersion] =
+    useState(0);
   const [workerPresetCatalogState, setWorkerPresetCatalogState] = useState<{
     status: "loading" | "ready" | "error";
     snapshot: WorkerPresetCatalogSnapshot | null;
@@ -1331,6 +1333,7 @@ function App({ demoMode = false }: AppProps) {
         reconnectTimelineRefreshPending ||= isReconnect;
         if (isReconnect) {
           timelineHistoryRevisionByKeyRef.current.clear();
+          setCoordinatorReconnectVersion((current) => current + 1);
         }
         previousStreamGeneration = nextGeneration;
         snapshotLoaded = false;
@@ -2677,45 +2680,64 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
-  const refreshSystemSettings = useCallback(async () => {
-    const requestId = ++systemSettingsRequestId.current;
-    setSystemSettingsState((current) => ({
-      ...current,
-      status: current.snapshot
-        ? "loading"
-        : current.status === "error"
-          ? "error"
-          : "loading",
-      error: null,
-    }));
-
-    try {
-      const envelope = await fetchCoordinatorSettings();
-      if (requestId !== systemSettingsRequestId.current) {
-        return;
-      }
-
-      setSystemSettingsState({
-        status: "ready",
-        snapshot: envelope.settings,
-        error: null,
-        lastRefreshedAt: new Date().toISOString(),
-      });
-    } catch (error) {
-      if (requestId !== systemSettingsRequestId.current) {
-        return;
-      }
-
-      const message =
-        error instanceof Error ? error.message : "System settings load failed";
+  const refreshSystemSettings = useCallback(
+    async (preserveApprovalRuleDrafts = false) => {
+      const requestId = ++systemSettingsRequestId.current;
       setSystemSettingsState((current) => ({
-        status: current.snapshot ? "ready" : "error",
-        snapshot: current.snapshot,
-        error: message,
-        lastRefreshedAt: current.lastRefreshedAt,
+        ...current,
+        status: current.snapshot
+          ? "loading"
+          : current.status === "error"
+            ? "error"
+            : "loading",
+        error: null,
       }));
+
+      try {
+        const envelope = await fetchCoordinatorSettings();
+        if (requestId !== systemSettingsRequestId.current) {
+          return;
+        }
+
+        setSystemSettingsState((current) => ({
+          status: "ready",
+          snapshot:
+            preserveApprovalRuleDrafts && current.snapshot
+              ? {
+                  ...current.snapshot,
+                  automaticCommandApproval:
+                    envelope.settings.automaticCommandApproval,
+                }
+              : envelope.settings,
+          error: null,
+          lastRefreshedAt: new Date().toISOString(),
+        }));
+      } catch (error) {
+        if (requestId !== systemSettingsRequestId.current) {
+          return;
+        }
+
+        const message =
+          error instanceof Error
+            ? error.message
+            : "System settings load failed";
+        setSystemSettingsState((current) => ({
+          status: current.snapshot ? "ready" : "error",
+          snapshot: current.snapshot,
+          error: message,
+          lastRefreshedAt: current.lastRefreshedAt,
+        }));
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (coordinatorReconnectVersion === 0) {
+      return;
     }
-  }, []);
+    void refreshSystemSettings(true);
+  }, [coordinatorReconnectVersion, refreshSystemSettings]);
 
   const refreshWorkerPresetCatalog = useCallback(async () => {
     const requestId = ++workerPresetCatalogRequestId.current;

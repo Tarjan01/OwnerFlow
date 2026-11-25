@@ -9818,6 +9818,7 @@ export class Coordinator {
         : undefined;
     if (
       decision === "accept" &&
+      !match &&
       this.getAutomaticCommandApprovalSettings().mode === "off"
     ) {
       return;
