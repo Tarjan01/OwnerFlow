@@ -1,7 +1,8 @@
-export function projectResourcePathFromImageSource(
-  source: string,
-  repoPath: string,
-): string | null {
+export function isAbsoluteLocalPath(path: string): boolean {
+  return path.startsWith("/") || /^[a-z]:\//i.test(path);
+}
+
+export function imageReferencePath(source: string): string | null {
   let path = source.trim();
   if (!path || path.startsWith("//")) return null;
 
@@ -14,11 +15,11 @@ export function projectResourcePathFromImageSource(
       ) {
         return null;
       }
-      path = fileUrl.pathname;
+      path = fileUrl.pathname.replace(/^\/(?=[a-z]:\/)/i, "");
     } catch {
       return null;
     }
-  } else if (/^[a-z][a-z\d+.-]*:/i.test(path)) {
+  } else if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) {
     return null;
   }
 
@@ -32,12 +33,7 @@ export function projectResourcePathFromImageSource(
   }
 
   path = path.replace(/\\/g, "/");
-  const normalizedRoot = repoPath.replace(/\\/g, "/").replace(/\/+$/, "");
-  if (path.startsWith(normalizedRoot + "/")) {
-    path = path.slice(normalizedRoot.length + 1);
-  } else if (path.startsWith("/")) {
-    return null;
-  }
+  if (isAbsoluteLocalPath(path)) return path;
 
   if (path.startsWith("./")) path = path.slice(2);
   const segments = path.split("/");

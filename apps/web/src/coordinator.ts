@@ -76,6 +76,7 @@ import type {
   ArtifactStorageMode,
   ApiErrorResponse,
 } from "./domain";
+import { isAbsoluteLocalPath } from "./projectImageReference";
 
 type ApiResult<T> = Promise<T>;
 
@@ -354,13 +355,16 @@ export async function fetchProjectResourceContent(
   request: ProjectResourceContentRequest,
 ): ApiResult<ProjectResourceContentResult> {
   const query = new URLSearchParams({ path: request.path });
+  const resourceKind = isAbsoluteLocalPath(request.path) ? "image" : "content";
   if (request.confirmedSizeBytes !== undefined) {
     query.set("confirmedSizeBytes", String(request.confirmedSizeBytes));
   }
   const response = await fetch(
     "/api/projects/" +
       encodeURIComponent(projectId) +
-      "/resources/content?" +
+      "/resources/" +
+      resourceKind +
+      "?" +
       query.toString(),
     { headers: { "x-ownerflow-activity-details": "lazy" } },
   );

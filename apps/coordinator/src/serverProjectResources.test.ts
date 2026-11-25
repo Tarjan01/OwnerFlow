@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { BrowserState, Project } from "@ownerflow/shared";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, onTestFinished, test } from "vitest";
 import type { AppServerTransport } from "./coordinator";
 import { createCoordinatorServer } from "./server";
 
@@ -218,4 +218,49 @@ test("returns the shared confirmation DTO for oversized files", async () => {
     path: "large.md",
     sizeBytes: 1_000_001,
   });
+});
+
+test("previews local images outside the project and confirms larger images", async () => {
+  await startResourceServer();
+  const imageDir = await mkdtemp(join(tmpdir(), "ownerflow-http-images-"));
+  onTestFinished(() => rm(imageDir, { recursive: true, force: true }));
+  const imagePath = join(imageDir, "terrain comparison.png");
+  const png = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aYoQAAAAASUVORK5CYII=",
+    "base64",
+  );
+  await writeFile(imagePath, png);
+  const resourceUrl = server!.url + "/api/projects/project-source/resources/";
+  const imageUrl = resourceUrl + "image?path=" + encodeURIComponent(imagePath);
+
+  const image = await requestBytes(imageUrl);
+  expect(image.status).toBe(200);
+  expect(image.headers["content-type"]).toBe("image/png");
+  expect(image.body).toEqual(png);
+  expect(
+    (
+      await requestBytes(
+        resourceUrl + "content?path=" + encodeURIComponent(imagePath),
+      )
+    ).status,
+  ).toBe(400);
+
+  const largePng = Buffer.alloc(1_000_001);
+  png.copy(largePng);
+  await writeFile(imagePath, largePng);
+  const confirmation = await requestBytes(imageUrl);
+  expect(JSON.parse(confirmation.body.toString("utf8"))).toEqual({
+    confirmationRequired: true,
+    path: imagePath,
+    sizeBytes: largePng.length,
+  });
+  const confirmed = await requestBytes(
+    imageUrl + "&confirmedSizeBytes=" + largePng.length,
+  );
+  expect(confirmed.headers["content-type"]).toBe("image/png");
+  expect(confirmed.body.equals(largePng)).toBe(true);
+
+  await writeFile(imagePath, "A text file with a .png extension");
+  const text = await requestBytes(imageUrl);
+  expect(text.status).toBe(415);
 });

@@ -1,6 +1,13 @@
 import { constants, type Stats } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { extname, isAbsolute, relative, resolve, sep } from "node:path";
+import {
+  dirname,
+  extname,
+  isAbsolute,
+  relative,
+  resolve,
+  sep,
+} from "node:path";
 import type {
   ProjectResourceConfirmationRequiredResponse,
   ProjectResourceContentMetadata,
@@ -374,10 +381,72 @@ export async function readProjectResource(
     false,
     "file",
   );
+  return readPreviewFile(resolved, request.confirmedSizeBytes, (bytes) =>
+    contentMediaType(request.path, bytes),
+  );
+}
+
+export async function readLocalImage(
+  request: ProjectResourceContentRequest,
+): Promise<ProjectResourceReadResult> {
+  if (!isAbsolute(request.path) || request.path.includes("\0")) {
+    throw new ProjectResourceError(
+      "invalid-path",
+      "Expected an absolute image path",
+    );
+  }
+
+  let absolutePath: string;
+  let fileStat: Stats;
+  try {
+    absolutePath = await realpath(request.path);
+    fileStat = await lstat(absolutePath);
+  } catch (error) {
+    if (isMissing(error)) {
+      throw new ProjectResourceError(
+        "unavailable",
+        "Image file is unavailable",
+      );
+    }
+    throw error;
+  }
+  if (!fileStat.isFile()) {
+    throw new ProjectResourceError(
+      "invalid-path",
+      "Image path must point to a regular file",
+    );
+  }
+
+  return readPreviewFile(
+    {
+      canonicalRoot: dirname(absolutePath),
+      absolutePath,
+      relativePath: request.path,
+      fileStat,
+    },
+    request.confirmedSizeBytes,
+    (bytes) => {
+      const mediaType = rasterMediaType(bytes);
+      if (!mediaType) {
+        throw new ProjectResourceError(
+          "unsupported",
+          "File is not a supported image",
+        );
+      }
+      return mediaType;
+    },
+  );
+}
+
+async function readPreviewFile(
+  resolved: ResolvedResourcePath,
+  confirmedSizeBytes: number | undefined,
+  mediaTypeForBytes: (bytes: Buffer) => string,
+): Promise<ProjectResourceReadResult> {
   const stats = resolved.fileStat!;
   if (
     stats.size > PROJECT_RESOURCE_CONFIRMATION_THRESHOLD_BYTES &&
-    request.confirmedSizeBytes !== stats.size
+    confirmedSizeBytes !== stats.size
   ) {
     return {
       kind: "confirmation-required",
@@ -472,11 +541,10 @@ export async function readProjectResource(
       );
     }
 
-    const name = request.path.split("/").at(-1) ?? "";
     const metadata: ProjectResourceContentMetadata = {
       path: resolved.relativePath,
       sizeBytes: stats.size,
-      mediaType: contentMediaType(name, bytes),
+      mediaType: mediaTypeForBytes(bytes),
     };
 
     return {

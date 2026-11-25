@@ -4157,14 +4157,14 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
-  test("opens a project-local Owner image reference in the file preview", async () => {
+  test("opens an Owner image reference outside the repository in the file preview", async () => {
     const user = userEvent.setup();
     const message: Message = {
       id: "owner-image-message",
       authorKind: "owner",
       authorLabel: "Gameplay Owner",
       kind: "message",
-      body: "![Gameplay](assets/gameplay.png)",
+      body: "![Gameplay](/tmp/codex/railway/gameplay.png)",
       createdAt: "2026-11-25T00:00:00.000Z",
       deliveryStatus: "sent",
     };
@@ -4203,7 +4203,7 @@ describe("OwnerFlow live shell", () => {
         await screen.findByRole("img", { name: "gameplay.png" }),
       ).toHaveAttribute("src", "blob:gameplay-image");
       expect(fetchProjectResourceContentMock).toHaveBeenCalledWith(project.id, {
-        path: "assets/gameplay.png",
+        path: "/tmp/codex/railway/gameplay.png",
       });
       expect(createObjectUrl).toHaveBeenCalledTimes(1);
     } finally {

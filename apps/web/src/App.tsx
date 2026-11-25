@@ -137,7 +137,7 @@ import {
 } from "./selectors";
 import { appReducer, createInitialState } from "./state";
 import type { TimelinePageViewState } from "./components/contentPaneTypes";
-import { projectResourcePathFromImageSource } from "./projectImageReference";
+import { imageReferencePath } from "./projectImageReference";
 
 type MobileScreen = "navigation" | "content";
 
@@ -3230,10 +3230,7 @@ function App({ demoMode = false }: AppProps) {
 
   const openProjectImageReference = (source: string) => {
     if (!activeProject || activeProject.origin !== "live") return false;
-    const path = projectResourcePathFromImageSource(
-      source,
-      activeProject.repoPath,
-    );
+    const path = imageReferencePath(source);
     if (!path) return false;
     selectProjectResource(activeProject.id, {
       kind: "file",

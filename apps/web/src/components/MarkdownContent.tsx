@@ -34,7 +34,7 @@ function MessageImageReference({
       </button>
       {unavailable ? (
         <span className="message__image-reference-error" role="status">
-          Image is outside the project or unavailable.
+          Image reference is unavailable.
         </span>
       ) : null}
     </span>

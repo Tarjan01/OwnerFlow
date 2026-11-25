@@ -68,4 +68,18 @@ test("returns confirmation JSON or the original Blob for content reads", async (
     "/api/projects/project-1/resources/content?path=large.md&confirmedSizeBytes=1000001",
     { headers: { "x-ownerflow-activity-details": "lazy" } },
   );
+
+  const image = new Blob(["image"], { type: "image/png" });
+  fetchMock.mockResolvedValueOnce({
+    ok: true,
+    headers: { get: () => "image/png" },
+    blob: async () => image,
+  });
+  await expect(
+    fetchProjectResourceContent("project-1", { path: "/tmp/details.png" }),
+  ).resolves.toEqual({ kind: "content", blob: image });
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    "/api/projects/project-1/resources/image?path=%2Ftmp%2Fdetails.png",
+    { headers: { "x-ownerflow-activity-details": "lazy" } },
+  );
 });

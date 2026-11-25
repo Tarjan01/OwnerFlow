@@ -276,6 +276,7 @@ import {
 } from "./project/gitMemory";
 import {
   listProjectResources as listProjectResourcesFromRoot,
+  readLocalImage,
   readProjectResource as readProjectResourceFromRoot,
   type ProjectResourceReadResult,
 } from "./project/resources";
@@ -5255,6 +5256,14 @@ export class Coordinator {
       this.projectResourceRoot(projectId),
       request,
     );
+  }
+
+  async readProjectImage(
+    projectId: string,
+    request: ProjectResourceContentRequest,
+  ): Promise<ProjectResourceReadResult> {
+    this.projectResourceRoot(projectId);
+    return readLocalImage(request);
   }
 
   private projectResourceRoot(projectId: string): string {
