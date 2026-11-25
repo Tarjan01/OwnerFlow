@@ -378,6 +378,7 @@ export function ContextInspector({
   agent,
   onClose,
   onPreviewMemory,
+  onGitStatusRefresh,
   viewportMode,
   desktopWidth,
   desktopMinWidth,
@@ -391,6 +392,7 @@ export function ContextInspector({
   agent?: Agent;
   onClose: () => void;
   onPreviewMemory?: (documentId: string) => void;
+  onGitStatusRefresh?: () => Promise<void> | void;
   viewportMode?: "mobile" | "desktop";
   desktopWidth?: number;
   desktopMinWidth?: number;
@@ -567,7 +569,11 @@ export function ContextInspector({
       </div>
       <div className="context-inspector__body">
         {activeTab === "git" && hasGitStatus && project && agent ? (
-          <GitStatusPanel project={project} agent={agent} />
+          <GitStatusPanel
+            project={project}
+            agent={agent}
+            onProjectRefresh={onGitStatusRefresh}
+          />
         ) : activeTab === "context" ? (
           <>
             <section className="stored-history inspector-section">

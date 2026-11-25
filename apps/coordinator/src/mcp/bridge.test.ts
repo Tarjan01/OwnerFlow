@@ -169,6 +169,29 @@ function registerWorkerToken(
 }
 
 describe("McpBridgeController", () => {
+  test("routes Owner sync only through the Memory-only synchronization result", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const syncResult = {
+      status: "blocked" as const,
+      operation: "sync_owner_to_source" as const,
+      message: "FlowMemory was committed; Owner code was not merged.",
+    };
+    host.syncOwnerToSource = vi.fn(async () => syncResult);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "sync_owner_to_source",
+      }),
+    ).resolves.toEqual(syncResult);
+    expect(host.syncOwnerToSource).toHaveBeenCalledWith("project-a", "owner-a");
+  });
+
   test("keeps creation operation identities out of the model-facing MCP result", async () => {
     const project = createWorkerProject();
     const host = createHost(project);

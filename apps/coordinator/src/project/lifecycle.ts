@@ -110,6 +110,7 @@ export interface ProjectLifecycleControllerHost {
   ): Promise<void>;
 
   refreshImportedProject(projectId: string): Promise<Project | undefined>;
+  ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
   pauseQueuedMessagesForProject(projectId: string): void;
 
   acquireAppServer(): Promise<ProjectLifecycleAppServerLease>;
@@ -153,6 +154,11 @@ const PROJECT_CLOSE_PENDING_ERROR =
 const PROJECT_CLOSED_ERROR = "Project is closed; reopen it before continuing";
 
 export class ProjectLifecycleController {
+  private readonly pendingProjectSessionResumes = new Set<string>();
+  private readonly projectSessionResumePromises = new Map<
+    string,
+    Promise<void>
+  >();
   private readonly pendingProjectImportsByCanonicalRoot = new Map<
     string,
     Promise<ImportProjectResponse>
@@ -301,6 +307,10 @@ export class ProjectLifecycleController {
       if (!isProjectOpen(project)) {
         continue;
       }
+      if (!(await this.host.ensureProjectDefaultBranch(project.id))) {
+        this.pendingProjectSessionResumes.add(project.id);
+        continue;
+      }
       await this.resumeProjectOwners(project.id, project);
       if (this.host.isShuttingDown()) {
         return;
@@ -312,6 +322,41 @@ export class ProjectLifecycleController {
       if (this.host.isShuttingDown()) {
         return;
       }
+    }
+  }
+
+  async resumeSkippedProjectSessions(projectId: string): Promise<void> {
+    const existing = this.projectSessionResumePromises.get(projectId);
+    if (existing) {
+      await existing;
+      return;
+    }
+    if (!this.pendingProjectSessionResumes.has(projectId)) {
+      return;
+    }
+    const project = this.host.getPersistedProject(projectId);
+    if (!project || !isProjectOpen(project)) {
+      return;
+    }
+
+    this.pendingProjectSessionResumes.delete(projectId);
+    const resume = (async () => {
+      await this.resumeProjectOwners(projectId, project, {
+        throwOnFailure: false,
+        clearRuntimeRecovery: true,
+        forceRecovery: true,
+      });
+      await this.resumeProjectWorkers(projectId, project, {
+        throwOnFailure: false,
+        forceRecovery: true,
+        coldStart: true,
+      });
+    })();
+    this.projectSessionResumePromises.set(projectId, resume);
+    try {
+      await resume;
+    } finally {
+      this.projectSessionResumePromises.delete(projectId);
     }
   }
 
@@ -329,14 +374,6 @@ export class ProjectLifecycleController {
     if (inspection.currentHead !== request.expectedHead) {
       throw new GitError("Repository HEAD changed after inspection");
     }
-    if (!inspection.clean) {
-      throw new GitError(
-        inspection.currentHead === null
-          ? "Unborn repository has initial files; commit them before importing"
-          : "Repository became dirty after inspection",
-      );
-    }
-
     const projectName = request.projectName.trim();
     if (!projectName) {
       throw new Error("Project name is required");
@@ -387,6 +424,15 @@ export class ProjectLifecycleController {
 
       await this.ensureRepositoryTrust(appServer, inspection);
       if (existing) {
+        if (!(await this.host.ensureProjectDefaultBranch(existing.id))) {
+          throw new GitError(
+            this.host.getProject(existing.id)?.defaultBranchError ??
+              "Project default branch could not be checked out",
+          );
+        }
+        const currentInspection = await this.inspectRepository({
+          repoPath: existing.repoRoot,
+        });
         let currentProject =
           this.host.getProject(existing.id) ??
           createLiveProject(
@@ -396,9 +442,11 @@ export class ProjectLifecycleController {
             existing.gitCommonDir,
             existing.baseCommit ?? null,
             existing.importedAt,
+            existing.defaultBranch,
           );
         if (isProjectOpen(currentProject)) {
-          return { project: currentProject, inspection };
+          await this.resumeSkippedProjectSessions(existing.id);
+          return { project: currentProject, inspection: currentInspection };
         }
 
         await this.resumeProjectOwners(existing.id, existing, {
@@ -417,7 +465,20 @@ export class ProjectLifecycleController {
           project: reopenedProject,
           persistedActiveProjectId: existing.id,
         });
-        return { project: reopenedProject, inspection };
+        return { project: reopenedProject, inspection: currentInspection };
+      }
+
+      if (!inspection.clean) {
+        throw new GitError(
+          inspection.currentHead === null
+            ? "Unborn repository has initial files; commit them before importing"
+            : "Repository became dirty after inspection",
+        );
+      }
+      if (!inspection.currentBranch) {
+        throw new GitError(
+          "Check out a local branch before importing this project",
+        );
       }
 
       const projectId = "project-" + shortId();
@@ -429,6 +490,7 @@ export class ProjectLifecycleController {
         inspection.commonDir,
         inspection.currentHead,
         importedAt,
+        inspection.currentBranch,
       );
       const persistedProject: PersistedProjectV1 = {
         id: projectId,
@@ -439,6 +501,7 @@ export class ProjectLifecycleController {
         ...(inspection.currentHead === null
           ? {}
           : { baseCommit: inspection.currentHead }),
+        defaultBranch: inspection.currentBranch,
         importedAt,
         trust: "trusted",
         owners: [],

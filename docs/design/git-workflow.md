@@ -4,15 +4,16 @@ OwnerFlow gives each live Owner one persistent branch and one persistent
 worktree. A committed repository starts that worktree from the imported base
 commit. An empty clean repository starts an orphan branch with no commit.
 
-Import does not automatically switch the user's source checkout. The source
-checkout remains on its existing branch, and Owner work happens in the managed
-worktree.
+Import saves the current local branch as the project default. Project settings
+can select another local branch and switch the source checkout to it. Reopening
+a project restores its saved branch before resuming sessions. If Git cannot
+switch safely, OwnerFlow shows the error so the user can fix it and retry.
 
 OwnerFlow does not automatically commit arbitrary dirty files. Import requires
 a clean checkout. A completely empty unborn repository is clean and can be
 imported directly; an unborn repository with staged, unstaged, or untracked
 initial files must have those files committed before import. Owner changes need
-checkpoint commits before calling `sync_owner_to_source`.
+checkpoint commits before the user can approve a merge.
 
 ## Read-only status and worktree health
 
@@ -38,9 +39,8 @@ refresh.
 Deleting an Owner removes its live conversation and App Server thread while
 preserving the imported project and source checkout. By default the managed
 worktree and its persistent branch are detached and retained for the next
-Owner; a new Owner adopts the one retained checkout in place without reset,
-stash, commit, or overwrite operations. The source checkout is never switched
-automatically.
+Owner. A new Owner adopts the retained checkout in place, preserving its files
+and branch.
 
 Closing a live project is not deletion. It waits for the active turn to reach a
 terminal state, then unsubscribes the retained App Server thread and persists
@@ -66,29 +66,32 @@ selection, and multi-Owner integration are deferred.
 
 ## Owner audit and source synchronization
 
-The Owner is the decision maker for the single-Owner integration path. It may
-audit its own branch or ask a read-only Review Worker to inspect the Owner
-worktree. Workers report findings and never integrate Git changes. The Owner
-commits completed work on its managed branch, then calls the Owner-only
-`sync_owner_to_source` MCP tool when the work is ready.
+The Owner commits completed work on its managed branch. The user reviews the
+total diff against the project default branch in the Git panel and clicks
+Merge to approve integration. The preview includes committed, staged,
+unstaged, and unignored untracked changes.
 
 The Coordinator re-inspects the source checkout and Owner worktree for every
-call. It requires a symbolic source branch, a clean committed Owner branch,
-matching managed-repository identity, and a source HEAD that is an ancestor of
-the Owner HEAD. If the Owner branch is behind or diverged, the result is a
-visible conflict; the Owner merges the current source branch in its own
-worktree, resolves and commits there, and retries. The Coordinator never leaves
-a merge conflict in the source checkout and never switches that checkout to a
-different branch.
+preview and merge. Merge requires the source checkout to be on the selected
+target branch, both checkouts to be clean and belong to the project repository,
+and the reviewed target OID to be an ancestor of the reviewed Owner OID. The
+Owner branch and both reviewed OIDs must still match when the user clicks
+Merge. If the Owner branch is behind or diverged, the Owner brings the target
+branch into its own worktree, resolves conflicts, and commits there. The user
+then reviews a fresh diff. A reviewed merge uses `git merge --ff-only
+--no-overwrite-ignore <reviewed Owner OID>` in the source checkout, so Git
+updates the selected branch and its index/worktree together and preserves an
+ignored path that would be overwritten. Configured Git hooks run and their
+failures are returned to the user.
 
-Before the ancestry check, dirty source paths are partitioned. Only dirty paths
-under source `FlowMemory/` may be staged and committed automatically, using the
-stable message `OwnerFlow: update Project Memory`. Any other dirty source path
-blocks synchronization without staging or committing it. A successful call
-performs only `git merge --ff-only <owner-branch>` in the source checkout; an
-already equal source and Owner HEAD is a successful no-op. Blocked, conflict,
-failed, and successful results include truthful bounded Git details in the
-Owner timeline, Project Activity, and refreshed Git status.
+The Owner-only `sync_owner_to_source` MCP tool handles source Project Memory
+only. It may commit dirty paths under source `FlowMemory/` to the selected
+default branch using the stable message `OwnerFlow: update Project Memory`;
+any other dirty source path blocks that commit. It never merges Owner code.
+Owner code remains on its managed branch until a clean frontend review is
+approved and the reviewed target ref is advanced. MCP results include truthful
+bounded Git details in the Owner timeline, Project Activity, and refreshed Git
+status.
 
 Multi-Owner integration, branch deletion, automatic retries, and temporary
 integration worktrees remain deferred.
@@ -109,7 +112,7 @@ When it is tracked, an Owner worktree can contain a branch-local copy. That
 copy is not authoritative Project Memory. If it is modified, the Coordinator
 reports a visible warning to the user but does not steer or interrupt the
 Agent, append a warning to its conversation, or automatically copy, restore,
-delete, or ignore the files. Source `FlowMemory/` changes are committed only by
-the Owner synchronization preflight; Owner worktree Memory files still require
+delete, or ignore the files. Source `FlowMemory/` changes may be committed by
+the authorized MCP Memory operation; Owner worktree Memory files still require
 the Owner to commit them on the Owner branch. Worker changes are reported to
 the Owner and are never integrated by a Worker.

@@ -257,6 +257,46 @@ export interface UpdateProjectDevelopmentStageResponse {
   developmentStage: ProjectDevelopmentStage | null;
 }
 
+export interface ProjectGitBranchesResponse {
+  branches: string[];
+  defaultBranch: string | null;
+}
+
+export interface UpdateProjectDefaultBranchRequest {
+  defaultBranch: string;
+}
+
+export interface UpdateProjectDefaultBranchResponse {
+  defaultBranch: string;
+}
+
+export interface OwnerDiffPreviewResponse {
+  targetBranch: string;
+  targetHead: string;
+  ownerHead: string;
+  sourceClean: boolean;
+  ownerClean: boolean;
+  targetInOwnerHistory: boolean;
+  mergeReady: boolean;
+  reviewId?: string;
+  blockedReason?: string;
+  diff: string;
+}
+
+export interface MergeOwnerToDefaultBranchRequest {
+  reviewId: string;
+  targetBranch: string;
+  reviewedTargetHead: string;
+  reviewedOwnerHead: string;
+}
+
+export interface MergeOwnerToDefaultBranchResponse {
+  targetBranch: string;
+  targetHead: string;
+  ownerHead: string;
+  merged: boolean;
+}
+
 export const PROJECT_RESOURCE_CONFIRMATION_THRESHOLD_BYTES = 1_000_000;
 
 export interface ProjectResourceDirectoryEntry {

@@ -37,6 +37,12 @@ import type {
   InterruptTemporarySessionResponse,
   ProjectMemoryDocumentResponse,
   ProjectDevelopmentStage,
+  ProjectGitBranchesResponse,
+  UpdateProjectDefaultBranchRequest,
+  UpdateProjectDefaultBranchResponse,
+  OwnerDiffPreviewResponse,
+  MergeOwnerToDefaultBranchRequest,
+  MergeOwnerToDefaultBranchResponse,
   UpdateProjectDevelopmentStageRequest,
   UpdateProjectDevelopmentStageResponse,
   ProjectResourceContentRequest,
@@ -95,6 +101,7 @@ import {
   type CoordinatorOptions,
 } from "./coordinator";
 import { ProjectResourceError } from "./project/resources";
+import { GitError } from "./git/repository";
 import {
   AppServerRequestError,
   formatAppServerError,
@@ -330,6 +337,43 @@ function parseProjectDevelopmentStageRequest(
   }
   return {
     developmentStage: developmentStage as ProjectDevelopmentStage | null,
+  };
+}
+
+function parseProjectDefaultBranchRequest(
+  value: unknown,
+): UpdateProjectDefaultBranchRequest {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some((key) => key !== "defaultBranch")
+  ) {
+    throw new RequestValidationError("Request body must contain defaultBranch");
+  }
+  return { defaultBranch: requireNonEmptyString(value, "defaultBranch") };
+}
+
+function parseOwnerMergeRequest(
+  value: unknown,
+): MergeOwnerToDefaultBranchRequest {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some(
+      (key) =>
+        key !== "reviewId" &&
+        key !== "targetBranch" &&
+        key !== "reviewedTargetHead" &&
+        key !== "reviewedOwnerHead",
+    )
+  ) {
+    throw new RequestValidationError(
+      "Request body contains invalid merge fields",
+    );
+  }
+  return {
+    reviewId: requireNonEmptyString(value, "reviewId"),
+    targetBranch: requireNonEmptyString(value, "targetBranch"),
+    reviewedTargetHead: requireNonEmptyString(value, "reviewedTargetHead"),
+    reviewedOwnerHead: requireNonEmptyString(value, "reviewedOwnerHead"),
   };
 }
 
@@ -1351,6 +1395,66 @@ export async function createCoordinatorServer(
         jsonResponse(response, 200, result);
         return;
       }
+      const projectGitBranchesMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/git\/branches$/,
+      );
+      if (request.method === "GET" && projectGitBranchesMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result: ProjectGitBranchesResponse =
+          await runtime.getProjectGitBranches(
+            decodeURIComponent(projectGitBranchesMatch[1] ?? ""),
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
+      const projectDefaultBranchMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/git\/default-branch$/,
+      );
+      if (request.method === "PUT" && projectDefaultBranchMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const body = parseProjectDefaultBranchRequest(
+          await readJsonBody(request),
+        );
+        const result: UpdateProjectDefaultBranchResponse =
+          await runtime.setProjectDefaultBranch(
+            decodeURIComponent(projectDefaultBranchMatch[1] ?? ""),
+            body.defaultBranch,
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
+      const ownerDiffMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/git\/owners\/([^/]+)\/diff$/,
+      );
+      if (request.method === "GET" && ownerDiffMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result: OwnerDiffPreviewResponse =
+          await runtime.getOwnerDiffPreview(
+            decodeURIComponent(ownerDiffMatch[1] ?? ""),
+            decodeURIComponent(ownerDiffMatch[2] ?? ""),
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
+      const ownerMergeMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/git\/owners\/([^/]+)\/merge$/,
+      );
+      if (request.method === "POST" && ownerMergeMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const body = parseOwnerMergeRequest(await readJsonBody(request));
+        const result: MergeOwnerToDefaultBranchResponse =
+          await runtime.mergeOwnerToDefaultBranch(
+            decodeURIComponent(ownerMergeMatch[1] ?? ""),
+            decodeURIComponent(ownerMergeMatch[2] ?? ""),
+            body,
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
       if (artifactConfigMatch) {
         parseNoQuery(url);
         await runtime.start();
@@ -2295,6 +2399,8 @@ export async function createCoordinatorServer(
         errorResponse(response, 500, "Coordinator diagnostics unavailable");
       } else if (error instanceof PromptCatalogConflictError) {
         errorResponse(response, 409, "Prompt changed since it was loaded");
+      } else if (error instanceof GitError) {
+        errorResponse(response, 409, "Project Git state changed", message);
       } else if (error instanceof WorkerPresetCatalogConflictError) {
         errorResponse(response, 409, error.message);
       } else if (error instanceof WorkerPresetNotFoundError) {

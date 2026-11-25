@@ -26,6 +26,9 @@ import type {
   DeleteOwnerRequest,
   DeleteOwnerResponse,
   GitCheckoutStatus,
+  MergeOwnerToDefaultBranchRequest,
+  MergeOwnerToDefaultBranchResponse,
+  OwnerDiffPreviewResponse,
   ImportProjectRequest,
   ImportProjectResponse,
   InterruptOwnerResponse,
@@ -37,6 +40,8 @@ import type {
   ProjectMemoryDocumentResponse,
   ProjectDevelopmentStage,
   UpdateProjectDevelopmentStageResponse,
+  UpdateProjectDefaultBranchResponse,
+  ProjectGitBranchesResponse,
   ProjectResourceContentRequest,
   ProjectResourceListingResponse,
   PromptCatalogEntry,
@@ -109,10 +114,16 @@ import {
 } from "./app-server/client";
 import { getConfigProjects } from "./app-server/config";
 import {
+  GitError,
   inspectManagedWorktree,
+  inspectRepository,
   ensureOwnerFlowLocalExclude,
+  listLocalBranches,
+  mergeOwnerToSource,
+  readOwnerDiffPreview,
   readGitCheckoutStatus,
   removeManagedWorktree,
+  switchProjectSourceBranch,
 } from "./git/repository";
 import {
   CoordinatorLogger,
@@ -477,6 +488,14 @@ interface RequestContext {
   queuedBatch?: QueuedMessageBatchDispatch;
 }
 
+interface OwnerDiffReview {
+  projectId: string;
+  ownerId: string;
+  targetBranch: string;
+  targetHead: string;
+  ownerHead: string;
+}
+
 async function sameFilesystemRoot(
   left: string,
   right: string,
@@ -560,6 +579,11 @@ export class Coordinator {
     new ProjectDevelopmentStageDeliveryCache();
   private readonly projectDevelopmentStageOrdering =
     new ProjectDevelopmentStageOrdering();
+  private readonly projectSourceMutationOrdering =
+    new ProjectDevelopmentStageOrdering();
+  private readonly ownerDiffReviewsById = new Map<string, OwnerDiffReview>();
+  private readonly currentOwnerDiffReviewIdByKey = new Map<string, string>();
+  private readonly ownerDiffPreviewGenerationByKey = new Map<string, number>();
   private readonly contextService: ContextService;
   private readonly temporarySessionController: TemporarySessionController;
   private readonly projectLifecycleController: ProjectLifecycleController;
@@ -1532,6 +1556,18 @@ export class Coordinator {
   private createMcpBridgeControllerHost(): McpBridgeControllerHost {
     const memoryOperations = (projectId: string) =>
       this.projectGitMemoryController.getMemoryOperations(projectId);
+    const withSourceMutation = async <T>(
+      projectId: string,
+      operation: () => Promise<T>,
+    ): Promise<T> => {
+      const release =
+        await this.projectSourceMutationOrdering.acquire(projectId);
+      try {
+        return await operation();
+      } finally {
+        release();
+      }
+    };
     return {
       getProject: (projectId) =>
         findProjectById(this.state.projects, projectId),
@@ -1547,13 +1583,23 @@ export class Coordinator {
         list: (projectId) => memoryOperations(projectId).list(),
         read: (projectId, path) => memoryOperations(projectId).read(path),
         create: (projectId, path, markdown) =>
-          memoryOperations(projectId).create(path, markdown),
+          withSourceMutation(projectId, () =>
+            memoryOperations(projectId).create(path, markdown),
+          ),
         update: (projectId, path, expectedMarkdown, markdown) =>
-          memoryOperations(projectId).update(path, expectedMarkdown, markdown),
+          withSourceMutation(projectId, () =>
+            memoryOperations(projectId).update(
+              path,
+              expectedMarkdown,
+              markdown,
+            ),
+          ),
         prepareDelete: (projectId, path, expectedMarkdown) =>
           memoryOperations(projectId).prepareDelete(path, expectedMarkdown),
         delete: (projectId, path, expectedMarkdown) =>
-          memoryOperations(projectId).delete(path, expectedMarkdown),
+          withSourceMutation(projectId, () =>
+            memoryOperations(projectId).delete(path, expectedMarkdown),
+          ),
       },
       createWorker: (projectId, ownerId, request, context) =>
         this.createWorker(projectId, ownerId, request, context),
@@ -3966,6 +4012,8 @@ export class Coordinator {
           projectId,
         );
       },
+      ensureProjectDefaultBranch: (projectId) =>
+        this.ensureProjectDefaultBranch(projectId),
       pauseQueuedMessagesForProject: (projectId) =>
         this.messageDispatchController.pausePendingTargets(
           this.messageDispatchTargetsForProject(projectId),
@@ -4010,6 +4058,8 @@ export class Coordinator {
         this.assertRuntimeAcceptingRequests(),
       assertProjectLifecycleAllowsMutation: (projectId) =>
         this.assertProjectLifecycleAllowsMutation(projectId),
+      acquireProjectSourceMutation: (projectId) =>
+        this.projectSourceMutationOrdering.acquire(projectId),
       beginProjectOperation: (projectId) =>
         this.beginProjectOperation(projectId),
       finishProjectOperation: (operation) =>
@@ -4333,6 +4383,15 @@ export class Coordinator {
   ): Project | undefined {
     const currentProject = findProjectById(this.state.projects, projectId);
     if (!currentProject) return undefined;
+    if (!sameJsonValue(currentProject.gitStatus, gitStatus)) {
+      this.invalidateOwnerDiffReviews(projectId);
+    }
+    for (const agent of currentProject.agents) {
+      const status = agentWorktreeStatuses.get(agent.id);
+      if (status && !sameJsonValue(agent.worktreeStatus, status)) {
+        this.invalidateOwnerDiffReviews(projectId, agent.id);
+      }
+    }
     const nextProject: Project = {
       ...currentProject,
       gitStatus,
@@ -4449,6 +4508,7 @@ export class Coordinator {
       threadId: owner.threadId ?? "",
       repoRoot: project.repoPath,
       gitCommonDir: project.gitCommonDir ?? "",
+      defaultBranch: project.defaultBranch,
       ownerWorktreePath: owner.worktreePath ?? "",
       ownerBranch: owner.branch ?? "",
     };
@@ -6856,6 +6916,509 @@ export class Coordinator {
       throw new ArtifactProjectNotFoundError();
     }
     return artifactStorageConfigForProject(project);
+  }
+
+  async getProjectGitBranches(
+    projectId: string,
+  ): Promise<ProjectGitBranchesResponse> {
+    this.assertRuntimeAcceptingRequests();
+    const project = findProjectById(this.state.projects, projectId);
+    if (!project || !project.gitCommonDir) {
+      throw new ArtifactProjectNotFoundError();
+    }
+    return {
+      branches: await listLocalBranches(project.repoPath, project.gitCommonDir),
+      defaultBranch: project.defaultBranch ?? null,
+    };
+  }
+
+  private applyProjectDefaultBranch(
+    projectId: string,
+    values: { defaultBranch?: string; error?: string },
+  ): void {
+    if (values.defaultBranch !== undefined) {
+      this.invalidateOwnerDiffReviews(projectId);
+    }
+    const currentProject = findProjectById(this.state.projects, projectId);
+    if (!currentProject) return;
+    const nextProject = { ...currentProject };
+    if (values.defaultBranch !== undefined) {
+      nextProject.defaultBranch = values.defaultBranch;
+    }
+    if (values.error) {
+      nextProject.defaultBranchError = values.error;
+    } else {
+      delete nextProject.defaultBranchError;
+    }
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        projectId,
+        () => nextProject,
+      ),
+      revision: this.nextRevision(),
+    };
+    this.emitProject(projectId);
+  }
+
+  private ownerDiffReviewKey(projectId: string, ownerId: string): string {
+    return projectId + "\0" + ownerId;
+  }
+
+  private invalidateOwnerDiffReviews(
+    projectId: string,
+    ownerId?: string,
+  ): void {
+    for (const [reviewId, review] of this.ownerDiffReviewsById) {
+      if (
+        review.projectId === projectId &&
+        (ownerId === undefined || review.ownerId === ownerId)
+      ) {
+        this.ownerDiffReviewsById.delete(reviewId);
+      }
+    }
+    for (const [key, reviewId] of this.currentOwnerDiffReviewIdByKey) {
+      const [reviewProjectId, reviewOwnerId] = key.split("\0");
+      if (
+        reviewProjectId === projectId &&
+        (ownerId === undefined || reviewOwnerId === ownerId)
+      ) {
+        this.currentOwnerDiffReviewIdByKey.delete(key);
+        this.ownerDiffReviewsById.delete(reviewId);
+      }
+    }
+    for (const key of this.ownerDiffPreviewGenerationByKey.keys()) {
+      const [reviewProjectId, reviewOwnerId] = key.split("\0");
+      if (
+        reviewProjectId === projectId &&
+        (ownerId === undefined || reviewOwnerId === ownerId)
+      ) {
+        this.ownerDiffPreviewGenerationByKey.set(
+          key,
+          (this.ownerDiffPreviewGenerationByKey.get(key) ?? 0) + 1,
+        );
+      }
+    }
+  }
+
+  private async ensureProjectDefaultBranch(
+    projectId: string,
+  ): Promise<boolean> {
+    this.invalidateOwnerDiffReviews(projectId);
+    const releaseSourceMutation =
+      await this.projectSourceMutationOrdering.acquire(projectId);
+    const operation = this.beginProjectOperation(projectId);
+    try {
+      const persistedProject = this.persistedState.projects.find(
+        (entry) => entry.id === projectId,
+      );
+      const project = findProjectById(this.state.projects, projectId);
+      if (!persistedProject || !project) {
+        throw new ArtifactProjectNotFoundError();
+      }
+      if (this.hasOtherProjectOperations(projectId, operation)) {
+        throw new Error("Project operation is already in progress");
+      }
+
+      const inspection = await inspectRepository(project.repoPath);
+      if (
+        !sameCanonicalRoot(inspection.canonicalRoot, project.repoPath) ||
+        !sameCanonicalRoot(inspection.commonDir, project.gitCommonDir ?? "")
+      ) {
+        throw new Error(
+          "Source checkout no longer belongs to the imported repository",
+        );
+      }
+      const defaultBranch =
+        persistedProject.defaultBranch ?? inspection.currentBranch;
+      if (!defaultBranch) {
+        throw new Error(
+          "Source checkout is detached; check out a local branch before opening the project",
+        );
+      }
+      const branches = await listLocalBranches(
+        project.repoPath,
+        project.gitCommonDir ?? "",
+      );
+      const cleanUnbornDefault =
+        inspection.clean &&
+        inspection.currentHead === null &&
+        inspection.currentBranch === defaultBranch;
+      if (!branches.includes(defaultBranch) && !cleanUnbornDefault) {
+        throw new Error(
+          "Saved default branch " +
+            defaultBranch +
+            " is no longer a local branch",
+        );
+      }
+
+      if (
+        inspection.currentBranch !== defaultBranch &&
+        project.agents.some(
+          (agent) => agent.kind === "owner" && isOwnerTurnBusy(agent),
+        )
+      ) {
+        throw new GitError(
+          "Wait for all Owners to finish before restoring the project default branch",
+        );
+      }
+
+      await switchProjectSourceBranch({
+        repoRoot: project.repoPath,
+        gitCommonDir: project.gitCommonDir ?? "",
+        previousDefaultBranch: persistedProject.defaultBranch ?? defaultBranch,
+        targetBranch: defaultBranch,
+      });
+      if (persistedProject.defaultBranch === undefined) {
+        await this.persistStateUpdate((state) => ({
+          ...state,
+          projects: state.projects.map((entry) =>
+            entry.id === projectId ? { ...entry, defaultBranch } : entry,
+          ),
+        }));
+      }
+      this.applyProjectDefaultBranch(projectId, { defaultBranch });
+      await this.refreshProjectGitStatus(projectId);
+      return true;
+    } catch (error) {
+      this.applyProjectDefaultBranch(projectId, {
+        error:
+          error instanceof Error
+            ? error.message
+            : "Project default branch could not be checked out",
+      });
+      return false;
+    } finally {
+      this.finishProjectOperation(operation);
+      releaseSourceMutation();
+    }
+  }
+
+  async setProjectDefaultBranch(
+    projectId: string,
+    defaultBranch: string,
+  ): Promise<UpdateProjectDefaultBranchResponse> {
+    this.assertRuntimeAcceptingRequests();
+    if (!defaultBranch || defaultBranch !== defaultBranch.trim()) {
+      throw new GitError(
+        "Default branch must be a non-empty local branch name",
+      );
+    }
+    this.invalidateOwnerDiffReviews(projectId);
+    let persistedProject = this.persistedState.projects.find(
+      (entry) => entry.id === projectId,
+    );
+    if (!persistedProject) {
+      throw new ArtifactProjectNotFoundError();
+    }
+    if (persistedProject.defaultBranch === undefined) {
+      if (!(await this.ensureProjectDefaultBranch(projectId))) {
+        const error = findProjectById(
+          this.state.projects,
+          projectId,
+        )?.defaultBranchError;
+        throw new Error(
+          error ?? "Project default branch could not be initialized",
+        );
+      }
+      await this.projectLifecycleController.resumeSkippedProjectSessions(
+        projectId,
+      );
+      persistedProject = this.persistedState.projects.find(
+        (entry) => entry.id === projectId,
+      );
+    }
+    if (!persistedProject) {
+      throw new ArtifactProjectNotFoundError();
+    }
+
+    const releaseSourceMutation =
+      await this.projectSourceMutationOrdering.acquire(projectId);
+    const operation = this.beginProjectOperation(projectId);
+    let sourceBranchBefore: string | null = null;
+    let response: UpdateProjectDefaultBranchResponse | undefined;
+    try {
+      this.assertProjectLifecycleAllowsMutation(projectId);
+      if (this.hasOtherProjectOperations(projectId, operation)) {
+        throw new Error("Project operation is already in progress");
+      }
+      persistedProject = this.persistedState.projects.find(
+        (entry) => entry.id === projectId,
+      );
+      if (!persistedProject) {
+        throw new ArtifactProjectNotFoundError();
+      }
+      const project = findProjectById(this.state.projects, projectId);
+      if (!project || !project.gitCommonDir) {
+        throw new ArtifactProjectNotFoundError();
+      }
+      const activeOwner = project.agents.find(
+        (agent) => agent.kind === "owner" && isOwnerTurnBusy(agent),
+      );
+      if (activeOwner) {
+        throw new GitError(
+          "Wait for all Owners to finish before switching the project default branch",
+        );
+      }
+      const previousDefaultBranch = persistedProject.defaultBranch;
+      if (!previousDefaultBranch) {
+        throw new Error("Project default branch is not initialized");
+      }
+      const branches = await listLocalBranches(
+        project.repoPath,
+        project.gitCommonDir,
+      );
+      if (!branches.includes(defaultBranch)) {
+        throw new GitError("Select a local branch from the project repository");
+      }
+      const sourceBefore = await inspectRepository(project.repoPath);
+      sourceBranchBefore = sourceBefore.currentBranch;
+      await switchProjectSourceBranch({
+        repoRoot: project.repoPath,
+        gitCommonDir: project.gitCommonDir,
+        previousDefaultBranch,
+        targetBranch: defaultBranch,
+      });
+
+      try {
+        if (persistedProject.defaultBranch !== defaultBranch) {
+          await this.persistStateUpdate((state) => ({
+            ...state,
+            projects: state.projects.map((entry) =>
+              entry.id === projectId ? { ...entry, defaultBranch } : entry,
+            ),
+          }));
+        }
+      } catch (error) {
+        if (sourceBranchBefore && sourceBranchBefore !== defaultBranch) {
+          try {
+            await switchProjectSourceBranch({
+              repoRoot: project.repoPath,
+              gitCommonDir: project.gitCommonDir,
+              previousDefaultBranch: defaultBranch,
+              targetBranch: sourceBranchBefore,
+            });
+          } catch (rollbackError) {
+            throw new Error(
+              "Default branch persistence failed and the source checkout could not be restored: " +
+                (rollbackError instanceof Error
+                  ? rollbackError.message
+                  : "branch restore failed"),
+            );
+          }
+        }
+        throw error;
+      }
+      this.applyProjectDefaultBranch(projectId, { defaultBranch });
+      await this.refreshProjectGitStatus(projectId);
+      response = { defaultBranch };
+    } catch (error) {
+      this.applyProjectDefaultBranch(projectId, {
+        error:
+          error instanceof Error
+            ? error.message
+            : "Default branch update failed",
+      });
+      throw error;
+    } finally {
+      this.finishProjectOperation(operation);
+      releaseSourceMutation();
+    }
+    await this.projectLifecycleController.resumeSkippedProjectSessions(
+      projectId,
+    );
+    return response!;
+  }
+
+  async getOwnerDiffPreview(
+    projectId: string,
+    ownerId: string,
+  ): Promise<OwnerDiffPreviewResponse> {
+    this.assertRuntimeAcceptingRequests();
+    const project = findProjectById(this.state.projects, projectId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    if (!project || !project.gitCommonDir || !project.defaultBranch) {
+      throw new Error("Project default branch is not initialized");
+    }
+    if (
+      !owner ||
+      owner.kind !== "owner" ||
+      !owner.worktreePath ||
+      !owner.branch
+    ) {
+      throw new Error("Owner worktree is unavailable");
+    }
+    const reviewKey = this.ownerDiffReviewKey(projectId, ownerId);
+    const generation =
+      (this.ownerDiffPreviewGenerationByKey.get(reviewKey) ?? 0) + 1;
+    this.ownerDiffPreviewGenerationByKey.set(reviewKey, generation);
+    const previousReviewId = this.currentOwnerDiffReviewIdByKey.get(reviewKey);
+    if (previousReviewId) {
+      this.ownerDiffReviewsById.delete(previousReviewId);
+      this.currentOwnerDiffReviewIdByKey.delete(reviewKey);
+    }
+    const preview = await readOwnerDiffPreview({
+      repoRoot: project.repoPath,
+      gitCommonDir: project.gitCommonDir,
+      targetBranch: project.defaultBranch,
+      ownerWorktreePath: owner.worktreePath,
+      ownerBranch: owner.branch,
+    });
+    if (
+      this.ownerDiffPreviewGenerationByKey.get(reviewKey) !== generation ||
+      !preview.mergeReady ||
+      !preview.sourceClean ||
+      !preview.ownerClean ||
+      !preview.targetInOwnerHistory
+    ) {
+      return preview;
+    }
+    const reviewId = randomUUID();
+    this.ownerDiffReviewsById.set(reviewId, {
+      projectId,
+      ownerId,
+      targetBranch: preview.targetBranch,
+      targetHead: preview.targetHead,
+      ownerHead: preview.ownerHead,
+    });
+    this.currentOwnerDiffReviewIdByKey.set(reviewKey, reviewId);
+    return { ...preview, reviewId };
+  }
+
+  async mergeOwnerToDefaultBranch(
+    projectId: string,
+    ownerId: string,
+    request: MergeOwnerToDefaultBranchRequest,
+  ): Promise<MergeOwnerToDefaultBranchResponse> {
+    this.assertRuntimeAcceptingRequests();
+    this.assertProjectLifecycleAllowsMutation(projectId);
+    const review = this.ownerDiffReviewsById.get(request.reviewId);
+    const reviewKey = this.ownerDiffReviewKey(projectId, ownerId);
+    if (
+      !review ||
+      this.currentOwnerDiffReviewIdByKey.get(reviewKey) !== request.reviewId ||
+      review.projectId !== projectId ||
+      review.ownerId !== ownerId ||
+      review.targetBranch !== request.targetBranch ||
+      review.targetHead !== request.reviewedTargetHead ||
+      review.ownerHead !== request.reviewedOwnerHead
+    ) {
+      throw new GitError(
+        "Owner diff review is missing or superseded; preview again",
+      );
+    }
+    this.ownerDiffReviewsById.delete(request.reviewId);
+    this.currentOwnerDiffReviewIdByKey.delete(reviewKey);
+    const project = findProjectById(this.state.projects, projectId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    const persistedProject = this.persistedState.projects.find(
+      (entry) => entry.id === projectId,
+    );
+    if (!project || !persistedProject || !project.gitCommonDir) {
+      throw new ArtifactProjectNotFoundError();
+    }
+    if (
+      !owner ||
+      owner.kind !== "owner" ||
+      !owner.worktreePath ||
+      !owner.branch
+    ) {
+      throw new Error("Owner worktree is unavailable");
+    }
+    if (
+      !project.defaultBranch ||
+      persistedProject.defaultBranch !== project.defaultBranch
+    ) {
+      throw new GitError(
+        "Project default branch changed; preview the diff again",
+      );
+    }
+    if (request.targetBranch !== project.defaultBranch) {
+      throw new GitError(
+        "Selected target branch changed since review; preview the diff again",
+      );
+    }
+    if (isOwnerTurnBusy(owner)) {
+      throw new GitError(
+        "Wait for the Owner to finish before merging its worktree",
+      );
+    }
+    const activeWorker = project.agents.find(
+      (agent) =>
+        agent.kind === "worker" &&
+        (agent.activeTurnId !== undefined ||
+          agent.status === "Active" ||
+          agent.status === "Running" ||
+          agent.status === "Action required" ||
+          agent.status === "Interrupting"),
+    );
+    if (activeWorker) {
+      throw new GitError(
+        "A Worker turn is active; wait for all Worker activity to finish before merging",
+      );
+    }
+    if (
+      this.findPendingActionForOwner(owner.id) ||
+      this.compactionController.hasPendingForOwner(owner.id) ||
+      this.isOwnerMutationBusy(owner.id)
+    ) {
+      throw new GitError(
+        "Owner has a pending action or operation; resolve it before merging",
+      );
+    }
+
+    const releaseSourceMutation =
+      await this.projectSourceMutationOrdering.acquire(projectId);
+    const operation = this.beginProjectOperation(projectId);
+    try {
+      if (this.hasOtherProjectOperations(projectId, operation)) {
+        throw new Error("Project operation is already in progress");
+      }
+      this.assertProjectLifecycleAllowsMutation(projectId);
+      const latestProject = findProjectById(this.state.projects, projectId);
+      const latestPersistedProject = this.persistedState.projects.find(
+        (entry) => entry.id === projectId,
+      );
+      const latestOwner = latestProject?.agents.find(
+        (agent) => agent.id === ownerId,
+      );
+      if (
+        !latestProject ||
+        !latestPersistedProject ||
+        !latestProject.gitCommonDir ||
+        !latestOwner ||
+        latestOwner.kind !== "owner" ||
+        !latestOwner.worktreePath ||
+        !latestOwner.branch
+      ) {
+        throw new ArtifactProjectNotFoundError();
+      }
+      if (
+        latestProject.defaultBranch !== request.targetBranch ||
+        latestPersistedProject.defaultBranch !== request.targetBranch
+      ) {
+        throw new GitError(
+          "Project default branch changed while waiting to merge; preview again",
+        );
+      }
+      return await mergeOwnerToSource({
+        repoRoot: latestProject.repoPath,
+        gitCommonDir: latestProject.gitCommonDir,
+        targetBranch: request.targetBranch,
+        ownerWorktreePath: latestOwner.worktreePath,
+        ownerBranch: latestOwner.branch,
+        reviewedTargetHead: request.reviewedTargetHead,
+        reviewedOwnerHead: request.reviewedOwnerHead,
+      });
+    } finally {
+      try {
+        await this.refreshProjectGitStatus(projectId);
+      } finally {
+        this.finishProjectOperation(operation);
+        releaseSourceMutation();
+      }
+    }
   }
 
   async setProjectDevelopmentStage(

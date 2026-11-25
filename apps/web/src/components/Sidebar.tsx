@@ -8,7 +8,7 @@ import {
   MessageSquare,
   Plus,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Agent, MemoryNode, Project } from "../domain";
 import { PROJECT_DEVELOPMENT_STAGES } from "../domain";
 import type {
@@ -20,7 +20,10 @@ import type {
   ProjectResourceFileEntry,
   ProjectResourceListingResponse,
 } from "../domain";
-import { fetchProjectResourceListing } from "../coordinator";
+import {
+  fetchProjectGitBranches,
+  fetchProjectResourceListing,
+} from "../coordinator";
 import { getPresetLabel } from "../agentCatalog";
 import {
   getOwnerAgents,
@@ -53,6 +56,9 @@ interface SidebarProps {
   onDevelopmentStageChange?: (
     stage: ProjectDevelopmentStage | null,
   ) => Promise<void> | void;
+  defaultBranchPending?: boolean;
+  defaultBranchError?: string;
+  onDefaultBranchChange?: (branch: string) => Promise<void> | void;
   selectedResourcePath?: string;
   onSelectResource?: (resource: ProjectResourceFileEntry) => void;
 }
@@ -439,6 +445,9 @@ export function Sidebar({
   developmentStagePending = false,
   developmentStageError,
   onDevelopmentStageChange,
+  defaultBranchPending = false,
+  defaultBranchError,
+  onDefaultBranchChange,
   selectedResourcePath,
   onSelectResource,
 }: SidebarProps) {
@@ -465,6 +474,13 @@ export function Sidebar({
   const [expandedResourcePaths, setExpandedResourcePaths] = useState<
     Set<string>
   >(() => new Set());
+  const [branchSettings, setBranchSettings] = useState<{
+    projectId: string;
+    branches: string[];
+    loading: boolean;
+    error?: string;
+  }>();
+  const branchSettingsGeneration = useRef(0);
   const effectiveResourceTab =
     project.origin === "live" && resourceTab === "files" ? "files" : "memory";
   const selectedDocumentId =
@@ -483,6 +499,39 @@ export function Sidebar({
   const groupConversation = project.conversations.find(
     (conversation) => conversation.kind === "group",
   );
+  const refreshBranchSettings = useCallback(async () => {
+    if (project.origin !== "live") return;
+    const generation = ++branchSettingsGeneration.current;
+    setBranchSettings({ projectId: project.id, branches: [], loading: true });
+    try {
+      const response = await fetchProjectGitBranches(project.id);
+      if (branchSettingsGeneration.current === generation) {
+        setBranchSettings({
+          projectId: project.id,
+          branches: response.branches,
+          loading: false,
+        });
+      }
+    } catch (error: unknown) {
+      if (branchSettingsGeneration.current === generation) {
+        setBranchSettings({
+          projectId: project.id,
+          branches: [],
+          loading: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Local branches unavailable",
+        });
+      }
+    }
+  }, [project.id, project.origin]);
+  useEffect(() => {
+    void refreshBranchSettings();
+    return () => {
+      branchSettingsGeneration.current += 1;
+    };
+  }, [refreshBranchSettings]);
   const toggleSection = (section: "memory" | "agents") => {
     setCollapsedSections((current) => ({
       ...current,
@@ -853,7 +902,12 @@ export function Sidebar({
       </section>
       {project.origin === "live" ? (
         <section className="sidebar-section">
-          <details className="sidebar-details">
+          <details
+            className="sidebar-details"
+            onToggle={(event) => {
+              if (event.currentTarget.open) void refreshBranchSettings();
+            }}
+          >
             <summary className="section-header">
               <h2>Project settings</h2>
             </summary>
@@ -888,6 +942,68 @@ export function Sidebar({
               {developmentStageError ? (
                 <p className="sidebar-empty" role="alert">
                   {developmentStageError}
+                </p>
+              ) : null}
+              <label className="sidebar-setting">
+                <span className="tree-row__meta">Default target branch</span>
+                <select
+                  className="text-field"
+                  aria-label="Default target branch"
+                  value={project.defaultBranch ?? ""}
+                  disabled={
+                    !onDefaultBranchChange ||
+                    defaultBranchPending ||
+                    branchSettings?.projectId !== project.id ||
+                    branchSettings?.loading === true
+                  }
+                  onChange={(event) =>
+                    void onDefaultBranchChange?.(event.target.value)
+                  }
+                >
+                  <option value="" disabled>
+                    Select a local branch
+                  </option>
+                  {project.defaultBranch &&
+                  !branchSettings?.branches.includes(project.defaultBranch) ? (
+                    <option value={project.defaultBranch} disabled>
+                      {project.defaultBranch} (unavailable)
+                    </option>
+                  ) : null}
+                  {(branchSettings?.projectId === project.id
+                    ? branchSettings.branches
+                    : []
+                  ).map((branch) => (
+                    <option key={branch} value={branch}>
+                      {branch}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {defaultBranchPending || branchSettings?.loading ? (
+                <p className="sidebar-empty">Checking default branch...</p>
+              ) : null}
+              {project.defaultBranchError || defaultBranchError ? (
+                <div className="sidebar-resource-error" role="alert">
+                  <p>{project.defaultBranchError ?? defaultBranchError}</p>
+                  {project.defaultBranch ? (
+                    <button
+                      type="button"
+                      className="command-button"
+                      disabled={defaultBranchPending || !onDefaultBranchChange}
+                      onClick={() => {
+                        void refreshBranchSettings();
+                        void onDefaultBranchChange?.(project.defaultBranch!);
+                      }}
+                    >
+                      Retry checkout
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {branchSettings?.projectId === project.id &&
+              branchSettings.error ? (
+                <p className="sidebar-empty" role="alert">
+                  {branchSettings.error}
                 </p>
               ) : null}
             </div>

@@ -53,6 +53,7 @@ import {
   updateAutomaticCommandApproval,
   fetchProjectResourceContent,
   updateProjectDevelopmentStage,
+  updateProjectDefaultBranch,
   fetchPromptCatalog,
   fetchWorkerPresetCatalog,
   fetchProjectMemoryDocument,
@@ -1090,6 +1091,10 @@ function App({ demoMode = false }: AppProps) {
     developmentStageErrorByProjectId,
     setDevelopmentStageErrorByProjectId,
   ] = useState<Record<string, string>>({});
+  const [defaultBranchPendingByProjectId, setDefaultBranchPendingByProjectId] =
+    useState<Record<string, boolean>>({});
+  const [defaultBranchErrorByProjectId, setDefaultBranchErrorByProjectId] =
+    useState<Record<string, string>>({});
   const [compactPendingByOwnerId, setCompactPendingByOwnerId] = useState<
     Record<string, boolean>
   >({});
@@ -3985,6 +3990,40 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
+  const handleDefaultBranchChange = async (defaultBranch: string) => {
+    if (!activeProject || activeProject.origin !== "live") {
+      return;
+    }
+    const projectId = activeProject.id;
+    setDefaultBranchPendingByProjectId((current) => ({
+      ...current,
+      [projectId]: true,
+    }));
+    setDefaultBranchErrorByProjectId((current) => {
+      const next = { ...current };
+      delete next[projectId];
+      return next;
+    });
+    try {
+      await updateProjectDefaultBranch(projectId, defaultBranch);
+      await refreshCoordinatorState();
+    } catch (error) {
+      setDefaultBranchErrorByProjectId((current) => ({
+        ...current,
+        [projectId]:
+          error instanceof Error
+            ? error.message
+            : "Default branch update failed",
+      }));
+      await refreshCoordinatorState();
+    } finally {
+      setDefaultBranchPendingByProjectId((current) => ({
+        ...current,
+        [projectId]: false,
+      }));
+    }
+  };
+
   const handleCompactOwner = async (ownerId: string) => {
     const targetOwner = projects
       .flatMap((project) => project.agents)
@@ -4228,6 +4267,11 @@ function App({ demoMode = false }: AppProps) {
               developmentStageErrorByProjectId[activeProject.id]
             }
             onDevelopmentStageChange={handleDevelopmentStageChange}
+            defaultBranchPending={
+              defaultBranchPendingByProjectId[activeProject.id] === true
+            }
+            defaultBranchError={defaultBranchErrorByProjectId[activeProject.id]}
+            onDefaultBranchChange={handleDefaultBranchChange}
             projectClosePending={
               pendingProjectCloses[activeProject.id] === true
             }
@@ -4528,6 +4572,7 @@ function App({ demoMode = false }: AppProps) {
                 : undefined
             }
             onClose={() => setContextInspectorTarget(null)}
+            onGitStatusRefresh={refreshCoordinatorState}
             viewportMode={mobileViewport ? "mobile" : "desktop"}
             desktopWidth={effectiveDesktopPanelWidth}
             desktopMinWidth={effectiveDesktopPanelMinWidth}

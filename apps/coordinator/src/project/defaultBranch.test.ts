@@ -1,0 +1,400 @@
+import { execFileSync } from "node:child_process";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import type {
+  Agent,
+  PersistedOwnerV1,
+  PersistedWorkerV1,
+  BrowserState,
+  PersistedProjectV1,
+  PersistedStateV1,
+  Project,
+} from "@ownerflow/shared";
+import { afterEach, expect, test, vi } from "vitest";
+import { Coordinator } from "../coordinator";
+import { inspectRepository } from "../git/repository";
+
+let tempRoot: string;
+let repoRoot: string;
+let commonDir: string;
+
+function git(args: string[]): string {
+  return execFileSync("git", args, { cwd: repoRoot, encoding: "utf8" });
+}
+
+async function createRepo(): Promise<void> {
+  tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-project-default-"));
+  repoRoot = join(tempRoot, "repo");
+  await mkdir(repoRoot);
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "OwnerFlow Test"]);
+  git(["config", "user.email", "ownerflow-test@example.invalid"]);
+  await writeFile(join(repoRoot, "base.txt"), "base\n");
+  git(["add", "base.txt"]);
+  git(["commit", "-m", "base"]);
+  git(["branch", "alternate"]);
+  commonDir = await inspectRepository(repoRoot).then(
+    (inspection) => inspection.commonDir,
+  );
+}
+
+function makeProject(defaultBranch?: string): Project {
+  return {
+    id: "project-default",
+    name: "Default Branch Project",
+    repoPath: repoRoot,
+    origin: "live",
+    badge: "Live",
+    selection: { kind: "empty" },
+    memory: [],
+    expandedFolderIds: [],
+    conversations: [],
+    agents: [],
+    ownerRequests: [],
+    gitCommonDir: commonDir,
+    ...(defaultBranch ? { defaultBranch } : {}),
+  };
+}
+
+function makePersistedProject(defaultBranch?: string): PersistedProjectV1 {
+  return {
+    id: "project-default",
+    name: "Default Branch Project",
+    repoRoot,
+    gitCommonDir: commonDir,
+    importedAt: "2026-11-23T00:00:00.000Z",
+    trust: "trusted",
+    owners: [],
+    ...(defaultBranch ? { defaultBranch } : {}),
+  };
+}
+
+function installState(
+  coordinator: Coordinator,
+  project: Project,
+  persistedProject: PersistedProjectV1,
+): void {
+  const runtime = coordinator as unknown as {
+    state: BrowserState;
+    persistedState: PersistedStateV1;
+  };
+  runtime.state = {
+    revision: 1,
+    runtime: { status: "ready", message: "Ready" },
+    projects: [project],
+    activeProjectId: project.id,
+    temporarySessions: [],
+  };
+  runtime.persistedState = { version: 1, projects: [persistedProject] };
+}
+
+afterEach(async () => {
+  await rm(tempRoot, { recursive: true, force: true });
+});
+
+test("persists the selected local default branch and switches the source checkout", async () => {
+  await createRepo();
+  let writtenState: PersistedStateV1 | undefined;
+  const coordinator = new Coordinator({
+    persistedStateWriter: async (state) => {
+      writtenState = state;
+    },
+  });
+  installState(coordinator, makeProject("main"), makePersistedProject("main"));
+
+  await expect(
+    coordinator.setProjectDefaultBranch("project-default", "alternate"),
+  ).resolves.toEqual({ defaultBranch: "alternate" });
+
+  expect(git(["branch", "--show-current"]).trim()).toBe("alternate");
+  expect(writtenState?.projects[0]?.defaultBranch).toBe("alternate");
+  expect(coordinator.snapshot().projects[0]?.defaultBranch).toBe("alternate");
+});
+
+test("frontend merge waits for an in-flight source Memory mutation", async () => {
+  await createRepo();
+  const ownerWorktreePath = join(tempRoot, "owner");
+  git(["worktree", "add", "-b", "owner/test", ownerWorktreePath, "HEAD"]);
+  await writeFile(join(ownerWorktreePath, "owner.txt"), "owner change\n");
+  execFileSync("git", ["add", "owner.txt"], {
+    cwd: ownerWorktreePath,
+    encoding: "utf8",
+  });
+  execFileSync("git", ["commit", "-m", "owner change"], {
+    cwd: ownerWorktreePath,
+    encoding: "utf8",
+  });
+
+  const owner: Agent = {
+    id: "owner-default",
+    kind: "owner",
+    name: "Backend Owner",
+    prompt: "prompt",
+    status: "Idle",
+    origin: "live",
+    conversationId: "owner-default-conversation",
+    threadId: "thread-default",
+    branch: "owner/test",
+    worktreePath: ownerWorktreePath,
+  };
+  const project = { ...makeProject("main"), agents: [owner] };
+  const persistedProject = {
+    ...makePersistedProject("main"),
+    owners: [
+      {
+        id: owner.id,
+        clientCreateOwnerId: "create-owner-default",
+        name: owner.name,
+        prompt: owner.prompt,
+        branch: owner.branch!,
+        worktreePath: owner.worktreePath!,
+        threadId: owner.threadId!,
+      } as PersistedOwnerV1,
+    ],
+  };
+  const coordinator = new Coordinator({
+    persistedStateWriter: async () => undefined,
+  });
+  installState(coordinator, project, persistedProject);
+  const preview = await coordinator.getOwnerDiffPreview(project.id, owner.id);
+  const runtime = coordinator as unknown as {
+    projectSourceMutationOrdering: {
+      acquire(projectId: string): Promise<() => void>;
+    };
+  };
+  const releaseMemoryWrite =
+    await runtime.projectSourceMutationOrdering.acquire(project.id);
+  let mergeSettled = false;
+  const merge = coordinator
+    .mergeOwnerToDefaultBranch(project.id, owner.id, {
+      reviewId: preview.reviewId!,
+      targetBranch: preview.targetBranch,
+      reviewedTargetHead: preview.targetHead,
+      reviewedOwnerHead: preview.ownerHead,
+    })
+    .then((result) => {
+      mergeSettled = true;
+      return result;
+    });
+  await Promise.resolve();
+
+  expect(mergeSettled).toBe(false);
+  expect(git(["rev-parse", "main"]).trim()).toBe(preview.targetHead);
+  expect(git(["branch", "--show-current"]).trim()).toBe("main");
+
+  releaseMemoryWrite();
+  await expect(merge).resolves.toMatchObject({
+    merged: true,
+    targetBranch: "main",
+  });
+  expect(git(["rev-parse", "main"]).trim()).toBe(preview.ownerHead);
+});
+
+test("commits only FlowMemory on the saved default before switching and blocks other dirty files", async () => {
+  await createRepo();
+  const coordinator = new Coordinator({
+    persistedStateWriter: async () => undefined,
+  });
+  installState(coordinator, makeProject("main"), makePersistedProject("main"));
+
+  await mkdir(join(repoRoot, "FlowMemory"));
+  await writeFile(join(repoRoot, "FlowMemory", "guide.md"), "memory\n");
+  await coordinator.setProjectDefaultBranch("project-default", "alternate");
+  expect(git(["show", "main:FlowMemory/guide.md"])).toBe("memory\n");
+  expect(git(["branch", "--show-current"]).trim()).toBe("alternate");
+
+  await writeFile(join(repoRoot, "source-notes.txt"), "preserve\n");
+  await expect(
+    coordinator.setProjectDefaultBranch("project-default", "main"),
+  ).rejects.toThrow("changes outside FlowMemory/");
+  expect(git(["branch", "--show-current"]).trim()).toBe("alternate");
+  expect(await readFile(join(repoRoot, "source-notes.txt"), "utf8")).toBe(
+    "preserve\n",
+  );
+});
+
+test("migrates a legacy project from the current local branch and persists it", async () => {
+  await createRepo();
+  let writtenState: PersistedStateV1 | undefined;
+  const coordinator = new Coordinator({
+    persistedStateWriter: async (state) => {
+      writtenState = state;
+    },
+  });
+  installState(coordinator, makeProject(), makePersistedProject());
+  const runtime = coordinator as unknown as {
+    ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
+  };
+
+  await expect(
+    runtime.ensureProjectDefaultBranch("project-default"),
+  ).resolves.toBe(true);
+  expect(writtenState?.projects[0]?.defaultBranch).toBe("main");
+  expect(coordinator.snapshot().projects[0]?.defaultBranch).toBe("main");
+});
+
+test("restores a saved local branch from a clean detached source checkout", async () => {
+  await createRepo();
+  git(["switch", "--detach", "main"]);
+  const coordinator = new Coordinator({
+    persistedStateWriter: async () => undefined,
+  });
+  installState(coordinator, makeProject("main"), makePersistedProject("main"));
+  const runtime = coordinator as unknown as {
+    ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
+  };
+
+  await expect(
+    runtime.ensureProjectDefaultBranch("project-default"),
+  ).resolves.toBe(true);
+  expect(git(["branch", "--show-current"]).trim()).toBe("main");
+});
+
+test("reopens a saved branch when a same-named tag exists", async () => {
+  await createRepo();
+  git(["tag", "main"]);
+  const inspection = await inspectRepository(repoRoot);
+  expect(inspection.currentBranch).toBe("main");
+
+  const coordinator = new Coordinator({
+    persistedStateWriter: async () => undefined,
+  });
+  installState(coordinator, makeProject("main"), makePersistedProject("main"));
+  const runtime = coordinator as unknown as {
+    ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
+  };
+
+  await expect(
+    runtime.ensureProjectDefaultBranch("project-default"),
+  ).resolves.toBe(true);
+  expect(git(["branch", "--show-current"]).trim()).toBe("main");
+});
+
+test("keeps a clean unborn import reopenable on its symbolic local branch", async () => {
+  tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-project-unborn-"));
+  repoRoot = join(tempRoot, "repo");
+  await mkdir(repoRoot);
+  git(["init", "-b", "main"]);
+  commonDir = (await inspectRepository(repoRoot)).commonDir;
+  const coordinator = new Coordinator({
+    persistedStateWriter: async () => undefined,
+  });
+  installState(coordinator, makeProject("main"), makePersistedProject("main"));
+  const runtime = coordinator as unknown as {
+    ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
+  };
+
+  await expect(
+    runtime.ensureProjectDefaultBranch("project-default"),
+  ).resolves.toBe(true);
+  const inspection = await inspectRepository(repoRoot);
+  expect(inspection.currentBranch).toBe("main");
+  expect(inspection.currentHead).toBeNull();
+  expect(inspection.clean).toBe(true);
+});
+
+test("keeps a dirty source checkout intact and exposes a recoverable open error", async () => {
+  await createRepo();
+  git(["switch", "alternate"]);
+  await writeFile(join(repoRoot, "uncommitted.txt"), "keep me\n");
+  const coordinator = new Coordinator({
+    persistedStateWriter: async () => undefined,
+  });
+  installState(coordinator, makeProject("main"), makePersistedProject("main"));
+  const runtime = coordinator as unknown as {
+    ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
+  };
+
+  await expect(
+    runtime.ensureProjectDefaultBranch("project-default"),
+  ).resolves.toBe(false);
+  expect(git(["branch", "--show-current"]).trim()).toBe("alternate");
+  expect(await readFile(join(repoRoot, "uncommitted.txt"), "utf8")).toBe(
+    "keep me\n",
+  );
+  expect(coordinator.snapshot().projects[0]).toMatchObject({
+    defaultBranch: "main",
+    defaultBranchError: expect.stringContaining("changes outside FlowMemory/"),
+  });
+});
+
+test("branch retry resumes startup-skipped Owner and Worker sessions once", async () => {
+  await createRepo();
+  git(["switch", "alternate"]);
+  await writeFile(join(repoRoot, "source-dirty.txt"), "preserve\n");
+  const owner: Agent = {
+    id: "owner-retry",
+    kind: "owner",
+    name: "Backend Owner",
+    prompt: "prompt",
+    status: "Idle",
+    origin: "live",
+    conversationId: "owner-retry-conversation",
+    threadId: "thread-owner-retry",
+    branch: "owner/retry",
+    worktreePath: join(tempRoot, "owner-retry"),
+  };
+  const worker = {
+    id: "worker-retry",
+    kind: "worker",
+    status: "Idle",
+    ownerId: owner.id,
+  } as unknown as Agent;
+  const project = { ...makeProject("main"), agents: [owner, worker] };
+  const persistedProject = {
+    ...makePersistedProject("main"),
+    owners: [
+      {
+        id: owner.id,
+        clientCreateOwnerId: "create-owner-retry",
+        name: owner.name,
+        prompt: owner.prompt,
+        branch: owner.branch!,
+        worktreePath: owner.worktreePath!,
+        threadId: owner.threadId!,
+      } as PersistedOwnerV1,
+    ],
+    workers: [{ id: worker.id } as PersistedWorkerV1],
+  };
+  const coordinator = new Coordinator({
+    persistedStateWriter: async () => undefined,
+  });
+  installState(coordinator, project, persistedProject);
+  const lifecycle = (
+    coordinator as unknown as {
+      projectLifecycleController: {
+        resumeOpenPersistedProjects(
+          projects: readonly PersistedProjectV1[],
+        ): Promise<void>;
+        resumeProjectOwners(
+          projectId: string,
+          project: PersistedProjectV1,
+          options?: unknown,
+        ): Promise<void>;
+        resumeProjectWorkers(
+          projectId: string,
+          project: PersistedProjectV1,
+          options?: unknown,
+        ): Promise<void>;
+      };
+    }
+  ).projectLifecycleController;
+  const resumeOwners = vi
+    .spyOn(lifecycle, "resumeProjectOwners")
+    .mockResolvedValue(undefined);
+  const resumeWorkers = vi
+    .spyOn(lifecycle, "resumeProjectWorkers")
+    .mockResolvedValue(undefined);
+
+  await lifecycle.resumeOpenPersistedProjects([persistedProject]);
+  expect(resumeOwners).not.toHaveBeenCalled();
+  expect(resumeWorkers).not.toHaveBeenCalled();
+  await rm(join(repoRoot, "source-dirty.txt"));
+
+  await coordinator.setProjectDefaultBranch("project-default", "main");
+  await coordinator.setProjectDefaultBranch("project-default", "main");
+
+  expect(resumeOwners).toHaveBeenCalledTimes(1);
+  expect(resumeWorkers).toHaveBeenCalledTimes(1);
+});

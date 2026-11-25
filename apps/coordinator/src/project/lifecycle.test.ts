@@ -1,0 +1,172 @@
+import type { PersistedProjectV1 } from "@ownerflow/shared";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { afterEach, expect, test, vi } from "vitest";
+import {
+  ProjectLifecycleController,
+  type ProjectLifecycleControllerHost,
+} from "./lifecycle";
+
+let tempRoot: string;
+
+afterEach(async () => {
+  if (tempRoot) await rm(tempRoot, { recursive: true, force: true });
+});
+
+test("resumes sessions skipped by a failed default-branch restore exactly once", async () => {
+  const project = {
+    id: "project-retry",
+    open: true,
+    owners: [{ id: "owner-retry" }],
+    workers: [{ id: "worker-retry" }],
+  } as unknown as PersistedProjectV1;
+  const ensureProjectDefaultBranch = vi
+    .fn<(projectId: string) => Promise<boolean>>()
+    .mockResolvedValueOnce(false)
+    .mockResolvedValue(true);
+  const resumeOwnerThread = vi.fn(async () => undefined);
+  const resumeWorkerThread = vi.fn(async () => undefined);
+  const host = {
+    ensureProjectDefaultBranch,
+    getPersistedProject: () => project,
+    resumeOwnerThread,
+    resumeWorkerThread,
+    isShuttingDown: () => false,
+  } as unknown as ProjectLifecycleControllerHost;
+  const lifecycle = new ProjectLifecycleController(host);
+
+  await lifecycle.resumeOpenPersistedProjects([project]);
+  expect(resumeOwnerThread).not.toHaveBeenCalled();
+  expect(resumeWorkerThread).not.toHaveBeenCalled();
+
+  await ensureProjectDefaultBranch(project.id);
+  await Promise.all([
+    lifecycle.resumeSkippedProjectSessions(project.id),
+    lifecycle.resumeSkippedProjectSessions(project.id),
+    lifecycle.resumeSkippedProjectSessions(project.id),
+  ]);
+
+  expect(resumeOwnerThread).toHaveBeenCalledTimes(1);
+  expect(resumeWorkerThread).toHaveBeenCalledTimes(1);
+  expect(resumeOwnerThread).toHaveBeenCalledWith(
+    project.id,
+    project.owners[0],
+    {
+      throwOnFailure: false,
+      clearRuntimeRecovery: true,
+      forceRecovery: true,
+    },
+  );
+  expect(resumeWorkerThread).toHaveBeenCalledWith(
+    project.id,
+    project.workers?.[0],
+    {
+      throwOnFailure: false,
+      forceRecovery: true,
+      coldStart: true,
+    },
+  );
+});
+
+test("reimporting an already-open project resumes sessions skipped by a failed restore once", async () => {
+  tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-lifecycle-import-"));
+  const repoRoot = join(tempRoot, "repo");
+  await mkdir(repoRoot);
+  const git = (args: string[]) =>
+    execFileSync("git", args, { cwd: repoRoot, encoding: "utf8" }).trim();
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "OwnerFlow Test"]);
+  git(["config", "user.email", "ownerflow-test@example.invalid"]);
+  await writeFile(join(repoRoot, "base.txt"), "base\n");
+  git(["add", "base.txt"]);
+  git(["commit", "-m", "base"]);
+  const canonicalRoot = git(["rev-parse", "--show-toplevel"]);
+  const commonDir = git(["rev-parse", "--git-common-dir"]);
+  const absoluteCommonDir = commonDir.startsWith("/")
+    ? commonDir
+    : join(repoRoot, commonDir);
+  const owner = {
+    id: "owner-import-retry",
+    clientCreateOwnerId: "create-owner-import-retry",
+    name: "Backend Owner",
+    prompt: "prompt",
+    branch: "owner/retry",
+    worktreePath: join(tempRoot, "owner"),
+    threadId: "thread-owner-import-retry",
+  } as PersistedProjectV1["owners"][number];
+  const worker = {
+    id: "worker-import-retry",
+    ownerId: owner.id,
+    clientCreateWorkerId: "create-worker-import-retry",
+    name: "Review Worker",
+    task: "Review the changes",
+    prompt: "prompt",
+    presetId: "reviewer",
+    model: "gpt-6.1-sol",
+    threadId: "thread-worker-import-retry",
+    workspaceAccess: "read-only",
+    status: "Idle",
+    createdAt: new Date(0).toISOString(),
+  } as unknown as NonNullable<PersistedProjectV1["workers"]>[number];
+  const persistedProject = {
+    id: "project-import-retry",
+    name: "Imported project",
+    repoRoot: canonicalRoot,
+    gitCommonDir: absoluteCommonDir,
+    open: true,
+    defaultBranch: "main",
+    importedAt: new Date(0).toISOString(),
+    trust: "trusted",
+    owners: [owner],
+    workers: [worker],
+  } as PersistedProjectV1;
+  const project = {
+    id: persistedProject.id,
+    open: true,
+  } as import("@ownerflow/shared").Project;
+  let restoreReady = false;
+  const resumeOwnerThread = vi.fn(async () => undefined);
+  const resumeWorkerThread = vi.fn(async () => undefined);
+  const host = {
+    getProject: () => project,
+    getPersistedProject: () => persistedProject,
+    findPersistedProjectByCanonicalRoot: () => persistedProject,
+    hasPersistedProjectName: () => false,
+    acquireAppServer: async () => ({
+      request: async (method: string) =>
+        method === "config/read"
+          ? {
+              config: {
+                projects: { [canonicalRoot]: { trust_level: "trusted" } },
+              },
+            }
+          : {},
+    }),
+    ensureProjectDefaultBranch: async () => restoreReady,
+    resumeOwnerThread,
+    resumeWorkerThread,
+    isShuttingDown: () => false,
+    now: () => new Date(),
+    log: async () => undefined,
+  } as unknown as ProjectLifecycleControllerHost;
+  const lifecycle = new ProjectLifecycleController(host);
+
+  await lifecycle.resumeOpenPersistedProjects([persistedProject]);
+  expect(resumeOwnerThread).not.toHaveBeenCalled();
+  expect(resumeWorkerThread).not.toHaveBeenCalled();
+  restoreReady = true;
+
+  const imported = await lifecycle.importProject({
+    repoPath: repoRoot,
+    projectName: persistedProject.name,
+    canonicalRoot,
+    expectedHead: git(["rev-parse", "HEAD"]),
+  });
+  expect(imported.project.id).toBe(persistedProject.id);
+  await lifecycle.resumeSkippedProjectSessions(persistedProject.id);
+
+  expect(resumeOwnerThread).toHaveBeenCalledTimes(1);
+  expect(resumeWorkerThread).toHaveBeenCalledTimes(1);
+});

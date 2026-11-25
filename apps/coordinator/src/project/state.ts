@@ -186,6 +186,7 @@ export function createLiveProject(
   gitCommonDir: string,
   baseCommit: string | null,
   importedAt: string,
+  defaultBranch?: string,
 ): Project {
   return {
     id,
@@ -202,6 +203,7 @@ export function createLiveProject(
     ownerRequests: [],
     retainedWorktrees: [],
     artifactStorage: { mode: "app-data" },
+    ...(defaultBranch ? { defaultBranch } : {}),
     gitCommonDir,
     ...(baseCommit === null
       ? {}
@@ -263,6 +265,9 @@ export function createLiveProjectSkeleton(
     ...(project.developmentStage === undefined
       ? {}
       : { developmentStage: project.developmentStage }),
+    ...(project.defaultBranch === undefined
+      ? {}
+      : { defaultBranch: project.defaultBranch }),
     gitCommonDir: project.gitCommonDir,
     baseCommit: project.baseCommit,
     shortCommit: project.baseCommit?.slice(0, 7),

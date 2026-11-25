@@ -26,6 +26,7 @@ export interface OwnerSyncSnapshot {
   readonly threadId: string;
   readonly repoRoot: string;
   readonly gitCommonDir: string;
+  readonly defaultBranch?: string;
   readonly ownerWorktreePath: string;
   readonly ownerBranch: string;
 }
@@ -57,6 +58,7 @@ export interface ProjectGitMemoryControllerHost {
 
   assertRuntimeAcceptingRequests(): void;
   assertProjectLifecycleAllowsMutation(projectId: string): void;
+  acquireProjectSourceMutation(projectId: string): Promise<() => void>;
   beginProjectOperation(projectId: string): ProjectOperationHandle;
   finishProjectOperation(handle: ProjectOperationHandle): void;
   hasOtherProjectOperations(
@@ -211,41 +213,52 @@ export class ProjectGitMemoryController {
       const snapshot = this.host.getOwnerSyncSnapshot(projectId, ownerId);
       return this.finalizeOwnerSyncResult(snapshot, blocked(readiness.message));
     }
-    if (this.host.hasOtherProjectOperations(projectId)) {
-      const snapshot = this.host.getOwnerSyncSnapshot(projectId, ownerId);
-      return this.finalizeOwnerSyncResult(
-        snapshot,
-        blocked("Project operation is already in progress"),
-      );
-    }
-
-    const projectOperation = this.host.beginProjectOperation(projectId);
-    let snapshot: OwnerSyncSnapshot | undefined;
-    let result: OwnerSyncResult;
+    const releaseSourceMutation =
+      await this.host.acquireProjectSourceMutation(projectId);
     try {
-      this.host.assertProjectLifecycleAllowsMutation(projectId);
-      snapshot = this.host.getOwnerSyncSnapshot(projectId, ownerId);
-      if (!snapshot) {
-        throw new Error("Owner is no longer available");
+      if (this.host.hasOtherProjectOperations(projectId)) {
+        const snapshot = this.host.getOwnerSyncSnapshot(projectId, ownerId);
+        return await this.finalizeOwnerSyncResult(
+          snapshot,
+          blocked("Project operation is already in progress"),
+        );
       }
-      result = await syncOwnerToSourceGit({
-        repoRoot: snapshot.repoRoot,
-        gitCommonDir: snapshot.gitCommonDir,
-        ownerWorktreePath: snapshot.ownerWorktreePath,
-        ownerBranch: snapshot.ownerBranch,
-      });
-    } catch (error) {
-      result = {
-        status: "failed",
-        operation: "sync_owner_to_source",
-        message: formatGitError(error, "Owner synchronization failed"),
-      };
-    }
+      const projectOperation = this.host.beginProjectOperation(projectId);
+      let snapshot: OwnerSyncSnapshot | undefined;
+      let result: OwnerSyncResult;
+      try {
+        this.host.assertProjectLifecycleAllowsMutation(projectId);
+        snapshot = this.host.getOwnerSyncSnapshot(projectId, ownerId);
+        if (!snapshot) {
+          throw new Error("Owner is no longer available");
+        }
+        if (!snapshot.defaultBranch) {
+          throw new Error(
+            "Project default branch is not initialized; reopen the project before syncing",
+          );
+        }
+        result = await syncOwnerToSourceGit({
+          repoRoot: snapshot.repoRoot,
+          gitCommonDir: snapshot.gitCommonDir,
+          defaultBranch: snapshot.defaultBranch,
+          ownerWorktreePath: snapshot.ownerWorktreePath,
+          ownerBranch: snapshot.ownerBranch,
+        });
+      } catch (error) {
+        result = {
+          status: "failed",
+          operation: "sync_owner_to_source",
+          message: formatGitError(error, "Owner synchronization failed"),
+        };
+      }
 
-    try {
-      return await this.finalizeOwnerSyncResult(snapshot, result);
+      try {
+        return await this.finalizeOwnerSyncResult(snapshot, result);
+      } finally {
+        this.host.finishProjectOperation(projectOperation);
+      }
     } finally {
-      this.host.finishProjectOperation(projectOperation);
+      releaseSourceMutation();
     }
   }
 

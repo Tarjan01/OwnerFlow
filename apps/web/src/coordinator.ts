@@ -26,6 +26,11 @@ import type {
   ProjectResourceConfirmationRequiredResponse,
   ProjectResourceListingResponse,
   ProjectDevelopmentStage,
+  ProjectGitBranchesResponse,
+  UpdateProjectDefaultBranchResponse,
+  OwnerDiffPreviewResponse,
+  MergeOwnerToDefaultBranchRequest,
+  MergeOwnerToDefaultBranchResponse,
   UpdateProjectDevelopmentStageResponse,
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
@@ -649,6 +654,55 @@ export async function updateProjectDevelopmentStage(
     "/api/projects/" + encodeURIComponent(projectId) + "/development-stage",
     { developmentStage },
     "PUT",
+  );
+}
+
+export async function fetchProjectGitBranches(
+  projectId: string,
+): ApiResult<ProjectGitBranchesResponse> {
+  return getJson<ProjectGitBranchesResponse>(
+    "/api/projects/" + encodeURIComponent(projectId) + "/git/branches",
+    "Failed to load local branches",
+  );
+}
+
+export async function updateProjectDefaultBranch(
+  projectId: string,
+  defaultBranch: string,
+): ApiResult<UpdateProjectDefaultBranchResponse> {
+  return requestJson<UpdateProjectDefaultBranchResponse>(
+    "/api/projects/" + encodeURIComponent(projectId) + "/git/default-branch",
+    { defaultBranch },
+    "PUT",
+  );
+}
+
+export async function fetchOwnerDiffPreview(
+  projectId: string,
+  ownerId: string,
+): ApiResult<OwnerDiffPreviewResponse> {
+  return getJson<OwnerDiffPreviewResponse>(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/git/owners/" +
+      encodeURIComponent(ownerId) +
+      "/diff",
+    "Failed to load Owner diff",
+  );
+}
+
+export async function mergeOwnerToDefaultBranch(
+  projectId: string,
+  ownerId: string,
+  request: MergeOwnerToDefaultBranchRequest,
+): ApiResult<MergeOwnerToDefaultBranchResponse> {
+  return requestJson<MergeOwnerToDefaultBranchResponse>(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/git/owners/" +
+      encodeURIComponent(ownerId) +
+      "/merge",
+    request,
   );
 }
 

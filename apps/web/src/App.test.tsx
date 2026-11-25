@@ -76,6 +76,10 @@ vi.mock("./coordinator", () => ({
   fetchProjectArtifacts: vi.fn(),
   fetchProjectResourceListing: vi.fn(),
   fetchProjectResourceContent: vi.fn(),
+  fetchProjectGitBranches: vi.fn(),
+  updateProjectDefaultBranch: vi.fn(),
+  fetchOwnerDiffPreview: vi.fn(),
+  mergeOwnerToDefaultBranch: vi.fn(),
   updateProjectDevelopmentStage: vi.fn(),
   updateAutomaticCommandApproval: vi.fn(),
   reportWorkerApprovalRender: vi.fn(),
@@ -283,6 +287,8 @@ function createBlankLiveProject(overrides: Partial<Project> = {}): Project {
     importedAt: overrides.importedAt ?? "2026-08-18T00:00:00.000Z",
     trust: overrides.trust ?? "trusted",
     gitStatus: overrides.gitStatus,
+    defaultBranch: overrides.defaultBranch,
+    defaultBranchError: overrides.defaultBranchError,
     ...(overrides.open === undefined ? {} : { open: overrides.open }),
     retainedWorktrees: overrides.retainedWorktrees,
   };
@@ -343,6 +349,8 @@ function createLiveProjectWithOwner(
     importedAt: overrides.importedAt ?? "2026-08-18T00:00:00.000Z",
     trust: overrides.trust ?? "trusted",
     gitStatus: overrides.gitStatus,
+    defaultBranch: overrides.defaultBranch,
+    defaultBranchError: overrides.defaultBranchError,
     ...(overrides.open === undefined ? {} : { open: overrides.open }),
     retainedWorktrees: overrides.retainedWorktrees,
   };
@@ -889,6 +897,30 @@ beforeEach(() => {
   });
   updateProjectDevelopmentStageMock.mockResolvedValue({
     developmentStage: null,
+  });
+  fetchProjectGitBranchesMock.mockResolvedValue({
+    branches: ["main", "release/next"],
+    defaultBranch: "main",
+  });
+  updateProjectDefaultBranchMock.mockResolvedValue({
+    defaultBranch: "release/next",
+  });
+  fetchOwnerDiffPreviewMock.mockResolvedValue({
+    targetBranch: "main",
+    targetHead: "1111111111111111111111111111111111111111",
+    ownerHead: "2222222222222222222222222222222222222222",
+    sourceClean: true,
+    ownerClean: true,
+    targetInOwnerHistory: true,
+    mergeReady: true,
+    reviewId: "review-clean-1",
+    diff: "diff --git a/file.txt b/file.txt\n+owner change\n",
+  });
+  mergeOwnerToDefaultBranchMock.mockResolvedValue({
+    targetBranch: "main",
+    targetHead: "2222222222222222222222222222222222222222",
+    ownerHead: "2222222222222222222222222222222222222222",
+    merged: true,
   });
   reportWorkerApprovalRenderMock.mockResolvedValue(undefined);
   fetchArtifactMock.mockResolvedValue({
@@ -4463,6 +4495,390 @@ describe("OwnerFlow live shell", () => {
       runtime: { status: "ready", message: "Coordinator ready" },
     });
     expect(gitStatus.querySelector("details")).toHaveAttribute("open");
+  });
+
+  test("selects a local project default branch through project settings", async () => {
+    const user = userEvent.setup();
+    const project = createBlankLiveProject({ defaultBranch: "main" });
+    currentEnvelope = createEnvelope([project], project.id);
+
+    render(<App />);
+
+    await user.click(
+      await screen.findByRole("heading", { name: "Project settings" }),
+    );
+    const branchSelect = await screen.findByRole("combobox", {
+      name: "Default target branch",
+    });
+    await waitFor(() => {
+      expect(fetchProjectGitBranchesMock).toHaveBeenCalledWith(project.id);
+      expect(
+        within(branchSelect).getByRole("option", { name: "release/next" }),
+      ).toBeInTheDocument();
+    });
+    await user.selectOptions(branchSelect, "release/next");
+
+    await waitFor(() =>
+      expect(updateProjectDefaultBranchMock).toHaveBeenCalledWith(
+        project.id,
+        "release/next",
+      ),
+    );
+  });
+
+  test("refreshes local branch choices when project settings reopen and retry", async () => {
+    const user = userEvent.setup();
+    fetchProjectGitBranchesMock
+      .mockResolvedValueOnce({
+        branches: ["main", "release/old"],
+        defaultBranch: "main",
+      })
+      .mockResolvedValueOnce({
+        branches: ["main", "release/opened"],
+        defaultBranch: "main",
+      })
+      .mockResolvedValueOnce({
+        branches: ["main", "release/retry"],
+        defaultBranch: "main",
+      });
+    const project = createLiveProjectWithOwner({
+      defaultBranch: "main",
+      defaultBranchError: "Saved branch could not be restored",
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    render(<App />);
+
+    await waitFor(() =>
+      expect(fetchProjectGitBranchesMock).toHaveBeenCalledTimes(1),
+    );
+    await user.click(
+      await screen.findByRole("heading", { name: "Project settings" }),
+    );
+    const branchSelect = await screen.findByRole("combobox", {
+      name: "Default target branch",
+    });
+    await waitFor(() =>
+      expect(
+        within(branchSelect).getByRole("option", { name: "release/opened" }),
+      ).toBeInTheDocument(),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Retry checkout" }));
+    await waitFor(() => {
+      expect(fetchProjectGitBranchesMock).toHaveBeenCalledTimes(3);
+      expect(updateProjectDefaultBranchMock).toHaveBeenCalledWith(
+        project.id,
+        "main",
+      );
+    });
+    await waitFor(() =>
+      expect(
+        within(branchSelect).getByRole("option", { name: "release/retry" }),
+      ).toBeInTheDocument(),
+    );
+  });
+
+  test("previews a clean Owner diff and submits its reviewed branch and HEADs", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner({
+      defaultBranch: "main",
+      gitStatus: {
+        path: "/work/repos/live-repo",
+        availability: "available",
+        branch: "main",
+        currentHead: "1111111111111111111111111111111111111111",
+        shortHead: "1111111",
+        clean: true,
+        changedPaths: [],
+      },
+      owner: createOwnerAgent({
+        status: "Idle",
+        worktreeStatus: {
+          path: "/tmp/ownerflow/worktree",
+          availability: "available",
+          branch: "owner/frontend-owner-1234",
+          currentHead: "2222222222222222222222222222222222222222",
+          shortHead: "2222222",
+          clean: true,
+          changedPaths: [],
+        },
+      }),
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
+    const inspector = await screen.findByRole("dialog", {
+      name: "Agent Inspector",
+    });
+    const gitStatus = within(inspector).getByRole("region", {
+      name: "Git status",
+    });
+    await user.click(within(gitStatus).getByText("Git status"));
+    await user.click(
+      within(gitStatus).getByRole("button", { name: "Preview Diff" }),
+    );
+
+    expect(await within(gitStatus).findByText(/Review ready/)).toBeVisible();
+    expect(gitStatus).toHaveTextContent("owner change");
+    await user.click(
+      within(gitStatus).getByRole("button", { name: "Merge into main" }),
+    );
+
+    await waitFor(() =>
+      expect(mergeOwnerToDefaultBranchMock).toHaveBeenCalledWith(
+        project.id,
+        "owner-1",
+        {
+          reviewId: "review-clean-1",
+          targetBranch: "main",
+          reviewedTargetHead: "1111111111111111111111111111111111111111",
+          reviewedOwnerHead: "2222222222222222222222222222222222222222",
+        },
+      ),
+    );
+    expect(await within(gitStatus).findByRole("status")).toHaveTextContent(
+      "Owner changes merged into main",
+    );
+  });
+
+  test("discards a late Owner diff response after checkout state changes", async () => {
+    const user = userEvent.setup();
+    const deferred =
+      createDeferred<
+        Awaited<ReturnType<typeof coordinator.fetchOwnerDiffPreview>>
+      >();
+    fetchOwnerDiffPreviewMock.mockReturnValueOnce(deferred.promise);
+    const project = createLiveProjectWithOwner({
+      defaultBranch: "main",
+      gitStatus: {
+        path: "/work/repos/live-repo",
+        availability: "available",
+        branch: "main",
+        currentHead: "1111111111111111111111111111111111111111",
+        shortHead: "1111111",
+        clean: true,
+        changedPaths: [],
+      },
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    render(<App />);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
+    const inspector = await screen.findByRole("dialog", {
+      name: "Agent Inspector",
+    });
+    const gitStatus = within(inspector).getByRole("region", {
+      name: "Git status",
+    });
+    await user.click(within(gitStatus).getByText("Git status"));
+    await user.click(
+      within(gitStatus).getByRole("button", { name: "Preview Diff" }),
+    );
+    expect(within(gitStatus).getByText("Loading raw Diff...")).toBeVisible();
+    await emitEvent({
+      revision: 2,
+      type: "project.upserted",
+      project: {
+        ...project,
+        gitStatus: {
+          ...project.gitStatus!,
+          currentHead: "3333333333333333333333333333333333333333",
+          shortHead: "3333333",
+        },
+      },
+    });
+    await act(async () => {
+      deferred.resolve({
+        targetBranch: "main",
+        targetHead: "1111111111111111111111111111111111111111",
+        ownerHead: "2222222222222222222222222222222222222222",
+        sourceClean: true,
+        ownerClean: true,
+        targetInOwnerHistory: true,
+        mergeReady: true,
+        reviewId: "late-review",
+        diff: "obsolete preview content",
+      });
+      await deferred.promise;
+    });
+
+    expect(gitStatus).not.toHaveTextContent("obsolete preview content");
+    expect(
+      within(gitStatus).queryByRole("button", { name: "Merge into main" }),
+    ).not.toBeInTheDocument();
+  });
+
+  test("discards a late Owner diff response after dirty paths change", async () => {
+    const user = userEvent.setup();
+    const deferred =
+      createDeferred<
+        Awaited<ReturnType<typeof coordinator.fetchOwnerDiffPreview>>
+      >();
+    fetchOwnerDiffPreviewMock.mockReturnValueOnce(deferred.promise);
+    const project = createLiveProjectWithOwner({
+      defaultBranch: "main",
+      gitStatus: {
+        path: "/work/repos/live-repo",
+        availability: "available",
+        branch: "main",
+        currentHead: "1111111111111111111111111111111111111111",
+        shortHead: "1111111",
+        clean: false,
+        changedPaths: ["?? first.txt"],
+      },
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    render(<App />);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
+    const inspector = await screen.findByRole("dialog", {
+      name: "Agent Inspector",
+    });
+    const gitStatus = within(inspector).getByRole("region", {
+      name: "Git status",
+    });
+    await user.click(within(gitStatus).getByText("Git status"));
+    await user.click(
+      within(gitStatus).getByRole("button", { name: "Preview Diff" }),
+    );
+    expect(within(gitStatus).getByText("Loading raw Diff...")).toBeVisible();
+    await emitEvent({
+      revision: 2,
+      type: "project.upserted",
+      project: {
+        ...project,
+        gitStatus: {
+          ...project.gitStatus!,
+          changedPaths: ["?? second.txt"],
+        },
+      },
+    });
+    await act(async () => {
+      deferred.resolve({
+        targetBranch: "main",
+        targetHead: "1111111111111111111111111111111111111111",
+        ownerHead: "2222222222222222222222222222222222222222",
+        sourceClean: false,
+        ownerClean: true,
+        targetInOwnerHistory: true,
+        mergeReady: false,
+        blockedReason: "Source checkout has changes",
+        diff: "obsolete dirty preview content",
+      });
+      await deferred.promise;
+    });
+
+    expect(gitStatus).not.toHaveTextContent("obsolete dirty preview content");
+    expect(
+      within(gitStatus).queryByRole("button", { name: "Merge into main" }),
+    ).not.toBeInTheDocument();
+  });
+
+  test("does not offer merge for a dirty diff preview", async () => {
+    const user = userEvent.setup();
+    fetchOwnerDiffPreviewMock.mockResolvedValueOnce({
+      targetBranch: "main",
+      targetHead: "1111111111111111111111111111111111111111",
+      ownerHead: "2222222222222222222222222222222222222222",
+      sourceClean: true,
+      ownerClean: false,
+      targetInOwnerHistory: true,
+      mergeReady: false,
+      blockedReason:
+        "Owner worktree has changes; commit or clean it, then preview again",
+      diff: "uncommitted change",
+    });
+    const project = createLiveProjectWithOwner({
+      defaultBranch: "main",
+      gitStatus: {
+        path: "/work/repos/live-repo",
+        availability: "available",
+        branch: "main",
+        currentHead: "1111111111111111111111111111111111111111",
+        shortHead: "1111111",
+        clean: true,
+        changedPaths: [],
+      },
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
+    const inspector = await screen.findByRole("dialog", {
+      name: "Agent Inspector",
+    });
+    const gitStatus = within(inspector).getByRole("region", {
+      name: "Git status",
+    });
+    await user.click(within(gitStatus).getByText("Git status"));
+    await user.click(
+      within(gitStatus).getByRole("button", { name: "Preview Diff" }),
+    );
+    expect(
+      await within(gitStatus).findByText(/Owner worktree has changes/),
+    ).toBeVisible();
+    expect(
+      within(gitStatus).getByRole("button", { name: "Merge into main" }),
+    ).toBeDisabled();
+  });
+
+  test("shows the explicit diff size limit error from the Coordinator", async () => {
+    const user = userEvent.setup();
+    fetchOwnerDiffPreviewMock.mockRejectedValueOnce(
+      new Error("Owner diff exceeds the 32 MiB preview limit"),
+    );
+    const project = createLiveProjectWithOwner({
+      defaultBranch: "main",
+      gitStatus: {
+        path: "/work/repos/live-repo",
+        availability: "available",
+        branch: "main",
+        currentHead: "1111111111111111111111111111111111111111",
+        shortHead: "1111111",
+        clean: true,
+        changedPaths: [],
+      },
+      owner: createOwnerAgent({
+        status: "Idle",
+        worktreeStatus: {
+          path: "/tmp/ownerflow/worktree",
+          availability: "available",
+          branch: "owner/frontend-owner-1234",
+          currentHead: "2222222222222222222222222222222222222222",
+          shortHead: "2222222",
+          clean: true,
+          changedPaths: [],
+        },
+      }),
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    render(<App />);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
+    const inspector = await screen.findByRole("dialog", {
+      name: "Agent Inspector",
+    });
+    const gitStatus = within(inspector).getByRole("region", {
+      name: "Git status",
+    });
+    await user.click(within(gitStatus).getByText("Git status"));
+    await user.click(
+      within(gitStatus).getByRole("button", { name: "Preview Diff" }),
+    );
+
+    expect(await within(gitStatus).findByRole("alert")).toHaveTextContent(
+      "Owner diff exceeds the 32 MiB preview limit",
+    );
   });
 
   test("warns when an Owner worktree changes non-authoritative Project Memory", async () => {

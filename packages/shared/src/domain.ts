@@ -797,6 +797,8 @@ export interface Project {
   workers?: Worker[];
   ownerRequests: OwnerRequest[];
   developmentStage?: ProjectDevelopmentStage | null;
+  defaultBranch?: string;
+  defaultBranchError?: string;
   open?: boolean;
   gitCommonDir?: string;
   baseCommit?: string;

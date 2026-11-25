@@ -204,6 +204,7 @@ export interface PersistedProjectV1 {
   selection?: Selection;
   owners: Array<PersistedOwnerV1>;
   developmentStage?: ProjectDevelopmentStage | null;
+  defaultBranch?: string;
   workers?: Array<PersistedWorkerV1>;
   retainedWorktrees?: Array<PersistedRetainedWorktreeV1>;
   compactionMarkers?: Array<PersistedCompactionMarkerV1>;
