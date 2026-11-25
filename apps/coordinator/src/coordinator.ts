@@ -8787,15 +8787,15 @@ export class Coordinator {
           (turn, index) => getRecord(turn)?.id !== rawTurns[index]?.id,
         )
       ) {
-        throw new Error("Could not verify the retained Owner conversation history");
+        throw new Error(
+          "Could not verify the retained Owner conversation history",
+        );
       }
       const retainedTurnIds = new Set(
-        refreshedTurns
-          .map(getRecord)
-          .flatMap((turn) => {
-            const turnId = getString(turn?.id);
-            return turnId ? [turnId] : [];
-          }),
+        refreshedTurns.map(getRecord).flatMap((turn) => {
+          const turnId = getString(turn?.id);
+          return turnId ? [turnId] : [];
+        }),
       );
       const retainedItemIds = new Set(
         refreshedTurns.flatMap((rawTurn) =>

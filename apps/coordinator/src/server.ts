@@ -782,10 +782,7 @@ function parseSendMessageRequest(value: unknown): SendMessageRequest {
     throw new RequestValidationError("dispatchMode must be queue or steer");
   }
   const inputKind = value.inputKind;
-  if (
-    inputKind !== undefined &&
-    inputKind !== "codex-async-question-reply"
-  ) {
+  if (inputKind !== undefined && inputKind !== "codex-async-question-reply") {
     throw new RequestValidationError(
       "inputKind must be codex-async-question-reply",
     );
@@ -808,10 +805,7 @@ function parseRevertOwnerConversationRequest(
   return {
     conversationId: requireNonEmptyString(value, "conversationId"),
     threadId: requireNonEmptyString(value, "threadId"),
-    clientUserMessageId: requireNonEmptyString(
-      value,
-      "clientUserMessageId",
-    ),
+    clientUserMessageId: requireNonEmptyString(value, "clientUserMessageId"),
   };
 }
 
