@@ -11,8 +11,9 @@ import type {
   PersistedStateV1,
   Project,
 } from "@ownerflow/shared";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { Coordinator } from "../coordinator";
+import { CoordinatorLogger } from "../diagnostics/logger";
 import { inspectRepository } from "../git/repository";
 
 let tempRoot: string;
@@ -214,24 +215,86 @@ test("commits only FlowMemory on the saved default before switching and blocks o
   );
 });
 
-test("migrates a legacy project from the current local branch and persists it", async () => {
+test("recovers a legacy project's Owner history on a dirty current default branch", async () => {
   await createRepo();
+  const ownerWorktreePath = join(tempRoot, "owner");
+  git(["worktree", "add", "-b", "owner/test", ownerWorktreePath, "HEAD"]);
+  await writeFile(join(repoRoot, "source-notes.txt"), "preserve\n");
+  const sourceHead = git(["rev-parse", "HEAD"]);
+  const persistedProject: PersistedProjectV1 = {
+    ...makePersistedProject(),
+    open: true,
+    owners: [
+      {
+        id: "owner-default",
+        clientCreateOwnerId: "create-owner-default",
+        name: "Gameplay Owner",
+        prompt: "prompt",
+        branch: "owner/test",
+        worktreePath: ownerWorktreePath,
+        threadId: "thread-default",
+      },
+    ],
+  };
   let writtenState: PersistedStateV1 | undefined;
   const coordinator = new Coordinator({
+    logger: new CoordinatorLogger({ writeLine: async () => {} }),
+    persistedStateReader: async () => ({
+      version: 1,
+      projects: [persistedProject],
+    }),
     persistedStateWriter: async (state) => {
       writtenState = state;
     },
+    createAppServer: () => ({
+      initialize: async () => ({}),
+      async request<T = unknown>(method: string): Promise<T> {
+        if (method === "account/read")
+          return { account: { type: "apiKey" } } as T;
+        if (method === "model/list") return { data: [] } as T;
+        if (method !== "thread/resume")
+          throw new Error("Unexpected request: " + method);
+        return {
+          thread: {
+            id: "thread-default",
+            status: { type: "idle" },
+            turns: [
+              {
+                id: "turn-before-restart",
+                status: "completed",
+                items: [
+                  {
+                    id: "message-before-restart",
+                    type: "agentMessage",
+                    text: "Saved reply",
+                  },
+                ],
+              },
+            ],
+          },
+        } as T;
+      },
+      notify: async () => {},
+      respond: async () => {},
+      reject: async () => {},
+      stop: () => {},
+    }),
   });
-  installState(coordinator, makeProject(), makePersistedProject());
-  const runtime = coordinator as unknown as {
-    ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
-  };
+  onTestFinished(() => coordinator.shutdown());
 
-  await expect(
-    runtime.ensureProjectDefaultBranch("project-default"),
-  ).resolves.toBe(true);
+  await coordinator.start();
+  const project = coordinator.snapshot().projects[0];
+  expect(project?.conversations[0]?.messages).toMatchObject([
+    { id: "message-before-restart", body: "Saved reply" },
+  ]);
   expect(writtenState?.projects[0]?.defaultBranch).toBe("main");
-  expect(coordinator.snapshot().projects[0]?.defaultBranch).toBe("main");
+  expect(project?.defaultBranch).toBe("main");
+  expect(project?.defaultBranchError).toBeUndefined();
+  expect(git(["rev-parse", "HEAD"])).toBe(sourceHead);
+  expect(git(["status", "--short"])).toBe("?? source-notes.txt\n");
+  expect(await readFile(join(repoRoot, "source-notes.txt"), "utf8")).toBe(
+    "preserve\n",
+  );
 });
 
 test("restores a saved local branch from a clean detached source checkout", async () => {

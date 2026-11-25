@@ -7058,23 +7058,24 @@ export class Coordinator {
         );
       }
 
-      if (
-        inspection.currentBranch !== defaultBranch &&
-        project.agents.some(
-          (agent) => agent.kind === "owner" && isOwnerTurnBusy(agent),
-        )
-      ) {
-        throw new GitError(
-          "Wait for all Owners to finish before restoring the project default branch",
-        );
+      if (inspection.currentBranch !== defaultBranch) {
+        if (
+          project.agents.some(
+            (agent) => agent.kind === "owner" && isOwnerTurnBusy(agent),
+          )
+        ) {
+          throw new GitError(
+            "Wait for all Owners to finish before restoring the project default branch",
+          );
+        }
+        await switchProjectSourceBranch({
+          repoRoot: project.repoPath,
+          gitCommonDir: project.gitCommonDir ?? "",
+          previousDefaultBranch: defaultBranch,
+          targetBranch: defaultBranch,
+        });
       }
 
-      await switchProjectSourceBranch({
-        repoRoot: project.repoPath,
-        gitCommonDir: project.gitCommonDir ?? "",
-        previousDefaultBranch: persistedProject.defaultBranch ?? defaultBranch,
-        targetBranch: defaultBranch,
-      });
       if (persistedProject.defaultBranch === undefined) {
         await this.persistStateUpdate((state) => ({
           ...state,
