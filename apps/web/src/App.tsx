@@ -28,6 +28,10 @@ import { ArtifactPreview } from "./components/preview/ArtifactPreview";
 import { MemoryPreview } from "./components/preview/MemoryPreview";
 import { ProjectResourcePreview } from "./components/preview/ProjectResourcePreview";
 import { ContextInspector } from "./components/ContextInspector";
+import {
+  OwnerDiffReviewPanel,
+  type DiffReviewTarget,
+} from "./components/git/OwnerDiffReviewPanel";
 import { SystemSettingsPane } from "./components/SystemSettingsPane";
 import { createClientId } from "./clientIds";
 import {
@@ -1128,8 +1132,11 @@ function App({ demoMode = false }: AppProps) {
     fixtureState.activeProjectId,
   );
   const [selectedView, setSelectedView] = useState<
-    "project" | "temporary" | "settings"
+    "project" | "temporary" | "settings" | "diff-review"
   >("project");
+  const [diffReviewTarget, setDiffReviewTarget] =
+    useState<DiffReviewTarget | null>(null);
+  const diffReviewRequestId = useRef(0);
   const [selectedTemporarySessionId, setSelectedTemporarySessionId] = useState<
     string | null
   >(null);
@@ -1543,7 +1550,11 @@ function App({ demoMode = false }: AppProps) {
     }
 
     if (projects.length === 0 && openTemporarySessions.length > 0) {
-      if (selectedView !== "temporary" && !hasUserSelectedProject.current) {
+      if (
+        selectedView !== "temporary" &&
+        selectedView !== "diff-review" &&
+        !hasUserSelectedProject.current
+      ) {
         setSelectedTemporarySessionId(openTemporarySessions[0]?.id ?? null);
         setSelectedView("temporary");
       }
@@ -1554,7 +1565,7 @@ function App({ demoMode = false }: AppProps) {
     }
 
     if (projects.length === 0 && openTemporarySessions.length === 0) {
-      if (selectedView !== "settings") {
+      if (selectedView !== "settings" && selectedView !== "diff-review") {
         setSelectedView("settings");
       }
       if (selectedProjectId) {
@@ -1566,6 +1577,7 @@ function App({ demoMode = false }: AppProps) {
     if (
       selectedView === "temporary" ||
       selectedView === "settings" ||
+      selectedView === "diff-review" ||
       projects.some((project) => project.id === selectedProjectId)
     ) {
       return;
@@ -1601,6 +1613,14 @@ function App({ demoMode = false }: AppProps) {
         : undefined,
     [projects, selectedProjectId, selectedView],
   );
+  const diffReviewProject = diffReviewTarget
+    ? projects.find((project) => project.id === diffReviewTarget.projectId)
+    : undefined;
+  const diffReviewOwner = diffReviewTarget
+    ? diffReviewProject?.agents.find(
+        (agent) => agent.id === diffReviewTarget.ownerId,
+      )
+    : undefined;
 
   const refreshProjectArtifacts = useCallback(async (projectId: string) => {
     setArtifactDataByProjectId((current) => ({
@@ -2953,6 +2973,54 @@ function App({ demoMode = false }: AppProps) {
     setMobileScreen("content");
   };
 
+  const openDiffReview = (projectId: string, ownerId: string) => {
+    const project = projects.find((candidate) => candidate.id === projectId);
+    const owner = project?.agents.find((candidate) => candidate.id === ownerId);
+    if (!project || owner?.kind !== "owner") {
+      return;
+    }
+    diffReviewRequestId.current += 1;
+    setDiffReviewTarget({
+      projectId,
+      ownerId,
+      requestId: diffReviewRequestId.current,
+    });
+    setSelectedProjectId(projectId);
+    dispatch({ type: "setActiveProject", projectId });
+    setContextInspectorTarget(null);
+    setSelectedTemporarySessionId(null);
+    setSelectedArtifact(null);
+    setSelectedResource(null);
+    setMemoryPreviewDocumentId(null);
+    setSelectedView("diff-review");
+    setMobileScreen("content");
+  };
+
+  const selectDiffReview = () => {
+    if (!diffReviewTarget) {
+      return;
+    }
+    setContextInspectorTarget(null);
+    setSelectedView("diff-review");
+    setMobileScreen("content");
+  };
+
+  const closeDiffReview = () => {
+    const targetProject = diffReviewTarget
+      ? projects.find((project) => project.id === diffReviewTarget.projectId)
+      : undefined;
+    const fallbackProject =
+      targetProject ??
+      projects.find((project) => project.id === selectedProjectId) ??
+      projects[0];
+    setDiffReviewTarget(null);
+    if (fallbackProject) {
+      selectProject(fallbackProject.id);
+    } else {
+      selectSettings();
+    }
+  };
+
   const handleCreateTemporarySession = async (
     request: CreateTemporarySessionRequest,
   ) => {
@@ -4108,9 +4176,11 @@ function App({ demoMode = false }: AppProps) {
   const activeTabId =
     selectedView === "settings"
       ? "system-settings"
-      : selectedView === "temporary"
-        ? (activeTemporarySession?.id ?? "")
-        : selectedProjectId;
+      : selectedView === "diff-review"
+        ? "diff-review"
+        : selectedView === "temporary"
+          ? (activeTemporarySession?.id ?? "")
+          : selectedProjectId;
   const targetCompactionPending =
     selectedView === "temporary"
       ? activeTemporarySession?.pendingCompaction === true
@@ -4190,6 +4260,9 @@ function App({ demoMode = false }: AppProps) {
         projects={projects}
         temporarySessions={openTemporarySessions}
         activeTabId={activeTabId}
+        diffReviewOpen={diffReviewTarget !== null}
+        onSelectDiffReview={selectDiffReview}
+        onCloseDiffReview={closeDiffReview}
         onSelectProject={selectProject}
         onCloseProject={handleRequestCloseProject}
         pendingProjectIds={pendingProjectCloses}
@@ -4298,7 +4371,28 @@ function App({ demoMode = false }: AppProps) {
           />
         ) : null}
 
-        {selectedView === "settings" ? (
+        {diffReviewTarget ? (
+          <div
+            className="owner-diff-review-host"
+            hidden={selectedView !== "diff-review"}
+          >
+            <OwnerDiffReviewPanel
+              key={
+                diffReviewTarget.projectId +
+                ":" +
+                diffReviewTarget.ownerId +
+                ":" +
+                diffReviewTarget.requestId
+              }
+              target={diffReviewTarget}
+              project={diffReviewProject}
+              agent={diffReviewOwner}
+              onProjectRefresh={refreshCoordinatorState}
+            />
+          </div>
+        ) : null}
+
+        {selectedView === "diff-review" ? null : selectedView === "settings" ? (
           <SystemSettingsPane
             notificationPermission={notificationPermission}
             onEnableNotifications={() => {
@@ -4593,7 +4687,7 @@ function App({ demoMode = false }: AppProps) {
                 : undefined
             }
             onClose={() => setContextInspectorTarget(null)}
-            onGitStatusRefresh={refreshCoordinatorState}
+            onOpenDiffReview={openDiffReview}
             viewportMode={mobileViewport ? "mobile" : "desktop"}
             desktopWidth={effectiveDesktopPanelWidth}
             desktopMinWidth={effectiveDesktopPanelMinWidth}

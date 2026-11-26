@@ -7,6 +7,9 @@ interface ProjectTabsProps {
   projects: Project[];
   temporarySessions?: TemporarySession[];
   activeTabId: string;
+  diffReviewOpen?: boolean;
+  onSelectDiffReview?: () => void;
+  onCloseDiffReview?: () => void;
   onSelectProject: (projectId: string) => void;
   onCloseProject: (projectId: string) => void;
   pendingProjectIds?: Record<string, boolean>;
@@ -22,6 +25,9 @@ export function ProjectTabs({
   projects,
   temporarySessions = [],
   activeTabId,
+  diffReviewOpen = false,
+  onSelectDiffReview,
+  onCloseDiffReview,
   onSelectProject,
   onCloseProject,
   pendingProjectIds = {},
@@ -103,6 +109,29 @@ export function ProjectTabs({
               </button>
             </div>
           ))}
+        {diffReviewOpen ? (
+          <div className="project-tab-shell" key="diff-review">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTabId === "diff-review"}
+              className="project-tab"
+              data-active={activeTabId === "diff-review"}
+              onClick={onSelectDiffReview}
+            >
+              <span className="project-tab__label">Diff Review</span>
+            </button>
+            <button
+              type="button"
+              className="icon-button project-tab__close"
+              aria-label="Close Diff Review"
+              title="Close Diff Review"
+              onClick={onCloseDiffReview}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        ) : null}
         <button
           type="button"
           role="tab"

@@ -116,11 +116,10 @@ responsible Agent when known, path, operation, and actual outcome. Successful
 source changes are distinguishable from failures and read-only operations.
 Technical transport diagnostics remain available through Context Inspector.
 
-The log covers Memory operations and Owner synchronization recorded by
-OwnerFlow, rather than every filesystem edit performed by a shell or external
-application. Synchronization records include the outcome and available branch,
-HEAD, and Memory-commit metadata. Older records retain only their available
-metadata.
+New records cover Memory operations rather than every filesystem edit
+performed by a shell or external application. Historical Owner synchronization
+records remain readable with their available outcome, branch, HEAD, and
+Memory-commit metadata; OwnerFlow no longer emits new records for that tool.
 
 ## Project Memory
 
@@ -142,17 +141,17 @@ Memory. Useful targets include accepted decisions, expensive code
 understanding, external research conclusions, and unresolved questions.
 
 Memory write authorization, refresh failure behavior, and Git visibility are
-tested before broadening beyond the first live Worker. The local bridge does
-not commit Memory writes immediately. When the Owner calls
-`sync_owner_to_source`, the Coordinator may stage and commit dirty source
-`FlowMemory/` paths together with `OwnerFlow: update Project Memory`; dirty
-source paths outside that directory block the sync. The Owner-triggered commit
-can include preexisting Memory edits because MCP-authored paths are not tracked
-separately yet.
+tested before broadening beyond the first live Worker. Successful Memory
+create, update, and approved delete operations commit dirty source
+`FlowMemory/` paths to the saved default branch with
+`OwnerFlow: update Project Memory`. The source checkout must already be on
+that branch. Git commits only `FlowMemory/`, preserving unrelated staged and
+unstaged source changes, and commit errors return through the Memory operation
+result.
 
 Git-tracked `FlowMemory/` files may also appear as ordinary branch copies in an
-Owner worktree. Those copies are not Project Memory authority and are never
-copied into source `FlowMemory/` by synchronization. Changed branch-local
+Owner worktree. Those copies are not Project Memory authority; Memory MCP reads
+and writes operate directly on the source checkout. Changed branch-local
 Memory paths are explained as neutral information inside the expanded Git
 section; the presentation is not a content-divergence check or evidence that a
 source MCP write failed. The Owner must commit any intended Owner-branch
@@ -201,18 +200,26 @@ remain future work.
 
 The project saves a local default branch. The user reviews the Owner worktree
 diff against that branch and approves integration with the Merge button. The
-Coordinator verifies both checkouts are clean, the reviewed HEADs still match,
+workspace has one Diff review tab. Opening a preview from another Owner updates
+that tab to the newly selected Owner. The first version shows a file list and
+an inline diff with old and new line numbers. The Coordinator verifies both
+checkouts are clean, the reviewed HEADs still match,
 and the target HEAD is an ancestor of the Owner HEAD before running
 `git merge --ff-only`. An Owner with a behind or divergent branch brings the
 target branch into its own worktree, resolves conflicts, and commits there
-before the user reviews a fresh diff. The Owner-only `sync_owner_to_source`
-MCP tool is limited to Project Memory commits.
+before the user reviews a fresh diff. Successful Project Memory mutations
+commit only source `FlowMemory/` changes to the saved default branch.
 
 A project may have multiple independent Owners, each with its own thread,
 branch, and managed worktree. Owner creation can continue an available,
 unassigned retained worktree with a new Owner identity and thread, or create a
 new worktree from the selected default branch's current HEAD. Each Owner has
 its own conversation and review.
+
+Future review assistance can help users assess the scope, purpose, and quality
+of a change. Candidate capabilities include change summaries, data flow
+analysis, and annotations on introduced constants and fallback code. Show
+findings alongside the relevant changes so users can verify them in the diff.
 
 ## Workflow state machine
 

@@ -29,10 +29,10 @@ to the user and never trigger automatic recreation, reset, cleanup, commit, or
 branch changes.
 
 Status is recomputed at runtime hydration, import, Owner creation, terminal turn
-or interrupt boundaries, synchronization, and an explicit browser state
-snapshot refresh. There are no filesystem watchers or polling in this slice, so
-changes made between those lifecycle boundaries may remain stale until the next
-refresh.
+or interrupt boundaries, Memory mutations, branch changes, merges, and an
+explicit browser state snapshot refresh. There are no filesystem watchers or
+polling in this slice, so changes made between those lifecycle boundaries may
+remain stale until the next refresh.
 
 ## Owner lifecycle cleanup
 
@@ -63,12 +63,14 @@ The branch is retained even when its worktree is removed. A removed worktree
 record remains audit-visible. The user can choose an available retained
 checkout or create a new managed worktree.
 
-## Owner audit and source synchronization
+## Owner audit and merge
 
-The Owner commits completed work on its managed branch. The user reviews the
-total diff against the project default branch in the Git panel and clicks
-Merge to approve integration. The preview includes committed, staged,
-unstaged, and unignored untracked changes.
+The Owner commits completed work on its managed branch. Preview Diff in the
+Owner's Git panel opens the workspace's Diff Review tab. Opening a preview from
+another Owner updates the same tab. The user selects a file, reviews its changes
+against the project default branch, and clicks Merge to approve integration.
+The preview includes committed, staged, unstaged, and unignored untracked changes.
+Merge requires a preview the tab can display successfully.
 
 The Coordinator re-inspects the source checkout and Owner worktree for every
 preview and merge. Merge requires the source checkout to be on the selected
@@ -83,14 +85,13 @@ updates the selected branch and its index/worktree together and preserves an
 ignored path that would be overwritten. Configured Git hooks run and their
 failures are returned to the user.
 
-The Owner-only `sync_owner_to_source` MCP tool handles source Project Memory
-only. It may commit dirty paths under source `FlowMemory/` to the selected
-default branch using the stable message `OwnerFlow: update Project Memory`;
-any other dirty source path blocks that commit. It never merges Owner code.
-Owner code remains on its managed branch until a clean frontend review is
-approved and the reviewed target ref is advanced. MCP results include truthful
-bounded Git details in the Owner timeline, Project Activity, and refreshed Git
-status.
+Successful Project Memory create, update, and delete operations commit dirty
+source `FlowMemory/` paths to the saved default branch using the stable message
+`OwnerFlow: update Project Memory`. The source checkout must be on that branch
+before a Memory write starts. Git commits only `FlowMemory/`, preserving
+unrelated staged and unstaged source changes. Commit errors return through the
+Memory operation result. Owner code remains on its managed branch until a clean
+frontend review is approved and the reviewed target ref is advanced.
 
 ## Shared Project Memory
 

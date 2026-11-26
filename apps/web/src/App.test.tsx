@@ -914,7 +914,15 @@ beforeEach(() => {
     targetInOwnerHistory: true,
     mergeReady: true,
     reviewId: "review-clean-1",
-    diff: "diff --git a/file.txt b/file.txt\n+owner change\n",
+    diff: [
+      "diff --git a/file.txt b/file.txt",
+      "index 123..456 100644",
+      "--- a/file.txt",
+      "+++ b/file.txt",
+      "@@ -1 +1 @@",
+      "-before",
+      "+owner change",
+    ].join("\n"),
   });
   mergeOwnerToDefaultBranchMock.mockResolvedValue({
     targetBranch: "main",
@@ -4576,7 +4584,7 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
-  test("previews a clean Owner diff and submits its reviewed branch and HEADs", async () => {
+  test("opens the workspace Diff Review tab and submits its displayed review", async () => {
     const user = userEvent.setup();
     const project = createLiveProjectWithOwner({
       defaultBranch: "main",
@@ -4619,10 +4627,13 @@ describe("OwnerFlow live shell", () => {
       within(gitStatus).getByRole("button", { name: "Preview Diff" }),
     );
 
-    expect(await within(gitStatus).findByText(/Review ready/)).toBeVisible();
-    expect(gitStatus).toHaveTextContent("owner change");
+    const reviewTab = await screen.findByRole("tab", { name: "Diff Review" });
+    expect(reviewTab).toHaveAttribute("aria-selected", "true");
+    const diffReview = screen.getByRole("main", { name: "Diff Review" });
+    expect(await within(diffReview).findByText(/Review ready/)).toBeVisible();
+    expect(diffReview).toHaveTextContent("owner change");
     await user.click(
-      within(gitStatus).getByRole("button", { name: "Merge into main" }),
+      within(diffReview).getByRole("button", { name: "Merge into main" }),
     );
 
     await waitFor(() =>
@@ -4637,12 +4648,173 @@ describe("OwnerFlow live shell", () => {
         },
       ),
     );
-    expect(await within(gitStatus).findByRole("status")).toHaveTextContent(
-      "Owner changes merged into main",
+    expect(
+      await within(diffReview).findByText("Owner changes merged into main"),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Close Diff Review" }));
+    expect(screen.getByRole("tab", { name: "Live Repo" })).toHaveAttribute(
+      "aria-selected",
+      "true",
     );
   });
 
-  test("discards a late Owner diff response after checkout state changes", async () => {
+  test("retargets the singleton Diff Review tab to a second Owner", async () => {
+    const user = userEvent.setup();
+    const ownerAConversation = createOwnerConversation({
+      id: "owner-a-conversation",
+      agentId: "owner-a",
+      title: "Owner A",
+      timelineItems: [],
+    });
+    const ownerA = createOwnerAgent({
+      id: "owner-a",
+      name: "Owner A",
+      conversationId: ownerAConversation.id,
+      branch: "owner/a",
+      worktreeStatus: {
+        path: "/tmp/owner-a",
+        availability: "available",
+        branch: "owner/a",
+        currentHead: "owner-a-head",
+        shortHead: "owner-a",
+        clean: true,
+        changedPaths: [],
+      },
+    });
+    const projectA = createLiveProjectWithOwner({
+      id: "project-a",
+      name: "Repo A",
+      conversation: ownerAConversation,
+      owner: ownerA,
+      defaultBranch: "main",
+      gitStatus: {
+        path: "/repo-a",
+        availability: "available",
+        branch: "main",
+        currentHead: "target-a-head",
+        shortHead: "target-a",
+        clean: true,
+        changedPaths: [],
+      },
+    });
+    const ownerBConversation = createOwnerConversation({
+      id: "owner-b-conversation",
+      agentId: "owner-b",
+      title: "Owner B",
+      timelineItems: [],
+    });
+    const ownerB = createOwnerAgent({
+      id: "owner-b",
+      name: "Owner B",
+      conversationId: ownerBConversation.id,
+      branch: "owner/b",
+      worktreeStatus: {
+        path: "/tmp/owner-b",
+        availability: "available",
+        branch: "owner/b",
+        currentHead: "owner-b-head",
+        shortHead: "owner-b",
+        clean: true,
+        changedPaths: [],
+      },
+    });
+    const projectB = createLiveProjectWithOwner({
+      id: "project-b",
+      name: "Repo B",
+      repoPath: "/repo-b",
+      conversation: ownerBConversation,
+      owner: ownerB,
+      defaultBranch: "main",
+      gitStatus: {
+        path: "/repo-b",
+        availability: "available",
+        branch: "main",
+        currentHead: "target-b-head",
+        shortHead: "target-b",
+        clean: true,
+        changedPaths: [],
+      },
+    });
+    fetchOwnerDiffPreviewMock.mockImplementation(
+      async (projectId, ownerId) => ({
+        targetBranch: "main",
+        targetHead: projectId + "-target-head",
+        ownerHead: ownerId + "-head",
+        sourceClean: true,
+        ownerClean: true,
+        targetInOwnerHistory: true,
+        mergeReady: true,
+        reviewId: "review-" + ownerId,
+        diff: [
+          "=== Committed: target base -> Owner head ===",
+          "diff --git a/src/app.ts b/src/app.ts",
+          "--- a/src/app.ts",
+          "+++ b/src/app.ts",
+          "@@ -1 +1 @@",
+          "-before",
+          "+" +
+            (ownerId === "owner-a"
+              ? "first owner content"
+              : "second owner content"),
+        ].join("\n"),
+      }),
+    );
+    currentEnvelope = createEnvelope([projectA, projectB], projectA.id);
+
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
+    let inspector = await screen.findByRole("dialog", {
+      name: "Agent Inspector",
+    });
+    let gitStatus = within(inspector).getByRole("region", {
+      name: "Git status",
+    });
+    await user.click(within(gitStatus).getByText("Git status"));
+    await user.click(
+      within(gitStatus).getByRole("button", { name: "Preview Diff" }),
+    );
+
+    const reviewTab = await screen.findByRole("tab", { name: "Diff Review" });
+    let diffReview = screen.getByRole("main", { name: "Diff Review" });
+    expect(
+      await within(diffReview).findByText("first owner content"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("tab", { name: "Repo B" }));
+    await user.click(screen.getByRole("tab", { name: "Diff Review" }));
+    diffReview = screen.getByRole("main", { name: "Diff Review" });
+    expect(
+      within(diffReview).getByText("first owner content"),
+    ).toBeInTheDocument();
+    expect(fetchOwnerDiffPreviewMock).toHaveBeenCalledOnce();
+
+    await user.click(screen.getByRole("tab", { name: "Repo B" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
+    inspector = await screen.findByRole("dialog", { name: "Agent Inspector" });
+    gitStatus = within(inspector).getByRole("region", { name: "Git status" });
+    await user.click(within(gitStatus).getByText("Git status"));
+    await user.click(
+      within(gitStatus).getByRole("button", { name: "Preview Diff" }),
+    );
+
+    diffReview = screen.getByRole("main", { name: "Diff Review" });
+    expect(reviewTab).toHaveAttribute("aria-selected", "true");
+    expect(screen.getAllByRole("tab", { name: "Diff Review" })).toHaveLength(1);
+    expect(
+      await within(diffReview).findByText("second owner content"),
+    ).toBeInTheDocument();
+    expect(diffReview).not.toHaveTextContent("first owner content");
+    expect(fetchOwnerDiffPreviewMock).toHaveBeenLastCalledWith(
+      projectB.id,
+      ownerB.id,
+    );
+  });
+
+  test("discards a late Diff Review response after checkout state changes", async () => {
     const user = userEvent.setup();
     const deferred =
       createDeferred<
@@ -4677,7 +4849,8 @@ describe("OwnerFlow live shell", () => {
     await user.click(
       within(gitStatus).getByRole("button", { name: "Preview Diff" }),
     );
-    expect(within(gitStatus).getByText("Loading raw Diff...")).toBeVisible();
+    const diffReview = await screen.findByRole("main", { name: "Diff Review" });
+    expect(within(diffReview).getByText("Loading Diff...")).toBeVisible();
     await emitEvent({
       revision: 2,
       type: "project.upserted",
@@ -4705,13 +4878,16 @@ describe("OwnerFlow live shell", () => {
       await deferred.promise;
     });
 
-    expect(gitStatus).not.toHaveTextContent("obsolete preview content");
+    expect(diffReview).not.toHaveTextContent("obsolete preview content");
     expect(
-      within(gitStatus).queryByRole("button", { name: "Merge into main" }),
+      within(diffReview).queryByRole("button", { name: "Merge into main" }),
     ).not.toBeInTheDocument();
+    expect(await within(diffReview).findByRole("alert")).toHaveTextContent(
+      "Checkout state changed",
+    );
   });
 
-  test("discards a late Owner diff response after dirty paths change", async () => {
+  test("discards a late Diff Review response after dirty paths change", async () => {
     const user = userEvent.setup();
     const deferred =
       createDeferred<
@@ -4746,7 +4922,8 @@ describe("OwnerFlow live shell", () => {
     await user.click(
       within(gitStatus).getByRole("button", { name: "Preview Diff" }),
     );
-    expect(within(gitStatus).getByText("Loading raw Diff...")).toBeVisible();
+    const diffReview = await screen.findByRole("main", { name: "Diff Review" });
+    expect(within(diffReview).getByText("Loading Diff...")).toBeVisible();
     await emitEvent({
       revision: 2,
       type: "project.upserted",
@@ -4773,10 +4950,13 @@ describe("OwnerFlow live shell", () => {
       await deferred.promise;
     });
 
-    expect(gitStatus).not.toHaveTextContent("obsolete dirty preview content");
+    expect(diffReview).not.toHaveTextContent("obsolete dirty preview content");
     expect(
-      within(gitStatus).queryByRole("button", { name: "Merge into main" }),
+      within(diffReview).queryByRole("button", { name: "Merge into main" }),
     ).not.toBeInTheDocument();
+    expect(await within(diffReview).findByRole("alert")).toHaveTextContent(
+      "Checkout state changed",
+    );
   });
 
   test("does not offer merge for a dirty diff preview", async () => {
@@ -4791,7 +4971,14 @@ describe("OwnerFlow live shell", () => {
       mergeReady: false,
       blockedReason:
         "Owner worktree has changes; commit or clean it, then preview again",
-      diff: "uncommitted change",
+      diff: [
+        "diff --git a/file.txt b/file.txt",
+        "--- a/file.txt",
+        "+++ b/file.txt",
+        "@@ -1 +1 @@",
+        "-before",
+        "+uncommitted change",
+      ].join("\n"),
     });
     const project = createLiveProjectWithOwner({
       defaultBranch: "main",
@@ -4820,11 +5007,12 @@ describe("OwnerFlow live shell", () => {
     await user.click(
       within(gitStatus).getByRole("button", { name: "Preview Diff" }),
     );
+    const diffReview = await screen.findByRole("main", { name: "Diff Review" });
     expect(
-      await within(gitStatus).findByText(/Owner worktree has changes/),
+      await within(diffReview).findByText(/Owner worktree has changes/),
     ).toBeVisible();
     expect(
-      within(gitStatus).getByRole("button", { name: "Merge into main" }),
+      within(diffReview).getByRole("button", { name: "Merge into main" }),
     ).toBeDisabled();
   });
 
@@ -4874,7 +5062,8 @@ describe("OwnerFlow live shell", () => {
       within(gitStatus).getByRole("button", { name: "Preview Diff" }),
     );
 
-    expect(await within(gitStatus).findByRole("alert")).toHaveTextContent(
+    const diffReview = await screen.findByRole("main", { name: "Diff Review" });
+    expect(await within(diffReview).findByRole("alert")).toHaveTextContent(
       "Owner diff exceeds the 32 MiB preview limit",
     );
   });
@@ -6046,7 +6235,7 @@ describe("OwnerFlow live shell", () => {
       "Temporary session",
       "MCP tool instructions",
     ]);
-    expect(selector.querySelectorAll("option")).toHaveLength(21);
+    expect(selector.querySelectorAll("option")).toHaveLength(20);
     expect(
       screen.getByRole("option", {
         name: "Worker controls: Worker List",

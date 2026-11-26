@@ -378,7 +378,7 @@ export function ContextInspector({
   agent,
   onClose,
   onPreviewMemory,
-  onGitStatusRefresh,
+  onOpenDiffReview,
   viewportMode,
   desktopWidth,
   desktopMinWidth,
@@ -392,7 +392,7 @@ export function ContextInspector({
   agent?: Agent;
   onClose: () => void;
   onPreviewMemory?: (documentId: string) => void;
-  onGitStatusRefresh?: () => Promise<void> | void;
+  onOpenDiffReview?: (projectId: string, ownerId: string) => void;
   viewportMode?: "mobile" | "desktop";
   desktopWidth?: number;
   desktopMinWidth?: number;
@@ -572,7 +572,9 @@ export function ContextInspector({
           <GitStatusPanel
             project={project}
             agent={agent}
-            onProjectRefresh={onGitStatusRefresh}
+            onOpenDiffReview={(projectId, ownerId) =>
+              onOpenDiffReview?.(projectId, ownerId)
+            }
           />
         ) : activeTab === "context" ? (
           <>
