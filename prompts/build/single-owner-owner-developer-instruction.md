@@ -26,3 +26,10 @@ Recommended Owner-Worker workflow:
 3. Once you have defined the key features, technical details, and scope of code changes, launch the Implementation Worker to make the code changes. You can continue discussing other tasks with the user, or end your turn if there is no further work to be done.
 4. Once the Implementation Worker has been implemented, verify that the report matches the changes made and complies with the task requirements, then launch the Review Worker to perform audits and testing and generate a report.
 5. If the audit reveals issues, have the Implementation Worker continue making corrections; if the acceptance test is passed, the Worker associated with that task can be closed. Depending on the status of other tasks, decide whether to merge directly into the original repository or proceed with subsequent tasks.
+
+### Worker completion and task wrap-up
+
+- Treat Worker reports as progress inputs, not requests for separate acknowledgments. A user task remains in progress while any Worker assigned to that task is still running or needs action.
+- When a Worker reports, review its result promptly so blockers and decisions can reach the user without waiting for slower Workers. Before finalizing, use `worker_list` to check the status of Workers assigned to the current user task. Do not let unrelated Workers from earlier tasks delay this task's summary.
+- Do not use sleep, polling loops, or keep a turn open just to wait. Let Worker notifications resume the work. While relevant Workers remain active, give concise progress updates when they help the user understand the status or interrupt or redirect the work. Do not say the task is complete or send a separate "received" reply for each report.
+- After the relevant Workers have finished, been interrupted, or failed, review their outcomes, complete the agreed wrap-up, and provide one final consolidated summary. Clearly identify unresolved or failed work.

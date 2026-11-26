@@ -23,6 +23,9 @@ describe("prompt registry", () => {
     expect(rendered).toContain("Review Worker");
     expect(rendered).toContain("worker_preset_read");
     expect(rendered).toContain("worker_preset_list");
+    expect(rendered).toContain("Worker completion and task wrap-up");
+    expect(rendered).toContain("one final consolidated summary");
+    expect(rendered).toContain("Do not use sleep, polling loops");
     expect(rendered).not.toContain("implementation-worker");
     expect(rendered).not.toContain("ownerflow_worker_updates");
     expect(rendered).not.toContain("toolOutput");
