@@ -1,12 +1,21 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import {
+  inspectManagedWorktree,
   inspectRepository,
   listLocalBranches,
   mergeOwnerToSource,
+  removeManagedWorktree,
   readOwnerDiffPreview,
   switchProjectSourceBranch,
 } from "./repository";
@@ -61,12 +70,259 @@ async function initializeRepository(): Promise<void> {
   }
 }
 
+async function addInitializedSubmodule(ignoreAll = false): Promise<{
+  ownerSubmoduleFile: string;
+  sourceSubmoduleFile: string;
+  commonConfigPath: string;
+}> {
+  const submoduleSourcePath = join(tempRoot, "submodule-source");
+  await mkdir(submoduleSourcePath);
+  git(["init", "-b", "main"], submoduleSourcePath);
+  git(["config", "user.name", "OwnerFlow Test"], submoduleSourcePath);
+  git(
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    submoduleSourcePath,
+  );
+  await writeFile(join(submoduleSourcePath, "entry.txt"), "submodule data\n");
+  git(["add", "entry.txt"], submoduleSourcePath);
+  git(["commit", "-m", "submodule base"], submoduleSourcePath);
+
+  git([
+    "-c",
+    "protocol.file.allow=always",
+    "submodule",
+    "add",
+    submoduleSourcePath,
+    "nested",
+  ]);
+  git(["config", "-f", ".gitmodules", "submodule.nested.update", "checkout"]);
+  if (ignoreAll) {
+    git(["config", "-f", ".gitmodules", "submodule.nested.ignore", "all"]);
+  }
+  git(["add", ".gitmodules"]);
+  git(["commit", "-m", "add submodule"]);
+  git(["merge", "--ff-only", "main"], ownerWorktreePath);
+  git(
+    ["-c", "protocol.file.allow=always", "submodule", "update", "--init"],
+    ownerWorktreePath,
+  );
+
+  return {
+    ownerSubmoduleFile: join(ownerWorktreePath, "nested", "entry.txt"),
+    sourceSubmoduleFile: join(repoRoot, "nested", "entry.txt"),
+    commonConfigPath: join(gitCommonDir, "config"),
+  };
+}
+
+async function addNestedInitializedSubmodule(): Promise<string> {
+  const childSourcePath = join(tempRoot, "nested-child-source");
+  await mkdir(childSourcePath);
+  git(["init", "-b", "main"], childSourcePath);
+  git(["config", "user.name", "OwnerFlow Test"], childSourcePath);
+  git(
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    childSourcePath,
+  );
+  await writeFile(join(childSourcePath, "entry.txt"), "nested data\n");
+  git(["add", "entry.txt"], childSourcePath);
+  git(["commit", "-m", "nested child base"], childSourcePath);
+
+  const nestedSourcePath = join(tempRoot, "nested-source");
+  await mkdir(nestedSourcePath);
+  git(["init", "-b", "main"], nestedSourcePath);
+  git(["config", "user.name", "OwnerFlow Test"], nestedSourcePath);
+  git(
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    nestedSourcePath,
+  );
+  git(
+    [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      childSourcePath,
+      "child",
+    ],
+    nestedSourcePath,
+  );
+  git(
+    ["config", "-f", ".gitmodules", "submodule.child.ignore", "all"],
+    nestedSourcePath,
+  );
+  git(["add", ".gitmodules"], nestedSourcePath);
+  git(["commit", "-m", "add ignored child submodule"], nestedSourcePath);
+
+  git([
+    "-c",
+    "protocol.file.allow=always",
+    "submodule",
+    "add",
+    nestedSourcePath,
+    "nested",
+  ]);
+  git(["commit", "-m", "add nested submodule"]);
+  git(["merge", "--ff-only", "main"], ownerWorktreePath);
+  git(
+    [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "update",
+      "--init",
+      "--recursive",
+    ],
+    ownerWorktreePath,
+  );
+
+  return join(ownerWorktreePath, "nested", "child", "entry.txt");
+}
+
 beforeEach(async () => {
   await initializeRepository();
 });
 
 afterEach(async () => {
   await rm(tempRoot, { recursive: true, force: true });
+});
+
+test("removes a clean initialized submodule without changing source config", async () => {
+  const submodule = await addInitializedSubmodule();
+  const commonConfigBefore = await readFile(submodule.commonConfigPath, "utf8");
+
+  await removeManagedWorktree(
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    false,
+    true,
+  );
+
+  await expect(stat(ownerWorktreePath)).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  expect(git(["branch", "--list", "owner/test"]).trim()).toBe("owner/test");
+  await expect(readFile(submodule.sourceSubmoduleFile, "utf8")).resolves.toBe(
+    "submodule data\n",
+  );
+  await expect(readFile(submodule.commonConfigPath, "utf8")).resolves.toBe(
+    commonConfigBefore,
+  );
+  expect(git(["status", "--porcelain=v1", "-z"])).toBe("");
+});
+
+test("submodule ignore settings cannot hide changes from the discard guard", async () => {
+  const submodule = await addInitializedSubmodule(true);
+  const commonConfigBefore = await readFile(submodule.commonConfigPath, "utf8");
+  await writeFile(submodule.ownerSubmoduleFile, "Owner submodule change\n");
+
+  await expect(inspectRepository(ownerWorktreePath)).resolves.toMatchObject({
+    clean: true,
+  });
+  await expect(
+    inspectManagedWorktree(repoRoot, gitCommonDir, ownerWorktreePath, true),
+  ).resolves.toMatchObject({ clean: false, dirtyPaths: ["nested"] });
+  await expect(
+    removeManagedWorktree(
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      false,
+      true,
+    ),
+  ).rejects.toThrow("Cannot remove a dirty managed worktree without force");
+  await expect(readFile(submodule.ownerSubmoduleFile, "utf8")).resolves.toBe(
+    "Owner submodule change\n",
+  );
+
+  await removeManagedWorktree(
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    true,
+    true,
+  );
+
+  await expect(stat(ownerWorktreePath)).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  await expect(readFile(submodule.sourceSubmoduleFile, "utf8")).resolves.toBe(
+    "submodule data\n",
+  );
+  await expect(readFile(submodule.commonConfigPath, "utf8")).resolves.toBe(
+    commonConfigBefore,
+  );
+});
+
+test("nested submodule ignore settings cannot hide changes from the discard guard", async () => {
+  const nestedFile = await addNestedInitializedSubmodule();
+  await writeFile(nestedFile, "Owner nested submodule change\n");
+
+  await expect(inspectRepository(ownerWorktreePath)).resolves.toMatchObject({
+    clean: true,
+  });
+  await expect(
+    inspectManagedWorktree(repoRoot, gitCommonDir, ownerWorktreePath, true),
+  ).resolves.toMatchObject({
+    clean: false,
+    dirtyPaths: expect.arrayContaining(["nested", "nested/child"]),
+  });
+  await expect(
+    removeManagedWorktree(
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      false,
+      true,
+    ),
+  ).rejects.toThrow("Cannot remove a dirty managed worktree without force");
+  await expect(readFile(nestedFile, "utf8")).resolves.toBe(
+    "Owner nested submodule change\n",
+  );
+});
+
+test("nested submodule status failures block removal and retain Git diagnostics", async () => {
+  await addNestedInitializedSubmodule();
+  const nestedRepositoryPath = join(ownerWorktreePath, "nested", "child");
+  const nestedIndexPath = resolve(
+    nestedRepositoryPath,
+    git(["rev-parse", "--git-path", "index"], nestedRepositoryPath).trim(),
+  );
+  await writeFile(nestedIndexPath, "invalid git index\n");
+
+  await expect(
+    inspectManagedWorktree(repoRoot, gitCommonDir, ownerWorktreePath, true),
+  ).rejects.toMatchObject({
+    name: "GitError",
+    message: expect.stringContaining("fatal:"),
+    stderr: expect.stringContaining("fatal:"),
+  });
+  await expect(
+    removeManagedWorktree(
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      false,
+      true,
+    ),
+  ).rejects.toThrow();
+  await expect(stat(ownerWorktreePath)).resolves.toBeDefined();
+});
+
+test("removes an ordinary managed worktree and preserves its branch", async () => {
+  await removeManagedWorktree(
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    false,
+    true,
+  );
+
+  await expect(stat(ownerWorktreePath)).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  expect(git(["branch", "--list", "owner/test"]).trim()).toBe("owner/test");
+  expect(git(["status", "--porcelain=v1", "-z"])).toBe("");
 });
 
 test("enumerates local branches and safely switches only after allowed source changes", async () => {

@@ -17,6 +17,7 @@ import type {
   CreateTemporarySessionResponse,
   DeleteOwnerRequest,
   DeleteOwnerResponse,
+  OwnerDeletionWorktreeStatusResponse,
   ImportProjectRequest,
   ImportProjectResponse,
   InterruptOwnerResponse,
@@ -745,6 +746,17 @@ export async function deleteOwner(
   return requestJson<DeleteOwnerResponse>(
     "/api/owners/" + encodeURIComponent(ownerId) + "/delete",
     request,
+  );
+}
+
+export async function fetchOwnerDeletionWorktreeStatus(
+  ownerId: string,
+): ApiResult<OwnerDeletionWorktreeStatusResponse> {
+  return getJson<OwnerDeletionWorktreeStatusResponse>(
+    "/api/owners/" + encodeURIComponent(ownerId) + "/delete-status",
+    "Failed to inspect Owner worktree",
+    undefined,
+    "no-store",
   );
 }
 

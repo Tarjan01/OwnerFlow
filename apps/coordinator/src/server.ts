@@ -31,6 +31,7 @@ import type {
   CreateTemporarySessionResponse,
   DeleteOwnerRequest,
   DeleteOwnerResponse,
+  OwnerDeletionWorktreeStatusResponse,
   ImportProjectRequest,
   ImportProjectResponse,
   InterruptOwnerResponse,
@@ -2308,6 +2309,19 @@ export async function createCoordinatorServer(
       const deleteOwnerMatch = url.pathname.match(
         /^\/api\/owners\/([^/]+)\/delete$/,
       );
+      const ownerDeletionStatusMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/delete-status$/,
+      );
+      if (request.method === "GET" && ownerDeletionStatusMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result: OwnerDeletionWorktreeStatusResponse =
+          await runtime.getOwnerDeletionWorktreeStatus(
+            decodeURIComponent(ownerDeletionStatusMatch[1] ?? ""),
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
       if (request.method === "POST" && deleteOwnerMatch) {
         const body = parseDeleteOwnerRequest(await readJsonBody(request));
         const result = await runtime.deleteOwner(

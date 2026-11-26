@@ -9,6 +9,7 @@ import {
   commitProjectMemoryChanges,
   formatGitError,
   GitError,
+  inspectManagedWorktree,
   readGitCheckoutStatus,
 } from "../git/repository";
 import {
@@ -110,6 +111,45 @@ export class ProjectGitMemoryController {
       nextWorktreeStatuses,
       retainedStatuses,
     );
+  }
+
+  async getOwnerDeletionWorktreeStatus(
+    ownerId: string,
+  ): Promise<GitCheckoutStatus> {
+    const project = this.host
+      .listProjects()
+      .find((candidate) =>
+        candidate.agents.some(
+          (agent) => agent.id === ownerId && agent.kind === "owner",
+        ),
+      );
+    const owner = project?.agents.find(
+      (agent) => agent.id === ownerId && agent.kind === "owner",
+    );
+    if (!project || !owner?.worktreePath || !project.gitCommonDir) {
+      throw new Error("Owner worktree is unavailable for deletion");
+    }
+
+    const status = await readGitCheckoutStatus(owner.worktreePath);
+    if (status.availability === "missing") {
+      return status;
+    }
+
+    const inspection = await inspectManagedWorktree(
+      project.repoPath,
+      project.gitCommonDir,
+      owner.worktreePath,
+      true,
+    );
+    return {
+      path: inspection.repoPath,
+      availability: "available",
+      branch: inspection.currentBranch,
+      currentHead: inspection.currentHead,
+      shortHead: inspection.shortHead,
+      clean: inspection.clean,
+      changedPaths: inspection.dirtyPaths,
+    };
   }
 
   async readProjectMemoryDocument(

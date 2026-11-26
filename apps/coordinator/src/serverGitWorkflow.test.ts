@@ -23,6 +23,7 @@ class GitWorkflowTransport implements AppServerTransport {
       return { account: { type: "apiKey" }, requiresOpenaiAuth: true } as T;
     }
     if (method === "model/list") return { data: [] } as T;
+    if (method === "thread/delete") return {} as T;
     throw new Error("Unexpected app-server request: " + method);
   }
   async notify(): Promise<void> {}
@@ -170,6 +171,18 @@ test("project Git routes list local branches, persist selection, preview, and me
   };
   installProject(server.runtime, project, persistedProject);
 
+  const deletionStatus = await requestJson(
+    server.url + "/api/owners/" + owner.id + "/delete-status",
+    "GET",
+  );
+  expect(deletionStatus).toMatchObject({
+    status: 200,
+    body: {
+      ownerId: owner.id,
+      worktreeStatus: { availability: "available", clean: true },
+    },
+  });
+
   const branches = await requestJson(
     server.url + "/api/projects/" + project.id + "/git/branches",
     "GET",
@@ -312,4 +325,34 @@ test("project Git routes list local branches, persist selection, preview, and me
     body: { targetBranch: "alternate", merged: true },
   });
   expect(git(["rev-parse", "alternate"])).toBe(freshPreview.body.ownerHead);
+
+  await rm(ownerWorktreePath, { recursive: true, force: true });
+  const missingStatus = await requestJson(
+    server.url + "/api/owners/" + owner.id + "/delete-status",
+    "GET",
+  );
+  expect(missingStatus).toMatchObject({
+    status: 200,
+    body: {
+      ownerId: owner.id,
+      worktreeStatus: {
+        availability: "missing",
+        clean: null,
+      },
+    },
+  });
+
+  const deleteMissingWorktree = await requestJson(
+    server.url + "/api/owners/" + owner.id + "/delete",
+    "POST",
+    {
+      clientDeleteOwnerId: "delete-owner-missing-worktree",
+      worktreeMode: "remove",
+      confirmRemoval: true,
+    },
+  );
+  expect(deleteMissingWorktree).toMatchObject({
+    status: 200,
+    body: { accepted: true, worktreeRemoved: true },
+  });
 }, 10_000);

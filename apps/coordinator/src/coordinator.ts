@@ -25,6 +25,7 @@ import type {
   CreateWorkerRequest,
   DeleteOwnerRequest,
   DeleteOwnerResponse,
+  OwnerDeletionWorktreeStatusResponse,
   GitCheckoutStatus,
   MergeOwnerToDefaultBranchRequest,
   MergeOwnerToDefaultBranchResponse,
@@ -1110,6 +1111,7 @@ export class Coordinator {
           input.repoRoot,
           input.gitCommonDir,
           input.worktreePath,
+          true,
         ),
       removeManagedWorktree: (input) =>
         removeManagedWorktree(
@@ -1117,6 +1119,7 @@ export class Coordinator {
           input.gitCommonDir,
           input.worktreePath,
           input.force,
+          true,
         ),
       persistOwnerDetach: ({
         projectId,
@@ -8348,6 +8351,18 @@ export class Coordinator {
     return this.ownerDeletionController.deleteOwner(ownerId, request, {
       requestId: context.requestId,
     });
+  }
+
+  async getOwnerDeletionWorktreeStatus(
+    ownerId: string,
+  ): Promise<OwnerDeletionWorktreeStatusResponse> {
+    return {
+      ownerId,
+      worktreeStatus:
+        await this.projectGitMemoryController.getOwnerDeletionWorktreeStatus(
+          ownerId,
+        ),
+    };
   }
 
   async compactOwner(

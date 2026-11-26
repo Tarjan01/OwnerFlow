@@ -9,7 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Project } from "@ownerflow/shared";
+import type { Agent, GitCheckoutStatus, Project } from "@ownerflow/shared";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import {
   ProjectGitMemoryController,
@@ -20,8 +20,8 @@ let tempRoot: string;
 let repoRoot: string;
 let gitCommonDir: string;
 
-function git(args: string[]): string {
-  return execFileSync("git", args, { cwd: repoRoot, encoding: "utf8" });
+function git(args: string[], cwd = repoRoot): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8" });
 }
 
 async function initializeRepository(): Promise<void> {
@@ -42,7 +42,14 @@ async function initializeRepository(): Promise<void> {
   }
 }
 
-function createController(defaultBranch: string | undefined) {
+function createController(
+  defaultBranch: string | undefined,
+  agents: Agent[] = [],
+  onGitSnapshot?: (
+    gitStatus: GitCheckoutStatus,
+    agentWorktreeStatuses: ReadonlyMap<string, GitCheckoutStatus>,
+  ) => void,
+) {
   const project: Project = {
     id: "project-memory",
     name: "Memory Project",
@@ -53,7 +60,7 @@ function createController(defaultBranch: string | undefined) {
     memory: [],
     expandedFolderIds: [],
     conversations: [],
-    agents: [],
+    agents,
     ownerRequests: [],
     gitCommonDir,
     ...(defaultBranch ? { defaultBranch } : {}),
@@ -62,7 +69,10 @@ function createController(defaultBranch: string | undefined) {
     listProjects: () => [project],
     getProject: (projectId) => (projectId === project.id ? project : undefined),
     applyProjectMemorySnapshot: () => project,
-    applyProjectGitSnapshot: () => project,
+    applyProjectGitSnapshot: (_projectId, gitStatus, agentWorktreeStatuses) => {
+      onGitSnapshot?.(gitStatus, agentWorktreeStatuses);
+      return project;
+    },
   };
   return new ProjectGitMemoryController(host);
 }
@@ -138,6 +148,73 @@ test("commits only FlowMemory to the saved default branch", async () => {
   expect(git(["status", "--porcelain"])).toContain("M  staged.txt");
   expect(git(["status", "--porcelain"])).toContain(" M unstaged.txt");
   expect(git(["status", "--porcelain"])).toContain("?? untracked.txt");
+});
+
+test("Owner deletion status is strict without changing the ordinary project snapshot", async () => {
+  const submoduleSourcePath = join(tempRoot, "submodule-source");
+  await mkdir(submoduleSourcePath);
+  git(["init", "-b", "main"], submoduleSourcePath);
+  git(["config", "user.name", "OwnerFlow Test"], submoduleSourcePath);
+  git(
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    submoduleSourcePath,
+  );
+  await writeFile(join(submoduleSourcePath, "entry.txt"), "submodule base\n");
+  git(["add", "entry.txt"], submoduleSourcePath);
+  git(["commit", "-m", "submodule base"], submoduleSourcePath);
+
+  git([
+    "-c",
+    "protocol.file.allow=always",
+    "submodule",
+    "add",
+    submoduleSourcePath,
+    "nested",
+  ]);
+  git(["config", "-f", ".gitmodules", "submodule.nested.ignore", "all"]);
+  git(["add", ".gitmodules"]);
+  git(["commit", "-m", "add ignored submodule"]);
+
+  const ownerWorktreePath = join(tempRoot, "owner-submodule");
+  git(["worktree", "add", "-b", "owner/test", ownerWorktreePath, "HEAD"]);
+  git(
+    ["-c", "protocol.file.allow=always", "submodule", "update", "--init"],
+    ownerWorktreePath,
+  );
+  const owner = {
+    id: "owner-submodule",
+    kind: "owner",
+    name: "Owner",
+    prompt: "",
+    status: "Idle",
+    origin: "live",
+    conversationId: "owner-submodule-conversation",
+    worktreePath: ownerWorktreePath,
+  } as Agent;
+  await writeFile(
+    join(ownerWorktreePath, "nested", "entry.txt"),
+    "uncommitted Owner change\n",
+  );
+  let snapshotOwnerStatus: GitCheckoutStatus | undefined;
+  const controller = createController(
+    "main",
+    [owner],
+    (_gitStatus, statuses) => {
+      snapshotOwnerStatus = statuses.get(owner.id);
+    },
+  );
+
+  await controller.refreshProjectGitStatus("project-memory");
+  const deletionStatus = await controller.getOwnerDeletionWorktreeStatus(
+    owner.id,
+  );
+
+  expect(snapshotOwnerStatus).toMatchObject({ clean: true });
+  expect(deletionStatus).toMatchObject({
+    availability: "available",
+    clean: false,
+    changedPaths: ["nested"],
+  });
 });
 
 test.each([

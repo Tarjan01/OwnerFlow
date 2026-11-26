@@ -15,6 +15,8 @@ const OWNERFLOW_MEMORY_COMMIT_MESSAGE = "OwnerFlow: update Project Memory";
 const OWNERFLOW_LOCAL_EXCLUDE_ENTRY = "/.ownerflow/";
 const MAX_DIFF_BYTES = 32 * 1024 * 1024;
 const DIFF_LIMIT_MESSAGE = "Owner diff exceeds the 32 MiB preview limit";
+const DIRTY_SUBMODULE_STATUS_COMMAND =
+  'status=$(git status --porcelain=v1 --untracked-files=all --ignore-submodules=none); status_exit=$?; if [ "$status_exit" -ne 0 ]; then exit "$status_exit"; fi; if [ -n "$status" ]; then printf "%s\\0" "$displaypath"; fi';
 
 export class GitError extends Error {
   stderr: string;
@@ -348,6 +350,31 @@ function isMissingPathError(error: unknown): boolean {
   );
 }
 
+async function dirtyInitializedSubmodulePaths(
+  repoPath: string,
+): Promise<string[]> {
+  try {
+    const result = await runGit(
+      [
+        "-C",
+        repoPath,
+        "submodule",
+        "foreach",
+        "--recursive",
+        "--quiet",
+        DIRTY_SUBMODULE_STATUS_COMMAND,
+      ],
+      repoPath,
+    );
+    return result.stdout.split("\0").filter(Boolean);
+  } catch (error) {
+    if (error instanceof GitError && error.stderr.trim()) {
+      throw new GitError(error.stderr.trim(), error.stderr);
+    }
+    throw error;
+  }
+}
+
 export async function readGitCheckoutStatus(
   checkoutPath: string,
 ): Promise<GitCheckoutStatus> {
@@ -379,6 +406,7 @@ export async function readGitCheckoutStatus(
 
 export async function inspectRepository(
   repoPath: string,
+  includeIgnoredSubmoduleChanges = false,
 ): Promise<RepositoryInspectionResponse> {
   const absoluteInput = resolve(repoPath.trim());
 
@@ -429,6 +457,9 @@ export async function inspectRepository(
   const currentBranch = currentBranchRef?.startsWith("refs/heads/")
     ? currentBranchRef.slice("refs/heads/".length)
     : null;
+  const nestedSubmoduleDirtyPaths = includeIgnoredSubmoduleChanges
+    ? await dirtyInitializedSubmodulePaths(canonicalRoot)
+    : [];
   const status = await runGit(
     [
       "-C",
@@ -437,11 +468,17 @@ export async function inspectRepository(
       "--porcelain=v1",
       "-z",
       "--untracked-files=all",
+      ...(includeIgnoredSubmoduleChanges ? ["--ignore-submodules=none"] : []),
     ],
     canonicalRoot,
   );
 
-  const dirtyPaths = parseGitStatusPaths(status.stdout);
+  const dirtyPaths = [
+    ...new Set([
+      ...parseGitStatusPaths(status.stdout),
+      ...nestedSubmoduleDirtyPaths,
+    ]),
+  ];
 
   return {
     repoPath: absoluteInput,
@@ -462,10 +499,14 @@ export async function inspectManagedWorktree(
   repoRoot: string,
   gitCommonDir: string,
   worktreePath: string,
+  includeIgnoredSubmoduleChanges = false,
 ): Promise<RepositoryInspectionResponse> {
   const expectedRoot = resolve(repoRoot);
   const expectedCommonDir = resolve(gitCommonDir);
-  const inspection = await inspectRepository(worktreePath);
+  const inspection = await inspectRepository(
+    worktreePath,
+    includeIgnoredSubmoduleChanges,
+  );
 
   if (resolve(inspection.canonicalRoot) === expectedRoot) {
     throw new GitError("Managed worktree path points to the source checkout");
@@ -851,6 +892,7 @@ export async function removeManagedWorktree(
   gitCommonDir: string,
   worktreePath: string,
   force: boolean,
+  forceForInitializedSubmodules = false,
 ): Promise<void> {
   const inspection = await inspectManagedWorktree(
     repoRoot,
@@ -862,13 +904,39 @@ export async function removeManagedWorktree(
   }
 
   const repositoryRoot = resolve(repoRoot);
+  let forceRemoval = force;
+  if (forceForInitializedSubmodules) {
+    const submoduleStatus = await runGit(
+      ["-C", resolve(worktreePath), "submodule", "status", "--recursive"],
+      repositoryRoot,
+    );
+    const hasInitializedSubmodule = submoduleStatus.stdout
+      .split(/\r?\n/)
+      .some((line) => line.length > 0 && line[0] !== "-");
+    if (hasInitializedSubmodule) {
+      const removalInspection = await inspectManagedWorktree(
+        repoRoot,
+        gitCommonDir,
+        worktreePath,
+        true,
+      );
+      if (!force && !removalInspection.clean) {
+        throw new GitError(
+          "Cannot remove a dirty managed worktree without force",
+        );
+      }
+      // Git requires force to remove an initialized-submodule worktree.
+      forceRemoval = true;
+    }
+  }
+
   await runGit(
     [
       "-C",
       repositoryRoot,
       "worktree",
       "remove",
-      ...(force ? ["--force"] : []),
+      ...(forceRemoval ? ["--force"] : []),
       worktreePath,
     ],
     repositoryRoot,

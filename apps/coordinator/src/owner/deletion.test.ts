@@ -130,4 +130,125 @@ describe("owner deletion lifecycle", () => {
       removeOwnerTemporaryDocuments.mock.invocationCallOrder[1],
     ).toBeLessThan(persistOwnerDetach.mock.invocationCallOrder[0]);
   });
+
+  test("persists and logs a worktree cleanup failure after Owner detach", async () => {
+    const owner = {
+      id: "owner-2",
+      kind: "owner",
+      name: "Owner",
+      prompt: "",
+      status: "Idle",
+      origin: "live",
+      conversationId: "owner-2-conversation",
+      threadId: "thread-owner-2",
+      worktreePath: "/work/owner-2",
+      branch: "owner/owner-2",
+    } as Agent;
+    const project = { id: "project-2", agents: [owner] } as Project;
+    let persistedDeletion:
+      import("@ownerflow/shared").PersistedOwnerDeletionV1 | undefined;
+    const deferredPromise = <T>() => {
+      let resolve!: (value: T) => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+        resolve = resolvePromise;
+        reject = rejectPromise;
+      });
+      return { promise, resolve, reject };
+    };
+    const persistOwnerDeletionCleanupFailure = vi.fn(
+      async ({ message }: { clientDeleteOwnerId: string; message: string }) => {
+        persistedDeletion = {
+          ...persistedDeletion!,
+          status: "cleanup-failed",
+          error: message,
+        };
+      },
+    );
+    const log = vi.fn(async () => undefined);
+    const host = {
+      getOwnerSnapshot: vi.fn(() => ({ project, owner })),
+      getOwnerDeletionSnapshot: vi.fn(() => ({
+        projectId: project.id,
+        persistedOwner: {
+          threadId: owner.threadId,
+          worktreePath: owner.worktreePath,
+        },
+        repoRoot: "/work",
+        gitCommonDir: "/work/.git",
+        childWorkers: [],
+        retainedWorktree: {
+          worktreePath: owner.worktreePath,
+          branch: owner.branch,
+          repoRoot: "/work",
+          gitCommonDir: "/work/.git",
+        },
+      })),
+      getProject: vi.fn(() => project),
+      getOwnerDeletion: vi.fn(() => persistedDeletion),
+      getProjectGitRoots: vi.fn(() => ({
+        repoRoot: "/work",
+        gitCommonDir: "/work/.git",
+      })),
+      assertProjectLifecycleAllowsMutation: vi.fn(),
+      hasPendingActionForOwnerTree: vi.fn(() => false),
+      hasPendingCompactionForOwner: vi.fn(() => false),
+      assertOwnerMutationAvailable: vi.fn(),
+      beginProjectOperation: vi.fn(() => ({
+        projectId: project.id,
+        promise: Promise.resolve(),
+      })),
+      finishProjectOperation: vi.fn(),
+      createDeferredPromise: deferredPromise,
+      acquireAppServer: vi.fn(async () => ({
+        deleteThread: vi.fn(async () => undefined),
+      })),
+      discardOwnerBindings: vi.fn(),
+      discardWorkerBindings: vi.fn(),
+      readGitCheckoutStatus: vi.fn(async () => ({
+        availability: "available",
+      })),
+      inspectManagedWorktree: vi.fn(async () => ({ clean: true })),
+      removeManagedWorktree: vi.fn(async () => {
+        throw new Error("submodule deinit failed");
+      }),
+      persistOwnerDetach: vi.fn(async ({ deletion }) => {
+        persistedDeletion = deletion;
+      }),
+      removeOwnerTemporaryDocuments: vi.fn(async () => undefined),
+      publishOwnerDetach: vi.fn(),
+      removeWorkerRecordsForOwner: vi.fn(),
+      persistOwnerWorktreeRemoved: vi.fn(async () => undefined),
+      publishOwnerWorktreeRemoved: vi.fn(),
+      persistOwnerDeletionCleanupFailure,
+      refreshProjectGitStatus: vi.fn(async () => undefined),
+      log,
+    } as unknown as OwnerDeletionControllerHost;
+    const controller = new OwnerDeletionController(host);
+
+    await expect(
+      controller.deleteOwner(owner.id, {
+        clientDeleteOwnerId: "delete-owner-2",
+        worktreeMode: "remove",
+        confirmRemoval: true,
+        confirmDiscardChanges: false,
+      }),
+    ).rejects.toThrow("submodule deinit failed");
+
+    expect(persistedDeletion).toMatchObject({
+      status: "cleanup-failed",
+      error: "submodule deinit failed",
+      worktreeRemoved: false,
+    });
+    expect(persistOwnerDeletionCleanupFailure).toHaveBeenCalledWith({
+      clientDeleteOwnerId: "delete-owner-2",
+      message: "submodule deinit failed",
+    });
+    expect(log).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: "owner.delete.worktree.failed",
+        detail: "submodule deinit failed",
+      }),
+    );
+  });
 });

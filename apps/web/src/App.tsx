@@ -52,6 +52,7 @@ import {
   createTemporarySession,
   fetchCoordinatorState,
   fetchConversationTimeline,
+  fetchOwnerDeletionWorktreeStatus,
   repairCoordinatorRecovery,
   fetchCoordinatorSettings,
   updateAutomaticCommandApproval,
@@ -4769,6 +4770,7 @@ function App({ demoMode = false }: AppProps) {
           owner={deleteTargetOwner}
           onClose={() => setDeleteOwnerId(null)}
           onDelete={handleDeleteOwner}
+          onLoadWorktreeStatus={fetchOwnerDeletionWorktreeStatus}
         />
       ) : null}
       {closeWorkerTargetProject && closeWorkerTarget ? (

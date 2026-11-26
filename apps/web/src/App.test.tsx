@@ -20,6 +20,7 @@ import type {
   Conversation,
   ConversationTimelinePage,
   CoordinatorEvent,
+  GitCheckoutStatus,
   Message,
   Project,
   PromptCatalogEntry,
@@ -60,6 +61,7 @@ vi.mock("./coordinator", () => ({
   createTemporarySession: vi.fn(),
   fetchCoordinatorState: vi.fn(),
   fetchConversationTimeline: vi.fn(),
+  fetchOwnerDeletionWorktreeStatus: vi.fn(),
   repairCoordinatorRecovery: vi.fn(),
   fetchCoordinatorSettings: vi.fn(),
   fetchPromptCatalog: vi.fn(),
@@ -132,6 +134,9 @@ const updateAutomaticCommandApprovalMock = vi.mocked(
 );
 const fetchProjectGitBranchesMock = vi.mocked(
   coordinator.fetchProjectGitBranches,
+);
+const fetchOwnerDeletionWorktreeStatusMock = vi.mocked(
+  coordinator.fetchOwnerDeletionWorktreeStatus,
 );
 const updateProjectDefaultBranchMock = vi.mocked(
   coordinator.updateProjectDefaultBranch,
@@ -947,6 +952,18 @@ beforeEach(() => {
     ownerId: "owner-1",
     worktreeMode: "keep",
     worktreeRemoved: false,
+  });
+  fetchOwnerDeletionWorktreeStatusMock.mockResolvedValue({
+    ownerId: "owner-1",
+    worktreeStatus: {
+      path: "/tmp/owner-worktree",
+      availability: "available",
+      branch: "owner/frontend-owner-1234",
+      currentHead: "abcdef1234567890abcdef1234567890abcdef12",
+      shortHead: "abcdef1",
+      clean: true,
+      changedPaths: [],
+    },
   });
   compactOwnerMock.mockResolvedValue({
     accepted: true,
@@ -9020,22 +9037,35 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
-  test("requires distinct confirmations before removing a dirty retained worktree", async () => {
+  test("uses strict deletion status when the project snapshot hides nested submodule changes", async () => {
     const user = userEvent.setup();
     const project = createLiveProjectWithOwner({
       owner: createOwnerAgent({
         worktreeStatus: {
-          path: "/tmp/dirty-owner-worktree",
+          path: "/tmp/owner-worktree",
           availability: "available",
           branch: "owner/frontend-owner-1234",
           currentHead: "abcdef1234567890abcdef1234567890abcdef12",
           shortHead: "abcdef1",
-          clean: false,
-          changedPaths: ["?? uncommitted.txt"],
+          clean: true,
+          changedPaths: [],
         },
       }),
     });
     currentEnvelope = createEnvelope([project], project.id);
+    const strictWorktreeStatus: GitCheckoutStatus = {
+      path: "/tmp/owner-worktree",
+      availability: "available",
+      branch: "owner/frontend-owner-1234",
+      currentHead: "abcdef1234567890abcdef1234567890abcdef12",
+      shortHead: "abcdef1",
+      clean: false,
+      changedPaths: ["nested/child/entry.txt"],
+    };
+    fetchOwnerDeletionWorktreeStatusMock.mockResolvedValueOnce({
+      ownerId: "owner-1",
+      worktreeStatus: strictWorktreeStatus,
+    });
 
     render(<App />);
     await screen.findByRole("tab", { name: /Live Repo/ });
@@ -9047,13 +9077,16 @@ describe("OwnerFlow live shell", () => {
         name: "Remove managed worktree, retain branch",
       }),
     );
+    expect(fetchOwnerDeletionWorktreeStatusMock).toHaveBeenCalledWith(
+      "owner-1",
+    );
     expect(
       within(dialog).getByText(
         "I understand the managed worktree will be removed.",
       ),
     ).toBeInTheDocument();
     expect(
-      within(dialog).getByText(
+      await within(dialog).findByText(
         "I understand that uncommitted changes will be discarded.",
       ),
     ).toBeInTheDocument();
@@ -9084,6 +9117,115 @@ describe("OwnerFlow live shell", () => {
         worktreeMode: "remove",
         confirmRemoval: true,
         confirmDiscardChanges: true,
+      }),
+    );
+  });
+
+  test("blocks worktree removal when strict status inspection fails", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner();
+    currentEnvelope = createEnvelope([project], project.id);
+    fetchOwnerDeletionWorktreeStatusMock.mockRejectedValueOnce(
+      new Error("fatal: nested submodule status failed"),
+    );
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    await user.click(screen.getByRole("button", { name: "Delete Owner" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete Owner" });
+    await user.click(
+      within(dialog).getByRole("radio", {
+        name: "Remove managed worktree, retain branch",
+      }),
+    );
+
+    expect(
+      await within(dialog).findByText("fatal: nested submodule status failed"),
+    ).toBeInTheDocument();
+    await user.click(
+      within(dialog).getByRole("checkbox", {
+        name: /managed worktree will be removed/,
+      }),
+    );
+    await user.click(
+      within(dialog).getByRole("checkbox", {
+        name: /deletes the current Owner/,
+      }),
+    );
+    expect(
+      within(dialog).getByRole("button", { name: "Delete Owner" }),
+    ).toBeDisabled();
+    expect(deleteOwnerMock).not.toHaveBeenCalled();
+  });
+
+  test("allows the existing removal confirmation when the worktree is already missing", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner({
+      owner: createOwnerAgent({
+        worktreeStatus: {
+          path: "/tmp/owner-worktree",
+          availability: "available",
+          branch: "owner/frontend-owner-1234",
+          currentHead: "abcdef1234567890abcdef1234567890abcdef12",
+          shortHead: "abcdef1",
+          clean: false,
+          changedPaths: ["nested/child/entry.txt"],
+        },
+      }),
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    fetchOwnerDeletionWorktreeStatusMock.mockResolvedValueOnce({
+      ownerId: "owner-1",
+      worktreeStatus: {
+        path: "/tmp/owner-worktree",
+        availability: "missing",
+        branch: null,
+        currentHead: null,
+        shortHead: null,
+        clean: null,
+        changedPaths: [],
+      },
+    });
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    await user.click(screen.getByRole("button", { name: "Delete Owner" }));
+    const dialog = screen.getByRole("dialog", { name: "Delete Owner" });
+    await user.click(
+      within(dialog).getByRole("radio", {
+        name: "Remove managed worktree, retain branch",
+      }),
+    );
+
+    expect(
+      await within(dialog).findByText(
+        "I understand the managed worktree will be removed.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(
+        "I understand that uncommitted changes will be discarded.",
+      ),
+    ).not.toBeInTheDocument();
+    await user.click(
+      within(dialog).getByRole("checkbox", {
+        name: /managed worktree will be removed/,
+      }),
+    );
+    await user.click(
+      within(dialog).getByRole("checkbox", {
+        name: /deletes the current Owner/,
+      }),
+    );
+    const submit = within(dialog).getByRole("button", { name: "Delete Owner" });
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+
+    expect(deleteOwnerMock).toHaveBeenCalledWith(
+      "owner-1",
+      expect.objectContaining({
+        worktreeMode: "remove",
+        confirmRemoval: true,
       }),
     );
   });

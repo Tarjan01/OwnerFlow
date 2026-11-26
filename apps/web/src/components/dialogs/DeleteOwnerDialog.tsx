@@ -1,6 +1,12 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createClientId } from "../../clientIds";
-import type { Agent, DeleteOwnerRequest, Project } from "../../domain";
+import type {
+  Agent,
+  DeleteOwnerRequest,
+  GitCheckoutStatus,
+  OwnerDeletionWorktreeStatusResponse,
+  Project,
+} from "../../domain";
 import { DialogFrame } from "./DialogFrame";
 
 interface DeleteOwnerDialogProps {
@@ -9,6 +15,9 @@ interface DeleteOwnerDialogProps {
   owner: Agent;
   onClose: () => void;
   onDelete: (request: DeleteOwnerRequest) => Promise<void>;
+  onLoadWorktreeStatus: (
+    ownerId: string,
+  ) => Promise<OwnerDeletionWorktreeStatusResponse>;
 }
 
 export function DeleteOwnerDialog({
@@ -17,18 +26,66 @@ export function DeleteOwnerDialog({
   owner,
   onClose,
   onDelete,
+  onLoadWorktreeStatus,
 }: DeleteOwnerDialogProps) {
   const [worktreeMode, setWorktreeMode] = useState<"keep" | "remove">("keep");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmRemoval, setConfirmRemoval] = useState(false);
   const [confirmDiscardChanges, setConfirmDiscardChanges] = useState(false);
+  const [worktreeStatus, setWorktreeStatus] =
+    useState<GitCheckoutStatus | null>(null);
+  const [checkingWorktreeStatus, setCheckingWorktreeStatus] = useState(false);
+  const [worktreeStatusError, setWorktreeStatusError] = useState<string | null>(
+    null,
+  );
   const [clientDeleteOwnerId, setClientDeleteOwnerId] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const isDirty = owner.worktreeStatus?.clean === false;
+  const worktreeStatusRequestId = useRef(0);
+  const worktreeStatusAllowsRemoval =
+    worktreeStatus?.availability === "missing" ||
+    (worktreeStatus?.availability === "available" &&
+      worktreeStatus.clean !== null);
+  const isDirty =
+    worktreeStatus?.availability === "available" &&
+    worktreeStatus.clean === false;
+
+  const loadWorktreeStatus = useCallback(async () => {
+    const requestId = ++worktreeStatusRequestId.current;
+    setCheckingWorktreeStatus(true);
+    setWorktreeStatus(null);
+    setWorktreeStatusError(null);
+    try {
+      const result = await onLoadWorktreeStatus(owner.id);
+      if (requestId !== worktreeStatusRequestId.current) {
+        return;
+      }
+      setWorktreeStatus(result.worktreeStatus);
+      if (
+        result.worktreeStatus.availability === "unavailable" ||
+        (result.worktreeStatus.availability === "available" &&
+          result.worktreeStatus.clean === null)
+      ) {
+        setWorktreeStatusError("Owner worktree status is unavailable.");
+      }
+    } catch (statusError) {
+      if (requestId === worktreeStatusRequestId.current) {
+        setWorktreeStatusError(
+          statusError instanceof Error
+            ? statusError.message
+            : "Failed to inspect Owner worktree",
+        );
+      }
+    } finally {
+      if (requestId === worktreeStatusRequestId.current) {
+        setCheckingWorktreeStatus(false);
+      }
+    }
+  }, [onLoadWorktreeStatus, owner.id]);
 
   useEffect(() => {
     if (!open) {
+      worktreeStatusRequestId.current += 1;
       return;
     }
 
@@ -36,10 +93,16 @@ export function DeleteOwnerDialog({
     setConfirmDelete(false);
     setConfirmRemoval(false);
     setConfirmDiscardChanges(false);
+    setWorktreeStatus(null);
+    setWorktreeStatusError(null);
     setClientDeleteOwnerId(createClientId("owner-delete"));
     setError(null);
     setSubmitting(false);
-  }, [open]);
+    void loadWorktreeStatus();
+    return () => {
+      worktreeStatusRequestId.current += 1;
+    };
+  }, [loadWorktreeStatus, open]);
 
   if (!open) {
     return null;
@@ -47,14 +110,20 @@ export function DeleteOwnerDialog({
 
   const removeDisabled =
     worktreeMode === "remove" &&
-    (!confirmRemoval || (isDirty && !confirmDiscardChanges));
+    (!confirmRemoval ||
+      checkingWorktreeStatus ||
+      !worktreeStatusAllowsRemoval ||
+      (isDirty && !confirmDiscardChanges));
   const submit = async () => {
     if (!confirmDelete) {
       setError("Confirm Owner deletion before continuing.");
       return;
     }
     if (removeDisabled) {
-      setError("Confirm that uncommitted changes will be discarded.");
+      setError(
+        worktreeStatusError ??
+          "Confirm that uncommitted changes will be discarded.",
+      );
       return;
     }
 
@@ -131,6 +200,22 @@ export function DeleteOwnerDialog({
           </label>
         ) : null}
 
+        {worktreeMode === "remove" && checkingWorktreeStatus ? (
+          <small>Checking Owner worktree status…</small>
+        ) : null}
+        {worktreeMode === "remove" && worktreeStatusError ? (
+          <div className="dialog__error">
+            <small role="alert">{worktreeStatusError}</small>
+            <button
+              type="button"
+              className="command-button"
+              onClick={() => void loadWorktreeStatus()}
+              disabled={submitting || checkingWorktreeStatus}
+            >
+              Retry status check
+            </button>
+          </div>
+        ) : null}
         {worktreeMode === "remove" && isDirty ? (
           <label className="dialog__checkbox">
             <input

@@ -5,6 +5,7 @@ import type {
   BrowserState,
   Conversation,
   ConversationTokenUsageSample,
+  GitCheckoutStatus,
   McpElicitationSchema,
   McpServerElicitationRequestResponse,
   ModelCatalogModel,
@@ -586,6 +587,11 @@ export interface DeleteOwnerResponse {
   worktreeMode: OwnerDeleteWorktreeMode;
   worktreeRemoved: boolean;
   error?: string;
+}
+
+export interface OwnerDeletionWorktreeStatusResponse {
+  ownerId: string;
+  worktreeStatus: GitCheckoutStatus;
 }
 
 export interface CompactOwnerRequest {
