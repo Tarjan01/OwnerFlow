@@ -34,7 +34,6 @@ import type {
   InterruptOwnerResponse,
   Message,
   ModelCatalogState,
-  OwnerSyncResult,
   AutomaticCommandApprovalSettings,
   SystemSettingsSnapshot,
   ProjectMemoryDocumentResponse,
@@ -150,7 +149,6 @@ import {
   ProjectDevelopmentStageOrdering,
   type ProjectDevelopmentStageSelection,
 } from "./project/developmentStage";
-import { MCP_SERVER_NAME } from "./mcp/constants";
 import {
   ContextService,
   ContextTargetNotFoundError,
@@ -179,7 +177,7 @@ import {
   normalizeRequestId,
   type JsonRecord,
 } from "./support/json";
-import { nowIso, shortId, sameSendIdentity } from "./support/identity";
+import { nowIso, sameSendIdentity } from "./support/identity";
 import { sameCanonicalRoot, projectNameKey } from "./support/paths";
 import {
   createDeferredPromise,
@@ -270,8 +268,6 @@ import {
 } from "./project/lifecycle";
 import {
   ProjectGitMemoryController,
-  type OwnerSyncReadiness,
-  type OwnerSyncSnapshot,
   type ProjectGitMemoryControllerHost,
 } from "./project/gitMemory";
 import {
@@ -1590,11 +1586,16 @@ export class Coordinator {
         read: (projectId, path) => memoryOperations(projectId).read(path),
         create: (projectId, path, markdown) =>
           withSourceMutation(projectId, () =>
-            memoryOperations(projectId).create(path, markdown),
+            this.projectGitMemoryController.createMemory(
+              projectId,
+              path,
+              markdown,
+            ),
           ),
         update: (projectId, path, expectedMarkdown, markdown) =>
           withSourceMutation(projectId, () =>
-            memoryOperations(projectId).update(
+            this.projectGitMemoryController.updateMemory(
+              projectId,
               path,
               expectedMarkdown,
               markdown,
@@ -1604,7 +1605,11 @@ export class Coordinator {
           memoryOperations(projectId).prepareDelete(path, expectedMarkdown),
         delete: (projectId, path, expectedMarkdown) =>
           withSourceMutation(projectId, () =>
-            memoryOperations(projectId).delete(path, expectedMarkdown),
+            this.projectGitMemoryController.deleteMemory(
+              projectId,
+              path,
+              expectedMarkdown,
+            ),
           ),
       },
       createWorker: (projectId, ownerId, request, context) =>
@@ -1645,8 +1650,6 @@ export class Coordinator {
         this.listArtifacts(projectId, ownerId, workerName, archived),
       readArtifact: (projectId, ownerId, reference) =>
         this.readArtifact(projectId, ownerId, reference),
-      syncOwnerToSource: (projectId, ownerId) =>
-        this.projectGitMemoryController.syncOwnerToSource(projectId, ownerId),
       assertProjectLifecycleAllowsMcp: (projectId, activeTurnId) =>
         this.assertProjectLifecycleAllowsMcp(projectId, activeTurnId),
       beginProjectOperation: (projectId) =>
@@ -4056,25 +4059,6 @@ export class Coordinator {
           agentWorktreeStatuses,
           retainedWorktreeStatuses,
         ),
-      getOwnerSyncReadiness: (projectId, ownerId) =>
-        this.getOwnerSyncReadiness(projectId, ownerId),
-      getOwnerSyncSnapshot: (projectId, ownerId) =>
-        this.getOwnerSyncSnapshot(projectId, ownerId),
-      assertRuntimeAcceptingRequests: () =>
-        this.assertRuntimeAcceptingRequests(),
-      assertProjectLifecycleAllowsMutation: (projectId) =>
-        this.assertProjectLifecycleAllowsMutation(projectId),
-      acquireProjectSourceMutation: (projectId) =>
-        this.projectSourceMutationOrdering.acquire(projectId),
-      beginProjectOperation: (projectId) =>
-        this.beginProjectOperation(projectId),
-      finishProjectOperation: (operation) =>
-        this.finishProjectOperation(operation),
-      hasOtherProjectOperations: (projectId, ignored) =>
-        this.hasOtherProjectOperations(projectId, ignored),
-      recordOwnerSyncTimelineResult: (projectId, ownerId, result) =>
-        this.recordOwnerSyncTimelineResult(projectId, ownerId, result),
-      log: (record) => this.log(record),
     };
   }
 
@@ -4442,84 +4426,6 @@ export class Coordinator {
     return nextProject;
   }
 
-  private getOwnerSyncReadiness(
-    projectId: string,
-    ownerId: string,
-  ): OwnerSyncReadiness {
-    this.assertRuntimeAcceptingRequests();
-    this.assertProjectLifecycleAllowsMutation(projectId);
-    const project = findProjectById(this.state.projects, projectId);
-    const owner = project?.agents.find((agent) => agent.id === ownerId);
-    if (!this.appServer || this.appServerFailed) {
-      return { ready: false, message: this.appServerUnavailableMessage() };
-    }
-    if (!project || !owner || owner.kind !== "owner") {
-      return { ready: false, message: "Owner is no longer available" };
-    }
-    const currentTurnCanSync =
-      owner.activeTurnId !== undefined && owner.status === "Running";
-    if (!currentTurnCanSync && isOwnerTurnBusy(owner)) {
-      return {
-        ready: false,
-        message: "Owner is not at a safe turn boundary for synchronization",
-      };
-    }
-    if (this.findPendingActionForOwner(owner.id)) {
-      return {
-        ready: false,
-        message: "Resolve the pending Action Required before syncing",
-      };
-    }
-    const activeWorker = project.agents.find(
-      (agent) =>
-        agent.kind === "worker" &&
-        (agent.activeTurnId !== undefined ||
-          agent.status === "Active" ||
-          agent.status === "Running" ||
-          agent.status === "Action required" ||
-          agent.status === "Interrupting"),
-    );
-    if (activeWorker) {
-      return {
-        ready: false,
-        message:
-          "A Worker turn is active; wait for all Worker activity to finish before syncing",
-      };
-    }
-    if (this.compactionController.hasPendingForOwner(owner.id)) {
-      return {
-        ready: false,
-        message: "Wait for context compaction to finish before syncing",
-      };
-    }
-    if (this.isOwnerMutationBusy(owner.id)) {
-      return {
-        ready: false,
-        message: "Owner operation is already in progress",
-      };
-    }
-    return { ready: true };
-  }
-
-  private getOwnerSyncSnapshot(
-    projectId: string,
-    ownerId: string,
-  ): OwnerSyncSnapshot | undefined {
-    const project = findProjectById(this.state.projects, projectId);
-    const owner = project?.agents.find((agent) => agent.id === ownerId);
-    if (!project || !owner || owner.kind !== "owner") return undefined;
-    return {
-      projectId,
-      ownerId,
-      threadId: owner.threadId ?? "",
-      repoRoot: project.repoPath,
-      gitCommonDir: project.gitCommonDir ?? "",
-      defaultBranch: project.defaultBranch,
-      ownerWorktreePath: owner.worktreePath ?? "",
-      ownerBranch: owner.branch ?? "",
-    };
-  }
-
   private createTemporarySessionControllerHost(): TemporarySessionControllerHost {
     const queue: TemporarySessionQueueAdapter = {
       listQueuedMessages: (sessionId) =>
@@ -4739,45 +4645,6 @@ export class Coordinator {
 
   setMcpEndpoint(endpoint: string): void {
     this.mcpBridgeController.setEndpoint(endpoint);
-  }
-
-  private recordOwnerSyncTimelineResult(
-    projectId: string,
-    ownerId: string,
-    result: OwnerSyncResult,
-  ): void {
-    const project = findProjectById(this.state.projects, projectId);
-    const owner = project?.agents.find((agent) => agent.id === ownerId);
-    const conversation = owner
-      ? findConversation(project!, owner.conversationId)
-      : undefined;
-    if (!project || !owner || !conversation) {
-      return;
-    }
-
-    const body = MCP_SERVER_NAME + "/sync_owner_to_source";
-    const existing = [...(conversation.timelineItems ?? [])]
-      .reverse()
-      .find(
-        (item) =>
-          item.kind === "activity" &&
-          item.activityType === "mcpTool" &&
-          item.body === body &&
-          (!item.status ||
-            item.status === "inProgress" ||
-            item.status === "in-progress" ||
-            item.status === "queued"),
-      );
-    const item: TimelineItem = {
-      kind: "activity",
-      id: existing?.id ?? "ownerflow-sync-" + shortId(),
-      activityType: "mcpTool",
-      title: "Owner Git sync",
-      body,
-      detail: JSON.stringify({ phase: "result", result }, null, 2),
-      status: result.status,
-    };
-    this.upsertConversationItem(projectId, conversation.id, item);
   }
 
   async handleMcpBridgeRequest(token: string, body: unknown): Promise<unknown> {

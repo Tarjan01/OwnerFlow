@@ -416,9 +416,6 @@ export class McpServerSession {
       (toolName === "create_worker" || toolName === "worker_close")
         ? { requestId: this.sessionId + ":" + requestId }
         : {}),
-      ...(requestId !== undefined && toolName === "sync_owner_to_source"
-        ? { requestId: String(requestId) }
-        : {}),
     };
 
     if (toolName !== "memory_delete") {

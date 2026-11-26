@@ -133,9 +133,6 @@ function mcpPromptSubgroupLabel(entry: PromptCatalogEntry): string {
   if (memoryPromptIds.has(entry.id)) {
     return "Memory";
   }
-  if (entry.id === "mcp-tool:sync_owner_to_source") {
-    return "Source sync";
-  }
   return workerPromptIds.has(entry.id) ? "Worker controls" : "Other";
 }
 

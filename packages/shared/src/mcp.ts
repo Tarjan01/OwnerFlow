@@ -29,7 +29,6 @@ export const WORKER_TO_OWNER_TOOL_NAMES = ["worker_notify_owner"] as const;
 export type WorkerToOwnerToolName = (typeof WORKER_TO_OWNER_TOOL_NAMES)[number];
 
 export const OWNER_TOOL_NAMES = [
-  "sync_owner_to_source",
   "worker_preset_read",
   "artifact_list",
   "artifact_read",
@@ -245,11 +244,6 @@ export const WORKER_TO_OWNER_TOOL_SCHEMAS: Record<
 };
 
 export const OWNER_TOOL_SCHEMAS: Record<OwnerToolName, McpToolInputSchema> = {
-  sync_owner_to_source: {
-    type: "object",
-    properties: {},
-    additionalProperties: false,
-  },
   worker_preset_read: {
     type: "object",
     properties: { preset: stringProperty() },

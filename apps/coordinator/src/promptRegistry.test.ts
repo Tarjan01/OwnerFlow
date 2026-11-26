@@ -29,7 +29,6 @@ describe("prompt registry", () => {
     expect(rendered).not.toContain("implementation-worker");
     expect(rendered).not.toContain("ownerflow_worker_updates");
     expect(rendered).not.toContain("toolOutput");
-    expect(rendered).not.toContain("sync_owner_to_source");
   });
 
   test("loads the selected Owner and current Worker preset into the temporary template", async () => {
@@ -90,7 +89,6 @@ describe("prompt registry", () => {
     expect(rendered).toContain("/tmp/ownerflow/cloned_repositories");
     expect(rendered).toContain("bounded implementation task");
     expect(rendered).not.toContain("research-worker");
-    expect(rendered).not.toContain("sync_owner_to_source");
   });
 
   test("appends Worker temporary document guidance idempotently", () => {
@@ -139,13 +137,5 @@ describe("prompt registry", () => {
       "artifact_list({ archived: true })",
     );
     expect(descriptions.artifact_read).toContain("archiveReference");
-  });
-
-  test("loads the Owner-only synchronization description", () => {
-    const descriptions = readMcpToolDescriptions();
-    expect(descriptions.sync_owner_to_source).toContain(
-      "Synchronize the audited, committed Owner branch",
-    );
-    expect(descriptions.sync_owner_to_source).toContain("no arguments");
   });
 });

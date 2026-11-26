@@ -8,7 +8,6 @@ import type {
   CreateWorkerRequest,
   CreateWorkerResponse,
   DiagnosticsRecord,
-  OwnerSyncResult,
   Project,
   MessageSource,
   SendMessageRequest,
@@ -163,11 +162,6 @@ export interface McpBridgeControllerHost {
     ownerId: string,
     reference: string,
   ): Promise<ArtifactDocumentContent>;
-  syncOwnerToSource(
-    projectId: string,
-    ownerId: string,
-  ): Promise<OwnerSyncResult>;
-
   assertProjectLifecycleAllowsMcp(
     projectId: string,
     activeTurnId: string | undefined,
@@ -536,12 +530,6 @@ export class McpBridgeController {
       };
     }
     const operation = body.operation;
-    if (operation === "sync_owner_to_source") {
-      if (binding.kind !== "owner" || agent.kind !== "owner") {
-        throw new McpUnauthorizedError();
-      }
-      return this.host.syncOwnerToSource(project.id, agent.id);
-    }
     const isWorkerMemoryRead = operation === "list" || operation === "read";
     const isWorkerToOwnerOperation = operation === "worker_notify_owner";
     const isArtifactOperation =

@@ -30,7 +30,7 @@ prompts/
 │   └── worker-prompt.md
 └── tools/
     ├── memory/       # memory_list/read/create/update/delete
-    ├── owner/        # Owner-only Worker, Artifact, and source-sync tools
+    ├── owner/        # Owner-only Worker and Artifact tools
     └── worker/       # artifact_submit and worker_notify_owner
 ```
 
@@ -43,8 +43,8 @@ affects new threads.
 
 ## MCP visibility
 
-Owner threads receive all five Memory tools, Worker management tools, Artifact
-read tools, and source synchronization. Worker threads receive only
+Owner threads receive all five Memory tools, Worker management tools, and
+Artifact read tools. Worker threads receive only
 `memory_list`, `memory_read`, `artifact_submit`, and `worker_notify_owner`.
 Workers cannot see or call Memory write tools. Temporary and unknown MCP kinds
 receive no OwnerFlow tools. The Coordinator also checks the authenticated

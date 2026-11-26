@@ -6,7 +6,6 @@ import type {
   GitCheckoutStatus,
   MergeOwnerToDefaultBranchResponse,
   OwnerDiffPreviewResponse,
-  OwnerSyncResult,
   RepositoryInspectionResponse,
 } from "@ownerflow/shared";
 
@@ -14,7 +13,6 @@ const execFileAsync = promisify(execFile);
 
 const OWNERFLOW_MEMORY_COMMIT_MESSAGE = "OwnerFlow: update Project Memory";
 const OWNERFLOW_LOCAL_EXCLUDE_ENTRY = "/.ownerflow/";
-const MAX_SYNC_PATHS = 50;
 const MAX_DIFF_BYTES = 32 * 1024 * 1024;
 const DIFF_LIMIT_MESSAGE = "Owner diff exceeds the 32 MiB preview limit";
 
@@ -213,6 +211,53 @@ async function commitFlowMemoryChanges(repoRoot: string): Promise<string> {
   return (await runGit(["rev-parse", "HEAD"], repoRoot)).stdout.trim();
 }
 
+export interface ProjectMemoryCommitOptions {
+  repoRoot: string;
+  gitCommonDir: string;
+  defaultBranch: string;
+}
+
+async function inspectProjectMemoryCommitTarget(
+  options: ProjectMemoryCommitOptions,
+): Promise<RepositoryInspectionResponse> {
+  const source = await inspectRepository(options.repoRoot);
+  if (
+    resolve(source.canonicalRoot) !== resolve(options.repoRoot) ||
+    resolve(source.commonDir) !== resolve(options.gitCommonDir)
+  ) {
+    throw new GitError(
+      "Source checkout no longer belongs to the imported repository",
+    );
+  }
+  if (!source.currentBranch) {
+    throw new GitError(
+      "Source checkout is detached; restore the project default branch before writing Project Memory",
+    );
+  }
+  if (source.currentBranch !== options.defaultBranch) {
+    throw new GitError(
+      "Source checkout is not on the project default branch; restore the saved default branch before writing Project Memory",
+    );
+  }
+  return source;
+}
+
+export async function assertProjectMemoryWriteTarget(
+  options: ProjectMemoryCommitOptions,
+): Promise<void> {
+  await inspectProjectMemoryCommitTarget(options);
+}
+
+export async function commitProjectMemoryChanges(
+  options: ProjectMemoryCommitOptions,
+): Promise<string | undefined> {
+  const source = await inspectProjectMemoryCommitTarget(options);
+  if (!source.dirtyPaths.some(isFlowMemoryPath)) {
+    return undefined;
+  }
+  return commitFlowMemoryChanges(options.repoRoot);
+}
+
 async function runDiffGit(
   args: string[],
   cwd: string,
@@ -247,24 +292,6 @@ function appendDiffLayer(
   }
   parts.push(heading, patch);
   return nextBytes;
-}
-
-function boundedPaths(paths: string[]): string[] | undefined {
-  const unique = Array.from(new Set(paths)).filter(Boolean);
-  return unique.length > 0 ? unique.slice(0, MAX_SYNC_PATHS) : undefined;
-}
-
-function result(
-  status: OwnerSyncResult["status"],
-  message: string,
-  values: Omit<OwnerSyncResult, "status" | "operation" | "message"> = {},
-): OwnerSyncResult {
-  return {
-    status,
-    operation: "sync_owner_to_source",
-    message,
-    ...values,
-  };
 }
 
 export function formatGitError(
@@ -817,342 +844,6 @@ export async function mergeOwnerToSource(
     ownerHead: options.reviewedOwnerHead,
     merged: true,
   };
-}
-
-export interface OwnerSyncGitOptions {
-  repoRoot: string;
-  gitCommonDir: string;
-  defaultBranch: string;
-  ownerWorktreePath: string;
-  ownerBranch: string;
-}
-
-type OwnerSyncSharedFields = Pick<
-  OwnerSyncResult,
-  "sourceBranch" | "ownerBranch" | "sourceHeadBefore" | "ownerHead"
->;
-
-type OwnerSyncStep<T> =
-  { ok: true; value: T } | { ok: false; result: OwnerSyncResult };
-
-interface OwnerSyncCheckouts {
-  source: RepositoryInspectionResponse;
-  owner: RepositoryInspectionResponse;
-  sharedFields: OwnerSyncSharedFields;
-}
-
-interface OwnerSyncSourceState extends OwnerSyncCheckouts {
-  sourceHeadBefore: string;
-  sourceDirtyPaths: string[];
-  memoryCommit?: string;
-}
-
-async function inspectOwnerSyncCheckouts(
-  options: OwnerSyncGitOptions,
-): Promise<OwnerSyncStep<OwnerSyncCheckouts>> {
-  const ownerBranch = options.ownerBranch;
-  let source: RepositoryInspectionResponse;
-
-  try {
-    source = await inspectRepository(options.repoRoot);
-  } catch (error) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        formatGitError(error, "Source checkout is unavailable"),
-        { ownerBranch },
-      ),
-    };
-  }
-
-  if (
-    resolve(source.canonicalRoot) !== resolve(options.repoRoot) ||
-    resolve(source.commonDir) !== resolve(options.gitCommonDir)
-  ) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        "Source checkout no longer belongs to the imported repository",
-        { ownerBranch },
-      ),
-    };
-  }
-
-  if (!source.currentBranch) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        "Source checkout is detached; check out its imported branch before syncing",
-        {
-          ownerBranch,
-          sourceHeadBefore: source.currentHead,
-        },
-      ),
-    };
-  }
-
-  if (source.currentBranch !== options.defaultBranch) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        "Source checkout is not on the project default branch; select or restore the saved default branch before syncing",
-        {
-          sourceBranch: source.currentBranch,
-          ownerBranch,
-          sourceHeadBefore: source.currentHead,
-        },
-      ),
-    };
-  }
-
-  if (!source.currentHead) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        "Source checkout has no commit; create the initial source commit before syncing",
-        {
-          sourceBranch: source.currentBranch ?? undefined,
-          ownerBranch,
-          sourceHeadBefore: null,
-        },
-      ),
-    };
-  }
-
-  let owner: RepositoryInspectionResponse;
-  try {
-    owner = await inspectManagedWorktree(
-      options.repoRoot,
-      options.gitCommonDir,
-      options.ownerWorktreePath,
-    );
-  } catch (error) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        formatGitError(error, "Owner worktree is unavailable"),
-        {
-          sourceBranch: source.currentBranch,
-          ownerBranch,
-          sourceHeadBefore: source.currentHead,
-        },
-      ),
-    };
-  }
-
-  const sharedFields = {
-    sourceBranch: source.currentBranch,
-    ownerBranch,
-    sourceHeadBefore: source.currentHead,
-    ownerHead: owner.currentHead,
-  };
-
-  if (!owner.currentBranch) {
-    return {
-      ok: false,
-      result: result("blocked", "Owner worktree is detached", sharedFields),
-    };
-  }
-  if (owner.currentBranch !== ownerBranch) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        "Owner worktree is not on its recorded branch",
-        {
-          ...sharedFields,
-          ownerBranch: owner.currentBranch,
-        },
-      ),
-    };
-  }
-  if (!owner.clean) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        "Commit the Owner worktree changes before syncing",
-        {
-          ...sharedFields,
-          changedPaths: boundedPaths(gitStatusPaths(owner.dirtyPaths)),
-        },
-      ),
-    };
-  }
-  if (!owner.currentHead) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        "Owner branch has no commit; commit the audited work before syncing",
-        sharedFields,
-      ),
-    };
-  }
-
-  try {
-    const recordedOwnerHead = (
-      await runGit(
-        ["rev-parse", "--verify", "refs/heads/" + ownerBranch],
-        options.repoRoot,
-      )
-    ).stdout.trim();
-    if (recordedOwnerHead !== owner.currentHead) {
-      return {
-        ok: false,
-        result: result(
-          "blocked",
-          "Owner branch does not point to the Owner worktree HEAD",
-          sharedFields,
-        ),
-      };
-    }
-    await runGit(
-      ["check-ref-format", "--branch", ownerBranch],
-      options.repoRoot,
-    );
-  } catch (error) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        formatGitError(error, "Owner branch is not usable"),
-        sharedFields,
-      ),
-    };
-  }
-
-  return { ok: true, value: { source, owner, sharedFields } };
-}
-
-async function commitSourceMemoryChanges(
-  options: OwnerSyncGitOptions,
-  checkouts: OwnerSyncCheckouts,
-): Promise<OwnerSyncStep<OwnerSyncSourceState>> {
-  let { source } = checkouts;
-  const { owner, sharedFields } = checkouts;
-  const sourceHeadBefore = source.currentHead;
-  if (!sourceHeadBefore) {
-    return {
-      ok: false,
-      result: result("blocked", "Source checkout has no commit", sharedFields),
-    };
-  }
-  const sourceDirtyPaths = gitStatusPaths(source.dirtyPaths);
-  const outsideMemoryPaths = sourceDirtyPaths.filter(
-    (path) => !isFlowMemoryPath(path),
-  );
-  if (outsideMemoryPaths.length > 0) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        "Source checkout has changes outside FlowMemory/",
-        {
-          ...sharedFields,
-          changedPaths: boundedPaths(sourceDirtyPaths),
-        },
-      ),
-    };
-  }
-
-  let memoryCommit: string | undefined;
-  if (sourceDirtyPaths.length > 0) {
-    try {
-      memoryCommit = await commitFlowMemoryChanges(options.repoRoot);
-      source = await inspectRepository(options.repoRoot);
-    } catch (error) {
-      return {
-        ok: false,
-        result: result(
-          "failed",
-          error instanceof GitError ? error.message : formatGitError(error),
-          {
-            ...sharedFields,
-            sourceHeadAfter: await readOptionalGitValue(
-              ["rev-parse", "HEAD"],
-              options.repoRoot,
-            ),
-            ...(memoryCommit ? { memoryCommit } : {}),
-            changedPaths: boundedPaths(sourceDirtyPaths),
-          },
-        ),
-      };
-    }
-  }
-
-  const sourceHeadAfterMemory = source.currentHead;
-  if (!source.currentBranch || !sourceHeadAfterMemory) {
-    return {
-      ok: false,
-      result: result(
-        "blocked",
-        "Source checkout no longer has a usable branch and commit",
-        {
-          sourceBranch: source.currentBranch ?? undefined,
-          ownerBranch: options.ownerBranch,
-          sourceHeadBefore,
-          sourceHeadAfter: sourceHeadAfterMemory,
-          ownerHead: owner.currentHead,
-          ...(memoryCommit
-            ? {
-                memoryCommit,
-                changedPaths: boundedPaths(sourceDirtyPaths),
-              }
-            : {}),
-        },
-      ),
-    };
-  }
-
-  return {
-    ok: true,
-    value: {
-      ...checkouts,
-      source,
-      sourceHeadBefore,
-      sourceDirtyPaths,
-      ...(memoryCommit ? { memoryCommit } : {}),
-    },
-  };
-}
-
-export async function syncOwnerToSource(
-  options: OwnerSyncGitOptions,
-): Promise<OwnerSyncResult> {
-  const checkouts = await inspectOwnerSyncCheckouts(options);
-  if (!checkouts.ok) {
-    return checkouts.result;
-  }
-  const sourceState = await commitSourceMemoryChanges(options, checkouts.value);
-  if (!sourceState.ok) {
-    return sourceState.result;
-  }
-  const { source, owner, sourceHeadBefore, sourceDirtyPaths, memoryCommit } =
-    sourceState.value;
-  return result(
-    "blocked",
-    memoryCommit
-      ? "FlowMemory was committed to " +
-          options.defaultBranch +
-          ". Owner code was not merged; use the frontend Git review action."
-      : "Owner code was not merged; use the frontend Git review action.",
-    {
-      sourceBranch: source.currentBranch ?? undefined,
-      ownerBranch: options.ownerBranch,
-      sourceHeadBefore,
-      sourceHeadAfter: source.currentHead,
-      ownerHead: owner.currentHead,
-      ...(memoryCommit ? { memoryCommit } : {}),
-      ...(memoryCommit ? { changedPaths: boundedPaths(sourceDirtyPaths) } : {}),
-    },
-  );
 }
 
 export async function removeManagedWorktree(

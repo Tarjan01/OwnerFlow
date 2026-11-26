@@ -605,11 +605,7 @@ function createPromptCatalogSnapshot(): PromptCatalogSnapshot {
     "worker_interrupt",
     "worker_close",
   ];
-  const mcpEntries = [
-    ...memoryTools,
-    ...workerTools,
-    "sync_owner_to_source",
-  ].map((name) =>
+  const mcpEntries = [...memoryTools, ...workerTools].map((name) =>
     promptEntry(
       "mcp-tool:" + name,
       "mcp",
@@ -3519,7 +3515,7 @@ describe("OwnerFlow live shell", () => {
     expect(inspector).toBeInTheDocument();
   });
 
-  test("renders Owner Git sync outcome details in Project Activity", async () => {
+  test("keeps historical Owner Git sync diagnostics readable in Project Activity", async () => {
     const project = createLiveProjectWithOwner();
     currentEnvelope = createEnvelope([project], project.id);
     fetchDiagnosticsMock.mockResolvedValue({

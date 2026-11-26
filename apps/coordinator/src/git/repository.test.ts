@@ -9,7 +9,6 @@ import {
   mergeOwnerToSource,
   readOwnerDiffPreview,
   switchProjectSourceBranch,
-  syncOwnerToSource,
 } from "./repository";
 
 let tempRoot: string;
@@ -359,17 +358,6 @@ test("FlowMemory switching treats a root backslash filename as outside and prese
   await writeFile(join(repoRoot, "FlowMemory\\outside.txt"), "outside\n");
   git(["add", "FlowMemory", "FlowMemory\\outside.txt"]);
 
-  const syncResult = await syncOwnerToSource({
-    repoRoot,
-    gitCommonDir,
-    defaultBranch: "main",
-    ownerWorktreePath,
-    ownerBranch: "owner/test",
-  });
-  expect(syncResult.status).toBe("blocked");
-  expect(syncResult.message).toContain("outside FlowMemory/");
-  expect(git(["rev-parse", "HEAD"]).trim()).toBe(originalHead);
-
   await expect(
     switchProjectSourceBranch({
       repoRoot,
@@ -403,31 +391,6 @@ test("FlowMemory switching treats a root backslash filename as outside and prese
   expect(git(["status", "--porcelain=v1", "-z"])).toContain(
     "FlowMemory/note.md",
   );
-});
-
-test("Owner MCP sync commits selected-branch FlowMemory without merging Owner code", async () => {
-  await writeFile(join(ownerWorktreePath, "owner-code.txt"), "Owner code\n");
-  git(["add", "owner-code.txt"], ownerWorktreePath);
-  git(["commit", "-m", "Owner code"], ownerWorktreePath);
-  await mkdir(join(repoRoot, "FlowMemory"));
-  await writeFile(join(repoRoot, "FlowMemory", "note.md"), "Memory note\n");
-
-  const result = await syncOwnerToSource({
-    repoRoot,
-    gitCommonDir,
-    defaultBranch: "main",
-    ownerWorktreePath,
-    ownerBranch: "owner/test",
-  });
-
-  expect(result.status).toBe("blocked");
-  expect(result.message).toContain("Owner code was not merged");
-  expect(result.memoryCommit).toBeTruthy();
-  expect(git(["show", "main:FlowMemory/note.md"])).toBe("Memory note\n");
-  expect(git(["rev-parse", "main"]).trim()).not.toBe(
-    git(["rev-parse", "owner/test"]).trim(),
-  );
-  expect(git(["ls-tree", "main", "owner-code.txt"])).toBe("");
 });
 
 test("merge requires clean worktrees and exact reviewed target and Owner HEADs", async () => {

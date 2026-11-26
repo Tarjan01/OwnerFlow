@@ -505,7 +505,16 @@ test("filters Owner-only tools from a Worker MCP session", async () => {
     (workerWrites[0]?.result as { tools?: Array<{ name: string }> } | undefined)
       ?.tools ?? []
   ).map((tool) => tool.name);
-  expect(ownerTools).toContain("sync_owner_to_source");
+  expect(ownerTools).not.toContain("sync_owner_to_source");
+  expect(ownerTools).toEqual(
+    expect.arrayContaining([
+      "memory_list",
+      "memory_read",
+      "memory_create",
+      "memory_update",
+      "memory_delete",
+    ]),
+  );
   expect(ownerTools).not.toContain("worker_notify_owner");
   expect(workerTools).not.toContain("sync_owner_to_source");
   expect(workerTools).toContain("worker_notify_owner");

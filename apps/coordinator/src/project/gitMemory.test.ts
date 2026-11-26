@@ -1,0 +1,193 @@
+import { execFileSync } from "node:child_process";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Project } from "@ownerflow/shared";
+import { afterEach, beforeEach, expect, test } from "vitest";
+import {
+  ProjectGitMemoryController,
+  type ProjectGitMemoryControllerHost,
+} from "./gitMemory";
+
+let tempRoot: string;
+let repoRoot: string;
+let gitCommonDir: string;
+
+function git(args: string[]): string {
+  return execFileSync("git", args, { cwd: repoRoot, encoding: "utf8" });
+}
+
+async function initializeRepository(): Promise<void> {
+  tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-memory-git-"));
+  repoRoot = join(tempRoot, "source");
+  await mkdir(repoRoot);
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "OwnerFlow Test"]);
+  git(["config", "user.email", "ownerflow-test@example.invalid"]);
+  await writeFile(join(repoRoot, "staged.txt"), "staged baseline\n");
+  await writeFile(join(repoRoot, "unstaged.txt"), "unstaged baseline\n");
+  git(["add", "staged.txt", "unstaged.txt"]);
+  git(["commit", "-m", "base"]);
+  git(["branch", "alternate"]);
+  gitCommonDir = git(["rev-parse", "--git-common-dir"]).trim();
+  if (!gitCommonDir.startsWith("/")) {
+    gitCommonDir = join(repoRoot, gitCommonDir);
+  }
+}
+
+function createController(defaultBranch: string | undefined) {
+  const project: Project = {
+    id: "project-memory",
+    name: "Memory Project",
+    repoPath: repoRoot,
+    origin: "live",
+    badge: "Live",
+    selection: { kind: "empty" },
+    memory: [],
+    expandedFolderIds: [],
+    conversations: [],
+    agents: [],
+    ownerRequests: [],
+    gitCommonDir,
+    ...(defaultBranch ? { defaultBranch } : {}),
+  };
+  const host: ProjectGitMemoryControllerHost = {
+    listProjects: () => [project],
+    getProject: (projectId) => (projectId === project.id ? project : undefined),
+    applyProjectMemorySnapshot: () => project,
+    applyProjectGitSnapshot: () => project,
+  };
+  return new ProjectGitMemoryController(host);
+}
+
+beforeEach(async () => {
+  await initializeRepository();
+});
+
+afterEach(async () => {
+  await rm(tempRoot, { recursive: true, force: true });
+});
+
+test("commits create, update, and approved delete through Memory mutations", async () => {
+  const controller = createController("main");
+  const path = "FlowMemory/decision.md";
+
+  const created = await controller.createMemory(
+    "project-memory",
+    path,
+    "first\n",
+  );
+  expect(created).toMatchObject({ status: "succeeded", operation: "create" });
+  expect(created.message).toContain("committed to main");
+  const createHead = git(["rev-parse", "HEAD"]).trim();
+  expect(git(["show", "main:" + path])).toBe("first\n");
+
+  const updated = await controller.updateMemory(
+    "project-memory",
+    path,
+    "first\n",
+    "second\n",
+  );
+  expect(updated).toMatchObject({ status: "succeeded", operation: "update" });
+  expect(git(["rev-parse", "HEAD"]).trim()).not.toBe(createHead);
+  expect(git(["show", "main:" + path])).toBe("second\n");
+
+  const prepared = await controller
+    .getMemoryOperations("project-memory")
+    .prepareDelete(path, "second\n");
+  expect(prepared.status).toBe("awaiting_approval");
+
+  const deleted = await controller.deleteMemory(
+    "project-memory",
+    path,
+    "second\n",
+  );
+  expect(deleted).toMatchObject({ status: "succeeded", operation: "delete" });
+  expect(git(["ls-tree", "main", path])).toBe("");
+});
+
+test("commits only FlowMemory to the saved default branch", async () => {
+  git(["switch", "alternate"]);
+  const controller = createController("alternate");
+
+  await writeFile(join(repoRoot, "staged.txt"), "staged change\n");
+  git(["add", "staged.txt"]);
+  await writeFile(join(repoRoot, "unstaged.txt"), "unstaged change\n");
+  await writeFile(join(repoRoot, "untracked.txt"), "untracked change\n");
+
+  const result = await controller.createMemory(
+    "project-memory",
+    "FlowMemory/selected.md",
+    "saved branch\n",
+  );
+
+  expect(result.status).toBe("succeeded");
+  expect(git(["branch", "--show-current"]).trim()).toBe("alternate");
+  expect(git(["show", "alternate:FlowMemory/selected.md"])).toBe(
+    "saved branch\n",
+  );
+  expect(git(["ls-tree", "main", "FlowMemory/selected.md"])).toBe("");
+  expect(git(["show", "HEAD:staged.txt"])).toBe("staged baseline\n");
+  expect(git(["status", "--porcelain"])).toContain("M  staged.txt");
+  expect(git(["status", "--porcelain"])).toContain(" M unstaged.txt");
+  expect(git(["status", "--porcelain"])).toContain("?? untracked.txt");
+});
+
+test.each([
+  ["missing default branch", undefined, "main"],
+  ["detached source checkout", "main", "detached"],
+  ["different source branch", "main", "alternate"],
+] as const)(
+  "rejects %s before writing Memory",
+  async (_case, defaultBranch, checkout) => {
+    if (checkout === "detached") {
+      git(["switch", "--detach", "HEAD"]);
+    } else if (checkout !== "main") {
+      git(["switch", checkout]);
+    }
+    const controller = createController(defaultBranch);
+
+    const result = await controller.createMemory(
+      "project-memory",
+      "FlowMemory/rejected.md",
+      "should not be written\n",
+    );
+
+    expect(result.status).toBe("failed");
+    await expect(
+      readFile(join(repoRoot, "FlowMemory", "rejected.md"), "utf8"),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect(git(["status", "--porcelain"])).not.toContain("FlowMemory/");
+  },
+);
+
+test("returns a commit error without reporting a successful write", async () => {
+  const hooksPath = join(tempRoot, "hooks");
+  await mkdir(hooksPath);
+  const preCommitHook = join(hooksPath, "pre-commit");
+  await writeFile(preCommitHook, "#!/bin/sh\nexit 1\n");
+  await chmod(preCommitHook, 0o755);
+  git(["config", "core.hooksPath", hooksPath]);
+  const controller = createController("main");
+
+  const result = await controller.createMemory(
+    "project-memory",
+    "FlowMemory/uncommitted.md",
+    "written but not committed\n",
+  );
+
+  expect(result).toMatchObject({ status: "failed", operation: "create" });
+  expect(result.message).toContain("commit failed");
+  expect(result.message).not.toContain("committed to main");
+  await expect(
+    readFile(join(repoRoot, "FlowMemory", "uncommitted.md"), "utf8"),
+  ).resolves.toBe("written but not committed\n");
+  expect(git(["ls-tree", "main", "FlowMemory/uncommitted.md"])).toBe("");
+});

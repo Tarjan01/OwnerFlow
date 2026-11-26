@@ -172,14 +172,10 @@ shared or persistent logs without reviewing the resulting data.
   non-authoritative Project Memory warning in its Git status. The warning does
   not alter Agent context or synchronize, restore, or otherwise change files.
 - A live Owner can audit and commit its managed branch, optionally use a
-  read-only Review Worker. Source-checkout integration is manual in the current
-  workflow; the Owner-only `sync_owner_to_source` MCP tool is used only after
-  the user explicitly asks for synchronization. The Coordinator rechecks both Git checkouts, commits only dirty source
-  `FlowMemory/` paths with `OwnerFlow: update Project Memory`, blocks unrelated
-  source changes, reports ancestry conflicts for resolution in the Owner
-  worktree, and performs only the final source `git merge --ff-only`. Results
-  and refreshed Git status are visible in the Owner timeline, Project Activity,
-  and SSE snapshot.
+  read-only Review Worker. The user reviews and merges Owner code through the
+  frontend Diff flow. Successful Project Memory writes commit only source
+  `FlowMemory/` changes to the saved default branch; unrelated source changes
+  remain untouched.
 - Browser refresh reloads the running Coordinator snapshot, and Coordinator
   restart attempts `thread/resume` for persisted live Owners and Workers.
 - Live Owner, Worker, and temporary-session headers expose a read-only Context
@@ -221,14 +217,14 @@ shared or persistent logs without reviewing the resulting data.
   block creating a new Owner worktree.
 - No user-facing Worker creation command. Live Workers are Owner-created
   through MCP, and Worker changes are reported to the Owner rather than
-  integrated by the Worker. Project Memory writes do not
-  commit immediately; the Owner-only synchronization preflight may commit only
-  dirty source `FlowMemory/`. Temporary sessions do not receive Project Memory
-  tools.
+  integrated by the Worker. Successful Project Memory mutations commit only
+  source `FlowMemory/` to the saved default branch; writes fail before changing
+  files if the source checkout is not on that branch. Temporary sessions do
+  not receive Project Memory tools.
 - No live Owner group chat, no multi-Owner integration, and no configurable
-  workflow state machine. The current sync path is limited to one Owner branch
-  and a source fast-forward; it does not add branch deletion, retries, or
-  temporary integration worktrees.
+  workflow state machine. Owner changes require an explicit frontend Diff
+  review and Merge; branch deletion, retries, and temporary integration
+  worktrees are not part of the current flow.
 - Temporary permission enforcement uses the installed App Server sandbox and
   network policy. Because this provider has no independent local-read root or
   built-in-tool allowlist, temporary-session creation rejects local-read-off
@@ -253,14 +249,14 @@ The current Worker lifecycle and message contract is documented in
 `docs/design/workers.md`.
 
 Live Project Memory is shared source-repository state. Owner MCP writes target
-the source checkout's `FlowMemory/`, never an Owner worktree, and a successful
-write calls the Coordinator memory refresh so the updated project snapshot can
-be published over SSE. The Owner can later ask `sync_owner_to_source` to
-commit only dirty source `FlowMemory/` paths before fast-forwarding its audited
-branch. The local MCP bridge uses a per-thread credential and does not modify
-the user's shared Codex configuration; real provider behavior still depends on
+the source checkout's `FlowMemory/`, never an Owner worktree. A successful
+write commits changed source `FlowMemory/` paths to the saved default branch
+and refreshes the Project Memory snapshot for publication over SSE. The local
+MCP bridge uses a per-thread credential and does not modify the
+user's shared Codex configuration; real provider behavior still depends on
 the installed App Server supporting the configured-MCP `thread/start`/
 `thread/resume` overlay.
 
 Known compromises are recorded in `MVP_TECH_DEBT.md`.
+
 # OwnerFlow

@@ -155,22 +155,6 @@ export interface DiagnosticsRecord {
     | "awaiting_approval";
 }
 
-export type OwnerSyncStatus = "succeeded" | "blocked" | "conflict" | "failed";
-
-export interface OwnerSyncResult {
-  status: OwnerSyncStatus;
-  operation: "sync_owner_to_source";
-  message: string;
-  sourceBranch?: string;
-  ownerBranch?: string;
-  sourceHeadBefore?: string | null;
-  sourceHeadAfter?: string | null;
-  ownerHead?: string | null;
-  memoryCommit?: string;
-  changedPaths?: string[];
-  conflicts?: string[];
-}
-
 export interface DiagnosticsResponse {
   records: DiagnosticsRecord[];
   skippedRecordCount: number;
