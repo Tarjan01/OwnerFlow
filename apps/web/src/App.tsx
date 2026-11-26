@@ -4487,6 +4487,7 @@ function App({ demoMode = false }: AppProps) {
           <ArtifactPreview
             artifact={selectedArtifact.metadata}
             markdown={selectedArtifactContent?.markdown}
+            onOpenImageReference={openProjectImageReference}
             loading={
               selectedArtifactCacheKey !== undefined &&
               artifactContentLoadingKey === selectedArtifactCacheKey

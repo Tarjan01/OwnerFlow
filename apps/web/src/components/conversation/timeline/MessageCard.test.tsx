@@ -170,3 +170,39 @@ test("keeps HTTP Markdown images browser-rendered", () => {
     "https://example.com/gameplay.png",
   );
 });
+
+test.each([
+  "/home/user/temporary-documents/terrain comparison.png",
+  "file:///tmp/terrain%20comparison.png",
+])(
+  "opens a local Markdown image link through the project preview: %s",
+  async (path) => {
+    const user = userEvent.setup();
+    const onOpenImageReference = vi.fn(() => true);
+    const message = {
+      ...sentUserMessage(),
+      authorKind: "owner" as const,
+      body: `[Comparison](<${path}>) · [Web image](https://example.com/map.png) · [Report](/report.md)`,
+    };
+
+    render(
+      <MessageCard
+        message={message}
+        onOpenImageReference={onOpenImageReference}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Comparison" }));
+    expect(onOpenImageReference).toHaveBeenCalledWith(
+      path.replaceAll(" ", "%20"),
+    );
+    expect(screen.getByRole("link", { name: "Web image" })).toHaveAttribute(
+      "href",
+      "https://example.com/map.png",
+    );
+    expect(screen.getByRole("link", { name: "Report" })).toHaveAttribute(
+      "href",
+      "/report.md",
+    );
+  },
+);

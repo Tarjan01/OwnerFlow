@@ -14,6 +14,7 @@ export function ArtifactPreview({
   error,
   onClose,
   onRetry,
+  onOpenImageReference,
   viewportMode,
   desktopWidth,
   desktopMinWidth,
@@ -28,6 +29,7 @@ export function ArtifactPreview({
   error?: string;
   onClose: () => void;
   onRetry: () => void;
+  onOpenImageReference?: (source: string) => boolean;
   viewportMode?: "mobile" | "desktop";
   desktopWidth?: number;
   desktopMinWidth?: number;
@@ -82,7 +84,9 @@ export function ArtifactPreview({
             </button>
           </div>
         ) : markdown?.trim() ? (
-          <MarkdownContent>{markdown}</MarkdownContent>
+          <MarkdownContent onOpenImageReference={onOpenImageReference}>
+            {markdown}
+          </MarkdownContent>
         ) : (
           <p className="memory-preview__empty">This document is empty.</p>
         )}

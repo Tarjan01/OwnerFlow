@@ -4157,14 +4157,14 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
-  test("opens an Owner image reference outside the repository in the file preview", async () => {
+  test("opens an Owner Markdown image link outside the repository in the file preview", async () => {
     const user = userEvent.setup();
     const message: Message = {
       id: "owner-image-message",
       authorKind: "owner",
       authorLabel: "Gameplay Owner",
       kind: "message",
-      body: "![Gameplay](/tmp/codex/railway/gameplay.png)",
+      body: "[Gameplay](/tmp/codex/railway/gameplay.png)",
       createdAt: "2026-11-25T00:00:00.000Z",
       deliveryStatus: "sent",
     };
@@ -4192,9 +4192,7 @@ describe("OwnerFlow live shell", () => {
 
     try {
       render(<App />);
-      await user.click(
-        await screen.findByRole("button", { name: "Open image Gameplay" }),
-      );
+      await user.click(await screen.findByRole("button", { name: "Gameplay" }));
 
       expect(
         await screen.findByRole("dialog", { name: "Project file preview" }),

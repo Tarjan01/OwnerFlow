@@ -1,36 +1,43 @@
 import { Image as ImageIcon } from "lucide-react";
-import { useState } from "react";
-import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import { useState, type ReactNode } from "react";
+import ReactMarkdown, {
+  defaultUrlTransform,
+  type Components,
+} from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { imageReferencePath } from "../projectImageReference";
 
-function MessageImageReference({
-  src,
-  alt,
+function isLocalImageLink(url: string): boolean {
+  const path = imageReferencePath(url);
+  return path !== null && /\.(png|jpe?g|gif|webp)$/i.test(path);
+}
+
+function ImagePreviewButton({
+  source,
+  children,
+  label,
   onOpen,
 }: {
-  src?: string;
-  alt?: string;
+  source?: string;
+  children: ReactNode;
+  label?: string;
   onOpen: (source: string) => boolean;
 }) {
   const [unavailable, setUnavailable] = useState(false);
-
-  if (src && /^https?:\/\//i.test(src)) {
-    return <img src={src} alt={alt ?? ""} loading="lazy" />;
-  }
 
   return (
     <span className="message__image-reference-wrap">
       <button
         type="button"
         className="message__image-reference"
-        disabled={!src}
+        disabled={!source}
         onClick={() => {
-          if (!src || !onOpen(src)) setUnavailable(true);
+          if (!source || !onOpen(source)) setUnavailable(true);
         }}
-        aria-label={alt ? `Open image ${alt}` : "Open referenced image"}
+        aria-label={label}
       >
         <ImageIcon size={16} aria-hidden="true" />
-        <span>{alt || "Open referenced image"}</span>
+        <span>{children}</span>
       </button>
       {unavailable ? (
         <span className="message__image-reference-error" role="status">
@@ -48,15 +55,30 @@ export function MarkdownContent({
   children: string;
   onOpenImageReference?: (source: string) => boolean;
 }) {
-  const components = onOpenImageReference
+  const components: Components | undefined = onOpenImageReference
     ? {
-        img: ({ src, alt }: { src?: string; alt?: string }) => (
-          <MessageImageReference
-            src={src}
-            alt={alt}
-            onOpen={onOpenImageReference}
-          />
-        ),
+        img: ({ src, alt }) =>
+          src && /^https?:\/\//i.test(src) ? (
+            <img src={src} alt={alt ?? ""} loading="lazy" />
+          ) : (
+            <ImagePreviewButton
+              source={src}
+              label={alt ? `Open image ${alt}` : "Open referenced image"}
+              onOpen={onOpenImageReference}
+            >
+              {alt || "Open referenced image"}
+            </ImagePreviewButton>
+          ),
+        a: ({ node, href, children, ...props }) =>
+          href && isLocalImageLink(href) ? (
+            <ImagePreviewButton source={href} onOpen={onOpenImageReference}>
+              {children}
+            </ImagePreviewButton>
+          ) : (
+            <a {...props} href={href}>
+              {children}
+            </a>
+          ),
       }
     : undefined;
 
@@ -67,9 +89,9 @@ export function MarkdownContent({
       urlTransform={(url, key, node) => {
         if (
           onOpenImageReference &&
-          key === "src" &&
-          node.tagName === "img" &&
-          /^file:/i.test(url)
+          /^file:/i.test(url) &&
+          ((key === "src" && node.tagName === "img") ||
+            (key === "href" && node.tagName === "a" && isLocalImageLink(url)))
         ) {
           return url;
         }
