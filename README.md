@@ -96,10 +96,10 @@ shared or persistent logs without reviewing the resulting data.
   App Server thread and turn events. After a matching `turn/completed`, it
   places the Worker's final assistant message and submitted Artifact references
   in the Owner's ordinary message FIFO, labelled with the Worker source.
-  `worker_notify_owner` progress messages use the same FIFO. The Owner receives
-  each message as normal conversation input after earlier messages and active
-  turns are resolved; OwnerFlow does not create a separate continuation or
-  model-facing result schema. A missing terminal event remains a separate
+  `worker_notify_owner` progress messages use the same FIFO. An Owner can call
+  `worker_read` to receive and remove the named Worker's pending messages from
+  the queue. FIFO dispatch sends messages as conversation input after earlier
+  messages and active turns are resolved. A missing terminal event remains a
   Provider reliability limitation.
 - The project tree shows Workers under their Owner and submitted Artifacts under
   each Worker. Artifact rows load Markdown lazily in the existing document

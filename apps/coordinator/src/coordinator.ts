@@ -1585,6 +1585,11 @@ export class Coordinator {
           includeTurns: true,
         });
       },
+      takeQueuedWorkerMessages: (projectId, ownerId, workerId) =>
+        this.messageDispatchController.takeQueuedWorkerMessages(
+          { kind: "agent", projectId, agentId: ownerId },
+          workerId,
+        ),
       memory: {
         list: (projectId) => memoryOperations(projectId).list(),
         read: (projectId, path) => memoryOperations(projectId).read(path),
@@ -2913,17 +2918,24 @@ export class Coordinator {
               : entry,
           ),
         })),
-      removeQueuedMessage: (record) =>
-        this.persistStateUpdate((state) => ({
-          ...state,
-          queuedMessages: (state.queuedMessages ?? []).filter(
-            (entry) =>
-              !(
-                entry.clientUserMessageId === record.clientUserMessageId &&
-                messageTargetMatches(entry, record)
-              ),
-          ),
-        })),
+      removeQueuedMessages: async (records) => {
+        const recordsById = new Map(
+          records.map((record) => [record.clientUserMessageId, record]),
+        );
+        const removed: PersistedQueuedMessageV1[] = [];
+        await this.persistStateUpdate((state) => {
+          const queuedMessages = (state.queuedMessages ?? []).filter(
+            (entry) => {
+              const record = recordsById.get(entry.clientUserMessageId);
+              if (!record || !messageTargetMatches(entry, record)) return true;
+              removed.push(entry);
+              return false;
+            },
+          );
+          return removed.length ? { ...state, queuedMessages } : state;
+        }, true);
+        return removed;
+      },
       restoreQueuedAgentMessage: (record, error) => {
         if (record.targetKind !== "agent" || !record.projectId) {
           return;

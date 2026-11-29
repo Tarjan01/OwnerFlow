@@ -8,6 +8,7 @@ import type {
   CreateWorkerRequest,
   CreateWorkerResponse,
   DiagnosticsRecord,
+  PersistedQueuedMessageV1,
   Project,
   MessageSource,
   SendMessageRequest,
@@ -88,6 +89,11 @@ export interface McpBridgeControllerHost {
   getProject(projectId: string): Project | undefined;
   sameFilesystemRoot(left: string, right: string): Promise<boolean>;
   readThread(threadId: string): Promise<unknown>;
+  takeQueuedWorkerMessages(
+    projectId: string,
+    ownerId: string,
+    workerId: string,
+  ): Promise<PersistedQueuedMessageV1[]>;
 
   memory: {
     list(projectId: string): Promise<MemoryOperationResult>;
@@ -976,28 +982,44 @@ export class McpBridgeController {
           error: "truncate must be a positive integer",
         };
       }
-      let messages: WorkerReadMessage[];
       try {
-        messages = readWorkerMessages(
+        const messages = readWorkerMessages(
           await this.host.readThread(worker.threadId),
           limit,
         );
+        const finalWorkerMessageIndex =
+          messages.at(-1)?.role === "worker" ? messages.length - 1 : -1;
+        const history = messages.map((message, index) =>
+          index === finalWorkerMessageIndex
+            ? message
+            : { ...message, text: clipMcpText(message.text, truncate) },
+        );
+        const queued = await this.host.takeQueuedWorkerMessages(
+          project.id,
+          binding.ownerId,
+          worker.id,
+        );
+        return {
+          accepted: true,
+          messages: history,
+          ...(queued.length
+            ? {
+                queuedMessages: queued.map((record) => ({
+                  text: record.body,
+                  ...(record.artifactReferences
+                    ? { artifactReferences: record.artifactReferences }
+                    : {}),
+                  ...(record.sender?.workerError ? { workerError: true } : {}),
+                })),
+              }
+            : {}),
+        };
       } catch (error) {
         return {
           accepted: false,
           error: formatAppServerError(error),
         };
       }
-      const finalWorkerMessageIndex =
-        messages.at(-1)?.role === "worker" ? messages.length - 1 : -1;
-      return {
-        accepted: true,
-        messages: messages.map((message, index) =>
-          index === finalWorkerMessageIndex
-            ? message
-            : { ...message, text: clipMcpText(message.text, truncate) },
-        ),
-      };
     }
     if (operation === "worker_send") {
       const workerName = getString(body.name)?.trim();

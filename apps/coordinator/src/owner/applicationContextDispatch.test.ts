@@ -27,8 +27,10 @@ import { afterEach, expect, test, vi } from "vitest";
 import { Coordinator, type AppServerTransport } from "../coordinator";
 import { AppServerRequestError } from "../app-server/client";
 import { CoordinatorLogger } from "../diagnostics/logger";
+import type { McpBridgeController } from "../mcp/bridge";
 import { removePersistedWorker } from "../worker/closeState";
 import { TemporaryDocumentStore } from "../storage/temporaryDocuments";
+import { getRecord, getString } from "../support/json";
 import type { MessageDispatchController } from "../messaging/dispatch";
 import type { CompactionController } from "./compaction";
 import { OWNERFLOW_PROJECT_DEVELOPMENT_STAGE_CONTEXT_KEY } from "../project/developmentStage";
@@ -354,6 +356,7 @@ async function harness(
       recoveryFailed: boolean,
     ): void;
     messageDispatchController: MessageDispatchController;
+    mcpBridgeController: McpBridgeController;
     enqueueWorkerMessageToOwner(input: {
       projectId: string;
       ownerId: string;
@@ -361,6 +364,7 @@ async function harness(
       messageId: string;
       body: string;
       artifactReferences?: string[];
+      workerError?: boolean;
     }): Promise<void>;
     persistStateUpdate(
       updater: (state: PersistedStateV1) => PersistedStateV1,
@@ -474,6 +478,198 @@ async function harness(
     },
   };
 }
+
+function bindWorkerRead(setup: Awaited<ReturnType<typeof harness>>) {
+  setup.coordinator.setMcpEndpoint("http://127.0.0.1:9999/api/internal/mcp");
+  const lease = setup.internals.mcpBridgeController.createBindingLease({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    agentId: "owner-a",
+    kind: "owner",
+  });
+  const server = getRecord(
+    getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
+  );
+  const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
+  if (!lease || !token) throw new Error("Missing Owner MCP binding");
+  lease.handle.register("thread-owner-a");
+  return (options?: { limit?: number; truncate?: number }) =>
+    setup.coordinator.handleMcpBridgeRequest(token, {
+      operation: "worker_read",
+      name: "Research Worker",
+      ...options,
+    });
+}
+
+test("worker_read delivers all queued reports once and leaves other input for the next Owner turn", async () => {
+  const setup = await harness();
+  const read = bindWorkerRead(setup);
+  const project = setup.internals.state.projects[0];
+  const otherWorker = createWorker("owner-a", "worker-b", "Other Worker");
+  project.workers!.push(otherWorker);
+  project.agents.push(createWorkerAgent(otherWorker, setup.liveOwner()));
+  const progress = "Worker progress with details";
+  const final = "Worker final report";
+  const userText = "User follow-up";
+  const otherText = "Report from the other worker";
+  const uncertainText = "A report with uncertain delivery";
+  setup.transport.response = async (method) => {
+    if (method === "thread/read") {
+      return {
+        thread: {
+          id: "thread-worker-a",
+          turns: [
+            {
+              id: "worker-turn",
+              status: "completed",
+              items: [{ type: "agentMessage", id: "final", text: final }],
+            },
+          ],
+        },
+      };
+    }
+    if (method === "turn/start") {
+      return { turn: { id: "next-owner-turn", status: "inProgress" } };
+    }
+    throw new Error(`Unexpected App Server request: ${method}`);
+  };
+  const enqueue = (input: {
+    messageId: string;
+    body: string;
+    workerId?: string;
+    artifactReferences?: string[];
+    workerError?: boolean;
+  }) =>
+    setup.internals.enqueueWorkerMessageToOwner({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      workerId: "worker-a",
+      ...input,
+    });
+  await setup.turn("owner-turn");
+  await enqueue({ messageId: "progress", body: progress });
+  await setup.coordinator.sendMessage("owner-a", {
+    clientUserMessageId: "user-follow-up",
+    body: userText,
+  });
+  await enqueue({
+    messageId: "other-report",
+    workerId: otherWorker.id,
+    body: otherText,
+  });
+  await enqueue({
+    messageId: "final-report",
+    body: final,
+    artifactReferences: ["Research Worker/report"],
+    workerError: true,
+  });
+  await enqueue({ messageId: "uncertain-report", body: uncertainText });
+  await setup.internals.persistStateUpdate((state) => ({
+    ...state,
+    queuedMessages: state.queuedMessages?.map((record) =>
+      record.clientUserMessageId === "uncertain-report"
+        ? { ...record, outcomeUnknown: true }
+        : record,
+    ),
+  }));
+
+  const history = {
+    accepted: true,
+    messages: [{ role: "worker", text: final }],
+  };
+  const results = await Promise.all([
+    read({ limit: 1, truncate: 2 }),
+    read({ limit: 1, truncate: 2 }),
+  ]);
+  expect(results).toEqual(
+    expect.arrayContaining([
+      {
+        ...history,
+        queuedMessages: [
+          { text: progress },
+          {
+            text: final,
+            artifactReferences: ["Research Worker/report"],
+            workerError: true,
+          },
+        ],
+      },
+      history,
+    ]),
+  );
+  expect(
+    setup.durableState.queuedMessages?.map(
+      (record) => record.clientUserMessageId,
+    ),
+  ).toEqual(["user-follow-up", "other-report", "uncertain-report"]);
+  const conversation =
+    setup.coordinator.snapshot().projects[0].conversations[0];
+  expect(
+    conversation.messages.map((message) => message.clientUserMessageId),
+  ).toEqual(["user-follow-up", "other-report", "uncertain-report"]);
+
+  await setup.turn("owner-turn", true);
+  await vi.waitFor(() => {
+    const starts = setup.transport.requestCalls.filter(
+      (call) => call.method === "turn/start",
+    );
+    expect(starts).toHaveLength(1);
+    const input = (starts[0].params as { input: { text: string }[] }).input[0]
+      .text;
+    expect(input).toContain(userText);
+    expect(input).toContain(otherText);
+    expect(input).not.toContain(progress);
+    expect(input).not.toContain(final);
+    expect(input).not.toContain(uncertainText);
+  });
+});
+
+test.each(["thread read", "queue write"])(
+  "worker_read preserves the queued reports after a failed %s",
+  async (failure) => {
+    let fail = false;
+    const setup = await harness({
+      write: async () => {
+        if (fail && failure === "queue write")
+          throw new Error("Queue write failed");
+      },
+    });
+    const read = bindWorkerRead(setup);
+    setup.transport.response = async (method) => {
+      if (method !== "thread/read")
+        throw new Error(`Unexpected App Server request: ${method}`);
+      if (fail && failure === "thread read")
+        throw new Error("Worker read failed");
+      return { thread: { id: "thread-worker-a", turns: [] } };
+    };
+    await setup.turn("owner-turn");
+    for (const message of ["first-report", "second-report"]) {
+      await setup.internals.enqueueWorkerMessageToOwner({
+        projectId: "project-a",
+        ownerId: "owner-a",
+        workerId: "worker-a",
+        messageId: message,
+        body: message,
+      });
+    }
+    const queuedBefore = setup.durableState.queuedMessages;
+    fail = true;
+    expect(await read()).toEqual({
+      accepted: false,
+      error:
+        failure === "thread read" ? "Worker read failed" : "Queue write failed",
+    });
+    expect(setup.durableState.queuedMessages).toEqual(queuedBefore);
+    expect(setup.internals.persistedState.queuedMessages).toEqual(queuedBefore);
+    fail = false;
+    expect(await read()).toEqual({
+      accepted: true,
+      messages: [],
+      queuedMessages: [{ text: "first-report" }, { text: "second-report" }],
+    });
+    expect(setup.durableState.queuedMessages).toEqual([]);
+  },
+);
 
 async function exerciseStageSaveOrdering(input: {
   initialStage: "mvp" | undefined;

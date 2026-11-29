@@ -143,7 +143,7 @@ test("retry restores structured input kind from the prepared attempt", async () 
     ) => {
       Object.assign(record, patch);
     },
-    removeQueuedMessage: async () => undefined,
+    removeQueuedMessages: async () => [],
     restoreQueuedAgentMessage: vi.fn(),
     restoreQueuedTemporaryMessage: vi.fn(),
     updateQueuedAgentMessageTimeline: vi.fn(),
@@ -283,7 +283,7 @@ describe("MessageDispatchController queue visibility", () => {
       },
       updateQueuedMessageRetryState: async () => undefined,
       updateQueuedMessagesRetryState: async () => undefined,
-      removeQueuedMessage: async () => undefined,
+      removeQueuedMessages: async () => [],
       restoreQueuedAgentMessage: vi.fn(),
       restoreQueuedTemporaryMessage: vi.fn(),
       updateQueuedAgentMessageTimeline: vi.fn(),

@@ -42,13 +42,19 @@ This document records the current Worker behavior in OwnerFlow.
 - Each Owner, Worker, and Temporary Session thread has one persisted Coordinator
   FIFO. User messages, Owner-to-Worker messages, Worker progress messages, and
   Worker terminal reports use the same target queue and delivery state.
-- Owner and Worker messages are ordinary App Server `userMessage` input. The
-  Coordinator labels messages with the source name in conversation history.
+- FIFO dispatch sends Owner and Worker messages as App Server `userMessage`
+  input. The Coordinator labels them with the source name in conversation
+  history.
 - `worker_notify_owner` queues a concise progress message for the parent Owner.
   A terminal Worker turn queues the final public `agentMessage.text` and all
   submitted Artifact references. If Artifact lookup fails, it appends a short
   instruction to check with `artifact_list`. OwnerFlow does not parse a result
   schema or make an extra model call to summarize the report.
+- A successful `worker_read` also delivers the named Worker's pending messages
+  in `queuedMessages` in FIFO order. The tool returns full text and any
+  Artifact references or Worker error flag. The Coordinator removes those
+  entries together from the Owner queue. The other entries retain their order
+  and delivery state, including messages whose delivery is uncertain.
 - `worker_send` without `dispatchMode` steers an active Worker immediately. If
   no turn is active, it enters the Worker's ordinary FIFO queue. Explicit
   `queue` waits behind earlier messages; explicit `steer` sends to an active
@@ -79,9 +85,9 @@ This document records the current Worker behavior in OwnerFlow.
 - Worker execution status comes from App Server thread and turn events. The
   persisted Worker record stores configuration and thread identity; it does
   not store a duplicate lifecycle status or latest result.
-- The final Worker report is a source-labelled message in the Owner
-  conversation. The Owner's persisted message queue and outcome records are the
-  delivery source of truth.
+- The final Worker report reaches the Owner through FIFO dispatch or a
+  `worker_read` tool result. FIFO dispatch shows the report as a source-labelled
+  message in the conversation.
 - A Worker error notice is yellow after the Owner message has been accepted.
   The color remains yellow after a normal Owner turn completion, turns red if
   the Owner also fails, and clears when the Worker returns actual content in a
@@ -123,7 +129,6 @@ This document records the current Worker behavior in OwnerFlow.
 
 - Workers share one Owner worktree. OwnerFlow does not isolate overlapping
   writes or automatically integrate Worker changes into Git.
-- Worker reports are processed by the Owner thread FIFO. There is no
-  cross-Owner coordination or configurable priority scheduling.
+- Worker reports are scoped to the parent Owner and enter that Owner's FIFO.
 - A provider that omits the terminal turn event leaves completion unknown;
   OwnerFlow does not infer it from idle status or ordinary message text.

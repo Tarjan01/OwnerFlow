@@ -185,7 +185,9 @@ export interface MessageDispatchControllerHost {
       outcomeUnknown?: boolean;
     },
   ): Promise<void>;
-  removeQueuedMessage(record: PersistedQueuedMessageV1): Promise<void>;
+  removeQueuedMessages(
+    records: readonly PersistedQueuedMessageV1[],
+  ): Promise<PersistedQueuedMessageV1[]>;
 
   restoreQueuedAgentMessage(
     record: PersistedQueuedMessageV1,
@@ -228,7 +230,7 @@ export interface MessageDispatchControllerHost {
 }
 
 interface QueuedMessageTargetOperation {
-  kind: "dispatch" | "retry" | "remove" | "steer";
+  kind: "dispatch" | "retry" | "remove" | "steer" | "worker-read";
   clientUserMessageId: string;
   promise: Promise<unknown>;
 }
@@ -1761,6 +1763,47 @@ export class MessageDispatchController {
     };
   }
 
+  async takeQueuedWorkerMessages(
+    target: MessageDispatchTarget,
+    workerId: string,
+  ): Promise<PersistedQueuedMessageV1[]> {
+    this.host.assertAcceptingRequests();
+    const key = this.queuedMessageTargetKey(target);
+    for (
+      let previous = this.queuedMessageOperationsByTarget.get(key);
+      previous;
+      previous = this.queuedMessageOperationsByTarget.get(key)
+    ) {
+      await previous.promise.catch(() => undefined);
+    }
+
+    const records = this.queuedMessagesForTarget(target).filter(
+      (record) =>
+        record.sender?.kind === "worker" &&
+        record.sender.workerId === workerId &&
+        !record.outcomeUnknown &&
+        !this.isMessageDispatchInFlight(record.clientUserMessageId) &&
+        !this.acceptedOutcomeForClient(record.clientUserMessageId),
+    );
+    if (records.length === 0) return [];
+
+    const operation = this.beginQueuedMessageTargetOperation(
+      target,
+      "worker-read",
+      workerId,
+      async () => {
+        const removed = await this.host.removeQueuedMessages(records);
+        for (const record of removed) this.removeQueuedMessageTimeline(record);
+        return removed;
+      },
+    );
+    try {
+      return await operation.promise!;
+    } finally {
+      void this.maybeDispatchNextQueuedMessage(target);
+    }
+  }
+
   async removeQueuedMessage(
     target: MessageDispatchTarget,
     clientUserMessageId: string,
@@ -1820,7 +1863,7 @@ export class MessageDispatchController {
     clientUserMessageId: string,
     record: PersistedQueuedMessageV1,
   ): Promise<RemoveQueuedMessageResponse> {
-    await this.host.removeQueuedMessage(record);
+    await this.host.removeQueuedMessages([record]);
     this.removeQueuedMessageTimeline(record);
     await this.dispatchNextQueuedMessageUnderTargetLock(target);
     return {

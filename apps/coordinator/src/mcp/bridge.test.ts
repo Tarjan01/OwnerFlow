@@ -109,6 +109,7 @@ function createHost(project?: Project): McpBridgeControllerHost {
     sendWorkerMessage: vi.fn(async (): Promise<SendMessageResponse> => {
       throw new Error("Unexpected Host call");
     }),
+    takeQueuedWorkerMessages: vi.fn(async () => []),
     interruptWorker: unused,
     closeWorker: unused,
     notifyOwnerFromWorker: vi.fn(unused),
