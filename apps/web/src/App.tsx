@@ -57,6 +57,7 @@ import {
   fetchCoordinatorSettings,
   updateAutomaticCommandApproval,
   fetchProjectResourceContent,
+  fetchProjectTextReferenceContent,
   updateProjectDevelopmentStage,
   updateProjectDefaultBranch,
   fetchPromptCatalog,
@@ -143,6 +144,7 @@ import {
 import { appReducer, createInitialState } from "./state";
 import type { TimelinePageViewState } from "./components/contentPaneTypes";
 import { imageReferencePath } from "./projectImageReference";
+import type { ProjectDocumentReference } from "./projectDocumentReference";
 
 type MobileScreen = "navigation" | "content";
 
@@ -175,6 +177,8 @@ interface PendingApprovalNotice {
   sessionId?: string;
   contextLabel: string;
 }
+
+type ProjectResourcePreviewMode = "project" | "text" | "mermaid";
 
 function readBrowserNotificationPermission(): BrowserNotificationPermission {
   if (typeof window === "undefined" || !("Notification" in window)) {
@@ -1032,6 +1036,9 @@ function App({ demoMode = false }: AppProps) {
   const [selectedResource, setSelectedResource] = useState<{
     projectId: string;
     resource: ProjectResourceFileEntry;
+    mode: ProjectResourcePreviewMode;
+    lineTarget?: { line: number };
+    mermaidSource?: string;
     confirmedSizeBytes?: number;
   } | null>(null);
   const [resourceContentCache, setResourceContentCache] = useState<
@@ -1047,9 +1054,14 @@ function App({ demoMode = false }: AppProps) {
   const [resourceContentLoadingKey, setResourceContentLoadingKey] = useState<
     string | null
   >(null);
-  const selectedResourceCacheKey = selectedResource
-    ? selectedResource.projectId + "\u0000" + selectedResource.resource.path
-    : undefined;
+  const selectedResourceCacheKey =
+    selectedResource && selectedResource.mode !== "mermaid"
+      ? selectedResource.projectId +
+        "\u0000" +
+        selectedResource.mode +
+        "\u0000" +
+        selectedResource.resource.path
+      : undefined;
   const selectedResourceContent = selectedResourceCacheKey
     ? resourceContentCache[selectedResourceCacheKey]
     : undefined;
@@ -1700,12 +1712,11 @@ function App({ demoMode = false }: AppProps) {
   }, [selectedResourceCacheKey]);
 
   useEffect(() => {
-    if (!selectedResource) {
+    if (!selectedResource || !selectedResourceCacheKey) {
       setResourceContentLoadingKey(null);
       return;
     }
-    const cacheKey =
-      selectedResource.projectId + "\u0000" + selectedResource.resource.path;
+    const cacheKey = selectedResourceCacheKey;
     if (selectedResourceContent) {
       setResourceContentLoadingKey(null);
       return;
@@ -1713,12 +1724,17 @@ function App({ demoMode = false }: AppProps) {
 
     let cancelled = false;
     setResourceContentLoadingKey(cacheKey);
-    void fetchProjectResourceContent(selectedResource.projectId, {
+    const request = {
       path: selectedResource.resource.path,
       ...(selectedResource.confirmedSizeBytes === undefined
         ? {}
         : { confirmedSizeBytes: selectedResource.confirmedSizeBytes }),
-    })
+    };
+    const loadResource =
+      selectedResource.mode === "text"
+        ? fetchProjectTextReferenceContent
+        : fetchProjectResourceContent;
+    void loadResource(selectedResource.projectId, request)
       .then((result) => {
         if (cancelled) return;
         setResourceContentCache((current) => ({
@@ -1753,7 +1769,9 @@ function App({ demoMode = false }: AppProps) {
       cancelled = true;
     };
   }, [
+    selectedResourceCacheKey,
     selectedResource?.projectId,
+    selectedResource?.mode,
     selectedResource?.resource.path,
     selectedResource?.confirmedSizeBytes,
     selectedResourceContent,
@@ -3289,11 +3307,26 @@ function App({ demoMode = false }: AppProps) {
   const selectProjectResource = (
     projectId: string,
     resource: ProjectResourceFileEntry,
+    options: {
+      mode?: ProjectResourcePreviewMode;
+      sourceLine?: number;
+      mermaidSource?: string;
+    } = {},
   ) => {
     setContextInspectorTarget(null);
     setMemoryPreviewDocumentId(null);
     setSelectedArtifact(null);
-    setSelectedResource({ projectId, resource });
+    setSelectedResource({
+      projectId,
+      resource,
+      mode: options.mode ?? "project",
+      ...(options.sourceLine === undefined
+        ? {}
+        : { lineTarget: { line: options.sourceLine } }),
+      ...(options.mermaidSource === undefined
+        ? {}
+        : { mermaidSource: options.mermaidSource }),
+    });
     setMobileScreen("content");
   };
 
@@ -3307,6 +3340,36 @@ function App({ demoMode = false }: AppProps) {
       path,
       sizeBytes: 0,
     });
+    return true;
+  };
+
+  const openProjectTextReference = (reference: ProjectDocumentReference) => {
+    if (!activeProject || activeProject.origin !== "live") return false;
+    selectProjectResource(
+      activeProject.id,
+      {
+        kind: "file",
+        name: reference.path.split("/").at(-1) ?? reference.path,
+        path: reference.path,
+        sizeBytes: 0,
+      },
+      { mode: "text", sourceLine: reference.lineNumber },
+    );
+    return true;
+  };
+
+  const openMermaidDiagram = (source: string) => {
+    if (!activeProject || activeProject.origin !== "live") return false;
+    selectProjectResource(
+      activeProject.id,
+      {
+        kind: "file",
+        name: "Mermaid diagram",
+        path: "Mermaid diagram",
+        sizeBytes: 0,
+      },
+      { mode: "mermaid", mermaidSource: source },
+    );
     return true;
   };
 
@@ -4315,7 +4378,8 @@ function App({ demoMode = false }: AppProps) {
                 : undefined
             }
             selectedResourcePath={
-              selectedResource?.projectId === activeProject.id
+              selectedResource?.projectId === activeProject.id &&
+              selectedResource.mode !== "mermaid"
                 ? selectedResource.resource.path
                 : undefined
             }
@@ -4449,6 +4513,12 @@ function App({ demoMode = false }: AppProps) {
             onRequestTimelinePage={requestActiveTimelinePage}
             onOpenImageReference={
               selectedView === "project" ? openProjectImageReference : undefined
+            }
+            onOpenDocumentReference={
+              selectedView === "project" ? openProjectTextReference : undefined
+            }
+            onOpenMermaidDiagram={
+              selectedView === "project" ? openMermaidDiagram : undefined
             }
             asyncChoiceStates={activeAsyncChoiceStates}
             onChangeAsyncChoiceAnswer={handleChangeAsyncChoiceAnswer}
@@ -4631,6 +4701,8 @@ function App({ demoMode = false }: AppProps) {
             confirmation={selectedResourceContent?.confirmation}
             error={selectedResourceContent?.error}
             loading={resourceContentLoadingKey === selectedResourceCacheKey}
+            lineTarget={selectedResource.lineTarget}
+            mermaidSource={selectedResource.mermaidSource}
             onConfirmLoad={(sizeBytes) => {
               if (!selectedResourceCacheKey) return;
               setResourceContentCache((current) => {

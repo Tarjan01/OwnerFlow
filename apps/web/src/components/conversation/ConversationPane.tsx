@@ -220,6 +220,8 @@ export function ConversationPane({
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
   onOpenImageReference,
+  onOpenDocumentReference,
+  onOpenMermaidDiagram,
 }: {
   project?: Project;
   temporarySession?: TemporarySession;
@@ -255,6 +257,8 @@ export function ConversationPane({
   onRemoveQueuedMessage?: ContentPaneProps["onRemoveQueuedMessage"];
   onSteerQueuedMessage?: ContentPaneProps["onSteerQueuedMessage"];
   onOpenImageReference?: ContentPaneProps["onOpenImageReference"];
+  onOpenDocumentReference?: ContentPaneProps["onOpenDocumentReference"];
+  onOpenMermaidDiagram?: ContentPaneProps["onOpenMermaidDiagram"];
 }) {
   const draft = draftState?.draft ?? "";
   const clientUserMessageId =
@@ -724,6 +728,8 @@ export function ConversationPane({
           onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
           onSubmitAsyncChoice={onSubmitAsyncChoice}
           onOpenImageReference={onOpenImageReference}
+          onOpenDocumentReference={onOpenDocumentReference}
+          onOpenMermaidDiagram={onOpenMermaidDiagram}
         />
         {projectClosePending ? (
           <p className="composer__notice" role="status">

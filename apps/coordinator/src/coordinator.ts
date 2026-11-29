@@ -274,6 +274,7 @@ import {
 import {
   listProjectResources as listProjectResourcesFromRoot,
   readLocalImage,
+  readLocalTextResource,
   readProjectResource as readProjectResourceFromRoot,
   type ProjectResourceReadResult,
 } from "./project/resources";
@@ -5113,7 +5114,7 @@ export class Coordinator {
     directoryPath: string,
   ): Promise<ProjectResourceListingResponse> {
     return listProjectResourcesFromRoot(
-      this.projectResourceRoot(projectId),
+      this.projectForResourceRead(projectId).repoPath,
       directoryPath,
     );
   }
@@ -5123,7 +5124,7 @@ export class Coordinator {
     request: ProjectResourceContentRequest,
   ): Promise<ProjectResourceReadResult> {
     return readProjectResourceFromRoot(
-      this.projectResourceRoot(projectId),
+      this.projectForResourceRead(projectId).repoPath,
       request,
     );
   }
@@ -5132,16 +5133,30 @@ export class Coordinator {
     projectId: string,
     request: ProjectResourceContentRequest,
   ): Promise<ProjectResourceReadResult> {
-    this.projectResourceRoot(projectId);
+    this.projectForResourceRead(projectId);
     return readLocalImage(request);
   }
 
-  private projectResourceRoot(projectId: string): string {
+  async readProjectTextReference(
+    projectId: string,
+    request: ProjectResourceContentRequest,
+  ): Promise<ProjectResourceReadResult> {
+    const project = this.projectForResourceRead(projectId);
+    const ownerRoots = project.agents
+      .filter((agent) => agent.kind === "owner" && agent.origin === "live")
+      .flatMap((owner) => [
+        ...(owner.worktreePath ? [owner.worktreePath] : []),
+        this.temporaryDocumentStore.ownerDirectory(projectId, owner.id),
+      ]);
+    return readLocalTextResource(request, [project.repoPath, ...ownerRoots]);
+  }
+
+  private projectForResourceRead(projectId: string): Project {
     const project = findProjectById(this.state.projects, projectId);
     if (!project || project.origin !== "live" || !isProjectOpen(project)) {
       throw new ProjectResourceProjectNotFoundError();
     }
-    return project.repoPath;
+    return project;
   }
 
   async refreshModelCatalog(): Promise<ModelCatalogState | undefined> {

@@ -179,9 +179,10 @@ function validatedText(bytes: Buffer): string | undefined {
 }
 
 function contentMediaType(name: string, bytes: Buffer): string {
-  const imageType = rasterMediaType(bytes);
-  if (imageType) return imageType;
+  return rasterMediaType(bytes) ?? textMediaType(name, bytes);
+}
 
+function textMediaType(name: string, bytes: Buffer): string {
   if (validatedText(bytes) === undefined) {
     throw new ProjectResourceError(
       "unsupported",
@@ -383,6 +384,42 @@ export async function readProjectResource(
   );
   return readPreviewFile(resolved, request.confirmedSizeBytes, (bytes) =>
     contentMediaType(request.path, bytes),
+  );
+}
+
+export async function readLocalTextResource(
+  request: ProjectResourceContentRequest,
+  authorizedRoots: string[],
+): Promise<ProjectResourceReadResult> {
+  if (!isAbsolute(request.path) || request.path.includes("\0")) {
+    throw new ProjectResourceError(
+      "invalid-path",
+      "Expected an absolute file path",
+    );
+  }
+
+  const absolutePath = resolve(request.path);
+  const [root] = authorizedRoots
+    .map((rootPath) => resolve(rootPath))
+    .filter((rootPath) => isPathInside(rootPath, absolutePath))
+    .sort((left, right) => right.length - left.length);
+  if (!root) {
+    throw new ProjectResourceError(
+      "invalid-path",
+      "Project resource path is outside authorized roots",
+    );
+  }
+
+  const resolved = await resolveResourcePath(
+    root,
+    relative(root, absolutePath),
+    false,
+    "file",
+  );
+  return readPreviewFile(
+    { ...resolved, relativePath: request.path },
+    request.confirmedSizeBytes,
+    (bytes) => textMediaType(request.path, bytes),
   );
 }
 

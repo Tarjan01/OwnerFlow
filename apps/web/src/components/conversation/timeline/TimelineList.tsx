@@ -8,6 +8,7 @@ import type {
   UserMessageInputKind,
   WorkerApprovalRenderDiagnostic,
 } from "../../../domain";
+import type { ProjectDocumentReference } from "../../../projectDocumentReference";
 import {
   isPendingTimelineAction,
   isQueuedTimelineMessage,
@@ -54,6 +55,8 @@ function TimelineItemView({
   onSubmitAsyncChoice,
   onRevertMessage,
   onOpenImageReference,
+  onOpenDocumentReference,
+  onOpenMermaidDiagram,
 }: {
   item: TimelineItem;
   onRespondAction: RespondAction;
@@ -73,6 +76,8 @@ function TimelineItemView({
   ) => Promise<void>;
   onRevertMessage?: (message: Message) => Promise<void>;
   onOpenImageReference?: (source: string) => boolean;
+  onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
+  onOpenMermaidDiagram?: (source: string) => boolean;
 }) {
   if (item.kind === "message" || item.kind === "event") {
     return (
@@ -85,6 +90,8 @@ function TimelineItemView({
           sendActionsDisabled={sendActionsDisabled}
           onRevertMessage={onRevertMessage}
           onOpenImageReference={onOpenImageReference}
+          onOpenDocumentReference={onOpenDocumentReference}
+          onOpenMermaidDiagram={onOpenMermaidDiagram}
         />
         {activeTurnId && item.turnId && item.turnId === activeTurnId
           ? item.asyncQuestions?.map((question) => {
@@ -154,6 +161,8 @@ export function TimelineList({
   serverPage,
   onRequestServerPage,
   onOpenImageReference,
+  onOpenDocumentReference,
+  onOpenMermaidDiagram,
 }: {
   items: TimelineItem[];
   onRespondAction: RespondAction;
@@ -186,6 +195,8 @@ export function TimelineList({
     anchor?: { beforeItemId?: string; afterItemId?: string },
   ) => void;
   onOpenImageReference?: (source: string) => boolean;
+  onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
+  onOpenMermaidDiagram?: (source: string) => boolean;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const approvalRef = useRef<HTMLDivElement | null>(null);
@@ -573,6 +584,8 @@ export function TimelineList({
             onSubmitAsyncChoice={onSubmitAsyncChoice}
             onRevertMessage={onRevertMessage}
             onOpenImageReference={onOpenImageReference}
+            onOpenDocumentReference={onOpenDocumentReference}
+            onOpenMermaidDiagram={onOpenMermaidDiagram}
           />
         ))}
         {visibleItems.map((item) => (
@@ -591,6 +604,8 @@ export function TimelineList({
             onSubmitAsyncChoice={onSubmitAsyncChoice}
             onRevertMessage={onRevertMessage}
             onOpenImageReference={onOpenImageReference}
+            onOpenDocumentReference={onOpenDocumentReference}
+            onOpenMermaidDiagram={onOpenMermaidDiagram}
           />
         ))}
         {queuedItems.length > 0 ? (

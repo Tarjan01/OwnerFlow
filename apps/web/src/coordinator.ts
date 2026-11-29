@@ -383,6 +383,35 @@ export async function fetchProjectResourceContent(
   return { kind: "content", blob: await response.blob() };
 }
 
+export async function fetchProjectTextReferenceContent(
+  projectId: string,
+  request: ProjectResourceContentRequest,
+): ApiResult<ProjectResourceContentResult> {
+  const query = new URLSearchParams({ path: request.path });
+  if (request.confirmedSizeBytes !== undefined) {
+    query.set("confirmedSizeBytes", String(request.confirmedSizeBytes));
+  }
+  const response = await fetch(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/resources/text?" +
+      query.toString(),
+    { headers: { "x-ownerflow-activity-details": "lazy" } },
+  );
+  if (!response.ok) {
+    await parseJsonResponse<never>(response, "Failed to load project resource");
+    throw new CoordinatorApiError("Failed to load project resource");
+  }
+  if (response.headers.get("content-type")?.startsWith("application/json")) {
+    return {
+      kind: "confirmation-required",
+      confirmation:
+        (await response.json()) as ProjectResourceConfirmationRequiredResponse,
+    };
+  }
+  return { kind: "content", blob: await response.blob() };
+}
+
 export async function fetchOwnerContext(
   ownerId: string,
   refresh = false,

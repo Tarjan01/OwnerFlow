@@ -4,6 +4,7 @@ import {
   fetchConversationTimeline,
   fetchCoordinatorState,
   fetchCoordinatorSettings,
+  fetchProjectTextReferenceContent,
   reportWorkerApprovalRender,
   repairCoordinatorRecovery,
   openCoordinatorEventStream,
@@ -16,6 +17,31 @@ afterEach(() => {
 });
 
 describe("Coordinator HTTP client", () => {
+  test("reads an absolute text reference and forwards size confirmation", async () => {
+    const confirmation = {
+      confirmationRequired: true as const,
+      path: "/tmp/notes for review.md",
+      sizeBytes: 1_000_001,
+    };
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: { get: () => "application/json; charset=utf-8" },
+      json: async () => confirmation,
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      fetchProjectTextReferenceContent("project-1", {
+        path: confirmation.path,
+        confirmedSizeBytes: confirmation.sizeBytes,
+      }),
+    ).resolves.toEqual({ kind: "confirmation-required", confirmation });
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/projects/project-1/resources/text?path=%2Ftmp%2Fnotes+for+review.md&confirmedSizeBytes=1000001",
+      { headers: { "x-ownerflow-activity-details": "lazy" } },
+    );
+  });
+
   test("posts the scoped Owner conversation revert request", async () => {
     const request = {
       conversationId: "conversation-1",

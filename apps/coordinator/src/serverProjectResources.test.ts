@@ -1,11 +1,12 @@
 import { request as requestHttp } from "node:http";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { BrowserState, Project } from "@ownerflow/shared";
+import type { Agent, BrowserState, Project } from "@ownerflow/shared";
 import { afterEach, expect, onTestFinished, test } from "vitest";
 import type { AppServerTransport } from "./coordinator";
 import { createCoordinatorServer } from "./server";
+import { TemporaryDocumentStore } from "./storage/temporaryDocuments";
 
 class ResourceTransport implements AppServerTransport {
   async initialize(): Promise<unknown> {
@@ -25,6 +26,7 @@ class ResourceTransport implements AppServerTransport {
 }
 
 let root: string | undefined;
+let externalRoot: string | undefined;
 let server: Awaited<ReturnType<typeof createCoordinatorServer>> | undefined;
 
 afterEach(async () => {
@@ -33,6 +35,10 @@ afterEach(async () => {
   if (root) {
     await rm(root, { recursive: true, force: true });
     root = undefined;
+  }
+  if (externalRoot) {
+    await rm(externalRoot, { recursive: true, force: true });
+    externalRoot = undefined;
   }
 });
 
@@ -263,4 +269,116 @@ test("previews local images outside the project and confirms larger images", asy
   await writeFile(imagePath, "A text file with a .png extension");
   const text = await requestBytes(imageUrl);
   expect(text.status).toBe(415);
+});
+
+test("reads text only from the project and its active Owner roots", async () => {
+  externalRoot = await mkdtemp(join(tmpdir(), "ownerflow-text-reference-"));
+  const previousDataDir = process.env.OWNERFLOW_DATA_DIR;
+  const dataRoot = join(externalRoot, "owner-data");
+  process.env.OWNERFLOW_DATA_DIR = dataRoot;
+  try {
+    await startResourceServer();
+    const ownerWorktree = join(externalRoot, "owner-worktree");
+    const temporaryDocuments = new TemporaryDocumentStore(
+      dataRoot,
+    ).ownerDirectory("project-source", "owner-source");
+    await mkdir(join(root!, "FlowMemory"), { recursive: true });
+    await mkdir(ownerWorktree, { recursive: true });
+    await mkdir(temporaryDocuments, { recursive: true });
+
+    const owner: Agent = {
+      id: "owner-source",
+      kind: "owner",
+      name: "Source Owner",
+      prompt: "",
+      status: "Idle",
+      origin: "live",
+      conversationId: "conversation-owner-source",
+      worktreePath: ownerWorktree,
+    };
+    const runtimeState = server!.runtime as unknown as { state: BrowserState };
+    runtimeState.state.projects[0]!.agents = [owner];
+
+    const memoryPath = join(root!, "FlowMemory", "guide.md");
+    const worktreePath = join(ownerWorktree, "main.ts");
+    const temporaryDocumentPath = join(temporaryDocuments, "draft.md");
+    await writeFile(memoryPath, "# Project Memory\n");
+    await writeFile(worktreePath, "const answer = 42;\n");
+    await writeFile(temporaryDocumentPath, "# Owner draft\n");
+    await symlink(worktreePath, join(ownerWorktree, "linked.ts"));
+
+    const resourceUrl =
+      server!.url + "/api/projects/project-source/resources/text?path=";
+    for (const [path, text, mediaType] of [
+      [memoryPath, "# Project Memory\n", "text/markdown"],
+      [worktreePath, "const answer = 42;\n", "text/plain"],
+      [temporaryDocumentPath, "# Owner draft\n", "text/markdown"],
+    ]) {
+      const content = await requestBytes(
+        resourceUrl + encodeURIComponent(path),
+      );
+      expect(content.status).toBe(200);
+      expect(content.headers["content-type"]).toBe(mediaType);
+      expect(content.body.toString("utf8")).toBe(text);
+    }
+
+    await expect(
+      server!.runtime.readProjectTextReference("project-source", {
+        path: memoryPath,
+      }),
+    ).resolves.toMatchObject({
+      kind: "content",
+      metadata: { path: memoryPath, mediaType: "text/markdown" },
+    });
+
+    const largePath = join(temporaryDocuments, "large.md");
+    await writeFile(largePath, Buffer.alloc(1_000_001, 65));
+    const largeUrl = resourceUrl + encodeURIComponent(largePath);
+    const confirmation = await requestBytes(largeUrl);
+    expect(confirmation.status).toBe(200);
+    expect(JSON.parse(confirmation.body.toString("utf8"))).toEqual({
+      confirmationRequired: true,
+      path: largePath,
+      sizeBytes: 1_000_001,
+    });
+
+    const confirmed = await requestBytes(
+      largeUrl + "&confirmedSizeBytes=1000001",
+    );
+    expect(confirmed.status).toBe(200);
+    expect(confirmed.headers["content-type"]).toBe("text/markdown");
+    expect(confirmed.body).toHaveLength(1_000_001);
+
+    const unsupportedPath = join(ownerWorktree, "binary.txt");
+    await writeFile(unsupportedPath, Buffer.from([0, 1, 2, 3]));
+    expect(
+      (await requestBytes(resourceUrl + encodeURIComponent(unsupportedPath)))
+        .status,
+    ).toBe(415);
+
+    const outsidePath = join(externalRoot, "outside.md");
+    await writeFile(outsidePath, "outside authorized roots\n");
+    for (const rejectedPath of [
+      outsidePath,
+      join(ownerWorktree, "linked.ts"),
+      join(root!, ".git", "config"),
+    ]) {
+      expect(
+        (await requestBytes(resourceUrl + encodeURIComponent(rejectedPath)))
+          .status,
+      ).toBe(400);
+    }
+
+    expect(
+      (
+        await requestBytes(
+          resourceUrl +
+            encodeURIComponent(join(temporaryDocuments, "missing.md")),
+        )
+      ).status,
+    ).toBe(404);
+  } finally {
+    if (previousDataDir === undefined) delete process.env.OWNERFLOW_DATA_DIR;
+    else process.env.OWNERFLOW_DATA_DIR = previousDataDir;
+  }
 });

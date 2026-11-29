@@ -1,5 +1,5 @@
 import { Download, RefreshCw, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type {
   ProjectResourceConfirmationRequiredResponse,
   ProjectResourceFileEntry,
@@ -7,12 +7,34 @@ import type {
 import { MarkdownContent } from "../MarkdownContent";
 import { PanelHost } from "./PanelHost";
 
+function withHighlightedLine(text: string, sourceLine?: number) {
+  if (sourceLine === undefined) return text;
+
+  let start = 0;
+  for (let line = 1; line < sourceLine; line += 1) {
+    const newline = text.indexOf("\n", start);
+    if (newline === -1) return text;
+    start = newline + 1;
+  }
+  const newline = text.indexOf("\n", start);
+  const end = newline === -1 ? text.length : newline;
+  return (
+    <>
+      {text.slice(0, start)}
+      <mark data-source-line={sourceLine}>{text.slice(start, end)}</mark>
+      {text.slice(end)}
+    </>
+  );
+}
+
 export function ProjectResourcePreview({
   resource,
   blob,
   loading,
   error,
   confirmation,
+  lineTarget,
+  mermaidSource,
   onConfirmLoad,
   onClose,
   onRetry,
@@ -29,6 +51,8 @@ export function ProjectResourcePreview({
   loading: boolean;
   error?: string;
   confirmation?: ProjectResourceConfirmationRequiredResponse;
+  lineTarget?: { line: number };
+  mermaidSource?: string;
   onConfirmLoad: (sizeBytes: number) => void;
   onClose: () => void;
   onRetry: () => void;
@@ -44,6 +68,15 @@ export function ProjectResourcePreview({
   const [textContent, setTextContent] = useState<string>();
   const [textLoading, setTextLoading] = useState(false);
   const [textError, setTextError] = useState(false);
+  const [mermaidState, setMermaidState] = useState<
+    { kind: "loading" } | { kind: "rendered"; svg: string } | { kind: "error" }
+  >({ kind: "loading" });
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const mermaidRenderId = "ownerflow-diagram-" + useId().replace(/[^\w-]/g, "");
+  const previewLabel =
+    mermaidSource === undefined
+      ? "Project file preview"
+      : "Mermaid diagram preview";
   const isImage = blob?.type.startsWith("image/") === true;
   const isMarkdown = blob?.type === "text/markdown";
   const isPlainText = blob?.type === "text/plain";
@@ -58,6 +91,53 @@ export function ProjectResourcePreview({
     setObjectUrl(url);
     return () => URL.revokeObjectURL(url);
   }, [blob, resource.path]);
+
+  useEffect(() => {
+    if (!lineTarget || !textContent) return;
+    const { line: sourceLine } = lineTarget;
+    const frame = requestAnimationFrame(() => {
+      const blocks =
+        bodyRef.current?.querySelectorAll<HTMLElement>("[data-source-line]");
+      let target: HTMLElement | undefined;
+      let targetLine = 0;
+      for (const block of blocks ?? []) {
+        const line = Number(block.dataset.sourceLine);
+        if (line > targetLine && line <= sourceLine) {
+          target = block;
+          targetLine = line;
+        }
+      }
+      target?.scrollIntoView({ block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [lineTarget, textContent]);
+
+  useEffect(() => {
+    if (mermaidSource === undefined) return;
+    let cancelled = false;
+    setMermaidState({ kind: "loading" });
+    void import("mermaid")
+      .then(async ({ default: mermaid }) => {
+        if (cancelled) return;
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: "strict",
+          suppressErrorRendering: true,
+        });
+        return mermaid.render(mermaidRenderId, mermaidSource);
+      })
+      .then((result) => {
+        if (!cancelled && result) {
+          setMermaidState({ kind: "rendered", svg: result.svg });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setMermaidState({ kind: "error" });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mermaidRenderId, mermaidSource]);
 
   useEffect(() => {
     if (
@@ -94,7 +174,7 @@ export function ProjectResourcePreview({
   return (
     <PanelHost
       className="memory-preview project-resource-preview"
-      ariaLabel="Project file preview"
+      ariaLabel={previewLabel}
       onClose={onClose}
       viewportMode={viewportMode}
       desktopWidth={desktopWidth}
@@ -106,28 +186,37 @@ export function ProjectResourcePreview({
     >
       <header className="memory-preview__header">
         <div className="memory-preview__heading">
-          <span className="memory-preview__eyebrow">Project file</span>
+          {mermaidSource === undefined ? (
+            <span className="memory-preview__eyebrow">Project file</span>
+          ) : null}
           <h2>{resource.name}</h2>
-          <p className="memory-preview__path">{resource.path}</p>
-          <span className="tree-row__meta">
-            {sizeIsUnknown
-              ? loading
-                ? "Checking size..."
-                : "Size unavailable"
-              : `${confirmation?.sizeBytes ?? blob?.size ?? resource.sizeBytes} bytes`}
-          </span>
+          {mermaidSource === undefined ? (
+            <>
+              <p className="memory-preview__path">{resource.path}</p>
+              <span className="tree-row__meta">
+                {sizeIsUnknown
+                  ? loading
+                    ? "Checking size..."
+                    : "Size unavailable"
+                  : `${confirmation?.sizeBytes ?? blob?.size ?? resource.sizeBytes} bytes`}
+              </span>
+            </>
+          ) : null}
         </div>
         <button
           type="button"
           className="icon-button"
-          aria-label="Close Project file preview"
-          title="Close Project file preview"
+          aria-label={`Close ${previewLabel}`}
+          title={`Close ${previewLabel}`}
           onClick={onClose}
         >
           <X size={18} />
         </button>
       </header>
-      <div className="memory-preview__body project-resource-preview__body">
+      <div
+        ref={bodyRef}
+        className="memory-preview__body project-resource-preview__body"
+      >
         {loading ? (
           <p aria-live="polite">Loading file...</p>
         ) : error ? (
@@ -166,14 +255,31 @@ export function ProjectResourcePreview({
             <p aria-live="polite">Loading file...</p>
           ) : isMarkdown ? (
             textContent?.trim() ? (
-              <MarkdownContent>{textContent}</MarkdownContent>
+              <div>
+                <MarkdownContent trackSourceLines={lineTarget !== undefined}>
+                  {textContent}
+                </MarkdownContent>
+              </div>
             ) : (
               <p className="memory-preview__empty">This file is empty.</p>
             )
           ) : (
             <pre className="project-resource-preview__text">
-              {textContent ?? ""}
+              {withHighlightedLine(textContent, lineTarget?.line)}
             </pre>
+          )
+        ) : mermaidSource !== undefined ? (
+          mermaidState.kind === "loading" ? (
+            <p aria-live="polite">Rendering diagram...</p>
+          ) : mermaidState.kind === "error" ? (
+            <p role="alert">This Mermaid diagram could not be rendered.</p>
+          ) : (
+            <div
+              className="project-resource-preview__mermaid"
+              role="img"
+              aria-label="Mermaid diagram"
+              dangerouslySetInnerHTML={{ __html: mermaidState.svg }}
+            />
           )
         ) : isImage ? (
           objectUrl ? (

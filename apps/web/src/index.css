@@ -1244,6 +1244,17 @@ p {
   text-decoration: none;
 }
 
+.project-resource-preview__mermaid {
+  max-width: 100%;
+  overflow: auto;
+}
+
+.project-resource-preview__mermaid svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+
 .project-resource-confirmation {
   display: flex;
   flex-direction: column;

@@ -1333,7 +1333,7 @@ export async function createCoordinatorServer(
       }
 
       const resourceContentMatch = url.pathname.match(
-        /^\/api\/projects\/([^/]+)\/resources\/(content|image)$/,
+        /^\/api\/projects\/([^/]+)\/resources\/(content|image|text)$/,
       );
       if (request.method === "GET" && resourceContentMatch) {
         const projectId = decodeURIComponent(resourceContentMatch[1] ?? "");
@@ -1341,7 +1341,9 @@ export async function createCoordinatorServer(
         await runtime.start();
         const result = await (resourceContentMatch[2] === "image"
           ? runtime.readProjectImage(projectId, resourceRequest)
-          : runtime.readProjectResource(projectId, resourceRequest));
+          : resourceContentMatch[2] === "text"
+            ? runtime.readProjectTextReference(projectId, resourceRequest)
+            : runtime.readProjectResource(projectId, resourceRequest));
         if (result.kind === "confirmation-required") {
           jsonResponse(response, 200, result.confirmation);
           return;

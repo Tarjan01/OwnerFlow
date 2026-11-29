@@ -2,6 +2,7 @@ import { Pencil, RefreshCw, Send, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { parseAsyncQuestionReplies } from "../../../asyncQuestionReply";
 import type { Message } from "../../../domain";
+import type { ProjectDocumentReference } from "../../../projectDocumentReference";
 import { Badge, type BadgeTone } from "../../Badge";
 import { MarkdownContent } from "../../MarkdownContent";
 import { DialogFrame } from "../../dialogs/DialogFrame";
@@ -50,6 +51,8 @@ export function MessageCard({
   onSteerQueuedMessage,
   onRevertMessage,
   onOpenImageReference,
+  onOpenDocumentReference,
+  onOpenMermaidDiagram,
   sendActionsDisabled = false,
   presentation = "timeline",
 }: {
@@ -59,6 +62,8 @@ export function MessageCard({
   onSteerQueuedMessage?: MessageAction;
   onRevertMessage?: RevertMessageAction;
   onOpenImageReference?: (source: string) => boolean;
+  onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
+  onOpenMermaidDiagram?: (source: string) => boolean;
   sendActionsDisabled?: boolean;
   presentation?: "timeline" | "queue";
 }) {
@@ -258,7 +263,11 @@ export function MessageCard({
           <Badge label={delivery.label} tone={delivery.tone} />
         </div>
         <div className="message__body message__markdown">
-          <MarkdownContent onOpenImageReference={onOpenImageReference}>
+          <MarkdownContent
+            onOpenImageReference={onOpenImageReference}
+            onOpenDocumentReference={onOpenDocumentReference}
+            onOpenMermaidDiagram={onOpenMermaidDiagram}
+          >
             {body}
           </MarkdownContent>
         </div>
@@ -279,7 +288,11 @@ export function MessageCard({
           <Badge label={delivery.label} tone={delivery.tone} />
         </div>
         <div className="message__body message__markdown">
-          <MarkdownContent onOpenImageReference={onOpenImageReference}>
+          <MarkdownContent
+            onOpenImageReference={onOpenImageReference}
+            onOpenDocumentReference={onOpenDocumentReference}
+            onOpenMermaidDiagram={onOpenMermaidDiagram}
+          >
             {body}
           </MarkdownContent>
         </div>

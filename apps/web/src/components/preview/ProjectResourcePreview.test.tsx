@@ -8,7 +8,15 @@ import {
 import { useState } from "react";
 import { afterEach, expect, test, vi } from "vitest";
 import type { ProjectResourceFileEntry } from "../../domain";
+import mermaid from "mermaid";
 import { ProjectResourcePreview } from "./ProjectResourcePreview";
+
+vi.mock("mermaid", () => ({
+  default: {
+    initialize: vi.fn(),
+    render: vi.fn(async () => ({ svg: '<svg aria-hidden="true"></svg>' })),
+  },
+}));
 
 const resource: ProjectResourceFileEntry = {
   kind: "file",
@@ -25,6 +33,10 @@ const originalRevokeObjectURL = Object.getOwnPropertyDescriptor(
   URL,
   "revokeObjectURL",
 );
+const originalScrollIntoView = Object.getOwnPropertyDescriptor(
+  HTMLElement.prototype,
+  "scrollIntoView",
+);
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -37,6 +49,15 @@ afterEach(() => {
     Object.defineProperty(URL, "revokeObjectURL", originalRevokeObjectURL);
   } else {
     Reflect.deleteProperty(URL, "revokeObjectURL");
+  }
+  if (originalScrollIntoView) {
+    Object.defineProperty(
+      HTMLElement.prototype,
+      "scrollIntoView",
+      originalScrollIntoView,
+    );
+  } else {
+    Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
   }
 });
 
@@ -174,4 +195,111 @@ test("renders Markdown tables through the shared GFM renderer", async () => {
     within(table).getByRole("columnheader", { name: "Name" }),
   ).toBeInTheDocument();
   expect(within(table).getByRole("cell", { name: "42" })).toBeInTheDocument();
+});
+
+test("scrolls a Markdown source line to the nearest preceding block", async () => {
+  const scrollIntoView = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+    configurable: true,
+    value: scrollIntoView,
+  });
+  const markdown = "# Intro\n\nBefore\n\n## Details\n\nAfter";
+  render(
+    <ProjectResourcePreview
+      resource={{ ...resource, name: "notes.md", path: "notes.md" }}
+      blob={new Blob([markdown], { type: "text/markdown" })}
+      loading={false}
+      lineTarget={{ line: 6 }}
+      onConfirmLoad={vi.fn()}
+      onClose={vi.fn()}
+      onRetry={vi.fn()}
+    />,
+  );
+
+  const heading = await screen.findByRole("heading", { name: "Details" });
+  await waitFor(() => expect(scrollIntoView).toHaveBeenCalled());
+  expect(scrollIntoView).toHaveBeenCalledWith({ block: "start" });
+  expect(scrollIntoView.mock.contexts[0]).toBe(heading);
+});
+
+test("highlights and scrolls to a referenced plain-text line on every selection", async () => {
+  const scrollIntoView = vi.fn();
+  Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+    configurable: true,
+    value: scrollIntoView,
+  });
+  const source = "line one\nline two\nline three";
+  const props = {
+    resource: { ...resource, name: "source.ts", path: "source.ts" },
+    blob: new Blob([source], { type: "text/plain" }),
+    loading: false,
+    onConfirmLoad: vi.fn(),
+    onClose: vi.fn(),
+    onRetry: vi.fn(),
+  };
+  const { rerender } = render(
+    <ProjectResourcePreview {...props} lineTarget={{ line: 2 }} />,
+  );
+
+  const highlighted = await screen.findByText("line two", { selector: "mark" });
+  expect(highlighted.closest("pre")?.textContent).toBe(source);
+  await waitFor(() =>
+    expect(scrollIntoView.mock.contexts[0]).toBe(highlighted),
+  );
+  rerender(<ProjectResourcePreview {...props} lineTarget={{ line: 2 }} />);
+  await waitFor(() =>
+    expect(scrollIntoView.mock.contexts[1]).toBe(highlighted),
+  );
+});
+
+test("renders a Mermaid diagram in the preview with strict security", async () => {
+  render(
+    <ProjectResourcePreview
+      resource={{
+        ...resource,
+        name: "Mermaid diagram",
+        path: "Mermaid diagram",
+      }}
+      loading={false}
+      mermaidSource={"flowchart TD\n  A-->B"}
+      onConfirmLoad={vi.fn()}
+      onClose={vi.fn()}
+      onRetry={vi.fn()}
+    />,
+  );
+
+  expect(
+    await screen.findByRole("img", { name: "Mermaid diagram" }),
+  ).toBeInTheDocument();
+  expect(mermaid.initialize).toHaveBeenCalledWith({
+    startOnLoad: false,
+    securityLevel: "strict",
+    suppressErrorRendering: true,
+  });
+  expect(mermaid.render).toHaveBeenCalledWith(
+    expect.any(String),
+    "flowchart TD\n  A-->B",
+  );
+});
+
+test("shows Mermaid render failures inside the preview panel", async () => {
+  vi.mocked(mermaid.render).mockRejectedValueOnce(new Error("Invalid diagram"));
+  render(
+    <ProjectResourcePreview
+      resource={{
+        ...resource,
+        name: "Mermaid diagram",
+        path: "Mermaid diagram",
+      }}
+      loading={false}
+      mermaidSource="invalid diagram"
+      onConfirmLoad={vi.fn()}
+      onClose={vi.fn()}
+      onRetry={vi.fn()}
+    />,
+  );
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This Mermaid diagram could not be rendered.",
+  );
 });

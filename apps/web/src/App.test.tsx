@@ -11,6 +11,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { CoordinatorStreamHandlers } from "./coordinator";
 import * as coordinator from "./coordinator";
+import mermaid from "mermaid";
 import { selectTimelinePage } from "@ownerflow/shared";
 import { missingApprovals } from "./approvalTimeline";
 import type {
@@ -78,6 +79,7 @@ vi.mock("./coordinator", () => ({
   fetchProjectArtifacts: vi.fn(),
   fetchProjectResourceListing: vi.fn(),
   fetchProjectResourceContent: vi.fn(),
+  fetchProjectTextReferenceContent: vi.fn(),
   fetchProjectGitBranches: vi.fn(),
   updateProjectDefaultBranch: vi.fn(),
   fetchOwnerDiffPreview: vi.fn(),
@@ -108,6 +110,13 @@ vi.mock("./coordinator", () => ({
   updatePrompt: vi.fn(),
 }));
 
+vi.mock("mermaid", () => ({
+  default: {
+    initialize: vi.fn(),
+    render: vi.fn(async () => ({ svg: '<svg aria-hidden="true"></svg>' })),
+  },
+}));
+
 const fetchCoordinatorStateMock = vi.mocked(coordinator.fetchCoordinatorState);
 const fetchConversationTimelineMock = vi.mocked(
   coordinator.fetchConversationTimeline,
@@ -125,6 +134,9 @@ const fetchProjectResourceListingMock = vi.mocked(
 );
 const fetchProjectResourceContentMock = vi.mocked(
   coordinator.fetchProjectResourceContent,
+);
+const fetchProjectTextReferenceContentMock = vi.mocked(
+  coordinator.fetchProjectTextReferenceContent,
 );
 const updateProjectDevelopmentStageMock = vi.mocked(
   coordinator.updateProjectDevelopmentStage,
@@ -854,6 +866,10 @@ function getToolbarOpenRepositoryButton() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.mocked(mermaid.render).mockResolvedValue({
+    svg: '<svg aria-hidden="true"></svg>',
+    diagramType: "flowchart",
+  });
   autoReady = true;
   currentEnvelope = createEnvelope([]);
   streamHandlers = null;
@@ -4244,6 +4260,95 @@ describe("OwnerFlow live shell", () => {
         Reflect.deleteProperty(URL, "revokeObjectURL");
       }
     }
+  });
+
+  test("opens an absolute local text reference in the project resource preview", async () => {
+    const user = userEvent.setup();
+    const message: Message = {
+      id: "owner-source-message",
+      authorKind: "owner",
+      authorLabel: "Gameplay Owner",
+      kind: "message",
+      body: "[Source](/repo/FlowMemory/railway/signals-and-trial-runs.md:9)",
+      createdAt: "2026-11-25T00:00:00.000Z",
+      deliveryStatus: "sent",
+    };
+    const conversation = createOwnerConversation({ timelineItems: [message] });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id);
+    fetchProjectTextReferenceContentMock
+      .mockResolvedValueOnce({
+        kind: "confirmation-required",
+        confirmation: {
+          confirmationRequired: true,
+          path: "/repo/FlowMemory/railway/signals-and-trial-runs.md",
+          sizeBytes: 1_000_001,
+        },
+      })
+      .mockResolvedValueOnce({
+        kind: "content",
+        blob: new Blob(["# Signal trial runs"], { type: "text/markdown" }),
+      });
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Source" }));
+
+    await waitFor(() =>
+      expect(fetchProjectTextReferenceContentMock).toHaveBeenCalledWith(
+        project.id,
+        { path: "/repo/FlowMemory/railway/signals-and-trial-runs.md" },
+      ),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Load 1000001 bytes" }),
+    );
+    const preview = await screen.findByRole("dialog", {
+      name: "Project file preview",
+    });
+    expect(
+      await within(preview).findByRole("heading", {
+        name: "Signal trial runs",
+      }),
+    ).toBeInTheDocument();
+    expect(fetchProjectTextReferenceContentMock).toHaveBeenNthCalledWith(
+      2,
+      project.id,
+      {
+        path: "/repo/FlowMemory/railway/signals-and-trial-runs.md",
+        confirmedSizeBytes: 1_000_001,
+      },
+    );
+  });
+
+  test("opens a Mermaid fence in the project resource preview", async () => {
+    const user = userEvent.setup();
+    const message: Message = {
+      id: "owner-mermaid-message",
+      authorKind: "owner",
+      authorLabel: "Gameplay Owner",
+      kind: "message",
+      body: "```mermaid\ngraph TD\n  A-->B\n```",
+      createdAt: "2026-11-25T00:00:00.000Z",
+      deliveryStatus: "sent",
+    };
+    const conversation = createOwnerConversation({ timelineItems: [message] });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id);
+
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Open Mermaid diagram preview",
+      }),
+    );
+
+    expect(
+      await screen.findByRole("dialog", { name: "Mermaid diagram preview" }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("img", { name: "Mermaid diagram" }),
+    ).toBeInTheDocument();
+    expect(fetchProjectResourceContentMock).not.toHaveBeenCalled();
   });
 
   test("reconfirms the server's new exact size before reading a changed file", async () => {

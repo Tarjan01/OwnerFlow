@@ -182,7 +182,7 @@ test.each([
     const message = {
       ...sentUserMessage(),
       authorKind: "owner" as const,
-      body: `[Comparison](<${path}>) · [Web image](https://example.com/map.png) · [Report](/report.md)`,
+      body: `[Comparison](<${path}>) · [Web image](https://example.com/map.png) · [Report](./report.md)`,
     };
 
     render(
@@ -202,7 +202,91 @@ test.each([
     );
     expect(screen.getByRole("link", { name: "Report" })).toHaveAttribute(
       "href",
-      "/report.md",
+      "./report.md",
     );
   },
 );
+
+test.each([
+  ["/tmp/review/source.ts:8", "/tmp/review/source.ts", 8],
+  ["file:///tmp/review/source.md#L5", "/tmp/review/source.md", 5],
+  ["C:\\review\\source.md#L7", "C:/review/source.md", 7],
+])(
+  "opens a local document reference in the project preview",
+  async (source, path, lineNumber) => {
+    const user = userEvent.setup();
+    const onOpenDocumentReference = vi.fn(() => true);
+    const message = {
+      ...sentUserMessage(),
+      authorKind: "owner" as const,
+      body: `[Source](<${source}>)`,
+    };
+
+    render(
+      <MessageCard
+        message={message}
+        onOpenDocumentReference={onOpenDocumentReference}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Source" }));
+    expect(onOpenDocumentReference).toHaveBeenCalledWith({ path, lineNumber });
+    expect(
+      screen.queryByRole("link", { name: "Source" }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+test("opens Mermaid fences while keeping ordinary fenced code as code", async () => {
+  const user = userEvent.setup();
+  const onOpenMermaidDiagram = vi.fn(() => true);
+  const message = {
+    ...sentUserMessage(),
+    authorKind: "owner" as const,
+    body: "```mermaid\ngraph TD\n  A-->B\n```\n\n```ts\nconst answer = 42;\n```",
+  };
+
+  render(
+    <MessageCard
+      message={message}
+      onOpenMermaidDiagram={onOpenMermaidDiagram}
+    />,
+  );
+
+  await user.click(
+    screen.getByRole("button", { name: "Open Mermaid diagram preview" }),
+  );
+  expect(onOpenMermaidDiagram).toHaveBeenCalledWith("graph TD\n  A-->B");
+  expect(
+    screen.getByText("const answer = 42;", { selector: "code" }),
+  ).toBeInTheDocument();
+});
+
+test("keeps ordinary anchors, relative links, and HTTP links as links", () => {
+  const message = {
+    ...sentUserMessage(),
+    authorKind: "owner" as const,
+    body: "[Section](#details) · [Relative](./notes.md) · [Website](https://example.com/notes.md)",
+  };
+
+  render(
+    <MessageCard
+      message={message}
+      onOpenDocumentReference={() => true}
+      onOpenMermaidDiagram={() => true}
+    />,
+  );
+
+  expect(screen.getByRole("link", { name: "Section" })).toHaveAttribute(
+    "href",
+    "#details",
+  );
+  expect(screen.getByRole("link", { name: "Relative" })).toHaveAttribute(
+    "href",
+    "./notes.md",
+  );
+  expect(screen.getByRole("link", { name: "Website" })).toHaveAttribute(
+    "href",
+    "https://example.com/notes.md",
+  );
+});

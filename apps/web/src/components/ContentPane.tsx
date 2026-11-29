@@ -115,6 +115,8 @@ export function ContentPane({
   onRemoveQueuedMessage,
   onSteerQueuedMessage,
   onOpenImageReference,
+  onOpenDocumentReference,
+  onOpenMermaidDiagram,
 }: ContentPaneProps) {
   return (
     <main className="content-pane" role="main" aria-label="Content">
@@ -203,6 +205,8 @@ export function ContentPane({
           onRemoveQueuedMessage={onRemoveQueuedMessage}
           onSteerQueuedMessage={onSteerQueuedMessage}
           onOpenImageReference={onOpenImageReference}
+          onOpenDocumentReference={onOpenDocumentReference}
+          onOpenMermaidDiagram={onOpenMermaidDiagram}
         />
       ) : (
         <EmptyState
