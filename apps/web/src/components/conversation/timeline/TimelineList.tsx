@@ -622,12 +622,8 @@ export function TimelineList({
               padding: "8px 0 0",
               background: "var(--surface-muted)",
               maxHeight: "min(42vh, 360px)",
-              ...(queuePageCount > 1
-                ? {
-                    height: "min(42vh, 360px)",
-                    flex: "0 0 min(42vh, 360px)",
-                  }
-                : {}),
+              height: queuePageCount > 1 ? "min(42vh, 360px)" : undefined,
+              flexShrink: 0,
               overflowY: "auto",
             }}
           >

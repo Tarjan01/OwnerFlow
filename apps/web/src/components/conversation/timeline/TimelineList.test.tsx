@@ -621,12 +621,10 @@ describe("TimelineList pagination", () => {
     expect(screen.getByRole("checkbox")).toBeChecked();
     const code = screen.getByText('const source = "| still code |";');
     expect(code.closest("code")).not.toBeNull();
-    expect(
-      screen.getByRole("region", { name: "Queued messages" }),
-    ).toHaveTextContent("Queued");
-    expect(
-      screen.getByRole("region", { name: "Queued messages" }),
-    ).toHaveTextContent("Waiting to send");
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    expect(queue).toHaveStyle({ flexShrink: "0" });
+    expect(queue).toHaveTextContent("Queued");
+    expect(queue).toHaveTextContent("Waiting to send");
     const failedMessage = screen
       .getByText("Failed delivery")
       .closest("article");
