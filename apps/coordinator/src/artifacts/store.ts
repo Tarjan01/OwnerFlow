@@ -58,7 +58,9 @@ export interface ArtifactStorePaths {
 }
 
 export interface ArtifactSubmitOptions {
+  existingArtifacts?: readonly ArtifactDocumentMetadata[];
   existingArchives?: readonly ArtifactArchiveMetadata[];
+  submittedTurnId?: string;
   persistMetadata?: (metadata: ArtifactDocumentMetadata) => Promise<void>;
 }
 
@@ -344,6 +346,12 @@ export class ArtifactStore {
 
     const fileStat = await lstat(filePath);
     const { byteSize } = await decodeMarkdown(filePath);
+    const existingArtifact = options.existingArtifacts?.find(
+      (entry) => entry.documentName === documentName,
+    );
+    const submittedTurnId = existingArtifact
+      ? existingArtifact.submittedTurnId
+      : options.submittedTurnId;
     const metadata: ArtifactDocumentMetadata = {
       ownerId: scope.ownerId,
       workerId: scope.workerId,
@@ -352,6 +360,7 @@ export class ArtifactStore {
       sourceFileName,
       byteSize,
       submittedAt: fileStat.mtime.toISOString(),
+      ...(submittedTurnId === undefined ? {} : { submittedTurnId }),
     };
     await options.persistMetadata?.(metadata);
     return metadata;

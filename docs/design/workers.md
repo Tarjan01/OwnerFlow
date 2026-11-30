@@ -46,10 +46,11 @@ This document records the current Worker behavior in OwnerFlow.
   input. The Coordinator labels them with the source name in conversation
   history.
 - `worker_notify_owner` queues a concise progress message for the parent Owner.
-  A terminal Worker turn queues the final public `agentMessage.text` and all
-  submitted Artifact references. If Artifact lookup fails, it appends a short
-  instruction to check with `artifact_list`. OwnerFlow does not parse a result
-  schema or make an extra model call to summarize the report.
+  A terminal Worker turn queues the final public `agentMessage.text` and appends
+  references to Artifacts first submitted during that turn. The Owner can find
+  earlier Artifacts with `artifact_list`. If Artifact lookup for a terminal
+  report fails, the report directs the Owner to `artifact_list`. OwnerFlow does
+  not parse a result schema or make an extra model call to summarize the report.
 - A successful `worker_read` also delivers the named Worker's pending messages
   in `queuedMessages` in FIFO order. The tool returns full text and any
   Artifact references or Worker error flag. The Coordinator removes those

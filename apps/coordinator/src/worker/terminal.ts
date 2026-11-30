@@ -50,10 +50,11 @@ export interface WorkerTerminalControllerHost {
   }): Promise<void>;
   log(record: CoordinatorLogRecord): Promise<void>;
   resolveTurnWaiter(workerId: string, turnId: string): void;
-  listWorkerArtifactNames(
+  listTurnArtifactReferences(
     projectId: string,
     ownerId: string,
     workerId: string,
+    turnId: string,
   ): Promise<string[]>;
 }
 
@@ -242,20 +243,20 @@ export class WorkerTerminalController {
     turnId: string,
     result: { status: string; summary: string },
   ): Promise<void> {
-    let artifactNames: string[] = [];
+    let artifactReferences: string[] = [];
     let artifactLookupFailed = false;
     try {
-      artifactNames = await this.host.listWorkerArtifactNames(
+      artifactReferences = await this.host.listTurnArtifactReferences(
         projectId,
         worker.ownerId,
         worker.id,
+        turnId,
       );
     } catch {
       artifactLookupFailed = true;
     }
-    const artifactLine = artifactNames.length
-      ? "\nArtifacts: " +
-        artifactNames.map((name) => worker.name + "/" + name).join(", ")
+    const artifactLine = artifactReferences.length
+      ? "\nArtifacts: " + artifactReferences.join(", ")
       : "";
     const artifactLookupNotice = artifactLookupFailed
       ? "\nSubmitted Artifacts could not be verified. Use artifact_list to check."
@@ -266,13 +267,7 @@ export class WorkerTerminalController {
       workerId: worker.id,
       messageId: "worker-turn:" + worker.id + ":" + turnId,
       body: result.summary + artifactLine + artifactLookupNotice,
-      ...(artifactNames.length
-        ? {
-            artifactReferences: artifactNames.map(
-              (name) => worker.name + "/" + name,
-            ),
-          }
-        : {}),
+      ...(artifactReferences.length ? { artifactReferences } : {}),
       ...(result.status === "error" ? { workerError: true } : {}),
     };
     try {

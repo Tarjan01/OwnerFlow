@@ -1,4 +1,4 @@
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -26,6 +26,7 @@ import { applyCoordinatorEvent } from "@ownerflow/shared";
 import { afterEach, expect, test, vi } from "vitest";
 import { Coordinator, type AppServerTransport } from "../coordinator";
 import { AppServerRequestError } from "../app-server/client";
+import { ArtifactStore } from "../artifacts/store";
 import { CoordinatorLogger } from "../diagnostics/logger";
 import type { McpBridgeController } from "../mcp/bridge";
 import { removePersistedWorker } from "../worker/closeState";
@@ -2483,6 +2484,98 @@ test("a real Worker terminal event enqueues and dispatches its report to an idle
       }),
     ],
   });
+});
+
+test("Worker terminal reports include only Artifacts first submitted in that turn", async () => {
+  const source = await harness();
+  const persistedState = source.durableState;
+  persistedState.projects[0].workers = [createPersistedWorker()];
+  const setup = await harness({ persistedState });
+  const staging = await new ArtifactStore().prepareStaging({
+    project: {
+      projectId: "project-a",
+      repoRoot: "/work/ownerflow",
+      storageMode: "app-data",
+    },
+    ownerId: "owner-a",
+    workerId: "worker-a",
+    workerName: "Research Worker",
+  });
+  const previousDraft = join(staging, "previous.md");
+  const currentDraft = join(staging, "current.md");
+  const submit = (path: string) =>
+    setup.coordinator.submitArtifact(
+      "project-a",
+      "owner-a",
+      "worker-a",
+      "Research Worker",
+      path,
+    );
+  const finish = (id: string) =>
+    setup.internals.appServerRouter.handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-worker-a",
+        turn: {
+          id,
+          status: "completed",
+          items: [
+            {
+              id: `${id}-answer`,
+              type: "agentMessage",
+              phase: "final_answer",
+              text: id,
+            },
+          ],
+        },
+      },
+    });
+
+  const legacyDraft = join(staging, "legacy.md");
+  await writeFile(legacyDraft, "# Artifact without a turn ID");
+  await submit(legacyDraft);
+
+  await setup.turn("first", false, "thread-worker-a");
+  await writeFile(previousDraft, "# Previous report");
+  await submit(previousDraft);
+  await finish("first");
+
+  await setup.turn("second", false, "thread-worker-a");
+  await submit(previousDraft);
+  await writeFile(currentDraft, "# Current report");
+  await submit(currentDraft);
+  await finish("second");
+
+  await setup.turn("third", false, "thread-worker-a");
+  await finish("third");
+
+  expect(
+    setup.durableState.queuedMessages?.map(({ body, artifactReferences }) => ({
+      body,
+      artifactReferences,
+    })),
+  ).toEqual([
+    {
+      body: "first\nArtifacts: Research Worker/previous",
+      artifactReferences: ["Research Worker/previous"],
+    },
+    {
+      body: "second\nArtifacts: Research Worker/current",
+      artifactReferences: ["Research Worker/current"],
+    },
+    { body: "third", artifactReferences: undefined },
+  ]);
+  const artifacts = await setup.coordinator.listArtifacts(
+    "project-a",
+    "owner-a",
+    "Research Worker",
+    false,
+  );
+  expect(artifacts.map((artifact) => artifact.documentName).sort()).toEqual([
+    "current",
+    "legacy",
+    "previous",
+  ]);
 });
 
 test("freezes the workflow and state once, with no ordinary steer or start refresh", async () => {

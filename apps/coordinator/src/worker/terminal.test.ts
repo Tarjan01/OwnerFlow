@@ -23,7 +23,7 @@ const persistedWorker: PersistedWorkerV1 = {
 };
 
 function createController(
-  listWorkerArtifactNames: () => Promise<string[]>,
+  listTurnArtifactReferences: () => Promise<string[]>,
   enqueueWorkerMessageToOwner: ReturnType<typeof vi.fn> = vi.fn(async () => {}),
   applyWorkerTurnSnapshot: () => void = () => undefined,
 ) {
@@ -72,7 +72,7 @@ function createController(
     enqueueWorkerMessageToOwner,
     log,
     resolveTurnWaiter,
-    listWorkerArtifactNames,
+    listTurnArtifactReferences,
   });
   return {
     controller,
@@ -99,7 +99,7 @@ const completedTurn = {
 describe("Worker terminal queue reports", () => {
   test("queues the final Worker message with semantic Artifact references", async () => {
     const { controller, enqueueWorkerMessageToOwner } = createController(
-      async () => ["test-fix"],
+      async () => ["Alice/test-fix"],
     );
 
     await controller.handleWorkerTurnCompleted(

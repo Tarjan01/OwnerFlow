@@ -94,8 +94,9 @@ shared or persistent logs without reviewing the resulting data.
   read-only/workspace-write permission. Workspace-write Workers may run in
   parallel and share that worktree. Coordinator projects Worker status from
   App Server thread and turn events. After a matching `turn/completed`, it
-  places the Worker's final assistant message and submitted Artifact references
-  in the Owner's ordinary message FIFO, labelled with the Worker source.
+  places the Worker's final assistant message and the references to Artifacts
+  first submitted in that turn in the Owner's ordinary message FIFO, labelled
+  with the Worker source.
   `worker_notify_owner` progress messages use the same FIFO. An Owner can call
   `worker_read` to receive and remove the named Worker's pending messages from
   the queue. FIFO dispatch sends messages as conversation input after earlier

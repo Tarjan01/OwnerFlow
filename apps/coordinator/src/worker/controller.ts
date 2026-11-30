@@ -272,10 +272,11 @@ export interface WorkerControllerHost {
     recoveryFailed: boolean,
   ): void;
   refreshProjectGitStatus(projectId: string): Promise<Project | undefined>;
-  listWorkerArtifactNames(
+  listTurnArtifactReferences(
     projectId: string,
     ownerId: string,
     workerId: string,
+    turnId: string,
   ): Promise<string[]>;
 
   getTerminalError(workerId: string): WorkerTerminalErrorSnapshot | undefined;
@@ -382,8 +383,13 @@ export class WorkerController {
       enqueueWorkerMessageToOwner: (input) =>
         this.host.enqueueWorkerMessageToOwner(input),
       log: (record) => this.host.log(record),
-      listWorkerArtifactNames: (projectId, ownerId, workerId) =>
-        this.host.listWorkerArtifactNames(projectId, ownerId, workerId),
+      listTurnArtifactReferences: (projectId, ownerId, workerId, turnId) =>
+        this.host.listTurnArtifactReferences(
+          projectId,
+          ownerId,
+          workerId,
+          turnId,
+        ),
     });
     this.creationController = new WorkerCreationController({
       assertAcceptingRequests: () => this.host.assertAcceptingRequests(),

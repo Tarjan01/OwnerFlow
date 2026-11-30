@@ -5,6 +5,7 @@ import type {
   Project,
   Worker,
 } from "@ownerflow/shared";
+import { workerNameReference } from "@ownerflow/shared";
 import {
   ArtifactReferenceAmbiguityError,
   ArtifactStore,
@@ -96,11 +97,16 @@ export class ArtifactService {
         entry.name === workerName,
     );
     if (!worker) throw new Error("Worker not found");
+    const submittedTurnId = project.agents.find(
+      (agent) => agent.kind === "worker" && agent.id === workerId,
+    )?.activeTurnId;
     return this.store.submit(
       workerScope(project, ownerId, workerId, workerName),
       path,
       {
+        existingArtifacts: worker.artifacts,
         existingArchives: this.host.getArchives(projectId),
+        submittedTurnId,
         persistMetadata: (metadata) =>
           this.host.persistSubmittedArtifact(projectId, workerId, metadata),
       },
@@ -207,10 +213,11 @@ export class ArtifactService {
     throw new ArtifactNotFoundError();
   }
 
-  async listWorkerNames(
+  async listTurnArtifactReferences(
     projectId: string,
     ownerId: string,
     workerId: string,
+    turnId: string,
   ): Promise<string[]> {
     const project = this.host.getProject(projectId);
     const worker = project?.workers?.find(
@@ -220,9 +227,13 @@ export class ArtifactService {
       throw new Error("Worker artifact scope is unavailable");
     const metadata = await this.store.list(
       workerScope(project, ownerId, workerId, worker.name),
-      worker.artifacts ?? [],
+      (worker.artifacts ?? []).filter(
+        (artifact) => artifact.submittedTurnId === turnId,
+      ),
     );
-    return metadata.map((entry) => entry.documentName);
+    return metadata.map((entry) =>
+      workerNameReference(entry.workerName, entry.documentName),
+    );
   }
 
   async prepareStaging(

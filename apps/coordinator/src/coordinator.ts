@@ -2559,8 +2559,13 @@ export class Coordinator {
         this.resolveOwnerTurnWaiter(workerId, turnId),
       createDeferredPromise: <T>() => createDeferredPromise<T>(),
       now: () => this.now(),
-      listWorkerArtifactNames: (projectId, ownerId, workerId) =>
-        this.artifactService.listWorkerNames(projectId, ownerId, workerId),
+      listTurnArtifactReferences: (projectId, ownerId, workerId, turnId) =>
+        this.artifactService.listTurnArtifactReferences(
+          projectId,
+          ownerId,
+          workerId,
+          turnId,
+        ),
       log: (record) => this.log(record),
     };
   }
