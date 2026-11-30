@@ -1,34 +1,34 @@
-.timeline-card.timeline-card--command {
+.timeline-card.timeline-card--expandable {
   min-width: 0;
   max-width: 100%;
   padding: 0;
 }
 
-.timeline-command-bubble {
+.timeline-activity-bubble {
   min-width: 0;
   padding: 12px;
   cursor: pointer;
 }
 
-.timeline-command-bubble:focus-visible {
+.timeline-activity-bubble:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
-.timeline-command-bubble__summary {
+.timeline-activity-bubble__summary {
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
 }
 
-.timeline-command-bubble__verb {
+.timeline-activity-bubble__title {
   flex: none;
   font-size: 0.88rem;
   font-weight: 600;
 }
 
-.timeline-command-bubble__command {
+.timeline-activity-bubble__preview {
   min-width: 0;
   flex: 1 1 auto;
   overflow: hidden;
@@ -38,11 +38,11 @@
   font-size: 0.9rem;
 }
 
-.timeline-command-bubble__summary > svg {
+.timeline-activity-bubble__summary > svg {
   flex: none;
 }
 
-.timeline-command-bubble__full-command {
+.timeline-activity-bubble__full-command {
   margin: 12px 0 0;
   padding: 10px 12px;
   border: 1px solid var(--border);

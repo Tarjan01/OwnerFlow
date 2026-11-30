@@ -8076,7 +8076,7 @@ describe("OwnerFlow live shell", () => {
     expect(timeline.scrollTop).toBe(20);
   });
 
-  test("keeps activity details collapsed and expands the command bubble", async () => {
+  test("expands command and file changes independently in the timeline", async () => {
     const user = userEvent.setup();
     const longCommandBody =
       "pnpm test --run --reporter=verbose --coverage --project web --watch=false";
@@ -8133,7 +8133,7 @@ describe("OwnerFlow live shell", () => {
     });
     expect(
       screen.getAllByRole("button", { name: "Show details" }),
-    ).toHaveLength(3);
+    ).toHaveLength(2);
     expect(screen.queryByText("PASS src/App.test.tsx")).not.toBeInTheDocument();
     expect(screen.getAllByText(longCommandBody)).toHaveLength(1);
     const commandBubble = within(commandCard).getByRole("button", {
@@ -8146,7 +8146,7 @@ describe("OwnerFlow live shell", () => {
 
     await user.click(
       commandBubble.querySelector(
-        ".timeline-command-bubble__verb",
+        ".timeline-activity-bubble__title",
       ) as HTMLElement,
     );
 
@@ -8159,14 +8159,27 @@ describe("OwnerFlow live shell", () => {
     ).toHaveLength(1);
     expect(screen.getAllByText(longCommandBody)).toHaveLength(2);
 
+    const fileChangeCard = screen.getByRole("article", {
+      name: "Edited files",
+    });
+    const fileChangeBubble = within(fileChangeCard).getByRole("button", {
+      name: "Edited files src/App.tsx, Completed",
+    });
+    expect(fileChangeBubble).toHaveAttribute("aria-expanded", "false");
+    await user.click(within(fileChangeBubble).getByText("src/App.tsx"));
+    expect(fileChangeBubble).toHaveAttribute("aria-expanded", "true");
+    expect(fileChangeCard).toHaveTextContent("@@ patch @@");
+    expect(commandBubble).toHaveAttribute("aria-expanded", "true");
+
     await user.click(
       commandCard.querySelector(
-        ".timeline-command-bubble__full-command",
+        ".timeline-activity-bubble__full-command",
       ) as HTMLElement,
     );
     await waitFor(() =>
       expect(commandBubble).toHaveAttribute("aria-expanded", "false"),
     );
+    expect(fileChangeBubble).toHaveAttribute("aria-expanded", "true");
   });
 
   test("renders one truthful Project Memory MCP result card with expandable safe details", async () => {

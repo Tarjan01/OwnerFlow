@@ -7,8 +7,6 @@ import {
   type FocusEvent,
   type KeyboardEvent,
   type MouseEvent,
-  type PointerEvent as ReactPointerEvent,
-  type ReactNode,
 } from "react";
 import type { ActivityItem } from "../../../domain";
 import { fetchActivityDetail } from "../../../coordinator";
@@ -17,7 +15,7 @@ import { Badge, type BadgeTone } from "../../Badge";
 import { TimelineCardFrame } from "../TimelineCardFrame";
 import "./ActivityCard.css";
 
-const COMMAND_DETAILS_CLICK_DELAY_MS = 500;
+const ACTIVITY_DETAILS_CLICK_DELAY_MS = 500;
 
 type ActivityStatusMeta = {
   label: string;
@@ -87,22 +85,6 @@ function formatDuration(durationMs?: number | null): string | undefined {
   }
 
   return (durationMs / 1000).toFixed(1) + "s";
-}
-
-function isCollapsibleActivity(activity: ActivityItem): boolean {
-  return (
-    activity.activityType === "fileChange" ||
-    activity.activityType === "mcpTool" ||
-    activity.activityType === "webSearch"
-  );
-}
-
-function renderActivitySummary(activity: ActivityItem): ReactNode {
-  if (activity.activityType === "fileChange" && activity.paths?.length) {
-    return activity.paths.join(", ");
-  }
-
-  return activity.body;
 }
 
 function ActivityDetails({ activity }: { activity: ActivityItem }) {
@@ -215,14 +197,20 @@ function ActivityDetails({ activity }: { activity: ActivityItem }) {
   );
 }
 
-function CommandActivityCard({ activity }: { activity: ActivityItem }) {
+function ExpandableActivityCard({ activity }: { activity: ActivityItem }) {
   const statusMeta = activityStatusMeta(activity.status);
+  const isCommand = activity.activityType === "command";
+  const commandLabel = statusMeta?.isRunning ? "Running" : "Ran";
+  const title = isCommand ? commandLabel : activity.title;
+  const preview = isCommand
+    ? displayCommand(activity.body)
+    : activity.paths?.length
+      ? activity.paths.join(", ")
+      : activity.body;
   const [expanded, setExpanded] = useState(false);
   const detailsId = useId();
   const pendingToggleRef = useRef<number | null>(null);
   const detailsRef = useRef<HTMLDivElement | null>(null);
-  const command = displayCommand(activity.body);
-  const verb = statusMeta?.isRunning ? "Running" : "Ran";
 
   const clearPendingToggle = () => {
     if (pendingToggleRef.current !== null) {
@@ -259,7 +247,7 @@ function CommandActivityCard({ activity }: { activity: ActivityItem }) {
     setExpanded(false);
 
     return clearPendingToggle;
-  }, [activity.id]);
+  }, [activity.id, activity.activityType]);
 
   const toggle = () => {
     clearPendingToggle();
@@ -289,17 +277,10 @@ function CommandActivityCard({ activity }: { activity: ActivityItem }) {
       clearPendingToggle();
     }
   };
-  const handlePointerDown = (_event: ReactPointerEvent<HTMLDivElement>) => {
-    clearPendingToggle();
-  };
-  const handlePointerCancel = (_event: ReactPointerEvent<HTMLDivElement>) => {
-    clearPendingToggle();
-  };
   const handleClick = (event: MouseEvent<HTMLDivElement>) => {
-    const target = event.target;
     const clickedDetails =
-      target instanceof Element &&
-      target.closest(".timeline-command-bubble__details") !== null;
+      event.target instanceof Node &&
+      detailsRef.current?.contains(event.target);
 
     if (event.detail > 0 && hasSelectionInDetails()) {
       clearPendingToggle();
@@ -326,24 +307,21 @@ function CommandActivityCard({ activity }: { activity: ActivityItem }) {
         return;
       }
       setExpanded(false);
-    }, COMMAND_DETAILS_CLICK_DELAY_MS);
+    }, ACTIVITY_DETAILS_CLICK_DELAY_MS);
   };
 
   return (
     <article
-      className="timeline-card timeline-card--activity timeline-card--command"
-      aria-label={verb + " command"}
+      className="timeline-card timeline-card--activity timeline-card--expandable"
+      aria-label={isCommand ? title + " command" : title}
     >
       <div
-        className={
-          "timeline-command-bubble" +
-          (expanded ? " timeline-command-bubble--expanded" : "")
-        }
+        className="timeline-activity-bubble"
         role="button"
         tabIndex={0}
         aria-label={
-          verb +
-          (command ? " " + command : "") +
+          title +
+          (preview ? " " + preview : "") +
           (statusMeta ? ", " + statusMeta.label : "")
         }
         aria-expanded={expanded}
@@ -352,12 +330,12 @@ function CommandActivityCard({ activity }: { activity: ActivityItem }) {
         onClick={handleClick}
         onFocusCapture={handleFocusCapture}
         onKeyDown={handleKeyDown}
-        onPointerDownCapture={handlePointerDown}
-        onPointerCancelCapture={handlePointerCancel}
+        onPointerDownCapture={clearPendingToggle}
+        onPointerCancelCapture={clearPendingToggle}
       >
-        <div className="timeline-command-bubble__summary">
-          <span className="timeline-command-bubble__verb">{verb}</span>
-          <code className="timeline-command-bubble__command">{command}</code>
+        <div className="timeline-activity-bubble__summary">
+          <span className="timeline-activity-bubble__title">{title}</span>
+          <code className="timeline-activity-bubble__preview">{preview}</code>
           {statusMeta ? (
             <Badge label={statusMeta.label} tone={statusMeta.tone} />
           ) : null}
@@ -367,17 +345,14 @@ function CommandActivityCard({ activity }: { activity: ActivityItem }) {
             <ChevronDown size={16} aria-hidden="true" />
           )}
         </div>
-        <div
-          ref={detailsRef}
-          id={detailsId}
-          className="timeline-command-bubble__details"
-          hidden={!expanded}
-        >
+        <div ref={detailsRef} id={detailsId} hidden={!expanded}>
           {expanded ? (
             <>
-              <pre className="timeline-command-bubble__full-command">
-                {command}
-              </pre>
+              {isCommand ? (
+                <pre className="timeline-activity-bubble__full-command">
+                  {preview}
+                </pre>
+              ) : null}
               <ActivityDetails activity={activity} />
             </>
           ) : null}
@@ -390,7 +365,9 @@ function CommandActivityCard({ activity }: { activity: ActivityItem }) {
 function StandardActivityCard({ activity }: { activity: ActivityItem }) {
   const badge = activityStatusMeta(activity.status);
   const [expanded, setExpanded] = useState(false);
-  const collapsible = isCollapsibleActivity(activity);
+  const collapsible =
+    activity.activityType === "mcpTool" ||
+    activity.activityType === "webSearch";
   const detailsId = useId();
 
   useEffect(() => {
@@ -400,7 +377,7 @@ function StandardActivityCard({ activity }: { activity: ActivityItem }) {
   return (
     <TimelineCardFrame
       title={activity.title}
-      summary={collapsible ? renderActivitySummary(activity) : undefined}
+      summary={collapsible ? activity.body : undefined}
       badge={badge ?? undefined}
       ariaLabel={activity.title}
       className={
@@ -438,8 +415,9 @@ function StandardActivityCard({ activity }: { activity: ActivityItem }) {
 }
 
 export function ActivityCard({ activity }: { activity: ActivityItem }) {
-  return activity.activityType === "command" ? (
-    <CommandActivityCard activity={activity} />
+  return activity.activityType === "command" ||
+    activity.activityType === "fileChange" ? (
+    <ExpandableActivityCard activity={activity} />
   ) : (
     <StandardActivityCard activity={activity} />
   );

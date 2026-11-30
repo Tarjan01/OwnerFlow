@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { ActivityItem } from "../../../domain";
@@ -23,7 +23,7 @@ function commandActivity(overrides: Partial<ActivityItem> = {}): ActivityItem {
   };
 }
 
-describe("ActivityCard command bubble", () => {
+describe("ActivityCard expandable activities", () => {
   test("loads finalized output only while expanded and keeps it during unrelated updates", async () => {
     const user = userEvent.setup();
     const fetchMock = vi.fn().mockResolvedValueOnce({
@@ -158,7 +158,7 @@ describe("ActivityCard command bubble", () => {
     expect(control).toHaveAttribute("aria-expanded", "false");
     expect(control.querySelector(".lucide-chevron-down")).not.toBeNull();
     expect(
-      control.querySelector(".timeline-command-bubble__verb"),
+      control.querySelector(".timeline-activity-bubble__title"),
     ).toHaveTextContent("Running");
 
     rerender(<ActivityCard activity={commandActivity()} />);
@@ -182,15 +182,15 @@ describe("ActivityCard command bubble", () => {
       name: "Ran 'printf \"hello world\"', Completed",
     });
     expect(
-      wrappedControl.querySelector(".timeline-command-bubble__command"),
+      wrappedControl.querySelector(".timeline-activity-bubble__preview"),
     ).toBeInTheDocument();
     expect(
-      wrappedControl.querySelector(".timeline-command-bubble__command")
+      wrappedControl.querySelector(".timeline-activity-bubble__preview")
         ?.textContent,
     ).toBe("'printf \"hello world\"'");
     await user.click(wrappedControl);
     expect(
-      container.querySelector(".timeline-command-bubble__full-command")
+      container.querySelector(".timeline-activity-bubble__full-command")
         ?.textContent,
     ).toBe("'printf \"hello world\"'");
 
@@ -211,14 +211,16 @@ describe("ActivityCard command bubble", () => {
       />,
     );
     expect(
-      container.querySelector(".timeline-command-bubble__command")?.textContent,
+      container.querySelector(".timeline-activity-bubble__preview")
+        ?.textContent,
     ).toBe("/usr/bin/zsh -lc\tprintf hello");
 
     rerender(
       <ActivityCard activity={commandActivity({ body: "/usr/bin/zsh -lc" })} />,
     );
     expect(
-      container.querySelector(".timeline-command-bubble__command")?.textContent,
+      container.querySelector(".timeline-activity-bubble__preview")
+        ?.textContent,
     ).toBe("/usr/bin/zsh -lc");
   });
 
@@ -235,7 +237,9 @@ describe("ActivityCard command bubble", () => {
       });
 
       fireEvent.click(
-        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        control.querySelector(
+          ".timeline-activity-bubble__title",
+        ) as HTMLElement,
         { detail: 1 },
       );
       expect(control).toHaveAttribute("aria-expanded", "true");
@@ -245,7 +249,7 @@ describe("ActivityCard command bubble", () => {
       );
       expect(control.querySelector(".lucide-chevron-up")).not.toBeNull();
       expect(
-        container.querySelector(".timeline-command-bubble__full-command"),
+        container.querySelector(".timeline-activity-bubble__full-command"),
       ).toHaveTextContent(fullCommand);
       expect(control).toHaveTextContent("PASS src/App.test.tsx");
       expect(control).toHaveTextContent("/work/repos/live-repo");
@@ -285,7 +289,9 @@ describe("ActivityCard command bubble", () => {
         name: "Ran pnpm test, Completed",
       });
       fireEvent.click(
-        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        control.querySelector(
+          ".timeline-activity-bubble__title",
+        ) as HTMLElement,
         { detail: 1 },
       );
       const output = screen.getByText("PASS src/App.test.tsx");
@@ -341,7 +347,9 @@ describe("ActivityCard command bubble", () => {
         name: "Ran pnpm test, Completed",
       });
       fireEvent.click(
-        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        control.querySelector(
+          ".timeline-activity-bubble__title",
+        ) as HTMLElement,
         { detail: 1 },
       );
       const output = screen.getByText("PASS src/App.test.tsx");
@@ -389,7 +397,7 @@ describe("ActivityCard command bubble", () => {
       name: "Ran pnpm test, Completed",
     });
     fireEvent.click(
-      control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+      control.querySelector(".timeline-activity-bubble__title") as HTMLElement,
       { detail: 1 },
     );
     const output = screen.getByText("PASS src/App.test.tsx");
@@ -414,7 +422,9 @@ describe("ActivityCard command bubble", () => {
         name: "Ran pnpm test, Completed",
       });
       fireEvent.click(
-        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        control.querySelector(
+          ".timeline-activity-bubble__title",
+        ) as HTMLElement,
         { detail: 1 },
       );
       const output = screen.getByText("PASS src/App.test.tsx");
@@ -443,7 +453,9 @@ describe("ActivityCard command bubble", () => {
         name: "Ran pnpm test, Completed",
       });
       fireEvent.click(
-        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        control.querySelector(
+          ".timeline-activity-bubble__title",
+        ) as HTMLElement,
         { detail: 1 },
       );
       const output = screen.getByText("PASS src/App.test.tsx");
@@ -471,7 +483,9 @@ describe("ActivityCard command bubble", () => {
         name: "Ran pnpm test, Completed",
       });
       fireEvent.click(
-        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        control.querySelector(
+          ".timeline-activity-bubble__title",
+        ) as HTMLElement,
         { detail: 1 },
       );
       fireEvent.click(screen.getByText("PASS src/App.test.tsx"), { detail: 1 });
@@ -488,7 +502,7 @@ describe("ActivityCard command bubble", () => {
       act(() => vi.advanceTimersByTime(500));
       expect(control).toHaveAttribute("aria-expanded", "false");
       expect(
-        container.querySelectorAll(".timeline-command-bubble"),
+        container.querySelectorAll(".timeline-activity-bubble"),
       ).toHaveLength(1);
     } finally {
       vi.useRealTimers();
@@ -503,10 +517,10 @@ describe("ActivityCard command bubble", () => {
     });
 
     await user.click(
-      control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+      control.querySelector(".timeline-activity-bubble__title") as HTMLElement,
     );
     const fullCommand = container.querySelector(
-      ".timeline-command-bubble__full-command",
+      ".timeline-activity-bubble__full-command",
     ) as HTMLElement;
     const output = screen.getByText("PASS src/App.test.tsx");
 
@@ -532,18 +546,18 @@ describe("ActivityCard command bubble", () => {
         });
         fireEvent.click(
           control.querySelector(
-            ".timeline-command-bubble__verb",
+            ".timeline-activity-bubble__title",
           ) as HTMLElement,
           { detail: 1 },
         );
 
         const selectedElement = container.querySelector(
           selectedArea === "command"
-            ? ".timeline-command-bubble__full-command"
+            ? ".timeline-activity-bubble__full-command"
             : ".timeline-card__detail",
         ) as HTMLElement;
         const summaryText = control.querySelector(
-          ".timeline-command-bubble__verb",
+          ".timeline-activity-bubble__title",
         )?.firstChild;
         const selection = {
           isCollapsed: false,
@@ -572,7 +586,7 @@ describe("ActivityCard command bubble", () => {
         getSelection.mockReturnValue(collapsedSelection);
         fireEvent.click(
           control.querySelector(
-            ".timeline-command-bubble__verb",
+            ".timeline-activity-bubble__title",
           ) as HTMLElement,
           { detail: 1 },
         );
@@ -601,7 +615,9 @@ describe("ActivityCard command bubble", () => {
         name: "Ran pnpm test, Completed",
       });
       fireEvent.click(
-        control.querySelector(".timeline-command-bubble__verb") as HTMLElement,
+        control.querySelector(
+          ".timeline-activity-bubble__title",
+        ) as HTMLElement,
         { detail: 1 },
       );
       const output = screen.getByText("PASS src/App.test.tsx");
@@ -652,7 +668,7 @@ describe("ActivityCard command bubble", () => {
     getSelection.mockRestore();
   });
 
-  test("keeps non-command activity disclosure behavior", async () => {
+  test("opens file changes from the summary and shows the paths and diff", async () => {
     const user = userEvent.setup();
     render(
       <ActivityCard
@@ -660,27 +676,30 @@ describe("ActivityCard command bubble", () => {
           id: "file-change-1",
           title: "Edited files",
           activityType: "fileChange",
-          body: "src/App.tsx",
-          paths: ["src/App.tsx"],
+          body: "2 files changed",
+          paths: ["src/App.tsx", "src/index.css"],
+          detail: "@@ patch @@",
         })}
       />,
     );
 
-    const showDetails = screen.getByRole("button", { name: "Show details" });
+    const control = screen.getByRole("button", {
+      name: "Edited files src/App.tsx, src/index.css, Completed",
+    });
+    expect(control).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("@@ patch @@")).not.toBeInTheDocument();
+
+    await user.click(within(control).getByText("Edited files"));
+    expect(control).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("@@ patch @@")).toBeInTheDocument();
     expect(
-      screen
-        .getByRole("article", { name: "Edited files" })
-        .querySelector(".timeline-card__summary"),
-    ).toHaveTextContent("src/App.tsx");
-    await user.click(showDetails);
-    expect(
-      screen.getByRole("button", { name: "Hide details" }),
-    ).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByText("PASS src/App.test.tsx")).toBeInTheDocument();
-    expect(screen.getByRole("list")).toHaveTextContent("src/App.tsx");
-    expect(
-      screen.queryByRole("button", { name: /Ran|Running/ }),
-    ).not.toBeInTheDocument();
+      screen.getAllByRole("listitem").map((item) => item.textContent),
+    ).toEqual(["src/App.tsx", "src/index.css"]);
+
+    control.focus();
+    await user.keyboard("{Enter}");
+    expect(control).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("@@ patch @@")).not.toBeInTheDocument();
   });
 });
 
