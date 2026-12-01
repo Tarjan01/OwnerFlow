@@ -3,6 +3,7 @@ import { useState } from "react";
 import { parseAsyncQuestionReplies } from "../../../asyncQuestionReply";
 import type { Message } from "../../../domain";
 import type { ProjectDocumentReference } from "../../../projectDocumentReference";
+import type { FormatPath } from "../../../displayPath";
 import { Badge, type BadgeTone } from "../../Badge";
 import { MarkdownContent } from "../../MarkdownContent";
 import { DialogFrame } from "../../dialogs/DialogFrame";
@@ -53,6 +54,7 @@ export function MessageCard({
   onOpenImageReference,
   onOpenDocumentReference,
   onOpenMermaidDiagram,
+  formatPath,
   sendActionsDisabled = false,
   presentation = "timeline",
 }: {
@@ -64,6 +66,7 @@ export function MessageCard({
   onOpenImageReference?: (source: string) => boolean;
   onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
   onOpenMermaidDiagram?: (source: string) => boolean;
+  formatPath?: FormatPath;
   sendActionsDisabled?: boolean;
   presentation?: "timeline" | "queue";
 }) {
@@ -267,6 +270,7 @@ export function MessageCard({
             onOpenImageReference={onOpenImageReference}
             onOpenDocumentReference={onOpenDocumentReference}
             onOpenMermaidDiagram={onOpenMermaidDiagram}
+            formatPath={formatPath}
           >
             {body}
           </MarkdownContent>
@@ -292,6 +296,7 @@ export function MessageCard({
             onOpenImageReference={onOpenImageReference}
             onOpenDocumentReference={onOpenDocumentReference}
             onOpenMermaidDiagram={onOpenMermaidDiagram}
+            formatPath={formatPath}
           >
             {body}
           </MarkdownContent>

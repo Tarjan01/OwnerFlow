@@ -6,6 +6,7 @@ import type {
 } from "../../domain";
 import { MarkdownContent } from "../MarkdownContent";
 import { PanelHost } from "./PanelHost";
+import type { FormatPath } from "../../displayPath";
 
 function withHighlightedLine(text: string, sourceLine?: number) {
   if (sourceLine === undefined) return text;
@@ -35,6 +36,7 @@ export function ProjectResourcePreview({
   confirmation,
   lineTarget,
   mermaidSource,
+  formatPath,
   onConfirmLoad,
   onClose,
   onRetry,
@@ -53,6 +55,7 @@ export function ProjectResourcePreview({
   confirmation?: ProjectResourceConfirmationRequiredResponse;
   lineTarget?: { line: number };
   mermaidSource?: string;
+  formatPath?: FormatPath;
   onConfirmLoad: (sizeBytes: number) => void;
   onClose: () => void;
   onRetry: () => void;
@@ -192,7 +195,13 @@ export function ProjectResourcePreview({
           <h2>{resource.name}</h2>
           {mermaidSource === undefined ? (
             <>
-              <p className="memory-preview__path">{resource.path}</p>
+              <p
+                className="memory-preview__path"
+                title={resource.path}
+                aria-label={resource.path}
+              >
+                {formatPath?.(resource.path) ?? resource.path}
+              </p>
               <span className="tree-row__meta">
                 {sizeIsUnknown
                   ? loading

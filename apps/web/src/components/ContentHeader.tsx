@@ -14,6 +14,7 @@ export function ContentHeader({
   subtitle,
   status,
   runtimeError,
+  formatPath,
 }: {
   title: string;
   project?: Project;
@@ -26,6 +27,7 @@ export function ContentHeader({
   subtitle?: string;
   status?: { label: string; tone: BadgeTone };
   runtimeError?: string;
+  formatPath?: (path: string) => string;
 }) {
   return (
     <header className="content-header">
@@ -65,10 +67,18 @@ export function ContentHeader({
               </span>
             ) : null}
           </div>
-          <p className="content-header__meta">
+          <p
+            className="content-header__meta"
+            title={temporarySession ? undefined : project?.repoPath}
+          >
             {temporarySession
               ? "No repository, branch, worktree, or project resource"
-              : "Project: " + project?.name + " - " + project?.repoPath}
+              : "Project: " +
+                project?.name +
+                " - " +
+                (project?.repoPath
+                  ? (formatPath?.(project.repoPath) ?? project.repoPath)
+                  : "")}
           </p>
           {subtitle ? <p className="content-header__meta">{subtitle}</p> : null}
           {runtimeError ? (

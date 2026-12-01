@@ -69,3 +69,39 @@ test("Preview Diff opens the workspace review for the inspected Owner", () => {
   expect(onOpenDiffReview).toHaveBeenCalledWith("project-a", "owner-a");
   expect(screen.queryByText("Loading raw Diff...")).not.toBeInTheDocument();
 });
+
+test("formats source and Owner worktree paths for the inspected Owner", () => {
+  const currentProject = {
+    ...project(),
+    gitStatus: { ...gitStatus([]), path: "/home/tester/source" },
+  };
+  const currentOwner = {
+    ...owner(),
+    worktreePath: "/home/tester/owners/owner-a",
+    worktreeStatus: {
+      ...gitStatus([]),
+      path: "/home/tester/owners/owner-a",
+    },
+  };
+  const formatPath = (path: string) =>
+    path.startsWith(currentOwner.worktreePath!)
+      ? "@/" + path.slice(currentOwner.worktreePath!.length + 1)
+      : path.startsWith("/home/tester")
+        ? "~/" + path.slice("/home/tester/".length)
+        : path;
+  render(
+    <GitStatusPanel
+      project={currentProject}
+      agent={currentOwner}
+      formatPath={formatPath}
+    />,
+  );
+
+  fireEvent.click(screen.getByText("Git status"));
+  expect(screen.getByText("~/source")).toBeInTheDocument();
+  expect(screen.getByText("@/")).toBeInTheDocument();
+  expect(screen.getByLabelText("/home/tester/source")).toBeInTheDocument();
+  expect(
+    screen.getByLabelText("/home/tester/owners/owner-a"),
+  ).toBeInTheDocument();
+});

@@ -2,16 +2,22 @@ import type { PersistedProjectV1 } from "@ownerflow/shared";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   ProjectLifecycleController,
   type ProjectLifecycleControllerHost,
 } from "./lifecycle";
 
+vi.mock("node:os", async (importOriginal) => {
+  const os = await importOriginal<typeof import("node:os")>();
+  return { ...os, homedir: vi.fn(os.homedir) };
+});
+
 let tempRoot: string;
 
 afterEach(async () => {
+  vi.mocked(homedir).mockReset();
   if (tempRoot) await rm(tempRoot, { recursive: true, force: true });
 });
 
@@ -158,8 +164,18 @@ test("reimporting an already-open project resumes sessions skipped by a failed r
   expect(resumeWorkerThread).not.toHaveBeenCalled();
   restoreReady = true;
 
-  const imported = await lifecycle.importProject({
+  vi.mocked(homedir).mockReturnValueOnce(repoRoot);
+  await expect(
+    lifecycle.inspectRepository({ repoPath: "~" }),
+  ).resolves.toMatchObject({
     repoPath: repoRoot,
+    canonicalRoot,
+    alreadyTrusted: true,
+  });
+
+  vi.mocked(homedir).mockReturnValueOnce(tempRoot);
+  const imported = await lifecycle.importProject({
+    repoPath: "~/repo",
     projectName: persistedProject.name,
     canonicalRoot,
     expectedHead: git(["rev-parse", "HEAD"]),

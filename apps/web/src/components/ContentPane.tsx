@@ -3,15 +3,21 @@ import { ContentHeader } from "./ContentHeader";
 import { MarkdownContent } from "./MarkdownContent";
 import type { ContentPaneProps } from "./contentPaneTypes";
 import { ConversationPane } from "./conversation/ConversationPane";
+import { formatDisplayPath } from "../displayPath";
 
 function EmptyState({
   project,
   projectClosePending = false,
   onOpenRepository,
   onOpenAddOwner,
+  homeDirectory,
 }: Pick<
   ContentPaneProps,
-  "project" | "onOpenRepository" | "onOpenAddOwner" | "projectClosePending"
+  | "project"
+  | "onOpenRepository"
+  | "onOpenAddOwner"
+  | "projectClosePending"
+  | "homeDirectory"
 >) {
   if (!project) {
     return (
@@ -49,7 +55,18 @@ function EmptyState({
               </strong>
               <span>{worktree.branch}</span>
               <small>
-                {worktree.removed ? "Worktree removed" : worktree.worktreePath}
+                {worktree.removed ? (
+                  "Worktree removed"
+                ) : (
+                  <span
+                    title={worktree.worktreePath}
+                    aria-label={worktree.worktreePath}
+                  >
+                    {formatDisplayPath(worktree.worktreePath, {
+                      homeDirectory,
+                    })}
+                  </span>
+                )}
               </small>
               {worktree.status ? (
                 <small>
@@ -117,7 +134,11 @@ export function ContentPane({
   onOpenImageReference,
   onOpenDocumentReference,
   onOpenMermaidDiagram,
+  homeDirectory,
+  worktreePath,
 }: ContentPaneProps) {
+  const formatPath = (path: string) =>
+    formatDisplayPath(path, { homeDirectory, worktreePath });
   return (
     <main className="content-pane" role="main" aria-label="Content">
       {temporarySession && conversation ? (
@@ -154,6 +175,7 @@ export function ContentPane({
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
           onSteerQueuedMessage={onSteerQueuedMessage}
+          formatPath={formatPath}
         />
       ) : !project ? (
         <EmptyState
@@ -161,6 +183,7 @@ export function ContentPane({
           projectClosePending={projectClosePending}
           onOpenRepository={onOpenRepository}
           onOpenAddOwner={onOpenAddOwner}
+          homeDirectory={homeDirectory}
         />
       ) : document ? (
         <DocumentPane
@@ -169,6 +192,7 @@ export function ContentPane({
           loading={documentLoading}
           showBackButton={showBackButton}
           onBack={onBack}
+          formatPath={formatPath}
         />
       ) : conversation && project ? (
         <ConversationPane
@@ -207,6 +231,7 @@ export function ContentPane({
           onOpenImageReference={onOpenImageReference}
           onOpenDocumentReference={onOpenDocumentReference}
           onOpenMermaidDiagram={onOpenMermaidDiagram}
+          formatPath={formatPath}
         />
       ) : (
         <EmptyState
@@ -214,6 +239,7 @@ export function ContentPane({
           projectClosePending={projectClosePending}
           onOpenRepository={onOpenRepository}
           onOpenAddOwner={onOpenAddOwner}
+          homeDirectory={homeDirectory}
         />
       )}
     </main>
@@ -226,12 +252,14 @@ function DocumentPane({
   loading = false,
   showBackButton,
   onBack,
+  formatPath,
 }: {
   project: Project;
   document: MemoryDocument;
   loading?: boolean;
   showBackButton: boolean;
   onBack: () => void;
+  formatPath: (path: string) => string;
 }) {
   return (
     <>
@@ -241,6 +269,7 @@ function DocumentPane({
         showBackButton={showBackButton}
         onBack={onBack}
         sampleOrigin={document.origin}
+        formatPath={formatPath}
       />
       <div className="content-body content-body--document">
         {loading ||

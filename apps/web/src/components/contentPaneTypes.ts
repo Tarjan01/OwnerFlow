@@ -106,4 +106,6 @@ export interface ContentPaneProps {
   onOpenImageReference?: (source: string) => boolean;
   onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
   onOpenMermaidDiagram?: (source: string) => boolean;
+  homeDirectory?: string;
+  worktreePath?: string;
 }

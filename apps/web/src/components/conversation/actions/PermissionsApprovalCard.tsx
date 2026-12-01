@@ -4,13 +4,17 @@ import type { PermissionsApprovalResponse } from "../../../domain";
 import { TimelineCardFrame } from "../TimelineCardFrame";
 import { actionStatusMeta, useSubmissionState } from "./shared";
 import type { PermissionsApprovalAction, RespondAction } from "./types";
+import type { FormatPath } from "../../../displayPath";
+import { FullPathDetails } from "./FullPathDetails";
 
 export function PermissionsApprovalCard({
   action,
   onRespondAction,
+  formatPath,
 }: {
   action: PermissionsApprovalAction;
   onRespondAction: RespondAction;
+  formatPath?: FormatPath;
 }) {
   const { submitting, setSubmitting, error, setError } = useSubmissionState(
     action.id,
@@ -54,7 +58,9 @@ export function PermissionsApprovalCard({
       title={action.title}
       summary={
         <span className="timeline-card__inline-summary">
-          <span>{action.cwd}</span>
+          <span title={action.cwd} aria-label={action.cwd}>
+            {formatPath?.(action.cwd) ?? action.cwd}
+          </span>
           {action.reason ? <span>{action.reason}</span> : null}
         </span>
       }
@@ -66,6 +72,7 @@ export function PermissionsApprovalCard({
         <pre className="timeline-card__detail">
           {JSON.stringify(action.permissions, null, 2)}
         </pre>
+        <FullPathDetails path={action.cwd} formatPath={formatPath} />
 
         <fieldset className="action-card__scope">
           <legend>Scope</legend>

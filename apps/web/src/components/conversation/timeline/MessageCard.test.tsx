@@ -207,6 +207,75 @@ test.each([
   },
 );
 
+test("shortens an absolute path label while preserving the href line target and accessible label", async () => {
+  const user = userEvent.setup();
+  const referencePath = "/work/owner-a/docs/guide.md";
+  const onOpenDocumentReference = vi.fn(() => true);
+  const message = {
+    ...sentUserMessage(),
+    authorKind: "owner" as const,
+    body: `[${referencePath}](${referencePath}:9)`,
+  };
+
+  render(
+    <MessageCard
+      message={message}
+      onOpenDocumentReference={onOpenDocumentReference}
+      formatPath={(path) => path.replace("/work/owner-a", "@")}
+    />,
+  );
+
+  const link = screen.getByRole("button", { name: "@/docs/guide.md" });
+  expect(link).toHaveAttribute("title", referencePath);
+  await user.click(link);
+  expect(onOpenDocumentReference).toHaveBeenCalledWith({
+    path: referencePath,
+    lineNumber: 9,
+  });
+});
+
+test("preserves nested formatting in an absolute document link label", () => {
+  const referencePath = "/work/owner-a/docs/guide.md";
+  const message = {
+    ...sentUserMessage(),
+    authorKind: "owner" as const,
+    body: `[**${referencePath}**](${referencePath}:9)`,
+  };
+
+  render(
+    <MessageCard
+      message={message}
+      onOpenDocumentReference={() => true}
+      formatPath={(path) => path.replace("/work/owner-a", "@")}
+    />,
+  );
+
+  expect(screen.getByRole("button", { name: referencePath })).toHaveTextContent(
+    referencePath,
+  );
+});
+
+test("does not shorten a POSIX path label containing a filename backslash", () => {
+  const referencePath = "/work/owner-a/docs/guide\\name.md";
+  const message = {
+    ...sentUserMessage(),
+    authorKind: "owner" as const,
+    body: `[${referencePath}](<${referencePath}>)`,
+  };
+
+  render(
+    <MessageCard
+      message={message}
+      onOpenDocumentReference={() => true}
+      formatPath={(path) => path.replace("/work/owner-a", "@")}
+    />,
+  );
+
+  expect(
+    screen.getByRole("button", { name: referencePath }),
+  ).toBeInTheDocument();
+});
+
 test.each([
   ["/tmp/review/source.ts:8", "/tmp/review/source.ts", 8],
   ["file:///tmp/review/source.md#L5", "/tmp/review/source.md", 5],

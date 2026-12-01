@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { request as requestHttp } from "node:http";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type {
@@ -580,6 +580,9 @@ test("revalidates state after refresh with instance, revision, and detail-specif
     const first = await requestBytes(server.url + "/api/state");
     const firstEtag = first.headers.etag;
     expect(first.status).toBe(200);
+    expect(JSON.parse(first.body.toString("utf8")).state.homeDirectory).toBe(
+      homedir(),
+    );
     expect(firstEtag).toMatch(/^W\/"[^"]+"$/);
     expect(first.headers["cache-control"]).toBe("private, no-cache");
     expect(first.headers.vary).toBe(

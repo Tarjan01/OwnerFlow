@@ -855,6 +855,7 @@ export interface SystemSettingsSnapshot {
 
 export interface BrowserState {
   revision: number;
+  homeDirectory?: string;
   runtime: RuntimeState;
   projects: Project[];
   activeProjectId: string;

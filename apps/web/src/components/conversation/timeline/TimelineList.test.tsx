@@ -352,6 +352,7 @@ describe("TimelineList pagination", () => {
           onRespondAction={async () => {}}
           actionDockEnabled={actionDockEnabled}
           approvalOverlay={approvalOverlay}
+          formatPath={(path) => (path === action.cwd ? "@/" : path)}
         />,
       );
 
@@ -365,6 +366,7 @@ describe("TimelineList pagination", () => {
       expect(
         within(approval).getAllByText("pnpm test", { exact: true }),
       ).toHaveLength(1);
+      expect(within(approval).getByText("@/", { exact: true })).toBeVisible();
       expect(
         within(approval).getAllByText("/workspace/project", { exact: true }),
       ).toHaveLength(1);

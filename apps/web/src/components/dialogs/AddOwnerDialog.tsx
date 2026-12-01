@@ -20,6 +20,7 @@ import type {
   RetainedWorktree,
 } from "../../domain";
 import { DialogFrame } from "./DialogFrame";
+import { formatDisplayPath } from "../../displayPath";
 
 function retainedWorktreeStatusLabel(worktree: RetainedWorktree): string {
   if (worktree.removed) return "Removed";
@@ -35,6 +36,7 @@ interface AddOwnerDialogProps {
   open: boolean;
   liveMode?: boolean;
   project?: Project;
+  homeDirectory?: string;
   modelCatalog?: ModelCatalogState;
   promptCatalog?: PromptCatalogSnapshot | null;
   onClose: () => void;
@@ -53,6 +55,7 @@ export function AddOwnerDialog({
   open,
   liveMode = false,
   project,
+  homeDirectory,
   modelCatalog,
   promptCatalog,
   onClose,
@@ -369,8 +372,14 @@ export function AddOwnerDialog({
                     key={worktree.worktreePath}
                     value={worktree.worktreePath}
                     disabled={unavailable}
+                    title={worktree.worktreePath}
+                    aria-label={`${worktree.branch} - ${worktree.worktreePath} (${status}${assigned ? "; assigned to a live Owner" : ""})`}
                   >
-                    {worktree.branch} - {worktree.worktreePath} ({status}
+                    {worktree.branch} -{" "}
+                    {formatDisplayPath(worktree.worktreePath, {
+                      homeDirectory,
+                    })}{" "}
+                    ({status}
                     {assigned ? "; assigned to a live Owner" : ""})
                   </option>
                 );

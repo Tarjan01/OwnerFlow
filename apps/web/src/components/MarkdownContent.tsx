@@ -16,6 +16,7 @@ import {
   projectDocumentReference,
   type ProjectDocumentReference,
 } from "../projectDocumentReference";
+import type { FormatPath } from "../displayPath";
 
 function isLocalImageLink(url: string): boolean {
   const path = imageReferencePath(url);
@@ -26,6 +27,7 @@ function PreviewButton({
   children,
   icon: Icon,
   label,
+  title,
   disabled,
   unavailableMessage,
   onOpen,
@@ -33,6 +35,7 @@ function PreviewButton({
   children: ReactNode;
   icon: LucideIcon;
   label?: string;
+  title?: string;
   disabled?: boolean;
   unavailableMessage: string;
   onOpen: () => boolean;
@@ -49,6 +52,7 @@ function PreviewButton({
           setUnavailable(!onOpen());
         }}
         aria-label={label}
+        title={title}
       >
         <Icon size={16} aria-hidden="true" />
         <span>{children}</span>
@@ -99,12 +103,14 @@ export function MarkdownContent({
   onOpenImageReference,
   onOpenDocumentReference,
   onOpenMermaidDiagram,
+  formatPath,
   trackSourceLines = false,
 }: {
   children: string;
   onOpenImageReference?: (source: string) => boolean;
   onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
   onOpenMermaidDiagram?: (source: string) => boolean;
+  formatPath?: FormatPath;
   trackSourceLines?: boolean;
 }) {
   const components: Components = {};
@@ -141,13 +147,37 @@ export function MarkdownContent({
       }
       const reference = href ? projectDocumentReference(href) : null;
       if (reference && onOpenDocumentReference) {
+        const plainLabel =
+          node?.children.length === 1 && node.children[0]?.type === "text"
+            ? node.children[0].value
+            : undefined;
+        const labelReference =
+          plainLabel &&
+          !/^file:/i.test(plainLabel) &&
+          !(plainLabel.startsWith("/") && plainLabel.includes("\\"))
+            ? projectDocumentReference(plainLabel)
+            : null;
+        const formattedPath =
+          labelReference?.path === reference.path &&
+          (labelReference.lineNumber === undefined ||
+            labelReference.lineNumber === reference.lineNumber)
+            ? formatPath?.(reference.path)
+            : undefined;
+        const shortenedLabel =
+          formattedPath && formattedPath !== reference.path
+            ? formattedPath +
+              (labelReference?.lineNumber === undefined
+                ? ""
+                : ":" + labelReference.lineNumber)
+            : undefined;
         return (
           <PreviewButton
             icon={FileText}
+            title={shortenedLabel ? plainLabel : undefined}
             unavailableMessage="Document reference is unavailable."
             onOpen={() => onOpenDocumentReference(reference)}
           >
-            {children}
+            {shortenedLabel ?? children}
           </PreviewButton>
         );
       }

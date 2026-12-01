@@ -24,6 +24,52 @@ function commandActivity(overrides: Partial<ActivityItem> = {}): ActivityItem {
 }
 
 describe("ActivityCard expandable activities", () => {
+  test("shortens structured cwd and edited paths while retaining full accessible values", async () => {
+    const user = userEvent.setup();
+    const cwd = "/work/owner-a/subproject";
+    const formatPath = (path: string) =>
+      path.startsWith("/work/owner-a")
+        ? "@/" + path.slice("/work/owner-a/".length)
+        : path;
+    const command = render(
+      <ActivityCard
+        activity={commandActivity({ cwd })}
+        formatPath={formatPath}
+      />,
+    );
+    const commandBubble = screen.getByRole("button", {
+      name: "Ran pnpm test, Completed",
+    });
+    await user.click(commandBubble);
+    expect(screen.getByText("@/subproject")).toBeInTheDocument();
+    expect(screen.getByLabelText(cwd)).toBeInTheDocument();
+
+    command.unmount();
+    const filePath = "/work/owner-a/src/App.tsx";
+    render(
+      <ActivityCard
+        activity={commandActivity({
+          title: "Edited files",
+          activityType: "fileChange",
+          body: filePath,
+          paths: [filePath],
+        })}
+        formatPath={formatPath}
+      />,
+    );
+    const fileBubble = screen.getByRole("button", {
+      name: `Edited files ${filePath}, Completed`,
+    });
+    expect(within(fileBubble).getByText("@/src/App.tsx")).toBeInTheDocument();
+    expect(
+      fileBubble.querySelector(".timeline-activity-bubble__preview"),
+    ).toHaveAttribute("title", filePath);
+    await user.click(fileBubble);
+    const fileItem = screen.getByRole("listitem");
+    expect(fileItem).toHaveAttribute("aria-label", filePath);
+    expect(fileItem).toHaveAttribute("title", filePath);
+  });
+
   test("loads finalized output only while expanded and keeps it during unrelated updates", async () => {
     const user = userEvent.setup();
     const fetchMock = vi.fn().mockResolvedValueOnce({

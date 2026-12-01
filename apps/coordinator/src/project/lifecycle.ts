@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import type {
   Agent,
   CloseProjectRequest,
@@ -224,7 +225,12 @@ export class ProjectLifecycleController {
     request: RepositoryInspectionRequest,
   ): Promise<RepositoryInspectionResponse> {
     const appServer = await this.host.acquireAppServer();
-    const inspection = await inspectRepository(request.repoPath);
+    const input = request.repoPath.trim();
+    const repoPath =
+      input === "~" || input.startsWith("~/")
+        ? homedir() + input.slice(1)
+        : input;
+    const inspection = await inspectRepository(repoPath);
     const configRead = await appServer.request("config/read", {
       includeLayers: true,
       cwd: inspection.canonicalRoot,

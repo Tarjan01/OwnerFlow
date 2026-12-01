@@ -13,6 +13,7 @@ import { fetchActivityDetail } from "../../../coordinator";
 import { displayCommand } from "../commandDisplay";
 import { Badge, type BadgeTone } from "../../Badge";
 import { TimelineCardFrame } from "../TimelineCardFrame";
+import type { FormatPath } from "../../../displayPath";
 import "./ActivityCard.css";
 
 const ACTIVITY_DETAILS_CLICK_DELAY_MS = 500;
@@ -87,7 +88,13 @@ function formatDuration(durationMs?: number | null): string | undefined {
   return (durationMs / 1000).toFixed(1) + "s";
 }
 
-function ActivityDetails({ activity }: { activity: ActivityItem }) {
+function ActivityDetails({
+  activity,
+  formatPath,
+}: {
+  activity: ActivityItem;
+  formatPath?: FormatPath;
+}) {
   const [loaded, setLoaded] = useState<{
     url?: string;
     detail?: string;
@@ -144,8 +151,13 @@ function ActivityDetails({ activity }: { activity: ActivityItem }) {
       {activity.activityType === "fileChange" && activity.paths?.length ? (
         <ul className="timeline-card__path-list">
           {activity.paths.map((path) => (
-            <li key={path} className="timeline-card__path">
-              {path}
+            <li
+              key={path}
+              className="timeline-card__path"
+              title={path}
+              aria-label={path}
+            >
+              {formatPath?.(path) ?? path}
             </li>
           ))}
         </ul>
@@ -173,7 +185,13 @@ function ActivityDetails({ activity }: { activity: ActivityItem }) {
         {activity.cwd ? (
           <div className="timeline-card__meta-row">
             <span className="timeline-card__meta-label">Cwd</span>
-            <code className="timeline-card__meta-value">{activity.cwd}</code>
+            <code
+              className="timeline-card__meta-value"
+              title={activity.cwd}
+              aria-label={activity.cwd}
+            >
+              {formatPath?.(activity.cwd) ?? activity.cwd}
+            </code>
           </div>
         ) : null}
         {typeof activity.exitCode === "number" ? (
@@ -197,16 +215,24 @@ function ActivityDetails({ activity }: { activity: ActivityItem }) {
   );
 }
 
-function ExpandableActivityCard({ activity }: { activity: ActivityItem }) {
+function ExpandableActivityCard({
+  activity,
+  formatPath,
+}: {
+  activity: ActivityItem;
+  formatPath?: FormatPath;
+}) {
   const statusMeta = activityStatusMeta(activity.status);
   const isCommand = activity.activityType === "command";
   const commandLabel = statusMeta?.isRunning ? "Running" : "Ran";
   const title = isCommand ? commandLabel : activity.title;
-  const preview = isCommand
-    ? displayCommand(activity.body)
-    : activity.paths?.length
-      ? activity.paths.join(", ")
-      : activity.body;
+  const paths =
+    !isCommand && activity.paths?.length ? activity.paths : undefined;
+  const fullPreview =
+    paths?.join(", ") ??
+    (isCommand ? displayCommand(activity.body) : activity.body);
+  const preview =
+    paths && formatPath ? paths.map(formatPath).join(", ") : fullPreview;
   const [expanded, setExpanded] = useState(false);
   const detailsId = useId();
   const pendingToggleRef = useRef<number | null>(null);
@@ -321,7 +347,7 @@ function ExpandableActivityCard({ activity }: { activity: ActivityItem }) {
         tabIndex={0}
         aria-label={
           title +
-          (preview ? " " + preview : "") +
+          (fullPreview ? " " + fullPreview : "") +
           (statusMeta ? ", " + statusMeta.label : "")
         }
         aria-expanded={expanded}
@@ -335,7 +361,13 @@ function ExpandableActivityCard({ activity }: { activity: ActivityItem }) {
       >
         <div className="timeline-activity-bubble__summary">
           <span className="timeline-activity-bubble__title">{title}</span>
-          <code className="timeline-activity-bubble__preview">{preview}</code>
+          <code
+            className="timeline-activity-bubble__preview"
+            title={fullPreview}
+            aria-label={fullPreview}
+          >
+            {preview}
+          </code>
           {statusMeta ? (
             <Badge label={statusMeta.label} tone={statusMeta.tone} />
           ) : null}
@@ -353,7 +385,7 @@ function ExpandableActivityCard({ activity }: { activity: ActivityItem }) {
                   {preview}
                 </pre>
               ) : null}
-              <ActivityDetails activity={activity} />
+              <ActivityDetails activity={activity} formatPath={formatPath} />
             </>
           ) : null}
         </div>
@@ -362,7 +394,13 @@ function ExpandableActivityCard({ activity }: { activity: ActivityItem }) {
   );
 }
 
-function StandardActivityCard({ activity }: { activity: ActivityItem }) {
+function StandardActivityCard({
+  activity,
+  formatPath,
+}: {
+  activity: ActivityItem;
+  formatPath?: FormatPath;
+}) {
   const badge = activityStatusMeta(activity.status);
   const [expanded, setExpanded] = useState(false);
   const collapsible =
@@ -405,20 +443,28 @@ function StandardActivityCard({ activity }: { activity: ActivityItem }) {
       ) : null}
       {collapsible ? (
         <div id={detailsId} hidden={!expanded}>
-          {expanded ? <ActivityDetails activity={activity} /> : null}
+          {expanded ? (
+            <ActivityDetails activity={activity} formatPath={formatPath} />
+          ) : null}
         </div>
       ) : (
-        <ActivityDetails activity={activity} />
+        <ActivityDetails activity={activity} formatPath={formatPath} />
       )}
     </TimelineCardFrame>
   );
 }
 
-export function ActivityCard({ activity }: { activity: ActivityItem }) {
+export function ActivityCard({
+  activity,
+  formatPath,
+}: {
+  activity: ActivityItem;
+  formatPath?: FormatPath;
+}) {
   return activity.activityType === "command" ||
     activity.activityType === "fileChange" ? (
-    <ExpandableActivityCard activity={activity} />
+    <ExpandableActivityCard activity={activity} formatPath={formatPath} />
   ) : (
-    <StandardActivityCard activity={activity} />
+    <StandardActivityCard activity={activity} formatPath={formatPath} />
   );
 }

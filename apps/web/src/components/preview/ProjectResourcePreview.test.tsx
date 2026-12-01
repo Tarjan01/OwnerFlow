@@ -154,6 +154,25 @@ test("renders text/plain bytes verbatim in a preformatted element", async () => 
   expect(screen.getByRole("dialog").querySelector("pre b")).toBeNull();
 });
 
+test("shortens the preview path while keeping its absolute value available", async () => {
+  const absolutePath = "/work/owner-a/docs/guide.md";
+  render(
+    <ProjectResourcePreview
+      resource={{ ...resource, name: "guide.md", path: absolutePath }}
+      blob={new Blob(["# Guide"], { type: "text/markdown" })}
+      loading={false}
+      formatPath={(path) => path.replace("/work/owner-a", "@")}
+      onConfirmLoad={vi.fn()}
+      onClose={vi.fn()}
+      onRetry={vi.fn()}
+    />,
+  );
+
+  const displayedPath = await screen.findByText("@/docs/guide.md");
+  expect(displayedPath).toHaveAttribute("aria-label", absolutePath);
+  expect(displayedPath).toHaveAttribute("title", absolutePath);
+});
+
 test("shows FileReader errors instead of remaining in the loading state", async () => {
   vi.spyOn(FileReader.prototype, "readAsText").mockImplementation(function (
     this: FileReader,

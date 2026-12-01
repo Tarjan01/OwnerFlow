@@ -2,13 +2,16 @@ import { useEffect, useId, useState } from "react";
 import type { Agent, GitCheckoutStatus, Project } from "../../../domain";
 import { Badge } from "../../Badge";
 import { AuxiliarySection } from "./AuxiliarySection";
+import type { FormatPath } from "../../../displayPath";
 
 function GitCheckoutStatusBlock({
   label,
   status,
+  formatPath,
 }: {
   label: string;
   status?: GitCheckoutStatus;
+  formatPath?: FormatPath;
 }) {
   const [showChangedPaths, setShowChangedPaths] = useState(false);
   const changedPathsId = useId();
@@ -54,7 +57,9 @@ function GitCheckoutStatusBlock({
       <dl className="git-status-panel__details">
         <div>
           <dt>Path</dt>
-          <dd>{status.path}</dd>
+          <dd title={status.path} aria-label={status.path}>
+            {formatPath?.(status.path) ?? status.path}
+          </dd>
         </div>
         <div>
           <dt>Branch</dt>
@@ -95,10 +100,12 @@ export function GitStatusPanel({
   project,
   agent,
   onOpenDiffReview,
+  formatPath,
 }: {
   project: Project;
   agent: Agent;
   onOpenDiffReview?: (projectId: string, ownerId: string) => void;
+  formatPath?: FormatPath;
 }) {
   if (agent.kind !== "owner" || (!project.gitStatus && !agent.worktreeStatus)) {
     return null;
@@ -127,6 +134,7 @@ export function GitStatusPanel({
         <GitCheckoutStatusBlock
           label="Source checkout"
           status={project.gitStatus}
+          formatPath={formatPath}
         />
         <GitCheckoutStatusBlock
           label={
@@ -135,6 +143,7 @@ export function GitStatusPanel({
               : "Owner worktree"
           }
           status={agent.worktreeStatus}
+          formatPath={formatPath}
         />
       </div>
       {nonAuthoritativeMemoryChanges.length > 0 ? (

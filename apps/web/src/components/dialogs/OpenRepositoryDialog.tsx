@@ -5,6 +5,7 @@ import type {
   RepositoryInspectionResponse,
 } from "../../domain";
 import { DialogFrame } from "./DialogFrame";
+import { formatDisplayPath } from "../../displayPath";
 
 function finalPathSegment(path: string): string {
   return path.trim().split(/[\/]+/).filter(Boolean).at(-1) ?? "";
@@ -13,6 +14,7 @@ function finalPathSegment(path: string): string {
 interface OpenRepositoryDialogProps {
   open: boolean;
   existingProjectNames: string[];
+  homeDirectory?: string;
   onClose: () => void;
   onInspectRepository: (
     repoPath: string,
@@ -25,6 +27,7 @@ interface OpenRepositoryDialogProps {
 export function OpenRepositoryDialog({
   open,
   existingProjectNames,
+  homeDirectory,
   onClose,
   onInspectRepository,
   onImportProject,
@@ -100,10 +103,13 @@ export function OpenRepositoryDialog({
     setLoading("inspect");
 
     try {
-      const result = await onInspectRepository(repoPath.trim());
+      const input = repoPath.trim();
+      const result = await onInspectRepository(input);
       setInspection(result);
       if (result.alreadyImported && result.existingProjectName) {
         setProjectName(result.existingProjectName);
+      } else if (!nameEdited && (input === "~" || input === "~/")) {
+        setProjectName(finalPathSegment(result.repoPath));
       }
     } catch (error) {
       setErrors({
@@ -167,7 +173,7 @@ export function OpenRepositoryDialog({
             }}
           />
           <small className="dialog__hint">
-            Machine path on the Coordinator host.
+            Machine path on the Coordinator host. Use ~ for its home directory.
           </small>
           {errors.repoPath ? (
             <small className="dialog__error">{errors.repoPath}</small>
@@ -213,7 +219,14 @@ export function OpenRepositoryDialog({
             <div className="dialog__summary-row">
               <span className="dialog__summary-label">Canonical root</span>
               <span className="dialog__summary-value">
-                {inspection.canonicalRoot}
+                <span
+                  title={inspection.canonicalRoot}
+                  aria-label={inspection.canonicalRoot}
+                >
+                  {formatDisplayPath(inspection.canonicalRoot, {
+                    homeDirectory,
+                  })}
+                </span>
               </span>
             </div>
             <div className="dialog__summary-row">

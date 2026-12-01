@@ -8,13 +8,16 @@ import { McpFormActionCard } from "./McpFormActionCard";
 import { McpUrlActionCard } from "./McpUrlActionCard";
 import { actionStatusMeta } from "./shared";
 import type { McpOpenAIFormAction, RespondAction } from "./types";
+import type { FormatPath } from "../../../displayPath";
 
 export function TimelineActionCard({
   action,
   onRespondAction,
+  formatPath,
 }: {
   action: TimelineActionItem;
   onRespondAction: RespondAction;
+  formatPath?: FormatPath;
 }) {
   if (action.status === "failed") {
     return (
@@ -35,7 +38,11 @@ export function TimelineActionCard({
 
   if (action.actionKind === "item/commandExecution/requestApproval") {
     return (
-      <CommandApprovalCard action={action} onRespondAction={onRespondAction} />
+      <CommandApprovalCard
+        action={action}
+        onRespondAction={onRespondAction}
+        formatPath={formatPath}
+      />
     );
   }
 
@@ -44,6 +51,7 @@ export function TimelineActionCard({
       <FileChangeApprovalCard
         action={action}
         onRespondAction={onRespondAction}
+        formatPath={formatPath}
       />
     );
   }
@@ -53,6 +61,7 @@ export function TimelineActionCard({
       <PermissionsApprovalCard
         action={action}
         onRespondAction={onRespondAction}
+        formatPath={formatPath}
       />
     );
   }

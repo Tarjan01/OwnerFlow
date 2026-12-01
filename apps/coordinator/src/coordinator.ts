@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
+import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type {
   ActionResponseRequest,
@@ -631,6 +632,7 @@ export class Coordinator {
   private persistedState: PersistedStateV1 = createEmptyPersistedState();
   private state: BrowserState = {
     revision: 0,
+    homeDirectory: homedir(),
     runtime: {
       status: "starting",
       message: "Starting Coordinator",
@@ -5473,6 +5475,7 @@ export class Coordinator {
     this.persistedState = persistedState;
     this.state = {
       revision: 0,
+      homeDirectory: this.state.homeDirectory,
       runtime: {
         status: "starting",
         message: "Starting Coordinator",

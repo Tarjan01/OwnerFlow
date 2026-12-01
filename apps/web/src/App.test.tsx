@@ -8,7 +8,15 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  onTestFinished,
+  test,
+  vi,
+} from "vitest";
 import type { CoordinatorStreamHandlers } from "./coordinator";
 import * as coordinator from "./coordinator";
 import mermaid from "mermaid";
@@ -4262,41 +4270,113 @@ describe("OwnerFlow live shell", () => {
     }
   });
 
-  test("opens an absolute local text reference in the project resource preview", async () => {
+  test("shortens an absolute document link using the owning worktree and opens the original file", async () => {
     const user = userEvent.setup();
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      value: scrollIntoView,
+    });
+    onTestFinished(() => {
+      Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
+    });
+    const relativePath = "FlowMemory/railway/signals-and-trial-runs.md";
+    const worktreePath = "/home/tester/worktrees/gameplay";
+    const referencePath = worktreePath + "/" + relativePath;
     const message: Message = {
       id: "owner-source-message",
-      authorKind: "owner",
-      authorLabel: "Gameplay Owner",
+      authorKind: "worker",
+      authorLabel: "Implementation Worker",
       kind: "message",
-      body: "[Source](/repo/FlowMemory/railway/signals-and-trial-runs.md:9)",
+      body: `[${referencePath}](${referencePath}:9)`,
       createdAt: "2026-11-25T00:00:00.000Z",
       deliveryStatus: "sent",
     };
-    const conversation = createOwnerConversation({ timelineItems: [message] });
-    const project = createLiveProjectWithOwner({ conversation });
+    const ownerConversation = createOwnerConversation({
+      id: "owner-source-conversation",
+      title: "Gameplay Owner",
+      agentId: "owner-1",
+    });
+    const conversation: Conversation = {
+      id: "worker-source-conversation",
+      kind: "worker",
+      title: "Implementation Worker",
+      origin: "live",
+      agentId: "worker-1",
+      messages: [message],
+      timelineItems: [message],
+    };
+    const owner = createOwnerAgent({
+      name: ownerConversation.title,
+      conversationId: ownerConversation.id,
+      worktreePath,
+    });
+    const worker = createWorkerAgent({
+      id: "worker-1",
+      name: "Implementation Worker",
+      conversationId: conversation.id,
+      parentOwnerId: owner.id,
+      worktreePath: "/work/other-worker-root",
+    });
+    const reviewConversation = createOwnerConversation({
+      id: "review-conversation",
+      title: "Review Owner",
+      agentId: "owner-review",
+      timelineItems: [
+        {
+          ...message,
+          id: "review-source-message",
+          authorKind: "owner",
+          authorLabel: "Review Owner",
+        },
+      ],
+    });
+    const reviewOwner = createOwnerAgent({
+      id: reviewConversation.agentId,
+      name: reviewConversation.title,
+      conversationId: reviewConversation.id,
+      worktreePath: "/home/tester/worktrees/review",
+    });
+    const project = createLiveProjectWithOwner({
+      conversation: ownerConversation,
+      owner,
+      repoPath: "/home/tester/source",
+      selection: { kind: "conversation", conversationId: conversation.id },
+      conversations: [ownerConversation, conversation, reviewConversation],
+      agents: [owner, worker, reviewOwner],
+    });
     currentEnvelope = createEnvelope([project], project.id);
+    currentEnvelope.state.homeDirectory = "/home/tester";
     fetchProjectTextReferenceContentMock
       .mockResolvedValueOnce({
         kind: "confirmation-required",
         confirmation: {
           confirmationRequired: true,
-          path: "/repo/FlowMemory/railway/signals-and-trial-runs.md",
+          path: referencePath,
           sizeBytes: 1_000_001,
         },
       })
       .mockResolvedValueOnce({
         kind: "content",
-        blob: new Blob(["# Signal trial runs"], { type: "text/markdown" }),
+        blob: new Blob(["\n".repeat(8) + "# Signal trial runs"], {
+          type: "text/markdown",
+        }),
       });
 
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: "Source" }));
+    expect(
+      await screen.findByText("Project: Live Repo - ~/source"),
+    ).toBeInTheDocument();
+    const referenceButton = await screen.findByRole("button", {
+      name: "@/" + relativePath,
+    });
+    expect(referenceButton).toHaveAttribute("title", referencePath);
+    await user.click(referenceButton);
 
     await waitFor(() =>
       expect(fetchProjectTextReferenceContentMock).toHaveBeenCalledWith(
         project.id,
-        { path: "/repo/FlowMemory/railway/signals-and-trial-runs.md" },
+        { path: referencePath },
       ),
     );
     await user.click(
@@ -4305,19 +4385,33 @@ describe("OwnerFlow live shell", () => {
     const preview = await screen.findByRole("dialog", {
       name: "Project file preview",
     });
-    expect(
-      await within(preview).findByRole("heading", {
-        name: "Signal trial runs",
-      }),
-    ).toBeInTheDocument();
+    const previewPath = within(preview).getByLabelText(referencePath);
+    expect(previewPath).toHaveTextContent("@/" + relativePath);
+    const heading = await within(preview).findByRole("heading", {
+      name: "Signal trial runs",
+    });
+    expect(heading).toHaveAttribute("data-source-line", "9");
+    await waitFor(() =>
+      expect(scrollIntoView.mock.contexts).toContain(heading),
+    );
     expect(fetchProjectTextReferenceContentMock).toHaveBeenNthCalledWith(
       2,
       project.id,
       {
-        path: "/repo/FlowMemory/railway/signals-and-trial-runs.md",
+        path: referencePath,
         confirmedSizeBytes: 1_000_001,
       },
     );
+
+    await user.click(screen.getByRole("button", { name: /Review Owner/ }));
+    expect(
+      await screen.findByRole("button", {
+        name: "~/worktrees/gameplay/" + relativePath,
+      }),
+    ).toHaveAttribute("title", referencePath);
+    expect(
+      screen.queryByRole("dialog", { name: "Project file preview" }),
+    ).not.toBeInTheDocument();
   });
 
   test("opens a Mermaid fence in the project resource preview", async () => {
@@ -6822,6 +6916,7 @@ describe("OwnerFlow live shell", () => {
       agents: [...project.agents, secondOwner],
     };
     currentEnvelope = createEnvelope([project], project.id);
+    currentEnvelope.state.homeDirectory = "/tmp";
     createOwnerMock.mockImplementationOnce(async () => {
       currentEnvelope = createEnvelope([projectWithSecondOwner], project.id, 2);
       return {
@@ -6852,6 +6947,9 @@ describe("OwnerFlow live shell", () => {
       name: /owner\/missing.*missing/,
     });
 
+    expect(retainedOption.textContent).toContain("~/retained-owner");
+    expect(retainedOption.textContent).not.toContain("@/");
+    expect(retainedOption).toHaveAttribute("value", retainedPath);
     expect(retainedOption).toBeEnabled();
     expect(activeOption).toBeDisabled();
     expect(removedOption).toBeDisabled();

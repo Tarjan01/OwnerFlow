@@ -8,6 +8,8 @@ import { displayCommand } from "../commandDisplay";
 import { TimelineCardFrame } from "../TimelineCardFrame";
 import { actionStatusMeta, useSubmissionState } from "./shared";
 import type { CommandApprovalAction, RespondAction } from "./types";
+import type { FormatPath } from "../../../displayPath";
+import { FullPathDetails } from "./FullPathDetails";
 
 const defaultCommandApprovalDecisions: Array<CommandExecutionApprovalDecisionName> =
   [
@@ -31,9 +33,11 @@ function commandDecisionAvailable(
 export function CommandApprovalCard({
   action,
   onRespondAction,
+  formatPath,
 }: {
   action: CommandApprovalAction;
   onRespondAction: RespondAction;
+  formatPath?: FormatPath;
 }) {
   const { submitting, setSubmitting, error, setError } = useSubmissionState(
     action.id,
@@ -119,7 +123,13 @@ export function CommandApprovalCard({
             {action.cwd ? (
               <div className="timeline-card__meta-row">
                 <span className="timeline-card__meta-label">Cwd</span>
-                <code className="timeline-card__meta-value">{action.cwd}</code>
+                <code
+                  className="timeline-card__meta-value"
+                  title={action.cwd}
+                  aria-label={action.cwd}
+                >
+                  {formatPath?.(action.cwd) ?? action.cwd}
+                </code>
               </div>
             ) : null}
             {action.reason ? (
@@ -131,6 +141,9 @@ export function CommandApprovalCard({
               </div>
             ) : null}
           </div>
+          {action.cwd ? (
+            <FullPathDetails path={action.cwd} formatPath={formatPath} />
+          ) : null}
         </div>
 
         <div className="action-card__button-row">

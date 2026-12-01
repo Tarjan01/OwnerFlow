@@ -3,13 +3,17 @@ import type { FileChangeApprovalDecision } from "../../../domain";
 import { TimelineCardFrame } from "../TimelineCardFrame";
 import { actionStatusMeta, useSubmissionState } from "./shared";
 import type { FileChangeApprovalAction, RespondAction } from "./types";
+import type { FormatPath } from "../../../displayPath";
+import { FullPathDetails } from "./FullPathDetails";
 
 export function FileChangeApprovalCard({
   action,
   onRespondAction,
+  formatPath,
 }: {
   action: FileChangeApprovalAction;
   onRespondAction: RespondAction;
+  formatPath?: FormatPath;
 }) {
   const { submitting, setSubmitting, error, setError } = useSubmissionState(
     action.id,
@@ -41,7 +45,11 @@ export function FileChangeApprovalCard({
       title={action.title}
       summary={
         <span className="timeline-card__inline-summary">
-          {action.grantRoot ? <code>{action.grantRoot}</code> : null}
+          {action.grantRoot ? (
+            <code title={action.grantRoot} aria-label={action.grantRoot}>
+              {formatPath?.(action.grantRoot) ?? action.grantRoot}
+            </code>
+          ) : null}
           {action.reason ? <span>{action.reason}</span> : null}
         </span>
       }
@@ -54,8 +62,12 @@ export function FileChangeApprovalCard({
           {action.grantRoot ? (
             <div className="timeline-card__meta-row">
               <span className="timeline-card__meta-label">Grant root</span>
-              <code className="timeline-card__meta-value">
-                {action.grantRoot}
+              <code
+                className="timeline-card__meta-value"
+                title={action.grantRoot}
+                aria-label={action.grantRoot}
+              >
+                {formatPath?.(action.grantRoot) ?? action.grantRoot}
               </code>
             </div>
           ) : null}
@@ -66,6 +78,9 @@ export function FileChangeApprovalCard({
             </div>
           ) : null}
         </div>
+        {action.grantRoot ? (
+          <FullPathDetails path={action.grantRoot} formatPath={formatPath} />
+        ) : null}
 
         <div className="action-card__button-row">
           <button

@@ -145,6 +145,7 @@ import { appReducer, createInitialState } from "./state";
 import type { TimelinePageViewState } from "./components/contentPaneTypes";
 import { imageReferencePath } from "./projectImageReference";
 import type { ProjectDocumentReference } from "./projectDocumentReference";
+import { formatDisplayPath, ownerWorktreePath } from "./displayPath";
 
 type MobileScreen = "navigation" | "content";
 
@@ -1037,6 +1038,7 @@ function App({ demoMode = false }: AppProps) {
     projectId: string;
     resource: ProjectResourceFileEntry;
     mode: ProjectResourcePreviewMode;
+    worktreePath?: string;
     lineTarget?: { line: number };
     mermaidSource?: string;
     confirmedSizeBytes?: number;
@@ -2330,6 +2332,10 @@ function App({ demoMode = false }: AppProps) {
     activeProject && selectedConversation
       ? getAgentByConversation(activeProject, selectedConversation.id)
       : undefined;
+  const selectedConversationWorktreePath = ownerWorktreePath(
+    activeProject,
+    selectedAgent,
+  );
 
   useEffect(() => {
     const activeTurns = activeTurnByTimelineScope(coordinatorState);
@@ -3320,6 +3326,9 @@ function App({ demoMode = false }: AppProps) {
       projectId,
       resource,
       mode: options.mode ?? "project",
+      ...(projectId === activeProject?.id && selectedConversationWorktreePath
+        ? { worktreePath: selectedConversationWorktreePath }
+        : {}),
       ...(options.sourceLine === undefined
         ? {}
         : { lineTarget: { line: options.sourceLine } }),
@@ -4520,6 +4529,12 @@ function App({ demoMode = false }: AppProps) {
             onOpenMermaidDiagram={
               selectedView === "project" ? openMermaidDiagram : undefined
             }
+            homeDirectory={coordinatorState?.homeDirectory}
+            worktreePath={
+              selectedView === "project"
+                ? selectedConversationWorktreePath
+                : undefined
+            }
             asyncChoiceStates={activeAsyncChoiceStates}
             onChangeAsyncChoiceAnswer={handleChangeAsyncChoiceAnswer}
             onSubmitAsyncChoice={handleSubmitAsyncChoice}
@@ -4703,6 +4718,12 @@ function App({ demoMode = false }: AppProps) {
             loading={resourceContentLoadingKey === selectedResourceCacheKey}
             lineTarget={selectedResource.lineTarget}
             mermaidSource={selectedResource.mermaidSource}
+            formatPath={(path) =>
+              formatDisplayPath(path, {
+                worktreePath: selectedResource.worktreePath,
+                homeDirectory: coordinatorState?.homeDirectory,
+              })
+            }
             onConfirmLoad={(sizeBytes) => {
               if (!selectedResourceCacheKey) return;
               setResourceContentCache((current) => {
@@ -4747,6 +4768,7 @@ function App({ demoMode = false }: AppProps) {
               contextInspectorTarget.threadId
             }
             target={contextInspectorTarget}
+            homeDirectory={coordinatorState?.homeDirectory}
             project={
               contextInspectorTarget.projectId === activeProject?.id
                 ? activeProject
@@ -4783,6 +4805,7 @@ function App({ demoMode = false }: AppProps) {
       <OpenRepositoryDialog
         open={isRepositoryDialogOpen}
         existingProjectNames={allProjects.map((project) => project.name)}
+        homeDirectory={coordinatorState?.homeDirectory}
         onClose={() => setRepositoryDialogOpen(false)}
         onInspectRepository={handleInspectRepository}
         onImportProject={handleImportProject}
@@ -4792,6 +4815,7 @@ function App({ demoMode = false }: AppProps) {
         open={isOwnerDialogOpen}
         liveMode={activeProject?.origin === "live"}
         project={activeProject}
+        homeDirectory={coordinatorState?.homeDirectory}
         modelCatalog={liveModelCatalog}
         promptCatalog={promptCatalogState.snapshot}
         onClose={() => setOwnerDialogOpen(false)}

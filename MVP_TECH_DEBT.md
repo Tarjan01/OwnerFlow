@@ -76,3 +76,9 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | Keep the first Mermaid release focused on conversation flowcharts | Validate a basic flowchart and a syntax error in Chromium                                   | Large graphs, other diagram types, and mobile layout have limited coverage | Add representative browser cases as these workflows are used                       |
 | Reuse the workspace file access boundary for cited documents      | Read from the project checkout, live Owner worktrees, and their managed temporary documents | Citations to files outside these roots show a preview error                | Define explicit access for additional locations when a supported workflow needs it |
+
+## Path display
+
+| Cause                                                  | Compromise                                                    | Risk                                            | Optimization guide                                               |
+| ------------------------------------------------------ | ------------------------------------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------- |
+| Keep path shortening limited to known filesystem forms | Abbreviate POSIX and Windows drive paths with a matching root | UNC paths keep their full length in the browser | Exercise a Windows network share before adding UNC abbreviations |

@@ -9,6 +9,7 @@ import type {
   WorkerApprovalRenderDiagnostic,
 } from "../../../domain";
 import type { ProjectDocumentReference } from "../../../projectDocumentReference";
+import type { FormatPath } from "../../../displayPath";
 import {
   isPendingTimelineAction,
   isQueuedTimelineMessage,
@@ -57,6 +58,7 @@ function TimelineItemView({
   onOpenImageReference,
   onOpenDocumentReference,
   onOpenMermaidDiagram,
+  formatPath,
 }: {
   item: TimelineItem;
   onRespondAction: RespondAction;
@@ -78,6 +80,7 @@ function TimelineItemView({
   onOpenImageReference?: (source: string) => boolean;
   onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
   onOpenMermaidDiagram?: (source: string) => boolean;
+  formatPath?: FormatPath;
 }) {
   if (item.kind === "message" || item.kind === "event") {
     return (
@@ -92,6 +95,7 @@ function TimelineItemView({
           onOpenImageReference={onOpenImageReference}
           onOpenDocumentReference={onOpenDocumentReference}
           onOpenMermaidDiagram={onOpenMermaidDiagram}
+          formatPath={formatPath}
         />
         {activeTurnId && item.turnId && item.turnId === activeTurnId
           ? item.asyncQuestions?.map((question) => {
@@ -129,13 +133,14 @@ function TimelineItemView({
     if (item.activityType === "compaction") {
       return <ContextCompactionDivider />;
     }
-    return <ActivityCard activity={item} />;
+    return <ActivityCard activity={item} formatPath={formatPath} />;
   }
 
   return (
     <TimelineActionCard
       action={item as TimelineActionItem}
       onRespondAction={onRespondAction}
+      formatPath={formatPath}
     />
   );
 }
@@ -163,6 +168,7 @@ export function TimelineList({
   onOpenImageReference,
   onOpenDocumentReference,
   onOpenMermaidDiagram,
+  formatPath,
 }: {
   items: TimelineItem[];
   onRespondAction: RespondAction;
@@ -197,6 +203,7 @@ export function TimelineList({
   onOpenImageReference?: (source: string) => boolean;
   onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
   onOpenMermaidDiagram?: (source: string) => boolean;
+  formatPath?: FormatPath;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const approvalRef = useRef<HTMLDivElement | null>(null);
@@ -586,6 +593,7 @@ export function TimelineList({
             onOpenImageReference={onOpenImageReference}
             onOpenDocumentReference={onOpenDocumentReference}
             onOpenMermaidDiagram={onOpenMermaidDiagram}
+            formatPath={formatPath}
           />
         ))}
         {visibleItems.map((item) => (
@@ -606,6 +614,7 @@ export function TimelineList({
             onOpenImageReference={onOpenImageReference}
             onOpenDocumentReference={onOpenDocumentReference}
             onOpenMermaidDiagram={onOpenMermaidDiagram}
+            formatPath={formatPath}
           />
         ))}
         {queuedItems.length > 0 ? (
@@ -698,6 +707,7 @@ export function TimelineList({
               <TimelineActionCard
                 action={action}
                 onRespondAction={onRespondAction}
+                formatPath={formatPath}
               />
             </div>
           ))}

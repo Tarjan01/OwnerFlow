@@ -22,6 +22,7 @@ import { Badge } from "./Badge";
 import { GitStatusPanel } from "./conversation/panels/GitStatusPanel";
 import { ProjectActivityPanel } from "./conversation/panels/ProjectActivityPanel";
 import { PanelHost } from "./preview/PanelHost";
+import { formatDisplayPath, ownerWorktreePath } from "../displayPath";
 
 type InspectorTarget = {
   kind: "owner" | "worker" | "temporary-session";
@@ -376,6 +377,7 @@ export function ContextInspector({
   target,
   project,
   agent,
+  homeDirectory,
   onClose,
   onPreviewMemory,
   onOpenDiffReview,
@@ -390,6 +392,7 @@ export function ContextInspector({
   target: InspectorTarget;
   project?: Project;
   agent?: Agent;
+  homeDirectory?: string;
   onClose: () => void;
   onPreviewMemory?: (documentId: string) => void;
   onOpenDiffReview?: (projectId: string, ownerId: string) => void;
@@ -410,6 +413,11 @@ export function ContextInspector({
     hasGitStatus ? "git" : "context",
   );
   const activeTab = tab === "git" && !hasGitStatus ? "context" : tab;
+  const formatPath = (path: string) =>
+    formatDisplayPath(path, {
+      homeDirectory,
+      worktreePath: ownerWorktreePath(project, agent),
+    });
   const [context, setContext] = useState<LoadState<ContextSnapshotResponse>>({
     loading: true,
     data: null,
@@ -572,6 +580,7 @@ export function ContextInspector({
           <GitStatusPanel
             project={project}
             agent={agent}
+            formatPath={formatPath}
             onOpenDiffReview={(projectId, ownerId) =>
               onOpenDiffReview?.(projectId, ownerId)
             }

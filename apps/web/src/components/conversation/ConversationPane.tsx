@@ -26,6 +26,7 @@ import { AuxiliarySection } from "./panels/AuxiliarySection";
 import { OwnerQueue } from "./panels/OwnerQueue";
 import { timelineItemsForConversation } from "./timeline/selector";
 import { TimelineList } from "./timeline/TimelineList";
+import type { FormatPath } from "../../displayPath";
 
 function isWorkingOwner(agent: Agent | undefined): boolean {
   return Boolean(
@@ -222,6 +223,7 @@ export function ConversationPane({
   onOpenImageReference,
   onOpenDocumentReference,
   onOpenMermaidDiagram,
+  formatPath,
 }: {
   project?: Project;
   temporarySession?: TemporarySession;
@@ -259,6 +261,7 @@ export function ConversationPane({
   onOpenImageReference?: ContentPaneProps["onOpenImageReference"];
   onOpenDocumentReference?: ContentPaneProps["onOpenDocumentReference"];
   onOpenMermaidDiagram?: ContentPaneProps["onOpenMermaidDiagram"];
+  formatPath?: FormatPath;
 }) {
   const draft = draftState?.draft ?? "";
   const clientUserMessageId =
@@ -475,6 +478,7 @@ export function ConversationPane({
         subtitle={subtitle}
         status={liveStatus ?? undefined}
         runtimeError={temporarySession?.runtimeError ?? agent?.runtimeError}
+        formatPath={formatPath}
         actions={
           <>
             {temporarySession ? (
@@ -730,6 +734,7 @@ export function ConversationPane({
           onOpenImageReference={onOpenImageReference}
           onOpenDocumentReference={onOpenDocumentReference}
           onOpenMermaidDiagram={onOpenMermaidDiagram}
+          formatPath={formatPath}
         />
         {projectClosePending ? (
           <p className="composer__notice" role="status">
