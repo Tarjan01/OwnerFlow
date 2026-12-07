@@ -214,6 +214,11 @@ test("renders Markdown tables through the shared GFM renderer", async () => {
     within(table).getByRole("columnheader", { name: "Name" }),
   ).toBeInTheDocument();
   expect(within(table).getByRole("cell", { name: "42" })).toBeInTheDocument();
+  const cells = table.querySelectorAll("th, td");
+  expect(cells).toHaveLength(4);
+  for (const cell of cells) {
+    expect(cell).toHaveStyle({ minWidth: "4em" });
+  }
 });
 
 test("scrolls a Markdown source line to the nearest preceding block", async () => {

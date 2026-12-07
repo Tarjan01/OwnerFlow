@@ -3,7 +3,6 @@ import { useEffect, useId, useRef, useState } from "react";
 import { createClientId } from "../../clientIds";
 import { getPresetLabel } from "../../agentCatalog";
 import {
-  getDefaultEffort,
   getEffortSelectOptions,
   getModelSelectOptions,
   resolveEffortSelection,
@@ -518,10 +517,7 @@ export function ConversationPane({
                           }
                           void onChangeOwnerModel(
                             event.target.value,
-                            getDefaultEffort(
-                              modelCatalog,
-                              event.target.value,
-                            ) ?? "",
+                            ownerEffortSelection.value,
                           );
                         }}
                       >

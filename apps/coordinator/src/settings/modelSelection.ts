@@ -131,14 +131,20 @@ export function resolveUpdatedOwnerSettings(
   model: string,
   effort: string | undefined,
 ): { model: string; effort: string } {
+  const modelEntry = requireCatalogModel(catalog, model);
+  const currentEffort = effort ?? resolveOwnerEffort(catalog, owner);
+  const selectedEffort = modelEntry.supportedReasoningEfforts.find(
+    (option) => option.reasoningEffort === currentEffort,
+  );
+  const fallbackEffort = modelEntry.supportedReasoningEfforts[0];
+  const resolvedEffort = selectedEffort ?? fallbackEffort;
+  if (!resolvedEffort) {
+    throw new Error("Reasoning effort is required for the selected model");
+  }
+
   return {
     model,
-    effort: requireCatalogEffort(
-      catalog,
-      model,
-      effort,
-      resolveOwnerEffort(catalog, owner),
-    ),
+    effort: resolvedEffort.reasoningEffort,
   };
 }
 

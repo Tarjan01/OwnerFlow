@@ -7108,19 +7108,31 @@ describe("OwnerFlow live shell", () => {
         }),
       });
       currentEnvelope = createEnvelope([project], project.id);
+      const modelCatalog = currentEnvelope.state.runtime.modelCatalog;
+      if (modelCatalog?.status === "ready") {
+        const targetModel = modelCatalog.models.find(
+          (model) => model.model === "gpt-5",
+        );
+        if (targetModel) {
+          targetModel.supportedReasoningEfforts.push({
+            reasoningEffort: "high",
+            description: "Deep",
+          });
+        }
+      }
       updateOwnerModelMock.mockResolvedValue({
         accepted: true,
         project: createLiveProjectWithOwner({
-          owner: createOwnerAgent({ model: "gpt-5", effort: "medium" }),
+          owner: createOwnerAgent({ model: "gpt-5", effort: "high" }),
         }),
         owner: {
           ...project.agents[0],
           model: "gpt-5",
-          effort: "medium",
+          effort: "high",
         },
         clientSetOwnerModelId: "owner-model-1",
         model: "gpt-5",
-        effort: "medium",
+        effort: "high",
       });
 
       const user = userEvent.setup();
@@ -7159,12 +7171,52 @@ describe("OwnerFlow live shell", () => {
           expect.objectContaining({
             clientSetOwnerModelId: expect.any(String),
             model: "gpt-5",
-            effort: "medium",
+            effort: "high",
           }),
         ),
       );
     },
   );
+
+  test("changes the live Owner effort without changing its model", async () => {
+    const project = createLiveProjectWithOwner({
+      owner: createOwnerAgent({ model: "gpt-5-coding", effort: "high" }),
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    updateOwnerModelMock.mockResolvedValue({
+      accepted: true,
+      project: createLiveProjectWithOwner({
+        owner: createOwnerAgent({ model: "gpt-5-coding", effort: "low" }),
+      }),
+      owner: {
+        ...project.agents[0],
+        model: "gpt-5-coding",
+        effort: "low",
+      },
+      clientSetOwnerModelId: "owner-model-2",
+      model: "gpt-5-coding",
+      effort: "low",
+    });
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    const modelSelect = await screen.findByLabelText("Model");
+    const effortSelect = screen.getByLabelText("Effort");
+    await user.selectOptions(effortSelect, "low");
+
+    await waitFor(() =>
+      expect(updateOwnerModelMock).toHaveBeenCalledWith(
+        project.agents[0].id,
+        expect.objectContaining({
+          clientSetOwnerModelId: expect.any(String),
+          model: "gpt-5-coding",
+          effort: "low",
+        }),
+      ),
+    );
+    expect(modelSelect).toHaveValue("gpt-5-coding");
+  });
 
   test("shows Received for accepted live Owner messages", async () => {
     const project = createLiveProjectWithOwner({

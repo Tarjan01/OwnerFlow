@@ -113,7 +113,18 @@ export function MarkdownContent({
   formatPath?: FormatPath;
   trackSourceLines?: boolean;
 }) {
-  const components: Components = {};
+  const components: Components = {
+    th: ({ node: _node, children, ...props }) => (
+      <th {...props} style={{ ...props.style, minWidth: "4em" }}>
+        {children}
+      </th>
+    ),
+    td: ({ node: _node, children, ...props }) => (
+      <td {...props} style={{ ...props.style, minWidth: "4em" }}>
+        {children}
+      </td>
+    ),
+  };
 
   if (onOpenImageReference) {
     components.img = ({ node, src, alt, ...props }) =>
