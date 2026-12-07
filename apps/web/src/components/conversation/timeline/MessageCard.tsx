@@ -1,5 +1,6 @@
 import { Pencil, RefreshCw, Send, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { createPortal } from "react-dom";
 import { parseAsyncQuestionReplies } from "../../../asyncQuestionReply";
 import type { Message } from "../../../domain";
 import type { ProjectDocumentReference } from "../../../projectDocumentReference";
@@ -13,6 +14,25 @@ export type MessageAction = (
 ) => Promise<void> | void;
 
 export type RevertMessageAction = (message: Message) => Promise<void> | void;
+
+const confirmations = {
+  remove: {
+    title: "Remove queued message",
+    description: "Remove this message from the send queue?",
+    label: "Remove message",
+    pendingLabel: "Removing...",
+  },
+  revert: {
+    title: "Edit conversation message",
+    description:
+      "Reverting this message will remove its turn and all later conversation history. The original text will replace the current composer draft.",
+    label: "Revert and edit",
+    pendingLabel: "Reverting...",
+  },
+};
+
+type Confirmation = keyof typeof confirmations;
+type MessageActionKind = "retry" | "steer" | Confirmation;
 
 function deliveryStatusMeta(message: Message): {
   label: string;
@@ -71,20 +91,21 @@ export function MessageCard({
   presentation?: "timeline" | "queue";
 }) {
   const delivery = deliveryStatusMeta(message);
-  const [pendingAction, setPendingAction] = useState<
-    "retry" | "remove" | "steer" | "revert" | null
-  >(null);
+  const [pendingAction, setPendingAction] = useState<MessageActionKind | null>(
+    null,
+  );
   const [actionError, setActionError] = useState<string | null>(null);
-  const [revertDialogOpen, setRevertDialogOpen] = useState(false);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const retryable =
     ((message.deliveryStatus === "queued" ||
       message.deliveryStatus === "failed") &&
       message.requiresRetry === true) ||
     message.deliveryStatus === "uncertain";
   const removable =
-    message.deliveryStatus === "queued" ||
-    message.deliveryStatus === "uncertain" ||
-    (message.deliveryStatus === "failed" && message.requiresRetry === true);
+    Boolean(message.clientUserMessageId) &&
+    (message.deliveryStatus === "queued" ||
+      message.deliveryStatus === "uncertain" ||
+      (message.deliveryStatus === "failed" && message.requiresRetry === true));
   const steerable =
     message.deliveryStatus === "queued" && onSteerQueuedMessage !== undefined;
   const revertable = Boolean(
@@ -98,26 +119,51 @@ export function MessageCard({
     message.dispatchMode !== "steer" &&
     onRevertMessage,
   );
-  const runQueueAction = async (action: "retry" | "remove" | "steer") => {
-    if (!message.clientUserMessageId) {
+  const runAction = async (action: MessageActionKind) => {
+    const messageId = message.clientUserMessageId;
+    if (!messageId || pendingAction !== null) {
       return;
     }
     setPendingAction(action);
     setActionError(null);
     try {
-      if (action === "retry") {
-        await onRetryQueuedMessage?.(message.clientUserMessageId);
-      } else if (action === "remove") {
-        await onRemoveQueuedMessage?.(message.clientUserMessageId);
-      } else {
-        await onSteerQueuedMessage?.(message.clientUserMessageId);
+      switch (action) {
+        case "retry":
+          await onRetryQueuedMessage?.(messageId);
+          break;
+        case "steer":
+          await onSteerQueuedMessage?.(messageId);
+          break;
+        case "remove":
+          await onRemoveQueuedMessage?.(messageId);
+          break;
+        case "revert":
+          await onRevertMessage?.(message);
+          break;
+      }
+      if (action === confirmation) {
+        setConfirmation(null);
       }
     } catch (error) {
       setActionError(
-        error instanceof Error ? error.message : "Queue action failed",
+        error instanceof Error
+          ? error.message
+          : action === "revert"
+            ? "Conversation revert failed"
+            : "Queue action failed",
       );
     } finally {
       setPendingAction(null);
+    }
+  };
+  const openConfirmation = (action: Confirmation) => {
+    setActionError(null);
+    setConfirmation(action);
+  };
+  const closeConfirmation = () => {
+    if (pendingAction === null) {
+      setConfirmation(null);
+      setActionError(null);
     }
   };
 
@@ -131,7 +177,7 @@ export function MessageCard({
             type="button"
             className="text-button"
             disabled={pendingAction !== null || sendActionsDisabled}
-            onClick={() => void runQueueAction("retry")}
+            onClick={() => void runAction("retry")}
           >
             <RefreshCw size={14} />
             <span>
@@ -146,7 +192,7 @@ export function MessageCard({
             type="button"
             className="text-button"
             disabled={pendingAction !== null}
-            onClick={() => void runQueueAction("remove")}
+            onClick={() => openConfirmation("remove")}
           >
             <Trash2 size={14} />
             <span>Remove</span>
@@ -157,7 +203,7 @@ export function MessageCard({
             type="button"
             className="text-button"
             disabled={pendingAction !== null || sendActionsDisabled}
-            onClick={() => void runQueueAction("steer")}
+            onClick={() => void runAction("steer")}
           >
             <Send size={14} />
             <span>Steer</span>
@@ -165,78 +211,24 @@ export function MessageCard({
         ) : null}
       </div>
     ) : null;
-  const confirmRevert = async () => {
-    if (!revertable || !onRevertMessage || pendingAction !== null) {
-      return;
-    }
-    setPendingAction("revert");
-    setActionError(null);
-    try {
-      await onRevertMessage(message);
-      setRevertDialogOpen(false);
-    } catch (error) {
-      setActionError(
-        error instanceof Error ? error.message : "Conversation revert failed",
-      );
-    } finally {
-      setPendingAction(null);
-    }
-  };
-  const closeRevertDialog = () => {
-    if (pendingAction !== "revert") {
-      setRevertDialogOpen(false);
-      setActionError(null);
-    }
-  };
   const revertControl = revertable ? (
     <div className="message__queue-actions">
       <button
         type="button"
         className="text-button"
         disabled={pendingAction !== null}
-        onClick={() => {
-          setActionError(null);
-          setRevertDialogOpen(true);
-        }}
+        onClick={() => openConfirmation("revert")}
       >
         <Pencil size={14} />
         <span>Edit</span>
       </button>
     </div>
   ) : null;
-  const revertDialog = revertDialogOpen ? (
-    <DialogFrame title="Edit conversation message" onClose={closeRevertDialog}>
-      <div className="dialog__body">
-        <p>
-          Reverting this message will remove its turn and all later conversation
-          history. The original text will replace the current composer draft.
-        </p>
-        {actionError ? (
-          <small className="dialog__error" role="alert">
-            {actionError}
-          </small>
-        ) : null}
-      </div>
-      <footer className="dialog__footer">
-        <button
-          type="button"
-          className="command-button"
-          onClick={closeRevertDialog}
-          disabled={pendingAction === "revert"}
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          className="command-button command-button--primary"
-          onClick={() => void confirmRevert()}
-          disabled={pendingAction !== null}
-        >
-          {pendingAction === "revert" ? "Reverting..." : "Revert and edit"}
-        </button>
-      </footer>
-    </DialogFrame>
-  ) : null;
+  const activeConfirmation = confirmation ? confirmations[confirmation] : null;
+  const canConfirm =
+    confirmation === "revert"
+      ? revertable
+      : removable && onRemoveQueuedMessage !== undefined;
   const messageClassName =
     message.kind === "event"
       ? "message message--event"
@@ -258,33 +250,11 @@ export function MessageCard({
         .map(({ question, answer }) => `> ${question}\n\n${answer}`)
         .join("\n\n")
     : message.body;
-  const card =
-    message.kind === "event" ? (
-      <article className={messageClassName} aria-label={messageLabel}>
-        <div className="message__top">
-          <div className="message__author">{message.authorLabel}</div>
-          <Badge label={delivery.label} tone={delivery.tone} />
-        </div>
-        <div className="message__body message__markdown">
-          <MarkdownContent
-            onOpenImageReference={onOpenImageReference}
-            onOpenDocumentReference={onOpenDocumentReference}
-            onOpenMermaidDiagram={onOpenMermaidDiagram}
-            formatPath={formatPath}
-          >
-            {body}
-          </MarkdownContent>
-        </div>
-        {queueControls}
-        {revertControl}
-        {actionError ? (
-          <p className="timeline-card__error">{actionError}</p>
-        ) : null}
-      </article>
-    ) : (
+  return (
+    <>
       <article
         className={messageClassName}
-        data-author={message.authorKind}
+        data-author={message.kind === "event" ? undefined : message.authorKind}
         aria-label={messageLabel}
       >
         <div className="message__top">
@@ -303,16 +273,48 @@ export function MessageCard({
         </div>
         {queueControls}
         {revertControl}
-        {actionError ? (
+        {actionError && !confirmation ? (
           <p className="timeline-card__error">{actionError}</p>
         ) : null}
       </article>
-    );
-
-  return (
-    <>
-      {card}
-      {revertDialog}
+      {confirmation && activeConfirmation
+        ? createPortal(
+            <DialogFrame
+              title={activeConfirmation.title}
+              onClose={closeConfirmation}
+            >
+              <div className="dialog__body">
+                <p>{activeConfirmation.description}</p>
+                {actionError ? (
+                  <small className="dialog__error" role="alert">
+                    {actionError}
+                  </small>
+                ) : null}
+              </div>
+              <footer className="dialog__footer">
+                <button
+                  type="button"
+                  className="command-button"
+                  onClick={closeConfirmation}
+                  disabled={pendingAction !== null}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="command-button command-button--primary"
+                  onClick={() => void runAction(confirmation)}
+                  disabled={pendingAction !== null || !canConfirm}
+                >
+                  {pendingAction === confirmation
+                    ? activeConfirmation.pendingLabel
+                    : activeConfirmation.label}
+                </button>
+              </footer>
+            </DialogFrame>,
+            document.body,
+          )
+        : null}
     </>
   );
 }

@@ -7266,43 +7266,79 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
-  test("offers Remove without Retry for an ordinary queued message", async () => {
+  test("removes only the confirmed message from the conversation queue", async () => {
     const user = userEvent.setup();
+    const queuedUserMessage: Message = {
+      ...createUserMessage("Remove this queued message", "queued"),
+      clientUserMessageId: "ordinary-queue-web",
+      dispatchMode: "queue",
+    };
+    const queuedWorkerMessage: Message = {
+      ...createOwnerMessage("Keep this queued Worker report"),
+      authorKind: "worker",
+      authorLabel: "Worker Alice",
+      clientUserMessageId: "worker-queue-web",
+      deliveryStatus: "queued",
+      dispatchMode: "queue",
+    };
+    const conversation = createOwnerConversation({
+      timelineItems: [queuedUserMessage, queuedWorkerMessage],
+    });
     const project = createLiveProjectWithOwner({
-      conversation: createOwnerConversation({
-        timelineItems: [
-          {
-            ...createUserMessage("Remove this queued message", "queued"),
-            clientUserMessageId: "ordinary-queue-web",
-          },
-        ],
-      }),
+      conversation,
     });
     currentEnvelope = createEnvelope([project], project.id);
-    removeQueuedMessageMock.mockResolvedValue({
-      accepted: true,
-      clientUserMessageId: "ordinary-queue-web",
-      removed: true,
+    removeQueuedMessageMock.mockImplementation(async () => {
+      const refreshedProject = withConversation(project, {
+        ...conversation,
+        timelineItems: [queuedWorkerMessage],
+      });
+      currentEnvelope = createEnvelope([refreshedProject], project.id, 2);
+      return {
+        accepted: true,
+        clientUserMessageId: "ordinary-queue-web",
+        removed: true,
+      };
     });
 
     render(<App />);
-    await screen.findByText("Remove this queued message");
+    const queue = await screen.findByRole("region", {
+      name: "Queued messages",
+    });
+    const row = within(queue).getByRole("article", {
+      name: "User queued message",
+    });
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Steer" }));
+    await user.click(within(row).getByRole("button", { name: "Steer" }));
     await waitFor(() =>
       expect(steerQueuedMessagesMock).toHaveBeenCalledWith({
         kind: "owner",
         id: project.agents[0].id,
       }),
     );
-    await user.click(screen.getByRole("button", { name: "Remove" }));
+    const remove = within(row).getByRole("button", { name: "Remove" });
+    await user.click(remove);
+    const dialog = screen.getByRole("dialog", {
+      name: "Remove queued message",
+    });
+    expect(removeQueuedMessageMock).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(dialog).not.toBeInTheDocument();
+    expect(removeQueuedMessageMock).not.toHaveBeenCalled();
 
-    await waitFor(() =>
-      expect(removeQueuedMessageMock).toHaveBeenCalledWith(
-        { kind: "owner", id: project.agents[0].id },
-        "ordinary-queue-web",
-      ),
+    await user.click(remove);
+    await user.click(screen.getByRole("button", { name: "Remove message" }));
+
+    expect(removeQueuedMessageMock).toHaveBeenCalledExactlyOnceWith(
+      { kind: "owner", id: project.agents[0].id },
+      "ordinary-queue-web",
     );
+    await waitFor(() => expect(row).not.toBeInTheDocument());
+    expect(
+      within(queue).getByText("Keep this queued Worker report"),
+    ).toBeVisible();
+    await user.click(within(queue).getByText("Queued messages"));
+    expect(within(queue).getByText("1")).toBeVisible();
   });
 
   test("reports partial queue steer failures globally and refreshes each row", async () => {

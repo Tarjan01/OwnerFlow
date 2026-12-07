@@ -82,3 +82,9 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Cause                                                  | Compromise                                                    | Risk                                            | Optimization guide                                               |
 | ------------------------------------------------------ | ------------------------------------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------- |
 | Keep path shortening limited to known filesystem forms | Abbreviate POSIX and Windows drive paths with a matching root | UNC paths keep their full length in the browser | Exercise a Windows network share before adding UNC abbreviations |
+
+## Queued messages
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Keep queue control verification focused on the MVP flow | Verify folding, counts, and confirmed removal in Web DOM tests | The sticky header and confirmation dialog hit targets with overflowing history still need browser coverage | Check the queue header and removal confirmation in Chromium at desktop and narrow widths with overflowing history |

@@ -24,6 +24,7 @@ import { isUnavailableApproval } from "../../../approvalTimeline";
 import { reportWorkerApprovalRender } from "../../../coordinator";
 import { TimelineActionCard } from "../actions/TimelineActionCard";
 import type { CommandApprovalAction, RespondAction } from "../actions/types";
+import { AuxiliarySection } from "../panels/AuxiliarySection";
 import { ActivityCard } from "./ActivityCard";
 import { AsyncChoiceCard } from "./AsyncChoiceCard";
 import { MessageCard, type MessageAction } from "./MessageCard";
@@ -618,73 +619,67 @@ export function TimelineList({
           />
         ))}
         {queuedItems.length > 0 ? (
-          <section
+          <AuxiliarySection
+            title="Queued messages"
+            ariaLabel="Queued messages"
+            count={queuedItems.length}
             className="timeline-list__queue"
-            aria-label="Queued messages"
-            style={{
-              position: "sticky",
-              bottom: 0,
-              zIndex: 2,
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
-              padding: "8px 0 0",
-              background: "var(--surface-muted)",
-              maxHeight: "min(42vh, 360px)",
-              height: queuePageCount > 1 ? "min(42vh, 360px)" : undefined,
-              flexShrink: 0,
-              overflowY: "auto",
-            }}
+            defaultOpen
           >
-            {queuePageCount > 1 ? (
-              <nav
-                className="timeline-pagination"
-                aria-label="Queued message pages"
-              >
-                <button
-                  type="button"
-                  className="icon-button timeline-pagination__button"
-                  aria-label="Earlier queued messages"
-                  title="Earlier queued messages"
-                  disabled={currentQueuePageIndex === 0}
-                  onClick={() =>
-                    setQueuePageIndex((current) => Math.max(current - 1, 0))
-                  }
+            <div
+              className="timeline-list__queue-items"
+              data-paged={queuePageCount > 1}
+            >
+              {queuePageCount > 1 ? (
+                <nav
+                  className="timeline-pagination"
+                  aria-label="Queued message pages"
                 >
-                  <ChevronUp size={16} aria-hidden="true" />
-                </button>
-                <span className="timeline-pagination__status">
-                  Queue {currentQueuePageIndex + 1} of {queuePageCount}
-                </span>
-                <button
-                  type="button"
-                  className="icon-button timeline-pagination__button"
-                  aria-label="Later queued messages"
-                  title="Later queued messages"
-                  disabled={currentQueuePageIndex >= queuePageCount - 1}
-                  onClick={() =>
-                    setQueuePageIndex((current) =>
-                      Math.min(current + 1, queuePageCount - 1),
-                    )
-                  }
-                >
-                  <ChevronDown size={16} aria-hidden="true" />
-                </button>
-              </nav>
-            ) : null}
-            {visibleQueuedItems.map((item) => (
-              <MessageCard
-                key={item.id}
-                message={item}
-                presentation="queue"
-                onRetryQueuedMessage={onRetryQueuedMessage}
-                onRemoveQueuedMessage={onRemoveQueuedMessage}
-                onSteerQueuedMessage={onSteerQueuedMessage}
-                onOpenImageReference={onOpenImageReference}
-                sendActionsDisabled={sendActionsDisabled}
-              />
-            ))}
-          </section>
+                  <button
+                    type="button"
+                    className="icon-button timeline-pagination__button"
+                    aria-label="Earlier queued messages"
+                    title="Earlier queued messages"
+                    disabled={currentQueuePageIndex === 0}
+                    onClick={() =>
+                      setQueuePageIndex((current) => Math.max(current - 1, 0))
+                    }
+                  >
+                    <ChevronUp size={16} aria-hidden="true" />
+                  </button>
+                  <span className="timeline-pagination__status">
+                    Queue {currentQueuePageIndex + 1} of {queuePageCount}
+                  </span>
+                  <button
+                    type="button"
+                    className="icon-button timeline-pagination__button"
+                    aria-label="Later queued messages"
+                    title="Later queued messages"
+                    disabled={currentQueuePageIndex >= queuePageCount - 1}
+                    onClick={() =>
+                      setQueuePageIndex((current) =>
+                        Math.min(current + 1, queuePageCount - 1),
+                      )
+                    }
+                  >
+                    <ChevronDown size={16} aria-hidden="true" />
+                  </button>
+                </nav>
+              ) : null}
+              {visibleQueuedItems.map((item) => (
+                <MessageCard
+                  key={item.id}
+                  message={item}
+                  presentation="queue"
+                  onRetryQueuedMessage={onRetryQueuedMessage}
+                  onRemoveQueuedMessage={onRemoveQueuedMessage}
+                  onSteerQueuedMessage={onSteerQueuedMessage}
+                  onOpenImageReference={onOpenImageReference}
+                  sendActionsDisabled={sendActionsDisabled}
+                />
+              ))}
+            </div>
+          </AuxiliarySection>
         ) : null}
         {showWorkingIndicator ? <TimelineWorkingIndicator /> : null}
       </div>

@@ -8,6 +8,7 @@ export function AuxiliarySection({
   count,
   badge,
   className,
+  defaultOpen,
   children,
 }: {
   title: string;
@@ -15,6 +16,7 @@ export function AuxiliarySection({
   count?: number;
   badge?: { label: string; tone: BadgeTone };
   className?: string;
+  defaultOpen?: boolean;
   children: ReactNode;
 }) {
   return (
@@ -24,7 +26,7 @@ export function AuxiliarySection({
       }
       aria-label={ariaLabel}
     >
-      <details>
+      <details open={defaultOpen}>
         <summary className="auxiliary-section__summary">
           <span className="auxiliary-section__summary-main">
             <ChevronRight size={16} aria-hidden="true" />

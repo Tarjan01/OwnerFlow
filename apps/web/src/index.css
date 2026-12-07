@@ -1372,6 +1372,29 @@ p {
   padding: 16px;
 }
 
+.timeline-list__queue {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+}
+
+.timeline-list__queue-items {
+  --queue-max-height: min(42vh, 360px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: var(--queue-max-height);
+  overflow-y: auto;
+}
+
+.timeline-list__queue-items[data-paged="true"] {
+  height: var(--queue-max-height);
+}
+
+.timeline-list__queue-items > .timeline-pagination {
+  margin-top: 0;
+}
+
 .timeline-pagination {
   display: flex;
   align-items: center;

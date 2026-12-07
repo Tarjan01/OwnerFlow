@@ -624,7 +624,6 @@ describe("TimelineList pagination", () => {
     const code = screen.getByText('const source = "| still code |";');
     expect(code.closest("code")).not.toBeNull();
     const queue = screen.getByRole("region", { name: "Queued messages" });
-    expect(queue).toHaveStyle({ flexShrink: "0" });
     expect(queue).toHaveTextContent("Queued");
     expect(queue).toHaveTextContent("Waiting to send");
     const failedMessage = screen
@@ -659,16 +658,33 @@ describe("TimelineList pagination", () => {
       clientUserMessageId: "queued-client-" + index,
     }));
 
-    render(
+    const { rerender } = render(
       <TimelineList
-        items={queued}
+        items={queued.slice(0, -1)}
         onRespondAction={async () => {}}
         onRemoveQueuedMessage={removeQueuedMessage}
       />,
     );
 
     const queue = screen.getByRole("region", { name: "Queued messages" });
-    expect(queue).toHaveStyle({ maxHeight: "min(42vh, 360px)" });
+    const summary = within(queue).getByText("Queued messages");
+    const details = summary.closest("details");
+    expect(details).toHaveAttribute("open");
+    await user.click(summary);
+    expect(details).not.toHaveAttribute("open");
+    expect(within(queue).getByText("96")).toBeVisible();
+
+    rerender(
+      <TimelineList
+        items={queued}
+        onRespondAction={async () => {}}
+        onRemoveQueuedMessage={removeQueuedMessage}
+      />,
+    );
+    expect(details).not.toHaveAttribute("open");
+    expect(within(queue).getByText("97")).toBeVisible();
+    await user.click(summary);
+    expect(details).toHaveAttribute("open");
     expect(queue.querySelectorAll("article").length).toBe(32);
     expect(
       within(queue).getAllByRole("button", { name: "Remove" }),
@@ -690,9 +706,9 @@ describe("TimelineList pagination", () => {
     );
     expect(queue).toHaveTextContent("Queued message 96");
     expect(queue.querySelectorAll("article").length).toBe(1);
-    const removeTail = within(queue).getByRole("button", { name: "Remove" });
-    expect(removeTail).toBeInTheDocument();
-    await user.click(removeTail);
+    await user.click(within(queue).getByRole("button", { name: "Remove" }));
+    expect(removeQueuedMessage).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Remove message" }));
     expect(removeQueuedMessage).toHaveBeenCalledWith("queued-client-96");
   });
 });
