@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { request as requestHttp } from "node:http";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type {
@@ -10,20 +10,56 @@ import type {
   PersistedStateV1,
   Project,
 } from "@ownerflow/shared";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import type { AppServerTransport } from "./coordinator";
 import { createCoordinatorServer } from "./server";
 
 class GitWorkflowTransport implements AppServerTransport {
+  readonly deletedThreads: string[] = [];
+  readonly startedThreads: Array<{ cwd: string; threadId: string }> = [];
+
   async initialize(): Promise<unknown> {
     return {};
   }
-  async request<T = unknown>(method: string): Promise<T> {
+  async request<T = unknown>(method: string, params?: unknown): Promise<T> {
     if (method === "account/read") {
       return { account: { type: "apiKey" }, requiresOpenaiAuth: true } as T;
     }
-    if (method === "model/list") return { data: [] } as T;
-    if (method === "thread/delete") return {} as T;
+    if (method === "model/list") {
+      return {
+        data: [
+          {
+            id: "gpt-5",
+            model: "gpt-5",
+            displayName: "GPT-5",
+            description: "Test model",
+            hidden: false,
+            isDefault: true,
+            defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: [
+              { reasoningEffort: "medium", description: "Balanced" },
+            ],
+          },
+        ],
+      } as T;
+    }
+    if (method === "config/value/write") return {} as T;
+    if (method === "config/read") {
+      const cwd = (params as { cwd?: string } | undefined)?.cwd ?? repoRoot;
+      return {
+        config: { projects: { [cwd]: { trust_level: "trusted" } } },
+      } as T;
+    }
+    if (method === "thread/start") {
+      const cwd = (params as { cwd: string }).cwd;
+      const threadId = "thread-http-source-" + this.startedThreads.length;
+      this.startedThreads.push({ cwd, threadId });
+      return { thread: { id: threadId, cwd } } as T;
+    }
+    if (method === "thread/delete") {
+      this.deletedThreads.push((params as { threadId: string }).threadId);
+      return {} as T;
+    }
     throw new Error("Unexpected app-server request: " + method);
   }
   async notify(): Promise<void> {}
@@ -84,7 +120,27 @@ function installProject(
   };
   state.state = {
     revision: 1,
-    runtime: { status: "ready", message: "Ready" },
+    runtime: {
+      status: "ready",
+      message: "Ready",
+      modelCatalog: {
+        status: "ready",
+        models: [
+          {
+            id: "gpt-5",
+            model: "gpt-5",
+            displayName: "GPT-5",
+            description: "Test model",
+            hidden: false,
+            isDefault: true,
+            defaultReasoningEffort: "medium",
+            supportedReasoningEfforts: [
+              { reasoningEffort: "medium", description: "Balanced" },
+            ],
+          },
+        ],
+      },
+    },
     projects: [project],
     activeProjectId: project.id,
     temporarySessions: [],
@@ -95,6 +151,7 @@ function installProject(
 afterEach(async () => {
   await server?.close();
   server = undefined;
+  vi.unstubAllEnvs();
   await rm(tempRoot, { recursive: true, force: true });
 });
 
@@ -356,3 +413,274 @@ test("project Git routes list local branches, persist selection, preview, and me
     body: { accepted: true, worktreeRemoved: true },
   });
 }, 10_000);
+
+test("source Owner uses the dirty project checkout and can only be deleted with keep", async () => {
+  tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-source-checkout-http-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", join(tempRoot, "data"));
+  repoRoot = join(tempRoot, "repo");
+  await mkdir(repoRoot);
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "OwnerFlow Test"]);
+  git(["config", "user.email", "ownerflow-test@example.invalid"]);
+  await writeFile(join(repoRoot, "base.txt"), "base\n");
+  await writeFile(join(repoRoot, ".gitignore"), "ignored.txt\n");
+  git(["add", "base.txt", ".gitignore"]);
+  git(["commit", "-m", "base"]);
+  const baselineHead = git(["rev-parse", "HEAD"]);
+  const gitCommonDir = join(repoRoot, git(["rev-parse", "--git-common-dir"]));
+
+  await writeFile(join(repoRoot, "preexisting-staged.txt"), "before create\n");
+  git(["add", "preexisting-staged.txt"]);
+  await writeFile(
+    join(repoRoot, "preexisting-untracked.txt"),
+    "before create\n",
+  );
+
+  const transport = new GitWorkflowTransport();
+  server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    persistedStateReader: async () => ({ version: 1, projects: [] }),
+    persistedStateWriter: async () => undefined,
+  });
+  await server.runtime.start();
+
+  const project: Project = {
+    id: "project-source-http",
+    name: "Source HTTP",
+    repoPath: repoRoot,
+    origin: "live",
+    badge: "Live",
+    selection: { kind: "empty" },
+    memory: [],
+    expandedFolderIds: [],
+    conversations: [],
+    agents: [],
+    ownerRequests: [],
+    gitCommonDir,
+    defaultBranch: "main",
+  };
+  const persistedProject: PersistedProjectV1 = {
+    id: project.id,
+    name: project.name,
+    repoRoot,
+    gitCommonDir,
+    importedAt: "2026-12-12T00:00:00.000Z",
+    trust: "trusted",
+    owners: [],
+    defaultBranch: "main",
+    baseCommit: baselineHead,
+  };
+  installProject(server.runtime, project, persistedProject);
+
+  const created = await requestJson(
+    server.url + "/api/projects/" + project.id + "/owners",
+    "POST",
+    {
+      clientCreateOwnerId: "create-owner-source-http",
+      model: "gpt-5",
+      name: "Source Owner",
+      prompt: "Work in the project checkout",
+      worktree: { kind: "source" },
+    },
+  );
+  expect(created.status, JSON.stringify(created.body)).toBe(200);
+  expect(created.body.owner).toMatchObject({
+    worktreeOrigin: "source",
+    worktreePath: repoRoot,
+  });
+  expect(transport.startedThreads).toEqual([
+    { cwd: repoRoot, threadId: created.body.owner.threadId },
+  ]);
+  expect(
+    git(["worktree", "list", "--porcelain"])
+      .split("\n")
+      .filter((line) => line.startsWith("worktree ")),
+  ).toEqual(["worktree " + repoRoot]);
+  const sourceDeletionStatus = await requestJson(
+    server.url + "/api/owners/" + created.body.owner.id + "/delete-status",
+    "GET",
+  );
+  expect(sourceDeletionStatus).toMatchObject({
+    status: 200,
+    body: {
+      ownerId: created.body.owner.id,
+      worktreeStatus: { path: repoRoot, availability: "available" },
+    },
+  });
+
+  await writeFile(join(repoRoot, "committed.txt"), "after create commit\n");
+  git(["add", "committed.txt"]);
+  git(["commit", "-m", "after create", "--", "committed.txt"]);
+  const secondBaselineHead = git(["rev-parse", "HEAD"]);
+  const secondCreated = await requestJson(
+    server.url + "/api/projects/" + project.id + "/owners",
+    "POST",
+    {
+      clientCreateOwnerId: "create-owner-source-http-second",
+      model: "gpt-5",
+      name: "Second Source Owner",
+      prompt: "Work in the same project checkout",
+      worktree: { kind: "source" },
+    },
+  );
+  expect(secondCreated.status).toBe(200);
+  expect(secondCreated.body.owner).toMatchObject({
+    worktreeOrigin: "source",
+    worktreePath: repoRoot,
+  });
+  expect(transport.startedThreads).toHaveLength(2);
+  expect(transport.startedThreads[1]).toMatchObject({
+    cwd: repoRoot,
+    threadId: secondCreated.body.owner.threadId,
+  });
+  const liveState = server.runtime as unknown as {
+    persistedState: PersistedStateV1;
+  };
+  expect(liveState.persistedState.projects[0]?.owners).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        id: created.body.owner.id,
+        sourceBaselineHead: baselineHead,
+      }),
+      expect.objectContaining({
+        id: secondCreated.body.owner.id,
+        sourceBaselineHead: secondBaselineHead,
+      }),
+    ]),
+  );
+  await writeFile(join(repoRoot, "staged-after.txt"), "after create staged\n");
+  git(["add", "staged-after.txt"]);
+  await writeFile(join(repoRoot, "base.txt"), "after create unstaged\n");
+  await writeFile(
+    join(repoRoot, "untracked-after.txt"),
+    "after create untracked\n",
+  );
+  await writeFile(join(repoRoot, "ignored.txt"), "ignored after create\n");
+
+  const changes = await requestJson(
+    server.url +
+      "/api/projects/" +
+      project.id +
+      "/git/owners/" +
+      created.body.owner.id +
+      "/changes",
+    "GET",
+  );
+  expect(changes.status).toBe(200);
+  expect(changes.body).toMatchObject({
+    baselineHead,
+    currentHead: git(["rev-parse", "HEAD"]),
+  });
+  expect(changes.body.diff).toContain("preexisting-staged.txt");
+  expect(changes.body.diff).toContain("preexisting-untracked.txt");
+  expect(changes.body.diff).toContain("after create commit");
+  expect(changes.body.diff).toContain("after create staged");
+  expect(changes.body.diff).toContain("after create unstaged");
+  expect(changes.body.diff).toContain("after create untracked");
+  expect(changes.body.diff).not.toContain("ignored after create");
+
+  const secondChanges = await requestJson(
+    server.url +
+      "/api/projects/" +
+      project.id +
+      "/git/owners/" +
+      secondCreated.body.owner.id +
+      "/changes",
+    "GET",
+  );
+  expect(secondChanges.status).toBe(200);
+  expect(secondChanges.body).toMatchObject({
+    baselineHead: secondBaselineHead,
+    currentHead: git(["rev-parse", "HEAD"]),
+  });
+  expect(secondChanges.body.diff).not.toContain("after create commit");
+  expect(secondChanges.body.diff).toContain("after create staged");
+
+  const diff = await requestJson(
+    server.url +
+      "/api/projects/" +
+      project.id +
+      "/git/owners/" +
+      created.body.owner.id +
+      "/diff",
+    "GET",
+  );
+  expect(diff.status).toBe(409);
+  const merge = await requestJson(
+    server.url +
+      "/api/projects/" +
+      project.id +
+      "/git/owners/" +
+      created.body.owner.id +
+      "/merge",
+    "POST",
+    {
+      reviewId: "managed-review",
+      targetBranch: "main",
+      reviewedTargetHead: baselineHead,
+      reviewedOwnerHead: baselineHead,
+    },
+  );
+  expect(merge.status).toBe(409);
+
+  const statusBeforeDelete = git(["status", "--porcelain"]);
+  const sourceIndexPath = join(repoRoot, ".git", "index");
+  const sourceIndexBeforeDelete = await readFile(sourceIndexPath);
+  const headBeforeDelete = git(["rev-parse", "HEAD"]);
+  const rejectedRemove = await requestJson(
+    server.url + "/api/owners/" + created.body.owner.id + "/delete",
+    "POST",
+    {
+      clientDeleteOwnerId: "delete-owner-source-remove",
+      worktreeMode: "remove",
+      confirmRemoval: true,
+    },
+  );
+  expect(rejectedRemove.status).toBe(409);
+  expect(transport.deletedThreads).toEqual([]);
+  expect(git(["rev-parse", "HEAD"])).toBe(headBeforeDelete);
+  expect(git(["status", "--porcelain"])).toBe(statusBeforeDelete);
+
+  const kept = await requestJson(
+    server.url + "/api/owners/" + created.body.owner.id + "/delete",
+    "POST",
+    {
+      clientDeleteOwnerId: "delete-owner-source-keep",
+      worktreeMode: "keep",
+    },
+  );
+  expect(kept).toMatchObject({
+    status: 200,
+    body: {
+      accepted: true,
+      worktreeMode: "keep",
+      worktreeRemoved: false,
+    },
+  });
+  expect(transport.deletedThreads).toEqual([created.body.owner.threadId]);
+  const keptSecond = await requestJson(
+    server.url + "/api/owners/" + secondCreated.body.owner.id + "/delete",
+    "POST",
+    {
+      clientDeleteOwnerId: "delete-owner-source-keep-second",
+      worktreeMode: "keep",
+    },
+  );
+  expect(keptSecond.status).toBe(200);
+  expect(transport.deletedThreads).toEqual([
+    created.body.owner.threadId,
+    secondCreated.body.owner.threadId,
+  ]);
+  expect(await readFile(sourceIndexPath)).toEqual(sourceIndexBeforeDelete);
+  expect(server.runtime.snapshot().projects[0]?.agents).toEqual([]);
+  expect(
+    server.runtime.snapshot().projects[0]?.retainedWorktrees ?? [],
+  ).toEqual([]);
+  expect(git(["rev-parse", "HEAD"])).toBe(headBeforeDelete);
+  expect(git(["status", "--porcelain"])).toBe(statusBeforeDelete);
+  expect(await readFile(join(repoRoot, "untracked-after.txt"), "utf8")).toBe(
+    "after create untracked\n",
+  );
+});

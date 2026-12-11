@@ -230,7 +230,7 @@ export class ProjectLifecycleController {
       input === "~" || input.startsWith("~/")
         ? homedir() + input.slice(1)
         : input;
-    const inspection = await inspectRepository(repoPath);
+    const inspection = await inspectRepository(repoPath, false, true);
     const configRead = await appServer.request("config/read", {
       includeLayers: true,
       cwd: inspection.canonicalRoot,

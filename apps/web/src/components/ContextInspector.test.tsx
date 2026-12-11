@@ -3,7 +3,12 @@ import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import * as coordinator from "../coordinator";
-import type { ContextSnapshotResponse, DiagnosticsResponse } from "../domain";
+import type {
+  Agent,
+  ContextSnapshotResponse,
+  DiagnosticsResponse,
+  Project,
+} from "../domain";
 import { ContextInspector, DiagnosticsPanel } from "./ContextInspector";
 
 vi.mock("../coordinator", () => ({
@@ -587,5 +592,77 @@ describe("DiagnosticsPanel", () => {
       expect(screen.getAllByText(/new-filter-event/).length).toBeGreaterThan(0),
     );
     expect(screen.queryByText(/old-filter-event/)).not.toBeInTheDocument();
+  });
+
+  test("source Owner inspector presents one project checkout under Changes", async () => {
+    fetchOwnerContextMock.mockResolvedValue(context("Owner A"));
+    const project: Project = {
+      id: "project-a",
+      name: "Project A",
+      repoPath: "/repo",
+      origin: "live",
+      badge: "Live",
+      selection: { kind: "empty" },
+      memory: [],
+      expandedFolderIds: [],
+      conversations: [],
+      agents: [],
+      ownerRequests: [],
+      gitStatus: {
+        path: "/repo",
+        availability: "available",
+        branch: "main",
+        currentHead: "checkout-head",
+        shortHead: "checkout",
+        clean: false,
+        changedPaths: ["shared.txt"],
+      },
+    };
+    const agent: Agent = {
+      id: "owner-a",
+      kind: "owner",
+      name: "Owner A",
+      prompt: "",
+      status: "Idle",
+      origin: "live",
+      conversationId: "conversation-a",
+      worktreeOrigin: "source",
+      worktreePath: "/repo",
+    };
+    const onOpenDiffReview = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <ContextInspector
+        target={{
+          kind: "owner",
+          id: agent.id,
+          projectId: project.id,
+          threadId: "thread-a",
+        }}
+        project={project}
+        agent={agent}
+        onClose={() => undefined}
+        onOpenDiffReview={onOpenDiffReview}
+      />,
+    );
+
+    const changesTab = await screen.findByRole("tab", { name: "Changes" });
+    expect(screen.queryByRole("tab", { name: "Git Status" })).toBeNull();
+    expect(changesTab).toHaveAttribute("aria-selected", "true");
+    const changes = screen.getByRole("region", { name: "Changes" });
+    await user.click(within(changes).getByText("Changes"));
+    expect(changes).toHaveTextContent("Project checkout");
+    expect(changes).toHaveTextContent("checkout-head");
+    await user.click(
+      within(changes).getByRole("button", { name: "Changed paths (1)" }),
+    );
+    expect(changes).toHaveTextContent("shared.txt");
+    expect(changes).not.toHaveTextContent("Source checkout");
+    expect(changes).not.toHaveTextContent("Owner worktree");
+    expect(changes).not.toHaveTextContent("Branch");
+    await user.click(
+      within(changes).getByRole("button", { name: "View Changes" }),
+    );
+    expect(onOpenDiffReview).toHaveBeenCalledWith(project.id, agent.id);
   });
 });

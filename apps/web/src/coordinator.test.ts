@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   CoordinatorApiError,
+  createOwner,
   fetchConversationTimeline,
   fetchCoordinatorState,
   fetchCoordinatorSettings,
+  fetchOwnerCheckoutChanges,
   fetchProjectTextReferenceContent,
   reportWorkerApprovalRender,
   repairCoordinatorRecovery,
@@ -17,6 +19,50 @@ afterEach(() => {
 });
 
 describe("Coordinator HTTP client", () => {
+  test("posts direct-checkout Owner creation through the existing endpoint", async () => {
+    const request = {
+      clientCreateOwnerId: "create-owner-1",
+      model: "gpt-5",
+      name: "Owner A",
+      prompt: "Inspect changes",
+      worktree: { kind: "source" as const },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => ({}) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(createOwner("project/1", request)).resolves.toEqual({});
+    expect(fetchMock).toHaveBeenCalledWith("/api/projects/project%2F1/owners", {
+      method: "POST",
+      headers: {
+        "x-ownerflow-activity-details": "lazy",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(request),
+    });
+  });
+
+  test("reads project checkout Changes from the source Owner endpoint", async () => {
+    const response = {
+      baselineHead: "created-head",
+      currentHead: "current-head",
+      diff: "diff --git a/file.txt b/file.txt",
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => response });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      fetchOwnerCheckoutChanges("project/1", "owner/1"),
+    ).resolves.toEqual(response);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/projects/project%2F1/git/owners/owner%2F1/changes",
+      { headers: { "x-ownerflow-activity-details": "lazy" } },
+    );
+  });
+
   test("reads an absolute text reference and forwards size confirmation", async () => {
     const confirmation = {
       confirmationRequired: true as const,

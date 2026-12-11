@@ -97,6 +97,7 @@ import {
   type AsyncChoiceQuestion,
   type CoordinatorEvent,
   type BrowserState,
+  type CreateOwnerRequest,
   type DeleteOwnerRequest,
   type CloseWorkerRequest,
   type ArtifactArchiveMetadata,
@@ -3471,7 +3472,7 @@ function App({ demoMode = false }: AppProps) {
     presetId?: string;
     name: string;
     prompt: string;
-    worktree: { kind: "new" } | { kind: "retained"; worktreePath: string };
+    worktree: CreateOwnerRequest["worktree"];
   }) => {
     if (!activeProject) {
       return;
@@ -4334,6 +4335,11 @@ function App({ demoMode = false }: AppProps) {
         temporarySessions={openTemporarySessions}
         activeTabId={activeTabId}
         diffReviewOpen={diffReviewTarget !== null}
+        diffReviewLabel={
+          diffReviewOwner?.worktreeOrigin === "source"
+            ? "Changes"
+            : "Diff Review"
+        }
         onSelectDiffReview={selectDiffReview}
         onCloseDiffReview={closeDiffReview}
         onSelectProject={selectProject}

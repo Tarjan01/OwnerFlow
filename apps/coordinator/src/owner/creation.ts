@@ -14,6 +14,7 @@ import {
   addManagedWorktree,
   GitError,
   inspectManagedWorktree,
+  inspectProjectSource,
   inspectRepository,
   removeManagedWorktree,
 } from "../git/repository";
@@ -66,6 +67,7 @@ export interface OwnerCreationControllerHost {
         | "prompt"
         | "worktreePath"
         | "worktreeOrigin"
+        | "sourceBaselineHead"
       >
     | undefined;
 
@@ -161,12 +163,14 @@ export class OwnerCreationController {
         name: existingPersisted.name,
         prompt: existingPersisted.prompt,
         worktree:
-          existingPersisted.worktreeOrigin === "adopted"
-            ? {
-                kind: "retained",
-                worktreePath: existingPersisted.worktreePath,
-              }
-            : { kind: "new" },
+          existingPersisted.worktreeOrigin === "source"
+            ? { kind: "source" }
+            : existingPersisted.worktreeOrigin === "adopted"
+              ? {
+                  kind: "retained",
+                  worktreePath: existingPersisted.worktreePath,
+                }
+              : { kind: "new" },
       };
       if (!sameCreateOwnerRequest(existingRequest, request)) {
         throw new Error("clientCreateOwnerId conflicts with an existing Owner");
@@ -186,10 +190,15 @@ export class OwnerCreationController {
       return pendingCreation.promise;
     }
 
+    const pendingProjectCreations = Array.from(
+      this.pendingOwnerCreationsById.values(),
+    ).filter((entry) => entry.projectId === projectId);
     if (
-      Array.from(this.pendingOwnerCreationsById.values()).some(
-        (entry) => entry.projectId === projectId,
-      )
+      pendingProjectCreations.length > 0 &&
+      (request.worktree.kind !== "source" ||
+        pendingProjectCreations.some(
+          (entry) => entry.request.worktree.kind !== "source",
+        ))
     ) {
       throw new Error("Owner creation is already in progress for this project");
     }
@@ -248,6 +257,7 @@ export class OwnerCreationController {
     let mcpBindingLease: OwnerCreationMcpBindingLease | undefined;
     let createdWorktree = false;
     let createdWorktreePath: string | undefined;
+    let sourceBaselineHead: string | null | undefined;
     let ownerPersisted = false;
     let projectOperationFinished = false;
     const finishProjectOperation = () => {
@@ -271,79 +281,96 @@ export class OwnerCreationController {
       );
       let worktreeOrigin: PersistedOwnerV1["worktreeOrigin"] = "created";
       createdWorktreePath = worktreePath;
-
-      if (retainedWorktree) {
-        if (retainedWorktree.removed) {
-          throw new Error(
-            "The retained Owner worktree was removed; restore it before creating a new Owner",
-          );
-        }
-        try {
-          const inspection = await inspectManagedWorktree(
-            persistedProject.repoRoot,
-            persistedProject.gitCommonDir,
-            retainedWorktree.worktreePath,
-          );
-          if (inspection.currentBranch !== retainedWorktree.branch) {
-            throw new GitError(
-              "The retained Owner worktree branch no longer matches its record",
-            );
-          }
-        } catch (error) {
-          throw new Error(
-            "The retained Owner worktree is missing or unavailable; repair it before creating a new Owner",
-            { cause: error },
-          );
-        }
-        branch = retainedWorktree.branch;
-        worktreePath = retainedWorktree.worktreePath;
-        worktreeOrigin = "adopted";
-      } else {
-        await mkdir(dirname(worktreePath), { recursive: true });
-        const releaseSourceMutation =
-          await this.host.acquireProjectSourceMutation(projectId);
-        try {
-          const currentPersistedProject =
-            this.host.getPersistedProject(projectId);
-          if (!currentPersistedProject) {
-            throw new Error("Persisted project missing");
-          }
-          const source = await inspectRepository(project.repoPath);
-          if (
-            !currentPersistedProject.defaultBranch ||
-            source.currentBranch !== currentPersistedProject.defaultBranch
-          ) {
-            throw new GitError(
-              "Source checkout is not on the saved default branch; restore it before creating an Owner",
-            );
-          }
-          await addManagedWorktree(
+      let releaseSourceMutation: (() => void) | undefined;
+      let threadStart: StartedThreadResponse;
+      try {
+        if (request.worktree.kind === "source") {
+          releaseSourceMutation =
+            await this.host.acquireProjectSourceMutation(projectId);
+          const source = await inspectProjectSource(
             project.repoPath,
-            branch,
-            worktreePath,
-            source.currentHead ?? undefined,
+            persistedProject.gitCommonDir,
           );
-        } finally {
-          releaseSourceMutation();
+          branch = source.currentBranch ?? "";
+          worktreePath = project.repoPath;
+          worktreeOrigin = "source";
+          sourceBaselineHead = source.currentHead;
+          createdWorktreePath = worktreePath;
+        } else if (retainedWorktree) {
+          if (retainedWorktree.removed) {
+            throw new Error(
+              "The retained Owner worktree was removed; restore it before creating a new Owner",
+            );
+          }
+          try {
+            const inspection = await inspectManagedWorktree(
+              persistedProject.repoRoot,
+              persistedProject.gitCommonDir,
+              retainedWorktree.worktreePath,
+            );
+            if (inspection.currentBranch !== retainedWorktree.branch) {
+              throw new GitError(
+                "The retained Owner worktree branch no longer matches its record",
+              );
+            }
+          } catch (error) {
+            throw new Error(
+              "The retained Owner worktree is missing or unavailable; repair it before creating a new Owner",
+              { cause: error },
+            );
+          }
+          branch = retainedWorktree.branch;
+          worktreePath = retainedWorktree.worktreePath;
+          worktreeOrigin = "adopted";
+        } else {
+          await mkdir(dirname(worktreePath), { recursive: true });
+          const releaseSourceMutation =
+            await this.host.acquireProjectSourceMutation(projectId);
+          try {
+            const currentPersistedProject =
+              this.host.getPersistedProject(projectId);
+            if (!currentPersistedProject) {
+              throw new Error("Persisted project missing");
+            }
+            const source = await inspectRepository(project.repoPath);
+            if (
+              !currentPersistedProject.defaultBranch ||
+              source.currentBranch !== currentPersistedProject.defaultBranch
+            ) {
+              throw new GitError(
+                "Source checkout is not on the saved default branch; restore it before creating an Owner",
+              );
+            }
+            await addManagedWorktree(
+              project.repoPath,
+              branch,
+              worktreePath,
+              source.currentHead ?? undefined,
+            );
+          } finally {
+            releaseSourceMutation();
+          }
+          createdWorktree = true;
         }
-        createdWorktree = true;
-      }
 
-      await appServer.writeWorktreeTrust(worktreePath);
-      if (
-        (await appServer.readWorktreeTrustLevel(worktreePath)) !== "trusted"
-      ) {
-        throw new Error("Worktree trust verification failed");
-      }
+        await appServer.writeWorktreeTrust(worktreePath);
+        if (
+          (await appServer.readWorktreeTrustLevel(worktreePath)) !== "trusted"
+        ) {
+          throw new Error("Worktree trust verification failed");
+        }
 
-      this.host.assertProjectLifecycleAllowsMutation(projectId);
-      mcpBindingLease = this.host.createOwnerMcpBinding(projectId, ownerId);
-      const threadStart = await appServer.startThread({
-        cwd: worktreePath,
-        developerInstructions: "",
-        model: request.model,
-        ...(mcpBindingLease ? { config: mcpBindingLease.config } : {}),
-      });
+        this.host.assertProjectLifecycleAllowsMutation(projectId);
+        mcpBindingLease = this.host.createOwnerMcpBinding(projectId, ownerId);
+        threadStart = await appServer.startThread({
+          cwd: worktreePath,
+          developerInstructions: "",
+          model: request.model,
+          ...(mcpBindingLease ? { config: mcpBindingLease.config } : {}),
+        });
+      } finally {
+        releaseSourceMutation?.();
+      }
       const threadRecord = threadStart.thread;
       const threadId = threadStart.threadId;
       createdThreadId = threadId;
@@ -361,6 +388,7 @@ export class OwnerCreationController {
         worktreePath,
         threadId,
         worktreeOrigin,
+        ...(worktreeOrigin === "source" ? { sourceBaselineHead } : {}),
         developerContext: {
           developerInstructions: "",
           provenance: "thread-start",

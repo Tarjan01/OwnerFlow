@@ -52,7 +52,9 @@ export function sameCreateOwnerRequest(
     left.prompt === right.prompt &&
     left.worktree.kind === right.worktree.kind &&
     (left.worktree.kind === "new" ||
-      (right.worktree.kind === "retained" &&
+      left.worktree.kind === "source" ||
+      (left.worktree.kind === "retained" &&
+        right.worktree.kind === "retained" &&
         left.worktree.worktreePath === right.worktree.worktreePath))
   );
 }

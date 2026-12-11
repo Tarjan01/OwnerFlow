@@ -71,6 +71,7 @@ vi.mock("./coordinator", () => ({
   fetchCoordinatorState: vi.fn(),
   fetchConversationTimeline: vi.fn(),
   fetchOwnerDeletionWorktreeStatus: vi.fn(),
+  fetchOwnerCheckoutChanges: vi.fn(),
   repairCoordinatorRecovery: vi.fn(),
   fetchCoordinatorSettings: vi.fn(),
   fetchPromptCatalog: vi.fn(),
@@ -162,6 +163,9 @@ const updateProjectDefaultBranchMock = vi.mocked(
   coordinator.updateProjectDefaultBranch,
 );
 const fetchOwnerDiffPreviewMock = vi.mocked(coordinator.fetchOwnerDiffPreview);
+const fetchOwnerCheckoutChangesMock = vi.mocked(
+  coordinator.fetchOwnerCheckoutChanges,
+);
 const mergeOwnerToDefaultBranchMock = vi.mocked(
   coordinator.mergeOwnerToDefaultBranch,
 );
@@ -947,6 +951,19 @@ beforeEach(() => {
       "@@ -1 +1 @@",
       "-before",
       "+owner change",
+    ].join("\n"),
+  });
+  fetchOwnerCheckoutChangesMock.mockResolvedValue({
+    baselineHead: "created-head",
+    currentHead: "current-head",
+    diff: [
+      "diff --git a/shared.txt b/shared.txt",
+      "index 123..456 100644",
+      "--- a/shared.txt",
+      "+++ b/shared.txt",
+      "@@ -1 +1 @@",
+      "-before",
+      "+shared change",
     ].join("\n"),
   });
   mergeOwnerToDefaultBranchMock.mockResolvedValue({
@@ -4868,6 +4885,54 @@ describe("OwnerFlow live shell", () => {
       "aria-selected",
       "true",
     );
+  });
+
+  test("opens source Owner Changes in the shared checkout without a merge action", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner({
+      gitStatus: {
+        path: "/work/repos/live-repo",
+        availability: "available",
+        branch: "main",
+        currentHead: "current-head",
+        shortHead: "current",
+        clean: false,
+        changedPaths: ["shared.txt"],
+      },
+      owner: createOwnerAgent({
+        worktreeOrigin: "source",
+        worktreePath: "/work/repos/live-repo",
+      }),
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+
+    render(<App />);
+    await user.click(
+      await screen.findByRole("button", { name: "Inspect Agent" }),
+    );
+    const inspector = await screen.findByRole("dialog", {
+      name: "Agent Inspector",
+    });
+    const changes = within(inspector).getByRole("region", { name: "Changes" });
+    await user.click(
+      within(changes).getByRole("button", { name: "View Changes" }),
+    );
+
+    const changesTab = await screen.findByRole("tab", { name: "Changes" });
+    expect(changesTab).toHaveAttribute("aria-selected", "true");
+    const panel = screen.getByRole("main", { name: "Changes" });
+    expect(await within(panel).findByText("shared change")).toBeVisible();
+    expect(panel).toHaveTextContent("Created at created-head");
+    expect(panel).toHaveTextContent("Current current-head");
+    expect(panel).not.toHaveTextContent("Diff against");
+    expect(
+      within(panel).queryByRole("button", { name: /Merge/ }),
+    ).not.toBeInTheDocument();
+    expect(fetchOwnerCheckoutChangesMock).toHaveBeenCalledWith(
+      project.id,
+      project.agents[0]?.id,
+    );
+    expect(mergeOwnerToDefaultBranchMock).not.toHaveBeenCalled();
   });
 
   test("retargets the singleton Diff Review tab to a second Owner", async () => {

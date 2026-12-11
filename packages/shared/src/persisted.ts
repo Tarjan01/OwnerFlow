@@ -165,6 +165,7 @@ export interface PersistedOwnerV1 {
   worktreePath: string;
   threadId: string;
   worktreeOrigin?: OwnerWorktreeOrigin;
+  sourceBaselineHead?: string | null;
   recoveryError?: string;
   developerContext?: PersistedDeveloperContextV1;
   contextLifecycle?: PersistedOwnerContextLifecycleV1;

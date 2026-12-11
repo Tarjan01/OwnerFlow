@@ -16,7 +16,8 @@ test("removes an unpersisted Worker's temporary documents after thread-start fai
     origin: "live",
     conversationId: "owner-a-conversation",
     threadId: "thread-owner-a",
-    worktreePath: "/work/owner-a",
+    worktreeOrigin: "source",
+    worktreePath: "/work/project-a",
   } as Agent;
   const project = {
     id: "project-a",
@@ -37,7 +38,7 @@ test("removes an unpersisted Worker's temporary documents after thread-start fai
     model: "gpt-5",
     effort: "medium",
     prompt: "Review the requested change.",
-    workspaceAccess: "read-only",
+    workspaceAccess: "workspace-write",
     origin: "seed",
     seedId: "review-worker",
     createdAt: "2026-11-08T00:00:00.000Z",
@@ -45,6 +46,7 @@ test("removes an unpersisted Worker's temporary documents after thread-start fai
   } as WorkerPreset;
   let startedThreadInput:
     | {
+        cwd: string;
         developerInstructions: string;
         runtimeWorkspaceRoots: string[];
       }
@@ -75,6 +77,7 @@ test("removes an unpersisted Worker's temporary documents after thread-start fai
       isCurrent: () => true,
       prepareMcpBinding: () => undefined,
       startThread: async (input: {
+        cwd: string;
         developerInstructions: string;
         runtimeWorkspaceRoots: string[];
       }) => {
@@ -122,6 +125,10 @@ test("removes an unpersisted Worker's temporary documents after thread-start fai
   );
   expect(startedThreadInput?.runtimeWorkspaceRoots).toContain(
     "/data/temp/worker-a",
+  );
+  expect(startedThreadInput?.cwd).toBe("/work/project-a");
+  expect(startedThreadInput?.runtimeWorkspaceRoots).toContain(
+    "/work/project-a",
   );
   expect(removeWorkerTemporaryDocuments).toHaveBeenCalledWith(
     "project-a",

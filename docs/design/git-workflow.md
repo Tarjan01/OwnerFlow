@@ -1,8 +1,10 @@
 # OwnerFlow Git Workflow
 
-OwnerFlow gives each live Owner one persistent branch and one persistent
-worktree. A new worktree starts from the current HEAD of the project default
-branch. An empty clean repository starts an orphan branch with no commit.
+By default, OwnerFlow gives each live Owner one persistent branch and one
+persistent managed worktree. A new worktree starts from the current HEAD of the
+project default branch. An empty clean repository starts an orphan branch with
+no commit. An Owner can instead use the imported project checkout directly; the
+direct-checkout flow is described below.
 
 Import saves the current local branch as the project default. Project settings
 can select another local branch and switch the source checkout to it. Reopening
@@ -92,6 +94,38 @@ before a Memory write starts. Git commits only `FlowMemory/`, preserving
 unrelated staged and unstaged source changes. Commit errors return through the
 Memory operation result. Owner code remains on its managed branch until a clean
 frontend review is approved and the reviewed target ref is advanced.
+
+## Direct source-checkout Owners
+
+Create Owner can select **Use project checkout**. OwnerFlow starts the thread in
+the imported checkout at its current branch and HEAD after the normal project
+lifecycle and trust checks. It records the full HEAD as that Owner's change
+baseline, or `null` when the repository has no commit yet. Direct Owners do not
+create a managed branch or worktree. Multiple direct Owners can use the same
+checkout, so their edits and edits from other actors are shared.
+
+The direct Owner and its Workers use the imported checkout path as their cwd.
+Worker workspace permissions continue to use the existing workspace access
+setting and that same path.
+
+The direct Owner's **Changes** review compares committed history from its
+captured baseline to the current HEAD, then includes staged, unstaged, and
+standard unignored untracked files in the checkout. This includes changes that
+were already present when the Owner started and changes made by other actors.
+An unborn baseline uses the repository's empty tree, so later first commits are
+visible. Direct-checkout changes have no branch-to-branch merge action because
+they are already in the imported checkout.
+
+Deleting a direct Owner uses keep mode: Owner and Worker threads and temporary
+documents are cleaned up while the checkout's files, index, HEAD, and branch
+are preserved. The checkout is not added to the retained managed-worktree
+pool. Requests to remove a direct Owner's checkout are rejected before thread
+or temporary-document cleanup begins.
+
+Reopening a project with a persisted direct Owner can resume that Owner on a
+dirty unborn checkout when it remains on the saved symbolic default branch.
+Initial import still requires a clean checkout, and the existing source branch
+switch rules are unchanged.
 
 ## Shared Project Memory
 

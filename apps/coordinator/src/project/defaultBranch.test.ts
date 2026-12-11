@@ -1,5 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readFile,
+  rm,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type {
@@ -297,6 +304,76 @@ test("recovers a legacy project's Owner history on a dirty current default branc
   );
 });
 
+test("resumes a persisted source Owner without refreshing the saved-branch index", async () => {
+  await createRepo();
+  const owner: PersistedOwnerV1 = {
+    id: "owner-source-saved-branch",
+    clientCreateOwnerId: "create-source-saved-branch",
+    name: "Source Owner",
+    prompt: "prompt",
+    branch: "main",
+    worktreePath: repoRoot,
+    threadId: "thread-source-saved-branch",
+    worktreeOrigin: "source",
+    sourceBaselineHead: git(["rev-parse", "HEAD"]).trim(),
+  };
+  const persistedProject: PersistedProjectV1 = {
+    ...makePersistedProject("main"),
+    open: true,
+    owners: [owner],
+  };
+  const resumeInputs: Array<{ cwd: string; threadId: string }> = [];
+  const coordinator = new Coordinator({
+    logger: new CoordinatorLogger({ writeLine: async () => {} }),
+    persistedStateReader: async () => ({
+      version: 1,
+      projects: [persistedProject],
+    }),
+    persistedStateWriter: async () => undefined,
+    createAppServer: () => ({
+      initialize: async () => ({}),
+      async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+        if (method === "account/read")
+          return { account: { type: "apiKey" } } as T;
+        if (method === "model/list") return { data: [] } as T;
+        if (method !== "thread/resume")
+          throw new Error("Unexpected request: " + method);
+        resumeInputs.push(params as { cwd: string; threadId: string });
+        return {
+          thread: {
+            id: owner.threadId,
+            status: { type: "idle" },
+            turns: [],
+          },
+        } as T;
+      },
+      notify: async () => {},
+      respond: async () => {},
+      reject: async () => {},
+      stop: () => {},
+    }),
+  });
+  onTestFinished(() => coordinator.shutdown());
+
+  const indexPath = join(commonDir, "index");
+  const indexBytes = await readFile(indexPath);
+  const sameContentTouch = new Date(Date.now() - 120_000);
+  await utimes(join(repoRoot, "base.txt"), sameContentTouch, sameContentTouch);
+
+  await coordinator.start();
+
+  expect(await readFile(indexPath)).toEqual(indexBytes);
+  expect(resumeInputs).toMatchObject([
+    { threadId: owner.threadId, cwd: repoRoot },
+  ]);
+  expect(coordinator.snapshot().projects[0]?.agents[0]).toMatchObject({
+    id: owner.id,
+    worktreeOrigin: "source",
+    worktreePath: repoRoot,
+  });
+  expect(git(["branch", "--show-current"]).trim()).toBe("main");
+});
+
 test("restores a saved local branch from a clean detached source checkout", async () => {
   await createRepo();
   git(["switch", "--detach", "main"]);
@@ -355,6 +432,104 @@ test("keeps a clean unborn import reopenable on its symbolic local branch", asyn
   expect(inspection.currentBranch).toBe("main");
   expect(inspection.currentHead).toBeNull();
   expect(inspection.clean).toBe(true);
+});
+
+test("resumes a persisted source Owner on a dirty unborn default branch", async () => {
+  tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-project-source-unborn-"));
+  repoRoot = join(tempRoot, "repo");
+  await mkdir(repoRoot);
+  git(["init", "-b", "main"]);
+  commonDir = (await inspectRepository(repoRoot)).commonDir;
+  await writeFile(join(repoRoot, "first-change.txt"), "before first commit\n");
+  const owner: PersistedOwnerV1 = {
+    id: "owner-source-unborn",
+    clientCreateOwnerId: "create-source-unborn",
+    name: "Source Owner",
+    prompt: "prompt",
+    branch: "main",
+    worktreePath: repoRoot,
+    threadId: "thread-source-unborn",
+    worktreeOrigin: "source",
+    sourceBaselineHead: null,
+  };
+  const persistedProject: PersistedProjectV1 = {
+    ...makePersistedProject("main"),
+    open: true,
+    owners: [owner],
+  };
+  const resumeInputs: Array<{ cwd: string }> = [];
+  const coordinator = new Coordinator({
+    logger: new CoordinatorLogger({ writeLine: async () => {} }),
+    persistedStateReader: async () => ({
+      version: 1,
+      projects: [persistedProject],
+    }),
+    persistedStateWriter: async () => undefined,
+    createAppServer: () => ({
+      initialize: async () => ({}),
+      async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+        if (method === "account/read")
+          return { account: { type: "apiKey" } } as T;
+        if (method === "model/list") return { data: [] } as T;
+        if (method !== "thread/resume")
+          throw new Error("Unexpected request: " + method);
+        resumeInputs.push(params as { cwd: string });
+        return {
+          thread: {
+            id: owner.threadId,
+            status: { type: "idle" },
+            turns: [],
+          },
+        } as T;
+      },
+      notify: async () => {},
+      respond: async () => {},
+      reject: async () => {},
+      stop: () => {},
+    }),
+  });
+  onTestFinished(() => coordinator.shutdown());
+
+  await coordinator.start();
+
+  expect(resumeInputs).toMatchObject([
+    { threadId: owner.threadId, cwd: repoRoot },
+  ]);
+  expect(coordinator.snapshot().projects[0]?.agents[0]).toMatchObject({
+    id: owner.id,
+    worktreeOrigin: "source",
+    worktreePath: repoRoot,
+  });
+  expect(git(["branch", "--show-current"]).trim()).toBe("main");
+  expect((await inspectRepository(repoRoot)).currentHead).toBeNull();
+  expect(git(["status", "--short"])).toBe("?? first-change.txt\n");
+  expect(await readFile(join(repoRoot, "first-change.txt"), "utf8")).toBe(
+    "before first commit\n",
+  );
+});
+
+test("does not reopen a dirty unborn project without a persisted source Owner", async () => {
+  tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-project-unborn-dirty-"));
+  repoRoot = join(tempRoot, "repo");
+  await mkdir(repoRoot);
+  git(["init", "-b", "main"]);
+  commonDir = (await inspectRepository(repoRoot)).commonDir;
+  await writeFile(join(repoRoot, "first-change.txt"), "keep uncommitted\n");
+  const coordinator = new Coordinator({
+    persistedStateWriter: async () => undefined,
+  });
+  installState(coordinator, makeProject("main"), makePersistedProject("main"));
+  const runtime = coordinator as unknown as {
+    ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
+  };
+
+  await expect(
+    runtime.ensureProjectDefaultBranch("project-default"),
+  ).resolves.toBe(false);
+  expect(git(["branch", "--show-current"]).trim()).toBe("main");
+  expect(await readFile(join(repoRoot, "first-change.txt"), "utf8")).toBe(
+    "keep uncommitted\n",
+  );
 });
 
 test("keeps a dirty source checkout intact and exposes a recoverable open error", async () => {

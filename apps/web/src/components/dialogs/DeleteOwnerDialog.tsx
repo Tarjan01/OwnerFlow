@@ -28,6 +28,7 @@ export function DeleteOwnerDialog({
   onDelete,
   onLoadWorktreeStatus,
 }: DeleteOwnerDialogProps) {
+  const isSourceOwner = owner.worktreeOrigin === "source";
   const [worktreeMode, setWorktreeMode] = useState<"keep" | "remove">("keep");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmRemoval, setConfirmRemoval] = useState(false);
@@ -98,17 +99,20 @@ export function DeleteOwnerDialog({
     setClientDeleteOwnerId(createClientId("owner-delete"));
     setError(null);
     setSubmitting(false);
-    void loadWorktreeStatus();
+    if (!isSourceOwner) {
+      void loadWorktreeStatus();
+    }
     return () => {
       worktreeStatusRequestId.current += 1;
     };
-  }, [loadWorktreeStatus, open]);
+  }, [isSourceOwner, loadWorktreeStatus, open]);
 
   if (!open) {
     return null;
   }
 
   const removeDisabled =
+    !isSourceOwner &&
     worktreeMode === "remove" &&
     (!confirmRemoval ||
       checkingWorktreeStatus ||
@@ -119,7 +123,7 @@ export function DeleteOwnerDialog({
       setError("Confirm Owner deletion before continuing.");
       return;
     }
-    if (removeDisabled) {
+    if (!isSourceOwner && removeDisabled) {
       setError(
         worktreeStatusError ??
           "Confirm that uncommitted changes will be discarded.",
@@ -132,9 +136,11 @@ export function DeleteOwnerDialog({
     try {
       await onDelete({
         clientDeleteOwnerId,
-        worktreeMode,
-        ...(worktreeMode === "remove" ? { confirmRemoval: true } : {}),
-        ...(worktreeMode === "remove" && confirmDiscardChanges
+        worktreeMode: isSourceOwner ? "keep" : worktreeMode,
+        ...(!isSourceOwner && worktreeMode === "remove"
+          ? { confirmRemoval: true }
+          : {}),
+        ...(!isSourceOwner && worktreeMode === "remove" && confirmDiscardChanges
           ? { confirmDiscardChanges: true }
           : {}),
       });
@@ -161,34 +167,38 @@ export function DeleteOwnerDialog({
     >
       <div className="dialog__body">
         <p>
-          Delete {owner.name} from {project.name}. The source checkout is kept
-          unchanged.
+          Delete {owner.name} from {project.name}.{" "}
+          {isSourceOwner
+            ? "The project checkout and its changes will be kept."
+            : "The source checkout is kept unchanged."}
         </p>
-        <fieldset className="dialog__fieldset">
-          <legend>Worktree after deletion</legend>
-          <label className="dialog__radio">
-            <input
-              type="radio"
-              name="owner-delete-worktree-mode"
-              checked={worktreeMode === "keep"}
-              onChange={() => setWorktreeMode("keep")}
-              disabled={submitting}
-            />
-            <span>Retain worktree and branch for the next Owner</span>
-          </label>
-          <label className="dialog__radio">
-            <input
-              type="radio"
-              name="owner-delete-worktree-mode"
-              checked={worktreeMode === "remove"}
-              onChange={() => setWorktreeMode("remove")}
-              disabled={submitting}
-            />
-            <span>Remove managed worktree, retain branch</span>
-          </label>
-        </fieldset>
+        {!isSourceOwner ? (
+          <fieldset className="dialog__fieldset">
+            <legend>Worktree after deletion</legend>
+            <label className="dialog__radio">
+              <input
+                type="radio"
+                name="owner-delete-worktree-mode"
+                checked={worktreeMode === "keep"}
+                onChange={() => setWorktreeMode("keep")}
+                disabled={submitting}
+              />
+              <span>Retain worktree and branch for the next Owner</span>
+            </label>
+            <label className="dialog__radio">
+              <input
+                type="radio"
+                name="owner-delete-worktree-mode"
+                checked={worktreeMode === "remove"}
+                onChange={() => setWorktreeMode("remove")}
+                disabled={submitting}
+              />
+              <span>Remove managed worktree, retain branch</span>
+            </label>
+          </fieldset>
+        ) : null}
 
-        {worktreeMode === "remove" ? (
+        {!isSourceOwner && worktreeMode === "remove" ? (
           <label className="dialog__checkbox dialog__checkbox--destructive">
             <input
               type="checkbox"
@@ -200,10 +210,12 @@ export function DeleteOwnerDialog({
           </label>
         ) : null}
 
-        {worktreeMode === "remove" && checkingWorktreeStatus ? (
+        {!isSourceOwner &&
+        worktreeMode === "remove" &&
+        checkingWorktreeStatus ? (
           <small>Checking Owner worktree status…</small>
         ) : null}
-        {worktreeMode === "remove" && worktreeStatusError ? (
+        {!isSourceOwner && worktreeMode === "remove" && worktreeStatusError ? (
           <div className="dialog__error">
             <small role="alert">{worktreeStatusError}</small>
             <button
@@ -216,7 +228,7 @@ export function DeleteOwnerDialog({
             </button>
           </div>
         ) : null}
-        {worktreeMode === "remove" && isDirty ? (
+        {!isSourceOwner && worktreeMode === "remove" && isDirty ? (
           <label className="dialog__checkbox">
             <input
               type="checkbox"

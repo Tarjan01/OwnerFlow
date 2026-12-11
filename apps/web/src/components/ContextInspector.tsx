@@ -408,7 +408,9 @@ export function ContextInspector({
     target.kind === "owner" &&
     agent?.kind === "owner" &&
     project !== undefined &&
-    (project.gitStatus !== undefined || agent.worktreeStatus !== undefined);
+    (agent.worktreeOrigin === "source"
+      ? project.gitStatus !== undefined
+      : project.gitStatus !== undefined || agent.worktreeStatus !== undefined);
   const [tab, setTab] = useState<"git" | "context" | "diagnostics">(() =>
     hasGitStatus ? "git" : "context",
   );
@@ -568,7 +570,9 @@ export function ContextInspector({
             onClick={() => setTab(value)}
           >
             {value === "git"
-              ? "Git Status"
+              ? agent?.worktreeOrigin === "source"
+                ? "Changes"
+                : "Git Status"
               : value === "context"
                 ? "Context"
                 : "Diagnostics"}

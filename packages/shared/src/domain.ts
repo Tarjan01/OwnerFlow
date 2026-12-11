@@ -30,7 +30,7 @@ export type AgentKind = "owner" | "worker";
 export type WorkerWorkspaceAccess = "read-only" | "workspace-write";
 export type GitCheckoutAvailability = "available" | "missing" | "unavailable";
 
-export type OwnerWorktreeOrigin = "created" | "adopted";
+export type OwnerWorktreeOrigin = "created" | "adopted" | "source";
 
 export interface RetainedWorktree {
   worktreePath: string;

@@ -14,6 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import type {
   GitCheckoutStatus,
   MergeOwnerToDefaultBranchResponse,
+  OwnerCheckoutChangesResponse,
   OwnerDiffPreviewResponse,
   RepositoryInspectionResponse,
 } from "@ownerflow/shared";
@@ -44,18 +45,23 @@ async function runGit(
   maxBuffer = 1024 * 1024,
   acceptedExitCode?: number,
   env?: NodeJS.ProcessEnv,
-): Promise<{ stdout: string; stderr: string }> {
+  noOptionalLocks = false,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   try {
+    const commandEnv = noOptionalLocks
+      ? { ...(env ?? process.env), GIT_OPTIONAL_LOCKS: "0" }
+      : env;
     const result = await execFileAsync("git", args, {
       cwd,
       encoding: "utf8",
       maxBuffer,
-      ...(env ? { env } : {}),
+      ...(commandEnv ? { env: commandEnv } : {}),
     });
 
     return {
       stdout: result.stdout as string,
       stderr: result.stderr as string,
+      exitCode: 0,
     };
   } catch (error) {
     if (error instanceof Error) {
@@ -72,7 +78,7 @@ async function runGit(
         acceptedExitCode !== undefined &&
         execError.code === acceptedExitCode
       ) {
-        return { stdout, stderr };
+        return { stdout, stderr, exitCode: acceptedExitCode };
       }
 
       throw new GitError(error.message, stderr);
@@ -178,6 +184,37 @@ async function readOptionalGitValue(
   }
 }
 
+async function readOptionalCommitHead(
+  repoPath: string,
+): Promise<string | null> {
+  const args = ["-C", repoPath, "rev-parse", "--verify", "HEAD^{commit}"];
+  try {
+    return (await runGit(args, repoPath)).stdout.trim() || null;
+  } catch (error) {
+    if (!(error instanceof GitError)) {
+      throw error;
+    }
+    const symbolicHead = await readOptionalGitValue(
+      ["-C", repoPath, "symbolic-ref", "--quiet", "HEAD"],
+      repoPath,
+    );
+    if (!symbolicHead?.startsWith("refs/heads/")) {
+      throw error;
+    }
+    await runGit(["-C", repoPath, "check-ref-format", symbolicHead], repoPath);
+    const branchHead = await runGit(
+      ["-C", repoPath, "show-ref", "--verify", "--quiet", symbolicHead],
+      repoPath,
+      undefined,
+      1,
+    );
+    if (branchHead.exitCode === 1) {
+      return null;
+    }
+    throw error;
+  }
+}
+
 function normalizeGitPath(base: string, value: string): string {
   return value ? resolve(base, value) : base;
 }
@@ -275,9 +312,29 @@ async function runDiffGit(
   cwd: string,
   acceptedExitCode?: number,
   maxBuffer = MAX_DIFF_BYTES,
+  options: {
+    noOptionalLocks?: boolean;
+    requirePatchForAcceptedExit?: boolean;
+  } = {},
 ): Promise<string> {
   try {
-    return (await runGit(args, cwd, maxBuffer, acceptedExitCode)).stdout;
+    const result = await runGit(
+      args,
+      cwd,
+      maxBuffer,
+      acceptedExitCode,
+      undefined,
+      options.noOptionalLocks,
+    );
+    if (
+      options.requirePatchForAcceptedExit &&
+      result.exitCode === acceptedExitCode &&
+      !result.stdout &&
+      result.stderr.trim()
+    ) {
+      throw new GitError(result.stderr.trim(), result.stderr);
+    }
+    return result.stdout;
   } catch (error) {
     if (
       error instanceof GitError &&
@@ -1591,9 +1648,43 @@ export async function readGitCheckoutStatus(
   }
 }
 
+export async function readProjectSourceCheckoutStatus(
+  repoRoot: string,
+  gitCommonDir: string,
+  checkoutPath = repoRoot,
+): Promise<GitCheckoutStatus> {
+  const path = resolve(checkoutPath.trim());
+  try {
+    if (path !== resolve(repoRoot)) {
+      throw new GitError("Source Owner path is not the imported checkout");
+    }
+    const inspection = await inspectProjectSource(repoRoot, gitCommonDir);
+    return {
+      path,
+      availability: "available",
+      branch: inspection.currentBranch,
+      currentHead: inspection.currentHead,
+      shortHead: inspection.shortHead,
+      clean: inspection.clean,
+      changedPaths: inspection.dirtyPaths,
+    };
+  } catch (error) {
+    return {
+      path,
+      availability: isMissingPathError(error) ? "missing" : "unavailable",
+      branch: null,
+      currentHead: null,
+      shortHead: null,
+      clean: null,
+      changedPaths: [],
+    };
+  }
+}
+
 export async function inspectRepository(
   repoPath: string,
   includeIgnoredSubmoduleChanges = false,
+  noOptionalLocks = false,
 ): Promise<RepositoryInspectionResponse> {
   const absoluteInput = resolve(repoPath.trim());
 
@@ -1629,14 +1720,22 @@ export async function inspectRepository(
       canonicalRoot,
     )
   ).stdout.trim();
-  const currentHead = await readOptionalGitValue(
-    ["-C", canonicalRoot, "rev-parse", "HEAD"],
-    canonicalRoot,
-  );
-  const shortHead = await readOptionalGitValue(
-    ["-C", canonicalRoot, "rev-parse", "--short", "HEAD"],
-    canonicalRoot,
-  );
+  const currentHead = await readOptionalCommitHead(canonicalRoot);
+  const shortHead = currentHead
+    ? (
+        await runGit(
+          [
+            "-C",
+            canonicalRoot,
+            "rev-parse",
+            "--verify",
+            "--short",
+            currentHead + "^{commit}",
+          ],
+          canonicalRoot,
+        )
+      ).stdout.trim() || null
+    : null;
   const currentBranchRef = await readOptionalGitValue(
     ["-C", canonicalRoot, "symbolic-ref", "--quiet", "HEAD"],
     canonicalRoot,
@@ -1658,6 +1757,10 @@ export async function inspectRepository(
       ...(includeIgnoredSubmoduleChanges ? ["--ignore-submodules=none"] : []),
     ],
     canonicalRoot,
+    undefined,
+    undefined,
+    undefined,
+    noOptionalLocks,
   );
 
   const dirtyPaths = [
@@ -1708,11 +1811,11 @@ export async function inspectManagedWorktree(
   return inspection;
 }
 
-async function assertRepositoryIdentity(
+export async function inspectProjectSource(
   repoRoot: string,
   gitCommonDir: string,
-): Promise<void> {
-  const inspection = await inspectRepository(repoRoot);
+): Promise<RepositoryInspectionResponse> {
+  const inspection = await inspectRepository(repoRoot, false, true);
   if (
     resolve(inspection.canonicalRoot) !== resolve(repoRoot) ||
     resolve(inspection.commonDir) !== resolve(gitCommonDir)
@@ -1721,6 +1824,14 @@ async function assertRepositoryIdentity(
       "Source checkout no longer belongs to the imported repository",
     );
   }
+  return inspection;
+}
+
+async function assertRepositoryIdentity(
+  repoRoot: string,
+  gitCommonDir: string,
+): Promise<void> {
+  await inspectProjectSource(repoRoot, gitCommonDir);
 }
 
 async function localBranchHead(
@@ -1995,6 +2106,114 @@ export async function readOwnerDiffPreview(
     mergeReady: blockedReason === undefined,
     ...(blockedReason ? { blockedReason } : {}),
     diff,
+  };
+}
+
+export async function readOwnerCheckoutChanges(options: {
+  repoRoot: string;
+  gitCommonDir: string;
+  ownerCheckoutPath: string;
+  baselineHead: string | null;
+}): Promise<OwnerCheckoutChangesResponse> {
+  if (resolve(options.ownerCheckoutPath) !== resolve(options.repoRoot)) {
+    throw new GitError("Source Owner path is not the imported checkout");
+  }
+  const source = await inspectProjectSource(
+    options.repoRoot,
+    options.gitCommonDir,
+  );
+  const emptyTree = (
+    await runGit(
+      ["-C", options.repoRoot, "hash-object", "-t", "tree", "/dev/null"],
+      options.repoRoot,
+    )
+  ).stdout.trim();
+  const baselineHead = options.baselineHead;
+  const currentHead = source.currentHead;
+  const fromHead = baselineHead ?? emptyTree;
+  const toHead = currentHead ?? emptyTree;
+  const parts: string[] = [];
+  let diffBytes = 0;
+
+  const appendPatch = async (
+    heading: string,
+    args: string[],
+    acceptedExitCode?: number,
+  ): Promise<boolean> => {
+    const headingBytes = Buffer.byteLength(heading, "utf8");
+    const patch = await runDiffGit(
+      args,
+      options.repoRoot,
+      acceptedExitCode,
+      Math.max(1, MAX_DIFF_BYTES - diffBytes - headingBytes),
+      {
+        noOptionalLocks: true,
+        requirePatchForAcceptedExit: acceptedExitCode === 1,
+      },
+    );
+    if (!patch) return false;
+    diffBytes = appendDiffLayer(parts, heading, patch, diffBytes);
+    return true;
+  };
+
+  await appendPatch(
+    "=== Committed: creation " +
+      (baselineHead ?? "empty") +
+      " -> current " +
+      (currentHead ?? "empty") +
+      " ===\n",
+    ["diff", "--no-ext-diff", "--binary", fromHead, toHead, "--"],
+  );
+
+  const currentTree = currentHead ?? emptyTree;
+  await appendPatch(
+    (parts.length ? "\n" : "") + "=== Staged: current HEAD -> index ===\n",
+    ["diff", "--no-ext-diff", "--binary", "--cached", currentTree, "--"],
+  );
+  await appendPatch(
+    (parts.length ? "\n" : "") + "=== Unstaged: index -> checkout ===\n",
+    [
+      "-c",
+      "diff.autoRefreshIndex=false",
+      "diff",
+      "--no-ext-diff",
+      "--binary",
+      "--",
+    ],
+  );
+
+  const untrackedPaths = (
+    await runDiffGit(
+      ["ls-files", "--others", "--exclude-standard", "-z"],
+      options.repoRoot,
+      undefined,
+      Math.max(1, MAX_DIFF_BYTES - diffBytes),
+      { noOptionalLocks: true },
+    )
+  )
+    .split("\0")
+    .filter(Boolean);
+  let untrackedHeadingAdded = false;
+  for (const path of untrackedPaths) {
+    const diffPath = path === "-" ? "./-" : path;
+    const heading = untrackedHeadingAdded
+      ? ""
+      : (parts.length ? "\n" : "") + "=== Untracked files ===\n";
+    if (
+      await appendPatch(
+        heading,
+        ["diff", "--no-index", "--binary", "--", "/dev/null", diffPath],
+        1,
+      )
+    ) {
+      untrackedHeadingAdded = true;
+    }
+  }
+
+  return {
+    baselineHead,
+    currentHead,
+    diff: parts.join(""),
   };
 }
 

@@ -89,7 +89,7 @@ export function createWorkerAgent(
         id: string;
         branch?: string;
         worktreePath?: string;
-        worktreeOrigin?: "created" | "adopted";
+        worktreeOrigin?: Agent["worktreeOrigin"];
       }
     | undefined,
   status: Agent["status"] = "Idle",

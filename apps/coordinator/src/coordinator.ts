@@ -30,6 +30,7 @@ import type {
   GitCheckoutStatus,
   MergeOwnerToDefaultBranchRequest,
   MergeOwnerToDefaultBranchResponse,
+  OwnerCheckoutChangesResponse,
   OwnerDiffPreviewResponse,
   ImportProjectRequest,
   ImportProjectResponse,
@@ -117,10 +118,12 @@ import { getConfigProjects } from "./app-server/config";
 import {
   GitError,
   inspectManagedWorktree,
+  inspectProjectSource,
   inspectRepository,
   ensureOwnerFlowLocalExclude,
   listLocalBranches,
   mergeOwnerToSource,
+  readOwnerCheckoutChanges,
   readOwnerDiffPreview,
   readGitCheckoutStatus,
   removeManagedWorktree,
@@ -891,6 +894,7 @@ export class Coordinator {
               prompt: owner.prompt,
               worktreePath: owner.worktreePath,
               worktreeOrigin: owner.worktreeOrigin,
+              sourceBaselineHead: owner.sourceBaselineHead,
             }
           : undefined;
       },
@@ -1053,6 +1057,7 @@ export class Coordinator {
           persistedOwner: {
             threadId: persistedOwner.threadId,
             worktreePath: persistedOwner.worktreePath,
+            worktreeOrigin: persistedOwner.worktreeOrigin,
           },
           repoRoot: persistedProject.repoRoot,
           gitCommonDir: persistedProject.gitCommonDir,
@@ -6940,15 +6945,10 @@ export class Coordinator {
         throw new Error("Project operation is already in progress");
       }
 
-      const inspection = await inspectRepository(project.repoPath);
-      if (
-        !sameCanonicalRoot(inspection.canonicalRoot, project.repoPath) ||
-        !sameCanonicalRoot(inspection.commonDir, project.gitCommonDir ?? "")
-      ) {
-        throw new Error(
-          "Source checkout no longer belongs to the imported repository",
-        );
-      }
+      const inspection = await inspectProjectSource(
+        project.repoPath,
+        project.gitCommonDir ?? "",
+      );
       const defaultBranch =
         persistedProject.defaultBranch ?? inspection.currentBranch;
       if (!defaultBranch) {
@@ -6964,7 +6964,19 @@ export class Coordinator {
         inspection.clean &&
         inspection.currentHead === null &&
         inspection.currentBranch === defaultBranch;
-      if (!branches.includes(defaultBranch) && !cleanUnbornDefault) {
+      const sourceOwnerUnbornDefault =
+        inspection.currentHead === null &&
+        inspection.currentBranch === defaultBranch &&
+        persistedProject.owners.some(
+          (owner) =>
+            owner.worktreeOrigin === "source" &&
+            resolve(owner.worktreePath) === resolve(project.repoPath),
+        );
+      if (
+        !branches.includes(defaultBranch) &&
+        !cleanUnbornDefault &&
+        !sourceOwnerUnbornDefault
+      ) {
         throw new Error(
           "Saved default branch " +
             defaultBranch +
@@ -7158,6 +7170,11 @@ export class Coordinator {
     this.assertRuntimeAcceptingRequests();
     const project = findProjectById(this.state.projects, projectId);
     const owner = project?.agents.find((agent) => agent.id === ownerId);
+    if (owner?.kind === "owner" && owner.worktreeOrigin === "source") {
+      throw new GitError(
+        "Source checkout Owners do not use managed diff review",
+      );
+    }
     if (!project || !project.gitCommonDir || !project.defaultBranch) {
       throw new Error("Project default branch is not initialized");
     }
@@ -7206,12 +7223,54 @@ export class Coordinator {
     return { ...preview, reviewId };
   }
 
+  async getOwnerCheckoutChanges(
+    projectId: string,
+    ownerId: string,
+  ): Promise<OwnerCheckoutChangesResponse> {
+    this.assertRuntimeAcceptingRequests();
+    const project = findProjectById(this.state.projects, projectId);
+    const owner = project?.agents.find((agent) => agent.id === ownerId);
+    const persisted = this.findPersistedOwnerById(ownerId);
+    if (
+      !project ||
+      !project.gitCommonDir ||
+      !owner ||
+      owner.kind !== "owner" ||
+      owner.worktreeOrigin !== "source" ||
+      !owner.worktreePath ||
+      !persisted ||
+      persisted.project.id !== projectId ||
+      persisted.owner.worktreeOrigin !== "source" ||
+      resolve(persisted.owner.worktreePath) !== resolve(project.repoPath) ||
+      persisted.owner.sourceBaselineHead === undefined
+    ) {
+      throw new GitError("Source Owner checkout is unavailable");
+    }
+
+    return readOwnerCheckoutChanges({
+      repoRoot: project.repoPath,
+      gitCommonDir: project.gitCommonDir,
+      ownerCheckoutPath: owner.worktreePath,
+      baselineHead: persisted.owner.sourceBaselineHead,
+    });
+  }
+
   async mergeOwnerToDefaultBranch(
     projectId: string,
     ownerId: string,
     request: MergeOwnerToDefaultBranchRequest,
   ): Promise<MergeOwnerToDefaultBranchResponse> {
     this.assertRuntimeAcceptingRequests();
+    const requestedOwner = findProjectById(
+      this.state.projects,
+      projectId,
+    )?.agents.find((agent) => agent.id === ownerId);
+    if (
+      requestedOwner?.kind === "owner" &&
+      requestedOwner.worktreeOrigin === "source"
+    ) {
+      throw new GitError("Source checkout Owners cannot be merged");
+    }
     this.assertProjectLifecycleAllowsMutation(projectId);
     const review = this.ownerDiffReviewsById.get(request.reviewId);
     const reviewKey = this.ownerDiffReviewKey(projectId, ownerId);
@@ -7530,7 +7589,7 @@ export class Coordinator {
   private updateStateAfterOwnerDetach(
     projectId: string,
     ownerId: string,
-    retainedWorktree: PersistedRetainedWorktreeV1,
+    retainedWorktree?: PersistedRetainedWorktreeV1,
   ): void {
     const project = findProjectById(this.state.projects, projectId);
     if (!project) {
@@ -7617,7 +7676,7 @@ export class Coordinator {
     projectId: string,
     ownerId: string,
     ownerWorktreePath: string,
-    retainedWorktree: PersistedRetainedWorktreeV1,
+    retainedWorktree: PersistedRetainedWorktreeV1 | undefined,
     deletion: PersistedOwnerDeletionV1,
   ): Promise<void> {
     await this.persistStateUpdate((state) =>

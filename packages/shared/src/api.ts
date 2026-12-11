@@ -268,6 +268,12 @@ export interface OwnerDiffPreviewResponse {
   diff: string;
 }
 
+export interface OwnerCheckoutChangesResponse {
+  baselineHead: string | null;
+  currentHead: string | null;
+  diff: string;
+}
+
 export interface MergeOwnerToDefaultBranchRequest {
   reviewId: string;
   targetBranch: string;
@@ -329,7 +335,10 @@ export interface CreateOwnerRequest {
   presetId?: string;
   name: string;
   prompt: string;
-  worktree: { kind: "new" } | { kind: "retained"; worktreePath: string };
+  worktree:
+    | { kind: "new" }
+    | { kind: "retained"; worktreePath: string }
+    | { kind: "source" };
 }
 
 export interface CreateOwnerResponse {

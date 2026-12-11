@@ -83,14 +83,16 @@ shared or persistent logs without reviewing the resulting data.
   FlowMemory tree. Selecting a memory document opens a preview drawer or
   bottom sheet without replacing the conversation; Markdown bodies load only
   when selected.
-- One live Owner can be created per live project. Owner provisioning creates one
-  managed worktree, one branch, one persistent App Server thread, and one
-  direct conversation.
+- Creating an Owner starts a persistent App Server thread and conversation in a
+  new managed worktree, a retained worktree, or the project checkout. Owners
+  using the same project checkout share its files and Git state. Their Changes
+  view uses the HEAD captured at creation and includes edits already present at
+  that point.
 - A live Owner can create live Workers through MCP using the current Worker
   preset catalog managed in System Settings. The four shipped profiles are
   initial seed records; names, prompts, model/effort choices, and workspace
   access come from the current catalog. Each Worker gets its own persistent
-  App Server thread and uses the Owner worktree with its configured
+  App Server thread and uses the Owner's working directory with its configured
   read-only/workspace-write permission. Workspace-write Workers may run in
   parallel and share that worktree. Coordinator projects Worker status from
   App Server thread and turn events. After a matching `turn/completed`, it
@@ -128,9 +130,9 @@ shared or persistent logs without reviewing the resulting data.
   existing interruption and recovery flow.
 - A live Owner can be explicitly deleted without deleting the project or source
   checkout. The default path deletes the Owner and child Worker App Server
-  threads, retains the managed worktree and branch for the next Owner to adopt,
-  and rejects deletion while either has an active turn; worktree removal is a
-  separate confirmed action.
+  threads and rejects deletion while either has an active turn. For managed
+  Owners, deletion retains the worktree and branch for the next Owner to adopt
+  by default. Worktree removal is a separate confirmed action.
 - An Owner can request App Server context compaction while idle. The request
   remains pending until the App Server reports both the completed compaction
   item and its terminal turn state; existing timeline items remain visible and
@@ -210,7 +212,6 @@ shared or persistent logs without reviewing the resulting data.
 
 ## Current limits
 
-- One live Owner per project.
 - One retained worktree per project is supported for automatic adoption; a
   missing, unavailable, or multiple active retained-worktree record blocks
   creation until it is repaired or cleaned up. Records for worktrees removed
@@ -223,9 +224,9 @@ shared or persistent logs without reviewing the resulting data.
   files if the source checkout is not on that branch. Temporary sessions do
   not receive Project Memory tools.
 - No live Owner group chat, no multi-Owner integration, and no configurable
-  workflow state machine. Owner changes require an explicit frontend Diff
-  review and Merge; branch deletion, retries, and temporary integration
-  worktrees are not part of the current flow.
+  workflow state machine. Changes on a managed Owner branch require an explicit
+  frontend Diff review and Merge. Branch deletion, retries, and temporary
+  integration worktrees are outside this flow.
 - Temporary permission enforcement uses the installed App Server sandbox and
   network policy. Because this provider has no independent local-read root or
   built-in-tool allowlist, temporary-session creation rejects local-read-off

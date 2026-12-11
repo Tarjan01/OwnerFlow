@@ -11,6 +11,7 @@ import {
   GitError,
   inspectManagedWorktree,
   readGitCheckoutStatus,
+  readProjectSourceCheckoutStatus,
 } from "../git/repository";
 import {
   discoverProjectMemory,
@@ -85,10 +86,21 @@ export class ProjectGitMemoryController {
     }
 
     const [gitStatus, ...worktreeStatuses] = await Promise.all([
-      readGitCheckoutStatus(project.repoPath),
+      project.gitCommonDir
+        ? readProjectSourceCheckoutStatus(
+            project.repoPath,
+            project.gitCommonDir,
+          )
+        : readGitCheckoutStatus(project.repoPath),
       ...project.agents.map((agent) =>
         agent.worktreePath
-          ? readGitCheckoutStatus(agent.worktreePath)
+          ? agent.worktreeOrigin === "source"
+            ? readProjectSourceCheckoutStatus(
+                project.repoPath,
+                project.gitCommonDir ?? "",
+                agent.worktreePath,
+              )
+            : readGitCheckoutStatus(agent.worktreePath)
           : Promise.resolve<GitCheckoutStatus | undefined>(undefined),
       ),
     ]);
@@ -128,6 +140,14 @@ export class ProjectGitMemoryController {
     );
     if (!project || !owner?.worktreePath || !project.gitCommonDir) {
       throw new Error("Owner worktree is unavailable for deletion");
+    }
+
+    if (owner.worktreeOrigin === "source") {
+      return readProjectSourceCheckoutStatus(
+        project.repoPath,
+        project.gitCommonDir,
+        owner.worktreePath,
+      );
     }
 
     const status = await readGitCheckoutStatus(owner.worktreePath);

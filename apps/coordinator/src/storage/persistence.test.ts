@@ -98,6 +98,39 @@ describe("persistence", () => {
     await expect(readPersistedState()).resolves.toEqual(legacyState);
   });
 
+  test("round-trips the source Owner origin and unborn baseline", async () => {
+    const state: PersistedStateV1 = {
+      version: 1,
+      projects: [
+        {
+          id: "project-source",
+          name: "Source Project",
+          repoRoot: "/work/source",
+          gitCommonDir: "/work/source/.git",
+          importedAt: "2026-12-12T00:00:00.000Z",
+          trust: "trusted",
+          owners: [
+            {
+              id: "owner-source",
+              clientCreateOwnerId: "create-source",
+              name: "Source Owner",
+              prompt: "prompt",
+              branch: "main",
+              worktreePath: "/work/source",
+              threadId: "thread-source",
+              worktreeOrigin: "source",
+              sourceBaselineHead: null,
+            },
+          ],
+        },
+      ],
+    };
+
+    await writePersistedState(state);
+
+    await expect(readPersistedState()).resolves.toEqual(state);
+  });
+
   test("rejects invalid persisted Worker context settings", async () => {
     await writeFile(
       getStateFilePath(),

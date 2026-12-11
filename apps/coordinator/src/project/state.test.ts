@@ -72,6 +72,40 @@ test("hydrates multiple Owners and keeps each Worker under its persisted Owner I
   ).toEqual(["owner-a", "owner-b"]);
 });
 
+test("hydrates source checkout origin and path for Owners and their Workers", () => {
+  const directOwner: PersistedOwnerV1 = {
+    ...owner("owner-source", ""),
+    worktreePath: "/work/project",
+    worktreeOrigin: "source",
+    sourceBaselineHead: null,
+  };
+  const persisted: PersistedProjectV1 = {
+    id: "project-source",
+    name: "Project",
+    repoRoot: "/work/project",
+    gitCommonDir: "/work/project/.git",
+    importedAt: "2026-11-21T00:00:00.000Z",
+    trust: "trusted",
+    owners: [directOwner],
+    workers: [worker("worker-source", directOwner.id)],
+  };
+
+  const project = createLiveProjectSkeleton(persisted);
+
+  expect(
+    project.agents.find((agent) => agent.id === directOwner.id),
+  ).toMatchObject({
+    worktreeOrigin: "source",
+    worktreePath: "/work/project",
+  });
+  expect(
+    project.agents.find((agent) => agent.id === "worker-source"),
+  ).toMatchObject({
+    worktreeOrigin: "source",
+    worktreePath: "/work/project",
+  });
+});
+
 test("hydrates a persisted project default branch", () => {
   const persisted: PersistedProjectV1 = {
     id: "project-default-branch",

@@ -13,6 +13,7 @@ import type {
 import { AppServerRequestError } from "../app-server/client";
 import type { CoordinatorLogRecord } from "../diagnostics/logger";
 import type { ProjectOperationHandle } from "../project/lifecycle";
+import { GitError } from "../git/repository";
 import { sameDeleteOwnerRequest } from "../support/identity";
 
 export interface OwnerDeletionDeferredPromise<T> {
@@ -23,7 +24,10 @@ export interface OwnerDeletionDeferredPromise<T> {
 
 interface OwnerDeletionSnapshot {
   projectId: string;
-  persistedOwner: Pick<PersistedOwnerV1, "threadId" | "worktreePath">;
+  persistedOwner: Pick<
+    PersistedOwnerV1,
+    "threadId" | "worktreePath" | "worktreeOrigin"
+  >;
   repoRoot: string;
   gitCommonDir: string;
   childWorkers: Array<Pick<PersistedWorkerV1, "id" | "ownerId" | "threadId">>;
@@ -79,7 +83,7 @@ export interface OwnerDeletionControllerHost {
     projectId: string;
     ownerId: string;
     ownerWorktreePath: string;
-    retainedWorktree: PersistedRetainedWorktreeV1;
+    retainedWorktree?: PersistedRetainedWorktreeV1;
     deletion: PersistedOwnerDeletionV1;
   }): Promise<void>;
   removeOwnerTemporaryDocuments(
@@ -89,7 +93,7 @@ export interface OwnerDeletionControllerHost {
   publishOwnerDetach(input: {
     projectId: string;
     ownerId: string;
-    retainedWorktree: PersistedRetainedWorktreeV1;
+    retainedWorktree?: PersistedRetainedWorktreeV1;
   }): void;
   removeWorkerRecordsForOwner(projectId: string, ownerId: string): void;
   persistOwnerWorktreeRemoved(input: {
@@ -253,8 +257,18 @@ export class OwnerDeletionController {
       );
     }
     this.host.assertOwnerMutationAvailable(ownerId);
-    if (!owner.threadId || !owner.worktreePath || !owner.branch) {
+    if (
+      !owner.threadId ||
+      !owner.worktreePath ||
+      (owner.worktreeOrigin !== "source" && !owner.branch)
+    ) {
       throw new Error("Owner lifecycle metadata is incomplete");
+    }
+    if (
+      owner.worktreeOrigin === "source" &&
+      request.worktreeMode === "remove"
+    ) {
+      throw new GitError("The project checkout cannot be removed");
     }
 
     const deferred = this.host.createDeferredPromise<DeleteOwnerResponse>();
@@ -377,6 +391,13 @@ export class OwnerDeletionController {
       snapshot;
     this.host.assertProjectLifecycleAllowsMutation(projectId);
 
+    if (
+      persistedOwner.worktreeOrigin === "source" &&
+      request.worktreeMode === "remove"
+    ) {
+      throw new GitError("The project checkout cannot be removed");
+    }
+
     if (request.worktreeMode === "remove") {
       const worktreeStatus = await this.host.readGitCheckoutStatus(
         persistedOwner.worktreePath,
@@ -445,13 +466,17 @@ export class OwnerDeletionController {
       projectId,
       ownerId,
       ownerWorktreePath: persistedOwner.worktreePath,
-      retainedWorktree,
+      ...(persistedOwner.worktreeOrigin === "source"
+        ? {}
+        : { retainedWorktree }),
       deletion: initialDeletion,
     });
     this.host.publishOwnerDetach({
       projectId,
       ownerId,
-      retainedWorktree,
+      ...(persistedOwner.worktreeOrigin === "source"
+        ? {}
+        : { retainedWorktree }),
     });
     this.host.removeWorkerRecordsForOwner(projectId, ownerId);
 

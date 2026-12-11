@@ -1,10 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  fetchOwnerCheckoutChanges,
   fetchOwnerDiffPreview,
   mergeOwnerToDefaultBranch,
 } from "../../coordinator";
-import type { Agent, OwnerDiffPreviewResponse, Project } from "../../domain";
+import type {
+  Agent,
+  OwnerCheckoutChangesResponse,
+  OwnerDiffPreviewResponse,
+  Project,
+} from "../../domain";
 import { parseUnifiedDiff } from "./unifiedDiff";
+
+type OwnerDiffReviewResponse =
+  OwnerDiffPreviewResponse | OwnerCheckoutChangesResponse;
 
 export interface DiffReviewTarget {
   projectId: string;
@@ -21,6 +30,7 @@ function checkoutStateKey(
   return JSON.stringify([
     project?.id,
     project?.defaultBranch,
+    agent?.worktreeOrigin,
     project?.gitStatus?.path,
     project?.gitStatus?.availability,
     project?.gitStatus?.branch,
@@ -53,7 +63,7 @@ export function OwnerDiffReviewPanel({
   agent?: Agent;
   onProjectRefresh?: () => Promise<void> | void;
 }) {
-  const [preview, setPreview] = useState<OwnerDiffPreviewResponse | null>(null);
+  const [preview, setPreview] = useState<OwnerDiffReviewResponse | null>(null);
   const [previewStateKey, setPreviewStateKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -68,6 +78,7 @@ export function OwnerDiffReviewPanel({
   stateKeyRef.current = stateKey;
   const previousStateKey = useRef(stateKey);
   const targetAvailable = Boolean(project && agent?.kind === "owner");
+  const isSourceCheckout = agent?.worktreeOrigin === "source";
 
   const requestPreview = useCallback(async () => {
     if (!targetAvailable) {
@@ -84,10 +95,9 @@ export function OwnerDiffReviewPanel({
     setMergeError(null);
     setMergeMessage(null);
     try {
-      const result = await fetchOwnerDiffPreview(
-        target.projectId,
-        target.ownerId,
-      );
+      const result = isSourceCheckout
+        ? await fetchOwnerCheckoutChanges(target.projectId, target.ownerId)
+        : await fetchOwnerDiffPreview(target.projectId, target.ownerId);
       if (
         requestGeneration.current === generation &&
         stateKeyRef.current === requestedStateKey
@@ -100,7 +110,14 @@ export function OwnerDiffReviewPanel({
         requestGeneration.current === generation &&
         stateKeyRef.current === requestedStateKey
       ) {
-        setError(errorMessage(requestError, "Owner diff unavailable"));
+        setError(
+          errorMessage(
+            requestError,
+            isSourceCheckout
+              ? "Project checkout changes unavailable"
+              : "Owner diff unavailable",
+          ),
+        );
       }
     } finally {
       if (
@@ -110,7 +127,7 @@ export function OwnerDiffReviewPanel({
         setLoading(false);
       }
     }
-  }, [target.ownerId, target.projectId, targetAvailable]);
+  }, [isSourceCheckout, target.ownerId, target.projectId, targetAvailable]);
 
   useEffect(() => {
     void requestPreview();
@@ -131,10 +148,12 @@ export function OwnerDiffReviewPanel({
     setLoading(false);
     if (!mergePendingRef.current) {
       setError(
-        "Checkout state changed. Refresh the Diff before reviewing or merging.",
+        isSourceCheckout
+          ? "Checkout state changed. Refresh Changes before reviewing."
+          : "Checkout state changed. Refresh the Diff before reviewing or merging.",
       );
     }
-  }, [stateKey]);
+  }, [isSourceCheckout, stateKey]);
 
   const parsedDiff = useMemo(() => {
     if (!preview || previewStateKey !== stateKey) {
@@ -146,28 +165,46 @@ export function OwnerDiffReviewPanel({
       return {
         files: [],
         error:
-          "This Diff could not be displayed: " +
+          (isSourceCheckout
+            ? "These Changes could not be displayed: "
+            : "This Diff could not be displayed: ") +
           errorMessage(parseError, "unsupported patch format"),
       };
     }
-  }, [preview, previewStateKey, stateKey]);
+  }, [isSourceCheckout, preview, previewStateKey, stateKey]);
   const selectedFile =
     parsedDiff.files.find((file) => file.id === selectedFileId) ??
     parsedDiff.files[0];
   const currentPreview = preview !== null && previewStateKey === stateKey;
+  const displayedPreview = currentPreview ? preview : null;
+  const displayedManagedPreview =
+    displayedPreview && "mergeReady" in displayedPreview
+      ? displayedPreview
+      : null;
+  const displayedCheckoutChanges =
+    displayedPreview && "baselineHead" in displayedPreview
+      ? displayedPreview
+      : null;
   const canMerge = Boolean(
     project &&
     agent?.kind === "owner" &&
-    currentPreview &&
-    preview?.mergeReady &&
-    preview.reviewId &&
+    !isSourceCheckout &&
+    displayedManagedPreview?.mergeReady &&
+    displayedManagedPreview.reviewId &&
     !parsedDiff.error &&
     !loading &&
     !mergePending,
   );
 
   const mergeReviewedDiff = async () => {
-    if (!canMerge || !preview || !project || !agent || agent.kind !== "owner") {
+    if (
+      !canMerge ||
+      !preview ||
+      !("mergeReady" in preview) ||
+      !project ||
+      !agent ||
+      agent.kind !== "owner"
+    ) {
       return;
     }
     setMergePending(true);
@@ -202,28 +239,52 @@ export function OwnerDiffReviewPanel({
 
   const displayProject = project?.name ?? "Unavailable project";
   const displayOwner = agent?.name ?? "Unavailable Owner";
-  const displayedPreview = currentPreview ? preview : null;
   const targetBranch =
-    displayedPreview?.targetBranch ?? project?.defaultBranch ?? "Unknown";
+    displayedManagedPreview?.targetBranch ??
+    project?.defaultBranch ??
+    "Unknown";
+  const baselineHead = displayedCheckoutChanges
+    ? (displayedCheckoutChanges.baselineHead ?? "No commits yet")
+    : "unavailable";
+  const currentHead =
+    displayedCheckoutChanges?.currentHead ??
+    (displayedCheckoutChanges
+      ? "No commits yet"
+      : (project?.gitStatus?.currentHead ?? "unavailable"));
 
   return (
-    <main className="owner-diff-review" aria-label="Diff Review">
+    <main
+      className="owner-diff-review"
+      aria-label={isSourceCheckout ? "Changes" : "Diff Review"}
+    >
       <header className="owner-diff-review__header">
         <div>
           <p className="owner-diff-review__eyebrow">
             {displayProject} · {displayOwner}
           </p>
-          <h1>Diff against {targetBranch}</h1>
-          <p className="owner-diff-review__heads">
-            Target{" "}
-            {displayedPreview?.targetHead ??
-              project?.gitStatus?.currentHead ??
-              "unavailable"}
-            {" · Owner "}
-            {displayedPreview?.ownerHead ??
-              agent?.worktreeStatus?.currentHead ??
-              "unavailable"}
-          </p>
+          {isSourceCheckout ? (
+            <>
+              <h1>Changes</h1>
+              <p className="owner-diff-review__heads">
+                Project checkout · Created at {baselineHead} · Current{" "}
+                {currentHead}
+              </p>
+            </>
+          ) : (
+            <>
+              <h1>Diff against {targetBranch}</h1>
+              <p className="owner-diff-review__heads">
+                Target{" "}
+                {displayedManagedPreview?.targetHead ??
+                  project?.gitStatus?.currentHead ??
+                  "unavailable"}
+                {" · Owner "}
+                {displayedManagedPreview?.ownerHead ??
+                  agent?.worktreeStatus?.currentHead ??
+                  "unavailable"}
+              </p>
+            </>
+          )}
         </div>
         <button
           type="button"
@@ -233,7 +294,11 @@ export function OwnerDiffReviewPanel({
           }
           onClick={() => void requestPreview()}
         >
-          {loading ? "Refreshing..." : "Refresh Diff"}
+          {loading
+            ? "Refreshing..."
+            : isSourceCheckout
+              ? "Refresh Changes"
+              : "Refresh Diff"}
         </button>
       </header>
 
@@ -244,7 +309,7 @@ export function OwnerDiffReviewPanel({
       ) : null}
       {loading ? (
         <p className="owner-diff-review__message" role="status">
-          Loading Diff...
+          {isSourceCheckout ? "Loading Changes..." : "Loading Diff..."}
         </p>
       ) : null}
       {error ? (
@@ -256,13 +321,19 @@ export function OwnerDiffReviewPanel({
         <>
           <p
             className="owner-diff-review__status"
-            data-ready={preview.mergeReady && Boolean(preview.reviewId)}
+            data-ready={Boolean(
+              displayedManagedPreview?.mergeReady &&
+              displayedManagedPreview.reviewId,
+            )}
             role="status"
           >
-            {preview.mergeReady && preview.reviewId
-              ? "Review ready: both checkouts are clean and the target is in Owner history."
-              : (preview.blockedReason ??
-                "Fetch a fresh clean preview before merging.")}
+            {isSourceCheckout
+              ? "Changes relative to the HEAD captured at Owner creation, including existing checkout changes."
+              : displayedManagedPreview?.mergeReady &&
+                  displayedManagedPreview.reviewId
+                ? "Review ready: both checkouts are clean and the target is in Owner history."
+                : (displayedManagedPreview?.blockedReason ??
+                  "Fetch a fresh clean preview before merging.")}
           </p>
           <div className="owner-diff-review__body">
             <aside
@@ -271,7 +342,7 @@ export function OwnerDiffReviewPanel({
             >
               <h2>Changed files ({parsedDiff.files.length})</h2>
               {parsedDiff.files.length === 0 ? (
-                <p>No differences.</p>
+                <p>{isSourceCheckout ? "No changes." : "No differences."}</p>
               ) : (
                 <ul>
                   {parsedDiff.files.map((file) => (
@@ -376,7 +447,9 @@ export function OwnerDiffReviewPanel({
                 </>
               ) : parsedDiff.files.length === 0 ? (
                 <p className="owner-diff-review__message">
-                  No file changes in this review.
+                  {isSourceCheckout
+                    ? "No changes in the project checkout."
+                    : "No file changes in this review."}
                 </p>
               ) : null}
             </section>
@@ -388,17 +461,17 @@ export function OwnerDiffReviewPanel({
           {parsedDiff.error}
         </p>
       ) : null}
-      {mergeMessage ? (
+      {!isSourceCheckout && mergeMessage ? (
         <p className="owner-diff-review__message" role="status">
           {mergeMessage}
         </p>
       ) : null}
-      {mergeError ? (
+      {!isSourceCheckout && mergeError ? (
         <p className="owner-diff-review__message" role="alert">
           {mergeError}
         </p>
       ) : null}
-      {currentPreview && preview ? (
+      {currentPreview && displayedManagedPreview ? (
         <footer className="owner-diff-review__footer">
           <button
             type="button"
@@ -406,7 +479,9 @@ export function OwnerDiffReviewPanel({
             disabled={!canMerge}
             onClick={() => void mergeReviewedDiff()}
           >
-            {mergePending ? "Merging..." : "Merge into " + preview.targetBranch}
+            {mergePending
+              ? "Merging..."
+              : "Merge into " + displayedManagedPreview.targetBranch}
           </button>
         </footer>
       ) : null}

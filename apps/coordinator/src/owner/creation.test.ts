@@ -12,6 +12,7 @@ import { join } from "node:path";
 import {
   addManagedWorktree,
   inspectManagedWorktree,
+  inspectProjectSource,
   inspectRepository,
 } from "../git/repository";
 import {
@@ -22,6 +23,7 @@ import {
 vi.mock("../git/repository", () => ({
   addManagedWorktree: vi.fn(async () => {}),
   inspectManagedWorktree: vi.fn(),
+  inspectProjectSource: vi.fn(),
   inspectRepository: vi.fn(),
   removeManagedWorktree: vi.fn(),
   GitError: class GitError extends Error {},
@@ -35,7 +37,7 @@ afterEach(async () => {
 });
 
 function sourceInspection(
-  currentHead: string,
+  currentHead: string | null,
   currentBranch = "main",
 ): RepositoryInspectionResponse {
   return {
@@ -44,7 +46,7 @@ function sourceInspection(
     commonDir: "/work/project/.git",
     currentBranch,
     currentHead,
-    shortHead: currentHead.slice(0, 7),
+    shortHead: currentHead?.slice(0, 7) ?? null,
     clean: true,
     dirtyPaths: [],
     isBare: false,
@@ -206,7 +208,10 @@ function createSetup(
 function createRequest(
   clientCreateOwnerId: string,
   name: string,
-  worktree: { kind: "new" } | { kind: "retained"; worktreePath: string },
+  worktree:
+    | { kind: "new" }
+    | { kind: "retained"; worktreePath: string }
+    | { kind: "source" },
 ) {
   return {
     clientCreateOwnerId,
@@ -216,6 +221,100 @@ function createRequest(
     worktree,
   };
 }
+
+test("creates and replays a source Owner at the imported checkout", async () => {
+  dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-source-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  vi.mocked(inspectProjectSource).mockResolvedValue(
+    sourceInspection("full-source-head-0123456789"),
+  );
+  const setup = createSetup();
+  const controller = new OwnerCreationController(setup.host);
+  const request = createRequest("create-source", "Source Owner", {
+    kind: "source",
+  });
+
+  const response = await controller.createOwner("project-a", request);
+  const replay = await controller.createOwner("project-a", request);
+
+  expect(response.owner).toMatchObject({
+    worktreeOrigin: "source",
+    worktreePath: "/work/project",
+    branch: "main",
+  });
+  expect(setup.persistedOwners[0]).toMatchObject({
+    worktreeOrigin: "source",
+    sourceBaselineHead: "full-source-head-0123456789",
+    worktreePath: "/work/project",
+  });
+  expect(setup.startThread).toHaveBeenCalledWith(
+    expect.objectContaining({ cwd: "/work/project" }),
+  );
+  expect(
+    vi.mocked(inspectProjectSource).mock.invocationCallOrder[0],
+  ).toBeLessThan(setup.startThread.mock.invocationCallOrder[0]!);
+  expect(addManagedWorktree).not.toHaveBeenCalled();
+  expect(inspectProjectSource).toHaveBeenCalledWith(
+    "/work/project",
+    "/work/project/.git",
+  );
+  expect(replay.owner.id).toBe(response.owner.id);
+  expect(setup.startThread).toHaveBeenCalledTimes(1);
+});
+
+test("persists a null baseline for a source Owner on an unborn checkout", async () => {
+  dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-source-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  vi.mocked(inspectProjectSource).mockResolvedValue(sourceInspection(null));
+  const setup = createSetup();
+  const controller = new OwnerCreationController(setup.host);
+
+  await controller.createOwner(
+    "project-a",
+    createRequest("create-unborn-source", "Source Owner", {
+      kind: "source",
+    }),
+  );
+
+  expect(setup.persistedOwners[0]).toMatchObject({
+    worktreeOrigin: "source",
+    sourceBaselineHead: null,
+  });
+});
+
+test("allows concurrent source Owner creation while preserving one shared path", async () => {
+  dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-source-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  vi.mocked(inspectProjectSource).mockResolvedValue(
+    sourceInspection("shared-source-head"),
+  );
+  const setup = createSetup();
+  setup.blockThreadStart();
+  const controller = new OwnerCreationController(setup.host);
+  const first = controller.createOwner(
+    "project-a",
+    createRequest("create-source-a", "Source Owner A", { kind: "source" }),
+  );
+  await setup.threadStartStarted;
+  const second = controller.createOwner(
+    "project-a",
+    createRequest("create-source-b", "Source Owner B", { kind: "source" }),
+  );
+
+  setup.releaseThreadStart();
+  const responses = await Promise.all([first, second]);
+
+  expect(new Set(responses.map((entry) => entry.owner.id)).size).toBe(2);
+  expect(responses.map((entry) => entry.owner.worktreePath)).toEqual([
+    "/work/project",
+    "/work/project",
+  ]);
+  expect(
+    setup.project.agents.filter((agent) => agent.kind === "owner"),
+  ).toHaveLength(2);
+  expect(setup.startThread).toHaveBeenCalledTimes(2);
+  expect(addManagedWorktree).not.toHaveBeenCalled();
+});
 
 test("creates an Owner from current source HEAD with empty static instructions", async () => {
   dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-"));

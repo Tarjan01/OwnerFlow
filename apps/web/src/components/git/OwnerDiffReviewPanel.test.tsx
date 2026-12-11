@@ -1,21 +1,32 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import * as coordinator from "../../coordinator";
-import type { Agent, OwnerDiffPreviewResponse, Project } from "../../domain";
+import type {
+  Agent,
+  OwnerCheckoutChangesResponse,
+  OwnerDiffPreviewResponse,
+  Project,
+} from "../../domain";
 import { OwnerDiffReviewPanel } from "./OwnerDiffReviewPanel";
 
 vi.mock("../../coordinator", () => ({
+  fetchOwnerCheckoutChanges: vi.fn(),
   fetchOwnerDiffPreview: vi.fn(),
   mergeOwnerToDefaultBranch: vi.fn(),
 }));
 
 const fetchOwnerDiffPreviewMock = vi.mocked(coordinator.fetchOwnerDiffPreview);
+const fetchOwnerCheckoutChangesMock = vi.mocked(
+  coordinator.fetchOwnerCheckoutChanges,
+);
 const mergeOwnerToDefaultBranchMock = vi.mocked(
   coordinator.mergeOwnerToDefaultBranch,
 );
@@ -91,6 +102,33 @@ function makePreview(
       "+after",
     ].join("\n"),
     ...overrides,
+  };
+}
+
+function makeCheckoutChanges(
+  overrides: Partial<OwnerCheckoutChangesResponse> = {},
+): OwnerCheckoutChangesResponse {
+  return {
+    baselineHead: "created-head",
+    currentHead: "current-head",
+    diff: [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "index 123..456 100644",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -4 +4 @@",
+      "-before",
+      "+after",
+    ].join("\n"),
+    ...overrides,
+  };
+}
+
+function makeSourceOwner(): Agent {
+  return {
+    ...makeOwner(),
+    worktreeOrigin: "source",
+    worktreePath: "/repo",
   };
 }
 
@@ -292,4 +330,154 @@ test("shows a display error and disables Merge for an unrepresentable patch", as
   expect(
     screen.getByRole("button", { name: "Merge into main" }),
   ).toBeDisabled();
+});
+
+test("renders and refreshes source checkout Changes without merge controls", async () => {
+  fetchOwnerCheckoutChangesMock
+    .mockResolvedValueOnce(makeCheckoutChanges())
+    .mockResolvedValueOnce(
+      makeCheckoutChanges({
+        currentHead: "refreshed-head",
+        diff: [
+          "diff --git a/src/app.ts b/src/app.ts",
+          "index 123..456 100644",
+          "--- a/src/app.ts",
+          "+++ b/src/app.ts",
+          "@@ -4 +4 @@",
+          "-before",
+          "+refreshed",
+        ].join("\n"),
+      }),
+    );
+  const user = userEvent.setup();
+  render(
+    <OwnerDiffReviewPanel
+      target={target}
+      project={makeProject()}
+      agent={makeSourceOwner()}
+    />,
+  );
+
+  const changes = await screen.findByRole("main", { name: "Changes" });
+  expect(changes).toHaveTextContent("Created at created-head");
+  expect(changes).toHaveTextContent("Current current-head");
+  expect(changes).toHaveTextContent("including existing checkout changes");
+  expect(changes).not.toHaveTextContent("Diff against");
+  expect(changes).not.toHaveTextContent("Owner ·");
+  expect(
+    within(changes).queryByRole("button", { name: /Merge/ }),
+  ).not.toBeInTheDocument();
+  expect(fetchOwnerCheckoutChangesMock).toHaveBeenCalledWith(
+    target.projectId,
+    target.ownerId,
+  );
+  const fileList = within(changes).getByRole("complementary", {
+    name: "Changed files",
+  });
+  await user.click(
+    within(fileList).getByRole("button", { name: /src\/app\.ts/ }),
+  );
+  expect(within(changes).getByText("after")).toBeInTheDocument();
+
+  await user.click(
+    within(changes).getByRole("button", { name: "Refresh Changes" }),
+  );
+  expect(await within(changes).findByText("refreshed")).toBeInTheDocument();
+  expect(changes).toHaveTextContent("Current refreshed-head");
+  expect(fetchOwnerCheckoutChangesMock).toHaveBeenCalledTimes(2);
+});
+
+test("ignores source changes from a previous Owner after a context switch", async () => {
+  let resolveFirst!: (response: OwnerCheckoutChangesResponse) => void;
+  fetchOwnerCheckoutChangesMock
+    .mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveFirst = resolve;
+      }),
+    )
+    .mockResolvedValueOnce(
+      makeCheckoutChanges({
+        baselineHead: "owner-b-created",
+        currentHead: "owner-b-current",
+        diff: "",
+      }),
+    );
+  const project = makeProject();
+  const { rerender } = render(
+    <OwnerDiffReviewPanel
+      key="owner-a"
+      target={{ ...target, ownerId: "owner-a", requestId: 1 }}
+      project={project}
+      agent={{ ...makeSourceOwner(), id: "owner-a", name: "Owner A" }}
+    />,
+  );
+  await waitFor(() =>
+    expect(fetchOwnerCheckoutChangesMock).toHaveBeenCalledWith(
+      target.projectId,
+      "owner-a",
+    ),
+  );
+
+  rerender(
+    <OwnerDiffReviewPanel
+      key="owner-b"
+      target={{ ...target, ownerId: "owner-b", requestId: 2 }}
+      project={project}
+      agent={{ ...makeSourceOwner(), id: "owner-b", name: "Owner B" }}
+    />,
+  );
+  const changes = await screen.findByRole("main", { name: "Changes" });
+  await waitFor(() =>
+    expect(changes).toHaveTextContent("Created at owner-b-created"),
+  );
+  await act(async () => {
+    resolveFirst(makeCheckoutChanges({ baselineHead: "owner-a-created" }));
+    await Promise.resolve();
+  });
+  expect(changes).not.toHaveTextContent("owner-a-created");
+  expect(changes).toHaveTextContent("No changes in the project checkout.");
+});
+
+test("shows an empty source checkout with its unborn HEAD state", async () => {
+  fetchOwnerCheckoutChangesMock.mockResolvedValueOnce(
+    makeCheckoutChanges({
+      baselineHead: null,
+      currentHead: null,
+      diff: "",
+    }),
+  );
+  render(
+    <OwnerDiffReviewPanel
+      target={target}
+      project={makeProject()}
+      agent={makeSourceOwner()}
+    />,
+  );
+
+  const changes = await screen.findByRole("main", { name: "Changes" });
+  expect(
+    await within(changes).findByText("No changes in the project checkout."),
+  ).toBeVisible();
+  expect(changes).toHaveTextContent("Created at No commits yet");
+  expect(changes).toHaveTextContent("Current No commits yet");
+  expect(
+    within(changes).queryByRole("button", { name: /Merge/ }),
+  ).not.toBeInTheDocument();
+});
+
+test("surfaces source checkout Git failures", async () => {
+  fetchOwnerCheckoutChangesMock.mockRejectedValueOnce(
+    new Error("Git patch read failed"),
+  );
+  render(
+    <OwnerDiffReviewPanel
+      target={target}
+      project={makeProject()}
+      agent={makeSourceOwner()}
+    />,
+  );
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Git patch read failed",
+  );
 });

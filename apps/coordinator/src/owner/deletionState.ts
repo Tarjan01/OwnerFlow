@@ -8,12 +8,14 @@ import type {
 export function projectAfterOwnerDetach(
   project: Project,
   ownerId: string,
-  retainedWorktree: PersistedRetainedWorktreeV1,
+  retainedWorktree?: PersistedRetainedWorktreeV1,
 ): Project {
   const owner = project.agents.find((agent) => agent.id === ownerId);
-  const retainedStatus = project.retainedWorktrees?.find(
-    (entry) => entry.worktreePath === retainedWorktree.worktreePath,
-  )?.status;
+  const retainedStatus = retainedWorktree
+    ? project.retainedWorktrees?.find(
+        (entry) => entry.worktreePath === retainedWorktree.worktreePath,
+      )?.status
+    : undefined;
   return {
     ...project,
     agents: project.agents.filter((agent) => agent.id !== ownerId),
@@ -22,15 +24,19 @@ export function projectAfterOwnerDetach(
           (conversation) => conversation.id !== owner.conversationId,
         )
       : project.conversations,
-    retainedWorktrees: [
-      ...(project.retainedWorktrees ?? []).filter(
-        (entry) => entry.worktreePath !== retainedWorktree.worktreePath,
-      ),
-      {
-        ...retainedWorktree,
-        ...(retainedStatus ? { status: retainedStatus } : {}),
-      },
-    ],
+    ...(retainedWorktree
+      ? {
+          retainedWorktrees: [
+            ...(project.retainedWorktrees ?? []).filter(
+              (entry) => entry.worktreePath !== retainedWorktree.worktreePath,
+            ),
+            {
+              ...retainedWorktree,
+              ...(retainedStatus ? { status: retainedStatus } : {}),
+            },
+          ],
+        }
+      : {}),
     selection:
       owner &&
       project.selection.kind === "conversation" &&
@@ -89,7 +95,7 @@ export function persistedStateAfterOwnerDetach(
     projectId: string;
     ownerId: string;
     ownerWorktreePath: string;
-    retainedWorktree: PersistedRetainedWorktreeV1;
+    retainedWorktree?: PersistedRetainedWorktreeV1;
     deletion: PersistedOwnerDeletionV1;
   },
 ): PersistedStateV1 {
@@ -121,12 +127,16 @@ export function persistedStateAfterOwnerDetach(
             workers: (project.workers ?? []).filter(
               (worker) => worker.ownerId !== ownerId,
             ),
-            retainedWorktrees: [
-              ...(project.retainedWorktrees ?? []).filter(
-                (entry) => entry.worktreePath !== ownerWorktreePath,
-              ),
-              retainedWorktree,
-            ],
+            ...(retainedWorktree
+              ? {
+                  retainedWorktrees: [
+                    ...(project.retainedWorktrees ?? []).filter(
+                      (entry) => entry.worktreePath !== ownerWorktreePath,
+                    ),
+                    retainedWorktree,
+                  ],
+                }
+              : {}),
           }
         : project,
     ),

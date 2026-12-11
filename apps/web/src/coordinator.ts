@@ -18,6 +18,7 @@ import type {
   DeleteOwnerRequest,
   DeleteOwnerResponse,
   OwnerDeletionWorktreeStatusResponse,
+  OwnerCheckoutChangesResponse,
   ImportProjectRequest,
   ImportProjectResponse,
   InterruptOwnerResponse,
@@ -722,6 +723,20 @@ export async function fetchOwnerDiffPreview(
       encodeURIComponent(ownerId) +
       "/diff",
     "Failed to load Owner diff",
+  );
+}
+
+export async function fetchOwnerCheckoutChanges(
+  projectId: string,
+  ownerId: string,
+): ApiResult<OwnerCheckoutChangesResponse> {
+  return getJson<OwnerCheckoutChangesResponse>(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/git/owners/" +
+      encodeURIComponent(ownerId) +
+      "/changes",
+    "Failed to load project checkout changes",
   );
 }
 

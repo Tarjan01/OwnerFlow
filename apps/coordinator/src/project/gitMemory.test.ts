@@ -5,6 +5,7 @@ import {
   mkdtemp,
   readFile,
   rm,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -215,6 +216,47 @@ test("Owner deletion status is strict without changing the ordinary project snap
     clean: false,
     changedPaths: ["nested"],
   });
+});
+
+test("source snapshot and deletion status reads preserve the source index", async () => {
+  const owner = {
+    id: "source-owner",
+    kind: "owner",
+    name: "Source Owner",
+    prompt: "",
+    status: "Idle",
+    origin: "live",
+    conversationId: "source-owner-conversation",
+    worktreePath: repoRoot,
+    worktreeOrigin: "source",
+  } as Agent;
+  const indexPath = join(repoRoot, ".git", "index");
+  const indexBefore = await readFile(indexPath);
+  const trackedPath = join(repoRoot, "staged.txt");
+  await writeFile(trackedPath, "staged baseline\n");
+  const touchedAt = new Date("2030-01-01T00:00:00.000Z");
+  await utimes(trackedPath, touchedAt, touchedAt);
+
+  let sourceSnapshotStatus: GitCheckoutStatus | undefined;
+  const controller = createController(
+    "main",
+    [owner],
+    (_gitStatus, statuses) => {
+      sourceSnapshotStatus = statuses.get(owner.id);
+    },
+  );
+
+  await controller.refreshProjectGitStatus("project-memory");
+  expect(sourceSnapshotStatus).toMatchObject({
+    availability: "available",
+    clean: true,
+  });
+  expect(await readFile(indexPath)).toEqual(indexBefore);
+
+  await expect(
+    controller.getOwnerDeletionWorktreeStatus(owner.id),
+  ).resolves.toMatchObject({ availability: "available", clean: true });
+  expect(await readFile(indexPath)).toEqual(indexBefore);
 });
 
 test.each([

@@ -6,6 +6,7 @@ import {
   readFile,
   rm,
   stat,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -13,11 +14,14 @@ import { tmpdir } from "node:os";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import {
   inspectManagedWorktree,
+  inspectProjectSource,
   inspectRepository,
   listLocalBranches,
   mergeOwnerToSource,
+  readOwnerCheckoutChanges,
   removeManagedWorktree,
   readOwnerDiffPreview,
+  readProjectSourceCheckoutStatus,
   switchProjectSourceBranch,
 } from "./repository";
 
@@ -262,6 +266,233 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await rm(tempRoot, { recursive: true, force: true });
+});
+
+test("reads committed, staged, unstaged, and untracked source changes", async () => {
+  git(["config", "core.autocrlf", "true"]);
+  const baselineHead = git(["rev-parse", "HEAD"]).trim();
+  await writeFile(join(repoRoot, "committed.txt"), "committed source change\n");
+  git(["add", "committed.txt"]);
+  git(["commit", "-m", "source change"]);
+  await writeFile(join(repoRoot, "tracked.txt"), "staged source change\n");
+  git(["add", "tracked.txt"]);
+  await writeFile(join(repoRoot, "tracked.txt"), "unstaged source change\n");
+  await writeFile(
+    join(repoRoot, "new-source.txt"),
+    "untracked source change\n",
+  );
+  await writeFile(join(repoRoot, "new-binary.bin"), Buffer.from([0, 255, 1]));
+  await writeFile(join(repoRoot, "-"), "dash-named source change\n");
+  await writeFile(join(repoRoot, "ignored.txt"), "ignored source change\n");
+
+  const changes = await readOwnerCheckoutChanges({
+    repoRoot,
+    gitCommonDir,
+    ownerCheckoutPath: repoRoot,
+    baselineHead,
+  });
+
+  expect(changes.baselineHead).toBe(baselineHead);
+  expect(changes.currentHead).toBe(git(["rev-parse", "HEAD"]).trim());
+  expect(changes.diff).toContain("=== Committed: creation ");
+  expect(changes.diff).toContain("committed source change");
+  expect(changes.diff).toContain("=== Staged: current HEAD -> index ===");
+  expect(changes.diff).toContain("staged source change");
+  expect(changes.diff).toContain("=== Unstaged: index -> checkout ===");
+  expect(changes.diff).toContain("unstaged source change");
+  expect(changes.diff).toContain("=== Untracked files ===");
+  expect(changes.diff).toContain("untracked source change");
+  expect(changes.diff).toContain("b/new-source.txt");
+  expect(changes.diff).toContain("GIT binary patch");
+  expect(changes.diff).toContain("b/./-");
+  expect(changes.diff).toContain("dash-named source change");
+  expect(changes.diff).not.toContain("ignored source change");
+});
+
+test("preserves source index bytes during inspection, status, and Changes reads", async () => {
+  const indexPath = join(repoRoot, ".git", "index");
+  const gitConfigPath = join(repoRoot, ".git", "config");
+  const indexBefore = await readFile(indexPath);
+  const gitConfigBefore = await readFile(gitConfigPath);
+  const trackedPath = join(repoRoot, "tracked.txt");
+  const touchedAt = new Date("2030-01-01T00:00:00.000Z");
+  const touchSameContent = async () => {
+    await writeFile(trackedPath, "base\n");
+    await utimes(trackedPath, touchedAt, touchedAt);
+  };
+
+  await touchSameContent();
+  await expect(
+    inspectProjectSource(repoRoot, gitCommonDir),
+  ).resolves.toMatchObject({
+    clean: true,
+  });
+  expect(await readFile(indexPath)).toEqual(indexBefore);
+
+  await touchSameContent();
+  await expect(
+    readProjectSourceCheckoutStatus(repoRoot, gitCommonDir),
+  ).resolves.toMatchObject({ availability: "available", clean: true });
+  expect(await readFile(indexPath)).toEqual(indexBefore);
+
+  await touchSameContent();
+  const touchChanges = await readOwnerCheckoutChanges({
+    repoRoot,
+    gitCommonDir,
+    ownerCheckoutPath: repoRoot,
+    baselineHead: git(["rev-parse", "HEAD"]).trim(),
+  });
+  expect(touchChanges.diff).toBe("");
+  expect(await readFile(indexPath)).toEqual(indexBefore);
+
+  await writeFile(trackedPath, "real source edit\n");
+  const editedChanges = await readOwnerCheckoutChanges({
+    repoRoot,
+    gitCommonDir,
+    ownerCheckoutPath: repoRoot,
+    baselineHead: git(["rev-parse", "HEAD"]).trim(),
+  });
+  expect(editedChanges.diff).toContain("+real source edit");
+  expect(await readFile(indexPath)).toEqual(indexBefore);
+  expect(await readFile(gitConfigPath)).toEqual(gitConfigBefore);
+});
+
+test("surfaces no-index failures that produce diagnostics without a patch", async () => {
+  const embeddedRepository = join(repoRoot, "embedded");
+  await mkdir(embeddedRepository);
+  git(["init", "-b", "main"], embeddedRepository);
+  await writeFile(join(embeddedRepository, "nested.txt"), "nested change\n");
+
+  await expect(
+    readOwnerCheckoutChanges({
+      repoRoot,
+      gitCommonDir,
+      ownerCheckoutPath: repoRoot,
+      baselineHead: git(["rev-parse", "HEAD"]).trim(),
+    }),
+  ).rejects.toMatchObject({
+    name: "GitError",
+    stderr: expect.stringContaining("Could not access"),
+  });
+});
+
+test("surfaces Git errors while resolving a source branch head", async () => {
+  await writeFile(
+    join(repoRoot, ".git", "refs", "heads", "main"),
+    "not-a-commit-object\n",
+  );
+
+  await expect(
+    inspectProjectSource(repoRoot, gitCommonDir),
+  ).rejects.toMatchObject({ name: "GitError" });
+});
+
+test("uses the empty-tree baseline through an unborn checkout's first commit", async () => {
+  const unbornRoot = join(tempRoot, "unborn");
+  await mkdir(unbornRoot);
+  git(["init", "-b", "main"], unbornRoot);
+  git(["config", "user.name", "OwnerFlow Test"], unbornRoot);
+  git(["config", "user.email", "ownerflow-test@example.invalid"], unbornRoot);
+  const unbornCommonDir = git(
+    ["rev-parse", "--git-common-dir"],
+    unbornRoot,
+  ).trim();
+  const commonDir = unbornCommonDir.startsWith("/")
+    ? unbornCommonDir
+    : join(unbornRoot, unbornCommonDir);
+
+  await expect(
+    readOwnerCheckoutChanges({
+      repoRoot: unbornRoot,
+      gitCommonDir: commonDir,
+      ownerCheckoutPath: unbornRoot,
+      baselineHead: null,
+    }),
+  ).resolves.toEqual({ baselineHead: null, currentHead: null, diff: "" });
+
+  await writeFile(join(unbornRoot, "HEAD"), "untracked file named HEAD\n");
+  await expect(
+    inspectProjectSource(unbornRoot, commonDir),
+  ).resolves.toMatchObject({
+    currentBranch: "main",
+    currentHead: null,
+    shortHead: null,
+  });
+  const headFileChanges = await readOwnerCheckoutChanges({
+    repoRoot: unbornRoot,
+    gitCommonDir: commonDir,
+    ownerCheckoutPath: unbornRoot,
+    baselineHead: null,
+  });
+  expect(headFileChanges).toMatchObject({
+    baselineHead: null,
+    currentHead: null,
+  });
+  expect(headFileChanges.diff).toContain("b/HEAD");
+  expect(headFileChanges.diff).toContain("untracked file named HEAD");
+
+  await writeFile(join(unbornRoot, "staged.txt"), "staged before commit\n");
+  git(["add", "staged.txt"], unbornRoot);
+  await writeFile(join(unbornRoot, "staged.txt"), "unstaged before commit\n");
+  await writeFile(
+    join(unbornRoot, "untracked.txt"),
+    "untracked before commit\n",
+  );
+  const unbornChanges = await readOwnerCheckoutChanges({
+    repoRoot: unbornRoot,
+    gitCommonDir: commonDir,
+    ownerCheckoutPath: unbornRoot,
+    baselineHead: null,
+  });
+  expect(unbornChanges.currentHead).toBeNull();
+  expect(unbornChanges.diff).toContain("staged before commit");
+  expect(unbornChanges.diff).toContain("unstaged before commit");
+  expect(unbornChanges.diff).toContain("untracked before commit");
+
+  git(["add", "untracked.txt", "HEAD"], unbornRoot);
+  git(["commit", "-m", "first commit"], unbornRoot);
+  const firstHead = git(["rev-parse", "HEAD"], unbornRoot).trim();
+  const firstCommitChanges = await readOwnerCheckoutChanges({
+    repoRoot: unbornRoot,
+    gitCommonDir: commonDir,
+    ownerCheckoutPath: unbornRoot,
+    baselineHead: null,
+  });
+  expect(firstCommitChanges.currentHead).toBe(firstHead);
+  expect(firstCommitChanges.diff).toContain(
+    "=== Committed: creation empty -> current ",
+  );
+  expect(firstCommitChanges.diff).toContain("staged before commit");
+  expect(firstCommitChanges.diff).toContain("untracked before commit");
+
+  await writeFile(join(unbornRoot, "staged.txt"), "second commit\n");
+  git(["add", "staged.txt"], unbornRoot);
+  git(["commit", "-m", "second commit"], unbornRoot);
+  const secondCommitChanges = await readOwnerCheckoutChanges({
+    repoRoot: unbornRoot,
+    gitCommonDir: commonDir,
+    ownerCheckoutPath: unbornRoot,
+    baselineHead: null,
+  });
+  expect(secondCommitChanges.currentHead).toBe(
+    git(["rev-parse", "HEAD"], unbornRoot).trim(),
+  );
+  expect(secondCommitChanges.diff).toContain("second commit");
+});
+
+test("source checkout reads reject a non-imported path and report identity loss", async () => {
+  await expect(
+    readOwnerCheckoutChanges({
+      repoRoot,
+      gitCommonDir,
+      ownerCheckoutPath: ownerWorktreePath,
+      baselineHead: git(["rev-parse", "HEAD"]).trim(),
+    }),
+  ).rejects.toThrow("Source Owner path is not the imported checkout");
+
+  await expect(
+    readProjectSourceCheckoutStatus(repoRoot, join(tempRoot, "wrong-git-dir")),
+  ).resolves.toMatchObject({ availability: "unavailable", clean: null });
 });
 
 test("removes a clean initialized submodule without changing source config", async () => {

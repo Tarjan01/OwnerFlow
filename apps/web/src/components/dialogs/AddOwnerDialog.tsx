@@ -14,6 +14,7 @@ import {
   resolveEffortSelection,
 } from "../../modelCatalog";
 import type {
+  CreateOwnerRequest,
   ModelCatalogState,
   Project,
   PromptCatalogSnapshot,
@@ -32,6 +33,8 @@ function retainedWorktreeStatusLabel(worktree: RetainedWorktree): string {
   return worktree.status.clean ? "Clean" : "Changed";
 }
 
+const sourceCheckoutOptionValue = "__source_checkout__";
+
 interface AddOwnerDialogProps {
   open: boolean;
   liveMode?: boolean;
@@ -47,7 +50,7 @@ interface AddOwnerDialogProps {
     presetId?: string;
     name: string;
     prompt: string;
-    worktree: { kind: "new" } | { kind: "retained"; worktreePath: string };
+    worktree: CreateOwnerRequest["worktree"];
   }) => Promise<void> | void;
 }
 
@@ -70,7 +73,9 @@ export function AddOwnerDialog({
   const customPresetId = "custom";
   const [selectedModel, setSelectedModel] = useState("");
   const [selectedEffort, setSelectedEffort] = useState("");
-  const [selectedWorktreePath, setSelectedWorktreePath] = useState("");
+  const [selectedWorktree, setSelectedWorktree] = useState<
+    CreateOwnerRequest["worktree"]
+  >({ kind: "new" });
   const [name, setName] = useState("");
   const [prompt, setPrompt] = useState("");
   const [selectedPresetId, setSelectedPresetId] = useState(
@@ -101,7 +106,7 @@ export function AddOwnerDialog({
 
     setSelectedModel("");
     setSelectedEffort("");
-    setSelectedWorktreePath("");
+    setSelectedWorktree({ kind: "new" });
     const preset = ownerPresets[0];
     setSelectedPresetId(preset?.id ?? customPresetId);
     setName(preset?.name ?? "");
@@ -237,9 +242,7 @@ export function AddOwnerDialog({
             ? { model: selectedModel, effort: selectedEffortSelection.value }
             : {}),
           ...resolved,
-          worktree: selectedWorktreePath
-            ? { kind: "retained", worktreePath: selectedWorktreePath }
-            : { kind: "new" },
+          worktree: selectedWorktree,
         }),
       );
       onClose();
@@ -349,14 +352,30 @@ export function AddOwnerDialog({
             <select
               id={worktreeId}
               className="text-field"
-              value={selectedWorktreePath}
+              value={
+                selectedWorktree.kind === "source"
+                  ? sourceCheckoutOptionValue
+                  : selectedWorktree.kind === "retained"
+                    ? selectedWorktree.worktreePath
+                    : ""
+              }
               onChange={(event) => {
-                setSelectedWorktreePath(event.target.value);
+                const value = event.target.value;
+                setSelectedWorktree(
+                  value === sourceCheckoutOptionValue
+                    ? { kind: "source" }
+                    : value
+                      ? { kind: "retained", worktreePath: value }
+                      : { kind: "new" },
+                );
                 setAttemptId(createClientId("owner-create"));
               }}
               disabled={submitting}
             >
               <option value="">Create a new worktree</option>
+              <option value={sourceCheckoutOptionValue}>
+                Use project checkout
+              </option>
               {retainedWorktrees.map((worktree) => {
                 const assigned = activeOwnerWorktreePaths.has(
                   worktree.worktreePath,
@@ -385,6 +404,11 @@ export function AddOwnerDialog({
                 );
               })}
             </select>
+            {selectedWorktree.kind === "source" ? (
+              <small className="dialog__hint" role="note">
+                Owners using this checkout share its files and Git changes.
+              </small>
+            ) : null}
           </label>
         ) : null}
 

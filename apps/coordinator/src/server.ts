@@ -32,6 +32,7 @@ import type {
   DeleteOwnerRequest,
   DeleteOwnerResponse,
   OwnerDeletionWorktreeStatusResponse,
+  OwnerCheckoutChangesResponse,
   ImportProjectRequest,
   ImportProjectResponse,
   InterruptOwnerResponse,
@@ -624,10 +625,12 @@ function parseCreateOwnerRequest(value: unknown): CreateOwnerRequest {
             kind: "retained" as const,
             worktreePath: requireNonEmptyString(worktree, "worktreePath"),
           }
-        : undefined;
+        : worktree.kind === "source"
+          ? { kind: "source" as const }
+          : undefined;
   if (!worktreeChoice) {
     throw new RequestValidationError(
-      'worktree.kind must be "new" or "retained"',
+      'worktree.kind must be "new", "retained", or "source"',
     );
   }
 
@@ -1436,6 +1439,20 @@ export async function createCoordinatorServer(
           await runtime.setProjectDefaultBranch(
             decodeURIComponent(projectDefaultBranchMatch[1] ?? ""),
             body.defaultBranch,
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
+      const ownerChangesMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/git\/owners\/([^/]+)\/changes$/,
+      );
+      if (request.method === "GET" && ownerChangesMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result: OwnerCheckoutChangesResponse =
+          await runtime.getOwnerCheckoutChanges(
+            decodeURIComponent(ownerChangesMatch[1] ?? ""),
+            decodeURIComponent(ownerChangesMatch[2] ?? ""),
           );
         jsonResponse(response, 200, result);
         return;

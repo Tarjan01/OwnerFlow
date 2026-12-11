@@ -8,10 +8,12 @@ function GitCheckoutStatusBlock({
   label,
   status,
   formatPath,
+  showBranch = true,
 }: {
   label: string;
   status?: GitCheckoutStatus;
   formatPath?: FormatPath;
+  showBranch?: boolean;
 }) {
   const [showChangedPaths, setShowChangedPaths] = useState(false);
   const changedPathsId = useId();
@@ -61,10 +63,12 @@ function GitCheckoutStatusBlock({
             {formatPath?.(status.path) ?? status.path}
           </dd>
         </div>
-        <div>
-          <dt>Branch</dt>
-          <dd>{status.branch ?? "Detached HEAD"}</dd>
-        </div>
+        {showBranch ? (
+          <div>
+            <dt>Branch</dt>
+            <dd>{status.branch ?? "Detached HEAD"}</dd>
+          </div>
+        ) : null}
         <div>
           <dt>HEAD</dt>
           <dd>{head}</dd>
@@ -107,44 +111,73 @@ export function GitStatusPanel({
   onOpenDiffReview?: (projectId: string, ownerId: string) => void;
   formatPath?: FormatPath;
 }) {
-  if (agent.kind !== "owner" || (!project.gitStatus && !agent.worktreeStatus)) {
+  const isSourceCheckout = agent.worktreeOrigin === "source";
+  const checkoutStatus = isSourceCheckout ? project.gitStatus : undefined;
+  if (
+    agent.kind !== "owner" ||
+    (isSourceCheckout
+      ? !checkoutStatus
+      : !project.gitStatus && !agent.worktreeStatus)
+  ) {
     return null;
   }
 
-  const nonAuthoritativeMemoryChanges =
-    agent.worktreeStatus?.changedPaths.filter((path) =>
-      /(?:^|[\s"])(?:FlowMemory\/)/.test(path),
-    ) ?? [];
+  const nonAuthoritativeMemoryChanges = isSourceCheckout
+    ? []
+    : (agent.worktreeStatus?.changedPaths.filter((path) =>
+        /(?:^|[\s"])(?:FlowMemory\/)/.test(path),
+      ) ?? []);
 
   const hasChangedCheckout =
     project.gitStatus?.clean === false || agent.worktreeStatus?.clean === false;
+  const badge = isSourceCheckout
+    ? checkoutStatus?.availability === "available"
+      ? checkoutStatus.clean === null
+        ? { label: "Status not checked", tone: "status" as const }
+        : checkoutStatus.clean
+          ? { label: "Clean", tone: "sent" as const }
+          : { label: "Changed", tone: "queued" as const }
+      : {
+          label: checkoutStatus?.availability ?? "Status not checked",
+          tone: "failed" as const,
+        }
+    : hasChangedCheckout
+      ? { label: "Changed", tone: "queued" as const }
+      : { label: "Clean", tone: "sent" as const };
 
   return (
     <AuxiliarySection
-      title="Git status"
-      ariaLabel="Git status"
-      badge={
-        hasChangedCheckout
-          ? { label: "Changed", tone: "queued" }
-          : { label: "Clean", tone: "sent" }
-      }
+      title={isSourceCheckout ? "Changes" : "Git status"}
+      ariaLabel={isSourceCheckout ? "Changes" : "Git status"}
+      badge={badge}
       className="git-status-panel"
     >
       <div className="git-status-panel__checkouts">
-        <GitCheckoutStatusBlock
-          label="Source checkout"
-          status={project.gitStatus}
-          formatPath={formatPath}
-        />
-        <GitCheckoutStatusBlock
-          label={
-            agent.worktreeOrigin === "adopted"
-              ? "Owner worktree (adopted)"
-              : "Owner worktree"
-          }
-          status={agent.worktreeStatus}
-          formatPath={formatPath}
-        />
+        {isSourceCheckout ? (
+          <GitCheckoutStatusBlock
+            label="Project checkout"
+            status={checkoutStatus}
+            formatPath={formatPath}
+            showBranch={false}
+          />
+        ) : (
+          <>
+            <GitCheckoutStatusBlock
+              label="Source checkout"
+              status={project.gitStatus}
+              formatPath={formatPath}
+            />
+            <GitCheckoutStatusBlock
+              label={
+                agent.worktreeOrigin === "adopted"
+                  ? "Owner worktree (adopted)"
+                  : "Owner worktree"
+              }
+              status={agent.worktreeStatus}
+              formatPath={formatPath}
+            />
+          </>
+        )}
       </div>
       {nonAuthoritativeMemoryChanges.length > 0 ? (
         <div
@@ -159,19 +192,25 @@ export function GitStatusPanel({
           </p>
         </div>
       ) : null}
-      {project.defaultBranch ? (
+      {isSourceCheckout || project.defaultBranch ? (
         <section
           className="git-status-panel__review"
-          aria-label="Owner diff review"
+          aria-label={
+            isSourceCheckout ? "Project checkout changes" : "Owner diff review"
+          }
         >
           <header>
-            <strong>Diff against {project.defaultBranch}</strong>
+            <strong>
+              {isSourceCheckout
+                ? "Project checkout changes"
+                : `Diff against ${project.defaultBranch}`}
+            </strong>
             <button
               type="button"
               className="command-button"
               onClick={() => onOpenDiffReview?.(project.id, agent.id)}
             >
-              Preview Diff
+              {isSourceCheckout ? "View Changes" : "Preview Diff"}
             </button>
           </header>
         </section>
