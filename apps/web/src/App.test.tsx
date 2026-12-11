@@ -8317,9 +8317,17 @@ describe("OwnerFlow live shell", () => {
     const commandCard = await screen.findByRole("article", {
       name: "Ran command",
     });
+    const webSearchCard = screen.getByRole("article", { name: "Web search" });
+    expect(webSearchCard).not.toHaveClass("timeline-card--expandable");
+    const webSearchDisclosure = within(webSearchCard).getByRole("button", {
+      name: "Show details",
+    });
     expect(
       screen.getAllByRole("button", { name: "Show details" }),
-    ).toHaveLength(2);
+    ).toHaveLength(1);
+    expect(webSearchDisclosure).toHaveAttribute("aria-expanded", "false");
+    await user.click(webSearchDisclosure);
+    expect(webSearchDisclosure).toHaveAttribute("aria-expanded", "true");
     expect(screen.queryByText("PASS src/App.test.tsx")).not.toBeInTheDocument();
     expect(screen.getAllByText(longCommandBody)).toHaveLength(1);
     const commandBubble = within(commandCard).getByRole("button", {
@@ -8406,13 +8414,13 @@ describe("OwnerFlow live shell", () => {
     expect(card).toHaveTextContent("Conflict");
     expect(card).toHaveTextContent("FlowMemory/decision.md");
     expect(card).not.toHaveTextContent("external change");
-    await user.click(
-      within(card).getByRole("button", { name: "Show details" }),
-    );
+    const mcpBubble = within(card).getByRole("button", {
+      name: "MCP tool " + mcpTool.body + ", Conflict",
+    });
+    expect(mcpBubble).toHaveAttribute("aria-expanded", "false");
+    await user.click(mcpBubble);
     expect(card).toHaveTextContent("external change");
-    expect(
-      within(card).getByRole("button", { name: "Hide details" }),
-    ).toBeInTheDocument();
+    expect(mcpBubble).toHaveAttribute("aria-expanded", "true");
   });
 
   test("renders Project Memory MCP request, progress, and result states", async () => {

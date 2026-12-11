@@ -23,7 +23,307 @@ function commandActivity(overrides: Partial<ActivityItem> = {}): ActivityItem {
   };
 }
 
+function mcpActivity(
+  detail?: string,
+  overrides: Partial<ActivityItem> = {},
+): ActivityItem {
+  return {
+    kind: "activity",
+    id: "mcp-1",
+    activityType: "mcpTool",
+    title: "MCP tool",
+    body: "worker_preset_list",
+    detail,
+    ...overrides,
+  };
+}
+
+function mcpDetailValue(label: string): HTMLElement {
+  const labelElement = screen.getByText(label, { exact: true });
+  const valueElement = labelElement.parentElement?.querySelector("pre");
+  if (!valueElement) {
+    throw new Error(`Missing MCP detail value for ${label}`);
+  }
+  return valueElement;
+}
+
+function mcpExpandableControl(): HTMLElement {
+  return screen.getByRole("button", {
+    name: "MCP tool worker_preset_list",
+  });
+}
+
 describe("ActivityCard expandable activities", () => {
+  test("shows input and structured output once when text JSON mirrors it", async () => {
+    const user = userEvent.setup();
+    const request = { query: "preset", limit: 2 };
+    const structuredContent = {
+      presets: [{ id: "default", enabled: true }],
+      total: 1,
+    };
+    const mirroredText = JSON.stringify({
+      total: 1,
+      presets: [{ enabled: true, id: "default" }],
+    });
+    render(
+      <ActivityCard
+        activity={mcpActivity(
+          JSON.stringify({
+            phase: "result",
+            request,
+            result: {
+              content: [{ type: "text", text: mirroredText }],
+              structuredContent,
+            },
+          }),
+        )}
+      />,
+    );
+
+    const control = mcpExpandableControl();
+    expect(control).toHaveAttribute("aria-expanded", "false");
+    await user.click(control);
+    expect(control).toHaveAttribute("aria-expanded", "true");
+    expect(
+      screen.queryByRole("button", { name: "Show details" }),
+    ).not.toBeInTheDocument();
+
+    expect(mcpDetailValue("Input").textContent).toBe(
+      JSON.stringify(request, null, 2),
+    );
+    expect(mcpDetailValue("Output").textContent).toBe(
+      JSON.stringify(structuredContent, null, 2),
+    );
+    expect(screen.queryByText("MCP content")).not.toBeInTheDocument();
+    expect(screen.queryByText(mirroredText)).not.toBeInTheDocument();
+  });
+
+  test("keeps distinct MCP text beside structured output", async () => {
+    const user = userEvent.setup();
+    const structuredContent = { updated: true };
+    const contentText = "The preset list was refreshed.";
+    render(
+      <ActivityCard
+        activity={mcpActivity(
+          JSON.stringify({
+            phase: "result",
+            result: {
+              content: [{ type: "text", text: contentText }],
+              structuredContent,
+            },
+          }),
+        )}
+      />,
+    );
+
+    await user.click(mcpExpandableControl());
+
+    expect(mcpDetailValue("Output").textContent).toBe(
+      JSON.stringify(structuredContent, null, 2),
+    );
+    expect(mcpDetailValue("MCP content").textContent).toBe(contentText);
+  });
+
+  test("preserves recorded string inputs verbatim", async () => {
+    const user = userEvent.setup();
+    const request = 'query: "preset list"\n';
+    render(
+      <ActivityCard
+        activity={mcpActivity(JSON.stringify({ phase: "request", request }))}
+      />,
+    );
+
+    await user.click(mcpExpandableControl());
+
+    expect(mcpDetailValue("Input").textContent).toBe(request);
+  });
+
+  test("keeps mixed MCP blocks accessible with structured output", async () => {
+    const user = userEvent.setup();
+    const content = [
+      { type: "text", text: "Additional details" },
+      { type: "image", data: "YWJj", mimeType: "image/png" },
+    ];
+    render(
+      <ActivityCard
+        activity={mcpActivity(
+          JSON.stringify({
+            phase: "result",
+            result: { content, structuredContent: { ok: true } },
+          }),
+        )}
+      />,
+    );
+
+    await user.click(mcpExpandableControl());
+
+    expect(mcpDetailValue("MCP content").textContent).toBe(
+      JSON.stringify(content, null, 2),
+    );
+  });
+
+  test("shows raw text for content-only output and preserves mixed blocks", async () => {
+    const user = userEvent.setup();
+    const contentOnly = render(
+      <ActivityCard
+        activity={mcpActivity(
+          JSON.stringify({
+            phase: "result",
+            result: {
+              content: [{ type: "text", text: "plain output\nline 2" }],
+            },
+          }),
+        )}
+      />,
+    );
+
+    await user.click(mcpExpandableControl());
+
+    expect(mcpDetailValue("Output").textContent).toBe("plain output\nline 2");
+    contentOnly.unmount();
+
+    const blocks = [
+      { type: "text", text: "text output" },
+      { type: "image", data: "YWJj", mimeType: "image/png" },
+    ];
+    render(
+      <ActivityCard
+        activity={mcpActivity(
+          JSON.stringify({ phase: "result", result: { content: blocks } }),
+        )}
+      />,
+    );
+    await user.click(mcpExpandableControl());
+    expect(mcpDetailValue("Output").textContent).toBe(
+      JSON.stringify(blocks, null, 2),
+    );
+  });
+
+  test("shows structured-only output, errors, and unrecognized historical detail", async () => {
+    const user = userEvent.setup();
+    const structuredContent = { result: "ready" };
+    const { unmount } = render(
+      <ActivityCard
+        activity={mcpActivity(
+          JSON.stringify({
+            phase: "result",
+            result: { structuredContent },
+            error: "provider error text",
+          }),
+        )}
+      />,
+    );
+
+    await user.click(mcpExpandableControl());
+    expect(mcpDetailValue("Output").textContent).toBe(
+      JSON.stringify(structuredContent, null, 2),
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("provider error text");
+    unmount();
+
+    render(
+      <ActivityCard
+        activity={mcpActivity(
+          '{"result":{"legacyToolResult":{"status":"ok"}}}',
+        )}
+      />,
+    );
+    await user.click(mcpExpandableControl());
+    expect(
+      screen.getByText('{"result":{"legacyToolResult":{"status":"ok"}}}'),
+    ).toBeInTheDocument();
+  });
+
+  test("loads MCP input and output lazily only after expansion", async () => {
+    const user = userEvent.setup();
+    const detail = JSON.stringify({
+      phase: "result",
+      request: { path: "presets.json" },
+      result: { structuredContent: { presets: [] } },
+    });
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ detail }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(
+      <ActivityCard
+        activity={mcpActivity(undefined, {
+          detailUrl: "/api/activity-details?itemId=mcp-1",
+        })}
+      />,
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    await user.click(mcpExpandableControl());
+    expect(
+      await screen.findByText("Input", { exact: true }),
+    ).toBeInTheDocument();
+    expect(mcpDetailValue("Input").textContent).toBe(
+      JSON.stringify({ path: "presets.json" }, null, 2),
+    );
+    expect(
+      await screen.findByText("Output", { exact: true }),
+    ).toBeInTheDocument();
+    expect(mcpDetailValue("Output").textContent).toBe(
+      JSON.stringify({ presets: [] }, null, 2),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("marks an isError result without rendering output twice", async () => {
+    const user = userEvent.setup();
+    const structuredContent = { errorCode: "conflict", message: "stale" };
+    const mirroredText = JSON.stringify(structuredContent);
+    const { container } = render(
+      <ActivityCard
+        activity={mcpActivity(
+          JSON.stringify({
+            phase: "result",
+            result: {
+              isError: true,
+              content: [{ type: "text", text: mirroredText }],
+              structuredContent,
+            },
+          }),
+        )}
+      />,
+    );
+
+    await user.click(mcpExpandableControl());
+
+    expect(mcpDetailValue("Error output").textContent).toBe(
+      JSON.stringify(structuredContent, null, 2),
+    );
+    expect(mcpDetailValue("Error output")).toHaveAttribute("role", "alert");
+    expect(container.querySelectorAll(".timeline-card__detail")).toHaveLength(
+      1,
+    );
+    expect(screen.queryByText("MCP content")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Error", { exact: true }),
+    ).not.toBeInTheDocument();
+  });
+
+  test("keeps web-search details on the standard disclosure", async () => {
+    const user = userEvent.setup();
+    render(
+      <ActivityCard
+        activity={commandActivity({
+          activityType: "webSearch",
+          title: "Searched web",
+          body: "OwnerFlow MCP dedup",
+        })}
+      />,
+    );
+
+    expect(
+      screen.getByRole("article", { name: "Searched web" }),
+    ).not.toHaveClass("timeline-card--expandable");
+    await user.click(screen.getByRole("button", { name: "Show details" }));
+    expect(screen.getByText("PASS src/App.test.tsx")).toBeInTheDocument();
+  });
+
   test("shortens structured cwd and edited paths while retaining full accessible values", async () => {
     const user = userEvent.setup();
     const cwd = "/work/owner-a/subproject";

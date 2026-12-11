@@ -88,6 +88,211 @@ function formatDuration(durationMs?: number | null): string | undefined {
   return (durationMs / 1000).toFixed(1) + "s";
 }
 
+type McpActivityDetailView = {
+  input?: string;
+  output?: string;
+  content?: string;
+  error?: string;
+  isError?: boolean;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function hasOwn(value: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function formatMcpValue(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+
+  return JSON.stringify(value, null, 2) ?? String(value);
+}
+
+function isPlainMcpTextBlock(
+  value: unknown,
+): value is { type: "text"; text: string } {
+  return (
+    isRecord(value) &&
+    value.type === "text" &&
+    typeof value.text === "string" &&
+    Object.keys(value).every((key) => key === "type" || key === "text")
+  );
+}
+
+function areJsonValuesEqual(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) {
+    return true;
+  }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((value, index) => areJsonValuesEqual(value, right[index]))
+    );
+  }
+  if (!isRecord(left) || !isRecord(right)) {
+    return false;
+  }
+
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  return (
+    leftKeys.length === rightKeys.length &&
+    leftKeys.every(
+      (key, index) =>
+        key === rightKeys[index] && areJsonValuesEqual(left[key], right[key]),
+    )
+  );
+}
+
+function isDuplicateMcpTextContent(
+  content: unknown[],
+  structuredContent: unknown,
+): boolean {
+  if (content.length !== 1 || !isPlainMcpTextBlock(content[0])) {
+    return false;
+  }
+
+  try {
+    return areJsonValuesEqual(
+      JSON.parse(content[0].text) as unknown,
+      structuredContent,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function formatMcpContent(content: unknown[]): string {
+  if (content.length === 1 && isPlainMcpTextBlock(content[0])) {
+    return content[0].text;
+  }
+
+  return formatMcpValue(content);
+}
+
+function formatMcpResult(result: unknown): {
+  output: string;
+  content?: string;
+  isError: boolean;
+} {
+  if (!isRecord(result)) {
+    return { output: formatMcpValue(result), isError: false };
+  }
+
+  const structuredContent = result.structuredContent;
+  const hasStructuredContent =
+    hasOwn(result, "structuredContent") && structuredContent != null;
+  const content = Array.isArray(result.content) ? result.content : undefined;
+  const isError = result.isError === true;
+
+  if (hasStructuredContent) {
+    return {
+      output: formatMcpValue(structuredContent),
+      isError,
+      ...(content &&
+      content.length > 0 &&
+      !isDuplicateMcpTextContent(content, structuredContent)
+        ? { content: formatMcpContent(content) }
+        : {}),
+    };
+  }
+  if (content) {
+    return {
+      output:
+        content.length === 0
+          ? formatMcpValue(result)
+          : formatMcpContent(content),
+      isError,
+    };
+  }
+
+  return { output: formatMcpValue(result), isError };
+}
+
+function parseMcpActivityDetail(detail: string): McpActivityDetailView | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(detail) as unknown;
+  } catch {
+    return null;
+  }
+  if (!isRecord(value)) {
+    return null;
+  }
+  if (value.phase !== "request" && value.phase !== "result") {
+    return null;
+  }
+
+  const hasInput = hasOwn(value, "request");
+  const hasResult = hasOwn(value, "result");
+  const hasError = value.error !== null && value.error !== undefined;
+  if (!hasInput && !hasResult && !hasError) {
+    return null;
+  }
+
+  const result = hasResult ? formatMcpResult(value.result) : undefined;
+  return {
+    ...(hasInput ? { input: formatMcpValue(value.request) } : {}),
+    ...(result ? { output: result.output } : {}),
+    ...(result?.content !== undefined ? { content: result.content } : {}),
+    ...(result?.isError ? { isError: true } : {}),
+    ...(hasError ? { error: formatMcpValue(value.error) } : {}),
+  };
+}
+
+function McpDetailRow({
+  label,
+  value,
+  role,
+}: {
+  label: string;
+  value: string;
+  role?: "alert";
+}) {
+  return (
+    <div className="timeline-card__meta-row">
+      <span className="timeline-card__meta-label">{label}</span>
+      <pre className="timeline-card__detail" role={role}>
+        {value}
+      </pre>
+    </div>
+  );
+}
+
+function McpActivityDetails({ detail }: { detail: string }) {
+  const parsed = parseMcpActivityDetail(detail);
+  if (!parsed) {
+    return <pre className="timeline-card__detail">{detail}</pre>;
+  }
+
+  return (
+    <div className="timeline-card__meta-grid">
+      {parsed.input !== undefined ? (
+        <McpDetailRow label="Input" value={parsed.input} />
+      ) : null}
+      {parsed.output !== undefined ? (
+        <McpDetailRow
+          label={parsed.isError ? "Error output" : "Output"}
+          value={parsed.output}
+          role={parsed.isError ? "alert" : undefined}
+        />
+      ) : null}
+      {parsed.content !== undefined ? (
+        <McpDetailRow label="MCP content" value={parsed.content} />
+      ) : null}
+      {parsed.error !== undefined ? (
+        <McpDetailRow label="Error" value={parsed.error} role="alert" />
+      ) : null}
+    </div>
+  );
+}
+
 function ActivityDetails({
   activity,
   formatPath,
@@ -162,7 +367,13 @@ function ActivityDetails({
           ))}
         </ul>
       ) : null}
-      {detail ? <pre className="timeline-card__detail">{detail}</pre> : null}
+      {detail ? (
+        activity.activityType === "mcpTool" ? (
+          <McpActivityDetails detail={detail} />
+        ) : (
+          <pre className="timeline-card__detail">{detail}</pre>
+        )
+      ) : null}
       <div className="timeline-card__meta-grid">
         {activity.source ? (
           <div className="timeline-card__meta-row">
@@ -403,9 +614,7 @@ function StandardActivityCard({
 }) {
   const badge = activityStatusMeta(activity.status);
   const [expanded, setExpanded] = useState(false);
-  const collapsible =
-    activity.activityType === "mcpTool" ||
-    activity.activityType === "webSearch";
+  const collapsible = activity.activityType === "webSearch";
   const detailsId = useId();
 
   useEffect(() => {
@@ -462,7 +671,8 @@ export function ActivityCard({
   formatPath?: FormatPath;
 }) {
   return activity.activityType === "command" ||
-    activity.activityType === "fileChange" ? (
+    activity.activityType === "fileChange" ||
+    activity.activityType === "mcpTool" ? (
     <ExpandableActivityCard activity={activity} formatPath={formatPath} />
   ) : (
     <StandardActivityCard activity={activity} formatPath={formatPath} />
