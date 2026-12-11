@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import {
+  chmod,
   mkdtemp,
   mkdir,
   readFile,
@@ -27,6 +28,32 @@ let gitCommonDir: string;
 
 function git(args: string[], cwd = repoRoot): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" });
+}
+
+function gitAt(gitDir: string, args: string[]): string {
+  return git(["--git-dir", gitDir, "--work-tree", repoRoot, ...args]);
+}
+
+function absoluteGitDir(repositoryPath: string): string {
+  return git(["rev-parse", "--absolute-git-dir"], repositoryPath).trim();
+}
+
+function submoduleGitDir(parentPath: string, name: string): string {
+  return git(
+    ["rev-parse", "--path-format=absolute", "--git-path", "modules/" + name],
+    parentPath,
+  ).trim();
+}
+
+function nestedModuleGitDir(parentGitDir: string, name: string): string {
+  return git([
+    "--git-dir",
+    parentGitDir,
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-path",
+    "modules/" + name,
+  ]).trim();
 }
 
 async function makeOwnerTrackIgnoredEnv(): Promise<void> {
@@ -176,6 +203,57 @@ async function addNestedInitializedSubmodule(): Promise<string> {
   );
 
   return join(ownerWorktreePath, "nested", "child", "entry.txt");
+}
+
+async function pointOwnerNestedAtUnavailableChild(): Promise<{
+  missingSha: string;
+  ownerNestedPath: string;
+  ownerNestedHead: string;
+}> {
+  const ownerNestedPath = join(ownerWorktreePath, "nested");
+  const ownerChildSourcePath = join(tempRoot, "nested-child-source");
+  const missingSha = await commitSubmoduleFile(
+    ownerChildSourcePath,
+    "nested-unavailable.txt",
+    "not available from Owner or configured child URL\n",
+  );
+  git(
+    ["update-index", "--cacheinfo", "160000," + missingSha + ",child"],
+    ownerNestedPath,
+  );
+  git(["commit", "-m", "advance Owner to unavailable child"], ownerNestedPath);
+  git(["submodule", "deinit", "--force", "--", "child"], ownerNestedPath);
+  git(
+    [
+      "config",
+      "-f",
+      ".gitmodules",
+      "submodule.child.url",
+      join(tempRoot, "missing-child-source"),
+    ],
+    ownerNestedPath,
+  );
+  git(["add", ".gitmodules"], ownerNestedPath);
+  git(["commit", "-m", "break nested submodule source URL"], ownerNestedPath);
+  const ownerNestedHead = git(["rev-parse", "HEAD"], ownerNestedPath).trim();
+  commitOwnerGitlink(ownerWorktreePath, "nested");
+  return { missingSha, ownerNestedPath, ownerNestedHead };
+}
+
+async function commitSubmoduleFile(
+  repositoryPath: string,
+  fileName: string,
+  contents: string,
+): Promise<string> {
+  await writeFile(join(repositoryPath, fileName), contents);
+  git(["add", fileName], repositoryPath);
+  git(["commit", "-m", "advance submodule"], repositoryPath);
+  return git(["rev-parse", "HEAD"], repositoryPath).trim();
+}
+
+function commitOwnerGitlink(parentPath: string, submodulePath: string): void {
+  git(["add", submodulePath], parentPath);
+  git(["commit", "-m", "advance Owner gitlink"], parentPath);
 }
 
 beforeEach(async () => {
@@ -775,4 +853,963 @@ test("rejects a changed Owner HEAD and fast-forwards only a reviewed descendant"
   expect(result).toMatchObject({ merged: true, targetBranch: "main" });
   expect(git(["rev-parse", "HEAD"]).trim()).toBe(currentPreview.ownerHead);
   expect(git(["show", "HEAD:second.txt"])).toBe("second\n");
+});
+
+test("pins an available submodule gitlink and updates after Owner removal", async () => {
+  await addInitializedSubmodule();
+  const remoteSubmodulePath = join(tempRoot, "submodule-source");
+  const ownerModulePath = join(ownerWorktreePath, "nested");
+  const targetModulePath = join(repoRoot, "nested");
+  const sha = await commitSubmoduleFile(
+    remoteSubmodulePath,
+    "available.txt",
+    "available from configured source\n",
+  );
+  git(["fetch", "origin", sha], ownerModulePath);
+  git(["checkout", "--detach", sha], ownerModulePath);
+  git(["fetch", "origin", sha], targetModulePath);
+  const targetBranches = git(
+    ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"],
+    targetModulePath,
+  );
+  commitOwnerGitlink(ownerWorktreePath, "nested");
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await expect(
+    mergeOwnerToSource({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+      reviewedTargetHead: preview.targetHead,
+      reviewedOwnerHead: preview.ownerHead,
+    }),
+  ).resolves.toMatchObject({ merged: true, targetHead: preview.ownerHead });
+
+  expect(git(["rev-parse", "HEAD"], targetModulePath).trim()).toBe(sha);
+  expect(
+    git(
+      ["rev-parse", "--verify", "refs/ownerflow/gitlinks/" + sha + "^{commit}"],
+      targetModulePath,
+    ).trim(),
+  ).toBe(sha);
+  expect(
+    git(
+      ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"],
+      targetModulePath,
+    ),
+  ).toBe(targetBranches);
+
+  await removeManagedWorktree(
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    false,
+    true,
+  );
+  git(
+    [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "update",
+      "--init",
+      "--checkout",
+      "--recursive",
+    ],
+    repoRoot,
+  );
+  expect(git(["rev-parse", "HEAD"], targetModulePath).trim()).toBe(sha);
+});
+
+test("imports Owner-only commits from a deinitialized Owner module GitDir", async () => {
+  await addInitializedSubmodule();
+  const ownerModulePath = join(ownerWorktreePath, "nested");
+  const targetModulePath = join(repoRoot, "nested");
+  const sha = await commitSubmoduleFile(
+    ownerModulePath,
+    "deinitialized-owner-only.txt",
+    "stored only in the deinitialized Owner module GitDir\n",
+  );
+  commitOwnerGitlink(ownerWorktreePath, "nested");
+  git(["submodule", "deinit", "--force", "--", "nested"], ownerWorktreePath);
+  git(["submodule", "deinit", "--force", "--", "nested"], repoRoot);
+  const ownerModuleGitDir = submoduleGitDir(ownerWorktreePath, "nested");
+  const targetModuleGitDir = submoduleGitDir(repoRoot, "nested");
+  const ownerRefsBefore = gitAt(ownerModuleGitDir, [
+    "for-each-ref",
+    "--format=%(refname) %(objectname)",
+  ]);
+  const ownerConfigBefore = await readFile(
+    join(ownerModuleGitDir, "config"),
+    "utf8",
+  );
+  expect(
+    gitAt(ownerModuleGitDir, ["cat-file", "-e", sha + "^{commit}"]).trim(),
+  ).toBe("");
+  expect(() =>
+    gitAt(targetModuleGitDir, ["cat-file", "-e", sha + "^{commit}"]),
+  ).toThrow();
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await mergeOwnerToSource({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+    reviewedTargetHead: preview.targetHead,
+    reviewedOwnerHead: preview.ownerHead,
+  });
+
+  expect(git(["rev-parse", "HEAD"], targetModulePath).trim()).toBe(sha);
+  expect(
+    git(
+      ["rev-parse", "--verify", "refs/ownerflow/gitlinks/" + sha + "^{commit}"],
+      targetModulePath,
+    ).trim(),
+  ).toBe(sha);
+  expect(
+    git(["submodule", "status", "--", "nested"], ownerWorktreePath)[0],
+  ).toBe("-");
+  expect(
+    gitAt(ownerModuleGitDir, [
+      "for-each-ref",
+      "--format=%(refname) %(objectname)",
+    ]),
+  ).toBe(ownerRefsBefore);
+  expect(await readFile(join(ownerModuleGitDir, "config"), "utf8")).toBe(
+    ownerConfigBefore,
+  );
+  expect(ownerRefsBefore).not.toContain("refs/ownerflow/transfers/");
+});
+
+test("materializes alternates-only gitlink objects before Owner removal", async () => {
+  await addInitializedSubmodule();
+  const ownerModulePath = join(ownerWorktreePath, "nested");
+  const targetModulePath = join(repoRoot, "nested");
+  const ownerModuleGitDir = absoluteGitDir(ownerModulePath);
+  const targetModuleGitDir = absoluteGitDir(targetModulePath);
+  const sha = await commitSubmoduleFile(
+    ownerModulePath,
+    "alternate-only.txt",
+    "copy this object closure into target storage\n",
+  );
+  await writeFile(
+    join(targetModuleGitDir, "objects", "info", "alternates"),
+    ownerModuleGitDir + "/objects\n",
+  );
+  commitOwnerGitlink(ownerWorktreePath, "nested");
+  expect(
+    git(["cat-file", "-e", sha + "^{commit}"], targetModulePath).trim(),
+  ).toBe("");
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await mergeOwnerToSource({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+    reviewedTargetHead: preview.targetHead,
+    reviewedOwnerHead: preview.ownerHead,
+  });
+  await removeManagedWorktree(
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    false,
+    true,
+  );
+
+  expect(git(["cat-file", "-t", sha], targetModulePath).trim()).toBe("commit");
+  expect(git(["show", sha + ":alternate-only.txt"], targetModulePath)).toBe(
+    "copy this object closure into target storage\n",
+  );
+  expect(
+    git(
+      ["rev-parse", "--verify", "refs/ownerflow/gitlinks/" + sha + "^{commit}"],
+      targetModulePath,
+    ).trim(),
+  ).toBe(sha);
+});
+
+test("rejects a nested gitlink checkout that would replace an ignored .env", async () => {
+  await addInitializedSubmodule();
+  const ownerModulePath = join(ownerWorktreePath, "nested");
+  const targetModulePath = join(repoRoot, "nested");
+  const ignoredEnv = join(targetModulePath, ".env");
+  const localEnv = "target local secret\n";
+  await writeFile(
+    join(absoluteGitDir(targetModulePath), "info", "exclude"),
+    ".env\n",
+  );
+  await writeFile(ignoredEnv, localEnv);
+  await writeFile(join(ownerModulePath, ".env"), "Owner tracked env\n");
+  git(["add", "-f", ".env"], ownerModulePath);
+  git(["commit", "-m", "track nested Owner env"], ownerModulePath);
+  const ownerModuleHead = git(["rev-parse", "HEAD"], ownerModulePath).trim();
+  commitOwnerGitlink(ownerWorktreePath, "nested");
+  const originalSourceHead = git(["rev-parse", "HEAD"]).trim();
+  const originalTargetModuleHead = git(
+    ["rev-parse", "HEAD"],
+    targetModulePath,
+  ).trim();
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await expect(
+    mergeOwnerToSource({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+      reviewedTargetHead: preview.targetHead,
+      reviewedOwnerHead: preview.ownerHead,
+    }),
+  ).rejects.toThrow("Submodule nested at " + ownerModuleHead);
+
+  expect(git(["rev-parse", "HEAD"]).trim()).toBe(originalSourceHead);
+  expect(git(["rev-parse", "HEAD"], targetModulePath).trim()).toBe(
+    originalTargetModuleHead,
+  );
+  expect(await readFile(ignoredEnv, "utf8")).toBe(localEnv);
+  await expect(stat(ownerWorktreePath)).resolves.toBeDefined();
+});
+
+test("imports and pins Owner-only nested submodule commits", async () => {
+  await addNestedInitializedSubmodule();
+  const ownerChildPath = join(ownerWorktreePath, "nested", "child");
+  const ownerParentPath = join(ownerWorktreePath, "nested");
+  const targetChildPath = join(repoRoot, "nested", "child");
+  const childSha = await commitSubmoduleFile(
+    ownerChildPath,
+    "owner-only.txt",
+    "only available from Owner\n",
+  );
+  commitOwnerGitlink(ownerParentPath, "child");
+  commitOwnerGitlink(ownerWorktreePath, "nested");
+  expect(() =>
+    git(["cat-file", "-e", childSha + "^{commit}"], targetChildPath),
+  ).toThrow();
+
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+  await mergeOwnerToSource({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+    reviewedTargetHead: preview.targetHead,
+    reviewedOwnerHead: preview.ownerHead,
+  });
+
+  expect(git(["rev-parse", "HEAD"], targetChildPath).trim()).toBe(childSha);
+  expect(
+    git(
+      [
+        "rev-parse",
+        "--verify",
+        "refs/ownerflow/gitlinks/" + childSha + "^{commit}",
+      ],
+      targetChildPath,
+    ).trim(),
+  ).toBe(childSha);
+  await removeManagedWorktree(
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    false,
+    true,
+  );
+  git(
+    [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "update",
+      "--init",
+      "--checkout",
+      "--recursive",
+    ],
+    repoRoot,
+  );
+  expect(git(["rev-parse", "HEAD"], targetChildPath).trim()).toBe(childSha);
+});
+
+test("initializes a target submodule from the Owner's local checkout", async () => {
+  await addInitializedSubmodule();
+  const ownerModulePath = join(ownerWorktreePath, "nested");
+  const targetModulePath = join(repoRoot, "nested");
+  git(["submodule", "deinit", "--force", "--", "nested"], repoRoot);
+  const sourceConfigAfterDeinit = await readFile(
+    join(gitCommonDir, "config"),
+    "utf8",
+  );
+  const ownerHead = git(["rev-parse", "HEAD"], ownerModulePath).trim();
+  await writeFile(join(ownerWorktreePath, "owner.txt"), "owner change\n");
+  git(["add", "owner.txt"], ownerWorktreePath);
+  git(["commit", "-m", "owner change"], ownerWorktreePath);
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await mergeOwnerToSource({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+    reviewedTargetHead: preview.targetHead,
+    reviewedOwnerHead: preview.ownerHead,
+  });
+
+  expect(git(["rev-parse", "HEAD"], targetModulePath).trim()).toBe(ownerHead);
+  expect(await readFile(join(gitCommonDir, "config"), "utf8")).toBe(
+    sourceConfigAfterDeinit,
+  );
+  expect(sourceConfigAfterDeinit).not.toContain(ownerWorktreePath);
+});
+
+test("merge preview and execution require recursively clean submodule checkouts", async () => {
+  const submodule = await addInitializedSubmodule(true);
+  await writeFile(join(ownerWorktreePath, "owner.txt"), "owner change\n");
+  git(["add", "owner.txt"], ownerWorktreePath);
+  git(["commit", "-m", "owner change"], ownerWorktreePath);
+
+  await writeFile(
+    submodule.sourceSubmoduleFile,
+    "dirty source nested module\n",
+  );
+  const dirtySourcePreview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+  expect(dirtySourcePreview.sourceClean).toBe(false);
+  expect(dirtySourcePreview.mergeReady).toBe(false);
+  await expect(
+    mergeOwnerToSource({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+      reviewedTargetHead: dirtySourcePreview.targetHead,
+      reviewedOwnerHead: dirtySourcePreview.ownerHead,
+    }),
+  ).rejects.toThrow("Source checkout has changes");
+  await writeFile(submodule.sourceSubmoduleFile, "submodule data\n");
+
+  await writeFile(submodule.ownerSubmoduleFile, "dirty Owner nested module\n");
+  const dirtyOwnerPreview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+  expect(dirtyOwnerPreview.ownerClean).toBe(false);
+  expect(dirtyOwnerPreview.mergeReady).toBe(false);
+  await expect(
+    mergeOwnerToSource({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+      reviewedTargetHead: dirtyOwnerPreview.targetHead,
+      reviewedOwnerHead: dirtyOwnerPreview.ownerHead,
+    }),
+  ).rejects.toThrow("Owner worktree has changes");
+});
+
+test("fetches an uninitialized Owner gitlink from its configured URL", async () => {
+  await addInitializedSubmodule();
+  const remoteSubmodulePath = join(tempRoot, "submodule-source");
+  const targetModulePath = join(repoRoot, "nested");
+  const sha = await commitSubmoduleFile(
+    remoteSubmodulePath,
+    "remote-only.txt",
+    "available from the configured URL\n",
+  );
+  git(["submodule", "deinit", "--force", "--", "nested"], ownerWorktreePath);
+  git(
+    ["update-index", "--cacheinfo", "160000," + sha + ",nested"],
+    ownerWorktreePath,
+  );
+  git(
+    ["commit", "-m", "advance uninitialized Owner gitlink"],
+    ownerWorktreePath,
+  );
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await mergeOwnerToSource({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+    reviewedTargetHead: preview.targetHead,
+    reviewedOwnerHead: preview.ownerHead,
+  });
+
+  expect(git(["rev-parse", "HEAD"], targetModulePath).trim()).toBe(sha);
+  expect(
+    git(
+      ["rev-parse", "--verify", "refs/ownerflow/gitlinks/" + sha + "^{commit}"],
+      targetModulePath,
+    ).trim(),
+  ).toBe(sha);
+  expect(
+    git(["submodule", "status", "--", "nested"], ownerWorktreePath)[0],
+  ).toBe("-");
+});
+
+test("failed remote gitlink acquisition restores source HEAD and retains Owner", async () => {
+  const unavailableSourcePath = join(tempRoot, "unavailable-source");
+  const advancePath = join(tempRoot, "unavailable-advance");
+  await mkdir(unavailableSourcePath);
+  git(["init", "-b", "main"], unavailableSourcePath);
+  git(["config", "user.name", "OwnerFlow Test"], unavailableSourcePath);
+  git(
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    unavailableSourcePath,
+  );
+  await writeFile(join(unavailableSourcePath, "entry.txt"), "unavailable\n");
+  git(["add", "entry.txt"], unavailableSourcePath);
+  git(["commit", "-m", "unavailable submodule commit"], unavailableSourcePath);
+  const originalHead = git(["rev-parse", "HEAD"]).trim();
+  git(["clone", unavailableSourcePath, advancePath], repoRoot);
+  git(["config", "user.name", "OwnerFlow Test"], advancePath);
+  git(["config", "user.email", "ownerflow-test@example.invalid"], advancePath);
+  const missingSha = await commitSubmoduleFile(
+    advancePath,
+    "new-commit.txt",
+    "unavailable from configured source\n",
+  );
+  git(
+    [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      unavailableSourcePath,
+      "unavailable",
+    ],
+    ownerWorktreePath,
+  );
+  git(["commit", "-m", "add initial Owner submodule"], ownerWorktreePath);
+  git(
+    ["submodule", "deinit", "--force", "--", "unavailable"],
+    ownerWorktreePath,
+  );
+  git(
+    ["update-index", "--cacheinfo", "160000," + missingSha + ",unavailable"],
+    ownerWorktreePath,
+  );
+  git(
+    [
+      "config",
+      "-f",
+      ".gitmodules",
+      "submodule.unavailable.url",
+      join(tempRoot, "missing-submodule-source"),
+    ],
+    ownerWorktreePath,
+  );
+  git(["add", ".gitmodules"], ownerWorktreePath);
+  git(["commit", "-m", "break submodule source URL"], ownerWorktreePath);
+  expect(() =>
+    git(
+      ["cat-file", "-e", missingSha + "^{commit}"],
+      submoduleGitDir(ownerWorktreePath, "unavailable"),
+    ),
+  ).toThrow();
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await expect(
+    mergeOwnerToSource({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+      reviewedTargetHead: preview.targetHead,
+      reviewedOwnerHead: preview.ownerHead,
+    }),
+  ).rejects.toThrow("Submodule unavailable at " + missingSha);
+
+  expect(git(["rev-parse", "HEAD"]).trim()).toBe(originalHead);
+  expect(git(["status", "--porcelain=v1", "-z"])).toBe("");
+  await expect(stat(join(repoRoot, "unavailable"))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  await expect(stat(ownerWorktreePath)).resolves.toBeDefined();
+});
+
+test("nested checkout failure restores the original recursive source state", async () => {
+  await addNestedInitializedSubmodule();
+  const targetNestedPath = join(repoRoot, "nested");
+  const targetChildPath = join(targetNestedPath, "child");
+  git(
+    [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "update",
+      "--init",
+      "--recursive",
+    ],
+    repoRoot,
+  );
+  git(["switch", "-c", "target-local"], targetNestedPath);
+  const originalHead = git(["rev-parse", "HEAD"]).trim();
+  const originalNestedHead = git(
+    ["rev-parse", "HEAD"],
+    targetNestedPath,
+  ).trim();
+  const originalNestedBranch = git(
+    ["branch", "--show-current"],
+    targetNestedPath,
+  ).trim();
+  const originalChildHead = git(["rev-parse", "HEAD"], targetChildPath).trim();
+  git(["checkout", "--detach", originalChildHead], targetChildPath);
+  const { missingSha, ownerNestedHead } =
+    await pointOwnerNestedAtUnavailableChild();
+  git(["submodule", "deinit", "--force", "--", "nested"], ownerWorktreePath);
+  expect(git(["submodule", "status", "--", "nested"], repoRoot)[0]).toBe("-");
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await expect(
+    mergeOwnerToSource({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+      reviewedTargetHead: preview.targetHead,
+      reviewedOwnerHead: preview.ownerHead,
+    }),
+  ).rejects.toThrow("Submodule nested/child at " + missingSha);
+
+  expect(git(["rev-parse", "HEAD"]).trim()).toBe(originalHead);
+  expect(git(["rev-parse", "HEAD"], targetNestedPath).trim()).toBe(
+    originalNestedHead,
+  );
+  expect(git(["branch", "--show-current"], targetNestedPath).trim()).toBe(
+    originalNestedBranch,
+  );
+  expect(git(["rev-parse", "HEAD"], targetChildPath).trim()).toBe(
+    originalChildHead,
+  );
+  expect(git(["branch", "--show-current"], targetChildPath).trim()).toBe("");
+  expect(
+    git(
+      ["for-each-ref", "--format=%(refname)", "refs/ownerflow/gitlinks"],
+      targetNestedPath,
+    ),
+  ).not.toContain("refs/ownerflow/gitlinks/" + ownerNestedHead);
+  expect(git(["status", "--porcelain=v1", "-z"])).toBe("");
+  await expect(stat(ownerWorktreePath)).resolves.toBeDefined();
+});
+
+test("rollback does not rewrite source after an external branch switch", async () => {
+  await addNestedInitializedSubmodule();
+  const originalHead = git(["rev-parse", "HEAD"]).trim();
+  const ownerNestedPath = join(ownerWorktreePath, "nested");
+  const sourceGitDir = absoluteGitDir(repoRoot);
+  await writeFile(
+    join(sourceGitDir, "hooks", "post-merge"),
+    "#!/bin/sh\ngit -C '" +
+      repoRoot +
+      "' branch external-checkout HEAD && git -C '" +
+      repoRoot +
+      "' switch external-checkout\n",
+  );
+  await chmod(join(sourceGitDir, "hooks", "post-merge"), 0o755);
+
+  await writeFile(
+    join(ownerNestedPath, "owner-change.txt"),
+    "new parent commit\n",
+  );
+  git(["add", "owner-change.txt"], ownerNestedPath);
+  git(["commit", "-m", "advance Owner nested module"], ownerNestedPath);
+  commitOwnerGitlink(ownerWorktreePath, "nested");
+
+  const unavailableSourcePath = join(tempRoot, "unavailable-source");
+  const advancePath = join(tempRoot, "unavailable-advance");
+  await mkdir(unavailableSourcePath);
+  git(["init", "-b", "main"], unavailableSourcePath);
+  git(["config", "user.name", "OwnerFlow Test"], unavailableSourcePath);
+  git(
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    unavailableSourcePath,
+  );
+  await writeFile(
+    join(unavailableSourcePath, "entry.txt"),
+    "unavailable baseline\n",
+  );
+  git(["add", "entry.txt"], unavailableSourcePath);
+  git(["commit", "-m", "unavailable baseline"], unavailableSourcePath);
+  git(
+    [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      unavailableSourcePath,
+      "unavailable",
+    ],
+    ownerWorktreePath,
+  );
+  git(["commit", "-m", "add unavailable Owner submodule"], ownerWorktreePath);
+  git(["clone", unavailableSourcePath, advancePath], repoRoot);
+  git(["config", "user.name", "OwnerFlow Test"], advancePath);
+  git(["config", "user.email", "ownerflow-test@example.invalid"], advancePath);
+  const missingSha = await commitSubmoduleFile(
+    advancePath,
+    "new-commit.txt",
+    "not available from Owner or configured source\n",
+  );
+  git(
+    ["submodule", "deinit", "--force", "--", "unavailable"],
+    ownerWorktreePath,
+  );
+  git(
+    ["update-index", "--cacheinfo", "160000," + missingSha + ",unavailable"],
+    ownerWorktreePath,
+  );
+  git(
+    [
+      "config",
+      "-f",
+      ".gitmodules",
+      "submodule.unavailable.url",
+      join(tempRoot, "missing-source"),
+    ],
+    ownerWorktreePath,
+  );
+  git(["add", ".gitmodules"], ownerWorktreePath);
+  git(["commit", "-m", "point at unavailable commit"], ownerWorktreePath);
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await expect(
+    mergeOwnerToSource({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+      reviewedTargetHead: preview.targetHead,
+      reviewedOwnerHead: preview.ownerHead,
+    }),
+  ).rejects.toThrow("Source checkout changed externally");
+
+  expect(git(["branch", "--show-current"]).trim()).toBe("external-checkout");
+  expect(git(["rev-parse", "HEAD"]).trim()).toBe(preview.ownerHead);
+  expect(git(["rev-parse", "refs/heads/main"]).trim()).toBe(originalHead);
+  expect(git(["rev-parse", "HEAD:nested"]).trim()).toBe(
+    git(["rev-parse", "HEAD:nested"], ownerWorktreePath).trim(),
+  );
+  await expect(stat(ownerWorktreePath)).resolves.toBeDefined();
+});
+
+test("Owner removal is blocked while a gitlink commit exists only in Owner storage", async () => {
+  await addInitializedSubmodule();
+  const ownerModulePath = join(ownerWorktreePath, "nested");
+  const targetModulePath = join(repoRoot, "nested");
+  const ownerOnlySha = await commitSubmoduleFile(
+    ownerModulePath,
+    "owner-only.txt",
+    "keep Owner until this object is retained\n",
+  );
+  commitOwnerGitlink(ownerWorktreePath, "nested");
+
+  await expect(
+    removeManagedWorktree(
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      false,
+      true,
+    ),
+  ).rejects.toThrow("target lacks submodule commit nested at " + ownerOnlySha);
+  await expect(stat(ownerWorktreePath)).resolves.toBeDefined();
+  expect(() =>
+    git(["cat-file", "-e", ownerOnlySha + "^{commit}"], targetModulePath),
+  ).toThrow();
+});
+
+test("Owner cleanup checks gitlinks when its submodule is uninitialized", async () => {
+  await addInitializedSubmodule();
+  const ownerModulePath = join(ownerWorktreePath, "nested");
+  const targetModulePath = join(repoRoot, "nested");
+  const ownerOnlySha = await commitSubmoduleFile(
+    ownerModulePath,
+    "uninitialized-owner-only.txt",
+    "Owner module store is the remaining source\n",
+  );
+  git(["submodule", "deinit", "--force", "--", "nested"], ownerWorktreePath);
+  git(
+    ["update-index", "--cacheinfo", "160000," + ownerOnlySha + ",nested"],
+    ownerWorktreePath,
+  );
+  git(
+    ["commit", "-m", "advance uninitialized Owner gitlink"],
+    ownerWorktreePath,
+  );
+
+  await expect(
+    removeManagedWorktree(
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      false,
+      true,
+    ),
+  ).rejects.toThrow("target lacks submodule commit nested at " + ownerOnlySha);
+  await expect(stat(ownerWorktreePath)).resolves.toBeDefined();
+  expect(() =>
+    git(["cat-file", "-e", ownerOnlySha + "^{commit}"], targetModulePath),
+  ).toThrow();
+});
+
+test("Owner removal traverses nested gitdirs after the parent is deinitialized", async () => {
+  await addNestedInitializedSubmodule();
+  const ownerNestedPath = join(ownerWorktreePath, "nested");
+  const ownerChildPath = join(ownerNestedPath, "child");
+  const targetNestedPath = join(repoRoot, "nested");
+  const targetChildPath = join(targetNestedPath, "child");
+  const originalTargetNestedHead = git(
+    ["rev-parse", "HEAD"],
+    targetNestedPath,
+  ).trim();
+  const ownerOnlySha = await commitSubmoduleFile(
+    ownerChildPath,
+    "nested-owner-only.txt",
+    "the nested module GitDir is the only remaining source\n",
+  );
+  commitOwnerGitlink(ownerNestedPath, "child");
+  const ownerNestedHead = git(["rev-parse", "HEAD"], ownerNestedPath).trim();
+  commitOwnerGitlink(ownerWorktreePath, "nested");
+  git(["fetch", ownerNestedPath, ownerNestedHead], targetNestedPath);
+  git(["submodule", "deinit", "--force", "--", "nested"], ownerWorktreePath);
+  const ownerNestedGitDir = submoduleGitDir(ownerWorktreePath, "nested");
+  const ownerChildGitDir = nestedModuleGitDir(ownerNestedGitDir, "child");
+
+  expect(
+    gitAt(ownerChildGitDir, [
+      "cat-file",
+      "-e",
+      ownerOnlySha + "^{commit}",
+    ]).trim(),
+  ).toBe("");
+  expect(() =>
+    git(["cat-file", "-e", ownerOnlySha + "^{commit}"], targetChildPath),
+  ).toThrow();
+  await expect(
+    removeManagedWorktree(
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      false,
+      true,
+    ),
+  ).rejects.toThrow(
+    "target lacks submodule commit nested/child at " + ownerOnlySha,
+  );
+
+  await expect(stat(ownerWorktreePath)).resolves.toBeDefined();
+  expect(git(["rev-parse", "HEAD"], targetNestedPath).trim()).toBe(
+    originalTargetNestedHead,
+  );
+});
+
+test("cleans a new module GitDir pin after a later acquisition failure", async () => {
+  const firstSourcePath = join(tempRoot, "aaa-source");
+  await mkdir(firstSourcePath);
+  git(["init", "-b", "main"], firstSourcePath);
+  git(["config", "user.name", "OwnerFlow Test"], firstSourcePath);
+  git(
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    firstSourcePath,
+  );
+  await writeFile(join(firstSourcePath, "entry.txt"), "first module\n");
+  git(["add", "entry.txt"], firstSourcePath);
+  git(["commit", "-m", "first module baseline"], firstSourcePath);
+  git(
+    [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      firstSourcePath,
+      "aaa",
+    ],
+    ownerWorktreePath,
+  );
+  git(["commit", "-m", "add first Owner submodule"], ownerWorktreePath);
+  const firstModuleSha = git(
+    ["rev-parse", "HEAD:aaa"],
+    ownerWorktreePath,
+  ).trim();
+
+  const unavailableSourcePath = join(tempRoot, "unavailable-source");
+  const advancePath = join(tempRoot, "unavailable-advance");
+  await mkdir(unavailableSourcePath);
+  git(["init", "-b", "main"], unavailableSourcePath);
+  git(["config", "user.name", "OwnerFlow Test"], unavailableSourcePath);
+  git(
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    unavailableSourcePath,
+  );
+  await writeFile(
+    join(unavailableSourcePath, "entry.txt"),
+    "unavailable baseline\n",
+  );
+  git(["add", "entry.txt"], unavailableSourcePath);
+  git(["commit", "-m", "unavailable baseline"], unavailableSourcePath);
+  git(
+    [
+      "-c",
+      "protocol.file.allow=always",
+      "submodule",
+      "add",
+      unavailableSourcePath,
+      "unavailable",
+    ],
+    ownerWorktreePath,
+  );
+  git(["commit", "-m", "add unavailable Owner submodule"], ownerWorktreePath);
+  git(["clone", unavailableSourcePath, advancePath], repoRoot);
+  git(["config", "user.name", "OwnerFlow Test"], advancePath);
+  git(["config", "user.email", "ownerflow-test@example.invalid"], advancePath);
+  const missingSha = await commitSubmoduleFile(
+    advancePath,
+    "new-commit.txt",
+    "not available from Owner or configured source\n",
+  );
+  git(
+    ["submodule", "deinit", "--force", "--", "unavailable"],
+    ownerWorktreePath,
+  );
+  git(
+    ["update-index", "--cacheinfo", "160000," + missingSha + ",unavailable"],
+    ownerWorktreePath,
+  );
+  git(
+    [
+      "config",
+      "-f",
+      ".gitmodules",
+      "submodule.unavailable.url",
+      join(tempRoot, "missing-source"),
+    ],
+    ownerWorktreePath,
+  );
+  git(["add", ".gitmodules"], ownerWorktreePath);
+  git(["commit", "-m", "point at unavailable commit"], ownerWorktreePath);
+  const originalHead = git(["rev-parse", "HEAD"], repoRoot).trim();
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  await expect(
+    mergeOwnerToSource({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+      reviewedTargetHead: preview.targetHead,
+      reviewedOwnerHead: preview.ownerHead,
+    }),
+  ).rejects.toThrow("Submodule unavailable at " + missingSha);
+
+  const firstTargetGitDir = submoduleGitDir(repoRoot, "aaa");
+  expect(git(["rev-parse", "HEAD"], repoRoot).trim()).toBe(originalHead);
+  await expect(stat(join(repoRoot, "aaa"))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+  expect(
+    gitAt(firstTargetGitDir, [
+      "for-each-ref",
+      "--format=%(refname)",
+      "refs/ownerflow/gitlinks",
+    ]),
+  ).toBe("");
+  expect(() =>
+    gitAt(firstTargetGitDir, [
+      "cat-file",
+      "-e",
+      "refs/ownerflow/gitlinks/" + firstModuleSha + "^{commit}",
+    ]),
+  ).toThrow();
+  await expect(stat(ownerWorktreePath)).resolves.toBeDefined();
 });
