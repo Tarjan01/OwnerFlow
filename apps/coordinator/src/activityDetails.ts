@@ -113,6 +113,9 @@ export function serializeActivityDetails(
   lazy: boolean,
   pagedTimeline = false,
 ): string {
+  if (Array.isArray(body)) {
+    return JSON.stringify(body);
+  }
   if ((!lazy && !pagedTimeline) || !body || typeof body !== "object") {
     return JSON.stringify(body);
   }

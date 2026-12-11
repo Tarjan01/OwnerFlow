@@ -4,6 +4,7 @@ import type {
   ActivityItem,
   BrowserState,
   CoordinatorEvent,
+  SendMessageResponse,
 } from "@ownerflow/shared";
 import { expect, test, vi } from "vitest";
 import {
@@ -12,6 +13,29 @@ import {
 } from "./activityDetails";
 import { createCoordinatorServer } from "./server";
 import { CoordinatorLogger } from "./diagnostics/logger";
+
+test("preserves queued-message response arrays in lazy mode", () => {
+  const responses: SendMessageResponse[] = [
+    {
+      accepted: true,
+      clientUserMessageId: "queued-1",
+      dispatchMode: "steer",
+      outcome: "accepted",
+      queued: false,
+      turnId: "turn-1",
+    },
+    {
+      accepted: false,
+      clientUserMessageId: "queued-2",
+      dispatchMode: "steer",
+      error: "Target turn changed",
+    },
+  ];
+
+  expect(
+    JSON.parse(serializeActivityDetails(responses, true)),
+  ).toEqual(responses);
+});
 
 function fixture(): BrowserState {
   const activity: ActivityItem = {
