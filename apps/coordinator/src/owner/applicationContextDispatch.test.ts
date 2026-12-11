@@ -2636,6 +2636,124 @@ test("freezes the workflow and state once, with no ordinary steer or start refre
   expect(catalog).toHaveBeenCalledTimes(1);
 });
 
+test.each([
+  { scenario: "reply first", workerFirst: false, retry: false },
+  { scenario: "report first", workerFirst: true, retry: false },
+  {
+    scenario: "after Retry of a preexisting failure",
+    workerFirst: true,
+    retry: true,
+  },
+])(
+  "steers queued Owner messages in FIFO order ($scenario)",
+  async ({ workerFirst, retry }) => {
+    const setup = await harness();
+    const { turnId } = await setup.send("baseline");
+    const reply = [
+      "<send_user_message_question_reply>",
+      '[{"answer":"Yes","question":"Continue?","questionItemId":"question-a"}]',
+      "</send_user_message_question_reply>",
+    ].join("\n");
+    const artifactReferences = ["Research Worker/report"];
+    const enqueueReply = () =>
+      setup.coordinator.sendMessage("owner-a", {
+        clientUserMessageId: "queued-reply",
+        body: reply,
+        inputKind: "codex-async-question-reply",
+      });
+    const enqueueReport = () =>
+      setup.internals.enqueueWorkerMessageToOwner({
+        projectId: "project-a",
+        ownerId: "owner-a",
+        workerId: "worker-a",
+        messageId: "queued-report",
+        body: "Work completed",
+        artifactReferences,
+      });
+    await (workerFirst ? enqueueReport() : enqueueReply());
+    await (workerFirst ? enqueueReply() : enqueueReport());
+    const expectedInputs = [
+      { clientUserMessageId: "queued-reply", text: reply },
+      {
+        clientUserMessageId: "queued-report",
+        text: "Worker Research Worker: Work completed",
+      },
+    ];
+    if (workerFirst) expectedInputs.reverse();
+    if (retry) {
+      await setup.internals.persistStateUpdate((state) => ({
+        ...state,
+        queuedMessages: state.queuedMessages?.map((message) =>
+          message.clientUserMessageId === "queued-report"
+            ? {
+                ...message,
+                requiresRetry: true,
+                error: "Owner operation is already in progress",
+              }
+            : message,
+        ),
+      }));
+      await expect(
+        setup.coordinator.retryQueuedMessage(
+          "agent",
+          "owner-a",
+          "queued-report",
+        ),
+      ).resolves.toMatchObject({ outcome: "queued" });
+    }
+    setup.transport.response = async () => ({ turnId });
+
+    await expect(
+      setup.coordinator.steerQueuedMessages("agent", "owner-a", "project-a"),
+    ).resolves.toEqual(
+      expectedInputs.map(({ clientUserMessageId }) => ({
+        accepted: true,
+        turnId,
+        clientUserMessageId,
+        dispatchMode: "steer",
+        outcome: "accepted",
+        queued: false,
+      })),
+    );
+    expect(
+      setup.transport.requestCalls.filter(
+        (call) => call.method === "turn/steer",
+      ),
+    ).toMatchObject(
+      expectedInputs.map(({ clientUserMessageId, text }) => ({
+        params: {
+          clientUserMessageId,
+          expectedTurnId: turnId,
+          input: [{ text }],
+        },
+      })),
+    );
+    expect(setup.durableState.queuedMessages ?? []).toEqual([]);
+    expect(setup.durableState.userMessageOutcomes).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          clientUserMessageId: "queued-reply",
+          body: reply,
+          inputKind: "codex-async-question-reply",
+          dispatchMode: "steer",
+          requestedDispatchMode: "queue",
+        }),
+        expect.objectContaining({
+          clientUserMessageId: "queued-report",
+          sender: {
+            kind: "worker",
+            workerId: "worker-a",
+            name: "Research Worker",
+          },
+          artifactReferences,
+          dispatchMode: "steer",
+          requestedDispatchMode: "queue",
+        }),
+      ]),
+    );
+  },
+);
+
 test("does not add Owner context to Worker requests or advance on Worker compaction", async () => {
   const setup = await harness();
   await setup.send("first");
@@ -3407,8 +3525,9 @@ test("a late batch echo cannot restore a removed original member", async () => {
   ).toBe(false);
 });
 
-test("temporary-session target uses the shared batch adapter and restore projection", async () => {
-  const setup = await harness();
+async function addRunningTemporarySession(
+  setup: Awaited<ReturnType<typeof harness>>,
+) {
   const sessionId = "temporary-a";
   const createdAt = "2026-11-08T00:00:00.000Z";
   const persisted: PersistedTemporarySessionV1 = {
@@ -3454,6 +3573,39 @@ test("temporary-session target uses the shared batch adapter and restore project
     ...state,
     temporarySessions: [...(state.temporarySessions ?? []), persisted],
   }));
+  return session;
+}
+
+test("steers a queued user message to an active Temporary Session turn", async () => {
+  const setup = await harness();
+  const { id, activeTurnId: turnId } = await addRunningTemporarySession(setup);
+  await setup.coordinator.sendTemporarySessionMessage(id, {
+    clientUserMessageId: "temporary-steer",
+    body: "queued message",
+  });
+  setup.transport.response = async () => ({ turnId });
+
+  await expect(
+    setup.coordinator.steerQueuedMessages("temporary-session", id),
+  ).resolves.toMatchObject([
+    { accepted: true, dispatchMode: "steer", outcome: "accepted", turnId },
+  ]);
+  expect(setup.transport.requestCalls).toMatchObject([
+    {
+      method: "turn/steer",
+      params: {
+        clientUserMessageId: "temporary-steer",
+        expectedTurnId: turnId,
+        input: [{ text: "user: queued message" }],
+      },
+    },
+  ]);
+  expect(setup.durableState.queuedMessages ?? []).toEqual([]);
+});
+
+test("temporary-session target uses the shared batch adapter and restore projection", async () => {
+  const setup = await harness();
+  const { id: sessionId } = await addRunningTemporarySession(setup);
   await setup.coordinator.sendTemporarySessionMessage(sessionId, {
     clientUserMessageId: "temporary-first",
     body: "first",
@@ -3487,17 +3639,15 @@ test("temporary-session target uses the shared batch adapter and restore project
       turn: { id: "temporary-batch-turn", status: "inProgress", items: [] },
     };
   };
-  const currentSession = setup.internals.state.temporarySessions[0];
-  setup.internals.state.temporarySessions[0] = {
-    ...currentSession,
-    status: "Idle",
-    activeTurnId: undefined,
-  };
+  const currentSession = setup.internals.state.temporarySessions![0];
+  setup.internals.state.temporarySessions = [
+    { ...currentSession, status: "Idle", activeTurnId: undefined },
+  ];
   await setup.internals.messageDispatchController.maybeDispatchNextQueuedMessage(
     { kind: "temporary-session", sessionId },
   );
   await flush();
-  const liveSession = setup.internals.state.temporarySessions[0];
+  const liveSession = setup.internals.state.temporarySessions![0];
   expect(liveSession.conversation.messages).toMatchObject([
     { id: "temporary-first", body: "first", deliveryStatus: "sent" },
     { id: "temporary-second", body: "second", deliveryStatus: "sent" },
@@ -3533,7 +3683,7 @@ test("temporary-session target uses the shared batch adapter and restore project
       },
     },
   });
-  const restoredSession = setup.internals.state.temporarySessions[0];
+  const restoredSession = setup.internals.state.temporarySessions![0];
   expect(restoredSession.conversation.messages).toMatchObject([
     { id: "temporary-first", body: "first" },
     { id: "temporary-second", body: "second" },
@@ -3592,6 +3742,43 @@ test("Worker target sends one rendered batch through its permission adapter", as
       { clientUserMessageId: "worker-second" },
     ],
   });
+});
+
+test("steers consecutive queued messages to an active Worker turn", async () => {
+  const setup = await harness();
+  const worker = setup.internals.state.projects[0].agents.find(
+    (agent) => agent.id === "worker-a",
+  )!;
+  const turnId = "active-worker-turn";
+  Object.assign(worker, { status: "Running", activeTurnId: turnId });
+  const messageIds = ["worker-first", "worker-second"];
+  for (const id of messageIds) {
+    await setup.coordinator.sendWorkerMessage(worker.id, {
+      clientUserMessageId: id,
+      body: id,
+      dispatchMode: "queue",
+    });
+  }
+  setup.transport.response = async () => ({ turnId });
+
+  await expect(
+    setup.coordinator.steerQueuedMessages("agent", worker.id),
+  ).resolves.toMatchObject(
+    messageIds.map((clientUserMessageId) => ({
+      accepted: true,
+      clientUserMessageId,
+      turnId,
+      dispatchMode: "steer",
+      outcome: "accepted",
+    })),
+  );
+  expect(setup.transport.requestCalls).toMatchObject(
+    messageIds.map((clientUserMessageId) => ({
+      method: "turn/steer",
+      params: { clientUserMessageId, expectedTurnId: turnId },
+    })),
+  );
+  expect(setup.durableState.queuedMessages ?? []).toEqual([]);
 });
 
 test("omitted Worker mode steers an active turn without a queued duplicate", async () => {

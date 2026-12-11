@@ -1599,9 +1599,11 @@ export class TemporarySessionController {
     const persistedQueued = this.host.queue.findPersistedQueuedMessage(
       request.clientUserMessageId,
     );
-    const requestedDispatchMode = context.dispatchQueued
-      ? (persistedQueued?.requestedDispatchMode ?? dispatchMode)
-      : dispatchMode;
+    const requestedDispatchMode =
+      context.dispatchQueued && persistedQueued
+        ? (persistedQueued.requestedDispatchMode ??
+          persistedQueued.dispatchMode)
+        : dispatchMode;
     if (persistedQueued && !context.dispatchQueued) {
       if (!this.host.queue.messageTargetMatches(persistedQueued, target)) {
         throw new Error(
@@ -1673,7 +1675,10 @@ export class TemporarySessionController {
             sessionId,
             body: request.body,
             clientUserMessageId: request.clientUserMessageId,
-            dispatchMode: request.dispatchMode,
+            dispatchMode:
+              existing.message.deliveryStatus === "queued"
+                ? (persistedQueued?.dispatchMode ?? request.dispatchMode)
+                : request.dispatchMode,
             inputKind: request.inputKind,
           },
         )

@@ -8848,9 +8848,11 @@ export class Coordinator {
       this.messageDispatchController.findPersistedQueuedMessage(
         request.clientUserMessageId,
       );
-    const requestedDispatchMode = context.dispatchQueued
-      ? (persistedQueued?.requestedDispatchMode ?? dispatchMode)
-      : dispatchMode;
+    const requestedDispatchMode =
+      context.dispatchQueued && persistedQueued
+        ? (persistedQueued.requestedDispatchMode ??
+          persistedQueued.dispatchMode)
+        : dispatchMode;
     if (persistedQueued && !context.dispatchQueued) {
       if (
         !this.messageDispatchController.messageTargetMatches(
@@ -8972,7 +8974,10 @@ export class Coordinator {
             ownerId,
             body: request.body,
             clientUserMessageId: request.clientUserMessageId,
-            dispatchMode: request.dispatchMode,
+            dispatchMode:
+              existingMessage.message.deliveryStatus === "queued"
+                ? (persistedQueued?.dispatchMode ?? request.dispatchMode)
+                : request.dispatchMode,
             inputKind: request.inputKind,
           },
         )
@@ -9052,7 +9057,12 @@ export class Coordinator {
       };
       return this.messageDispatchController.enqueueMessage(queuedRecord);
     }
-    this.assertOwnerThreadMutationAvailable(ownerId);
+    if (context.dispatchQueued && context.expectedSteerTurnId !== undefined) {
+      // The queue holds the target lock while steering its messages.
+      this.assertOwnerMutationAvailable(ownerId);
+    } else {
+      this.assertOwnerThreadMutationAvailable(ownerId);
+    }
     const mode =
       dispatchMode === "steer" && activeAtSubmission ? "steer" : "start";
     let acceptedTurnId: string | undefined;
@@ -9093,7 +9103,7 @@ export class Coordinator {
     const projectOperation = this.beginProjectOperation(project.id);
 
     let operationMode = mode;
-    const operation = async (): Promise<void> => {
+    const operation = async (): Promise<SendMessageResponse> => {
       let currentProject =
         findProjectById(this.state.projects, project.id) ?? project;
       let currentOwner = findAgentById(currentProject, ownerId) ?? owner;
@@ -9290,15 +9300,14 @@ export class Coordinator {
           turnId,
           createdAt: nowIso(this.now),
         });
-        deferred.resolve({
+        return {
           accepted: true,
           turnId,
           clientUserMessageId: request.clientUserMessageId,
           dispatchMode,
           outcome: "accepted",
           queued: false,
-        });
-        return;
+        };
       }
 
       this.assertProjectLifecycleAllowsMutation(currentProject.id);
@@ -9419,14 +9428,14 @@ export class Coordinator {
         turnId,
         createdAt: nowIso(this.now),
       });
-      deferred.resolve({
+      return {
         accepted: true,
         turnId,
         clientUserMessageId: request.clientUserMessageId,
         dispatchMode,
         outcome: "accepted",
         queued: false,
-      });
+      };
     };
     const scheduledOperation =
       owner.kind === "worker"
@@ -9563,19 +9572,18 @@ export class Coordinator {
           upstreamStatus: safeError.upstreamStatus,
           detail: visibleMessage,
         });
-        deferred.reject(
-          new AppServerRequestError(
-            { ...safeError, message: visibleMessage },
-            error instanceof AppServerRequestError
-              ? error.requestOutcome
-              : "rejected",
-          ),
+        throw new AppServerRequestError(
+          { ...safeError, message: visibleMessage },
+          error instanceof AppServerRequestError
+            ? error.requestOutcome
+            : "rejected",
         );
       })
       .finally(() => {
         this.pendingSendOperationsById.delete(request.clientUserMessageId);
         this.finishProjectOperation(projectOperation);
-      });
+      })
+      .then(deferred.resolve, deferred.reject);
 
     return deferred.promise;
   }
