@@ -1,4 +1,4 @@
-import { Pencil, RefreshCw, Send, Trash2 } from "lucide-react";
+import { Copy, Pencil, RefreshCw, Send, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import { parseAsyncQuestionReplies } from "../../../asyncQuestionReply";
@@ -95,6 +95,9 @@ export function MessageCard({
     null,
   );
   const [actionError, setActionError] = useState<string | null>(null);
+  const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(
+    null,
+  );
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const retryable =
     ((message.deliveryStatus === "queued" ||
@@ -119,6 +122,19 @@ export function MessageCard({
     message.dispatchMode !== "steer" &&
     onRevertMessage,
   );
+  const copyable =
+    presentation === "timeline" &&
+    message.kind === "message" &&
+    (message.authorKind === "owner" || message.authorKind === "worker");
+  const copyMessageBody = async () => {
+    setCopyStatus(null);
+    try {
+      await navigator.clipboard.writeText(message.body);
+      setCopyStatus("copied");
+    } catch {
+      setCopyStatus("failed");
+    }
+  };
   const runAction = async (action: MessageActionKind) => {
     const messageId = message.clientUserMessageId;
     if (!messageId || pendingAction !== null) {
@@ -224,6 +240,18 @@ export function MessageCard({
       </button>
     </div>
   ) : null;
+  const copyControl = copyable ? (
+    <div className="message__queue-actions">
+      <button
+        type="button"
+        className="text-button"
+        onClick={() => void copyMessageBody()}
+      >
+        <Copy size={14} aria-hidden="true" />
+        <span>Copy Markdown</span>
+      </button>
+    </div>
+  ) : null;
   const activeConfirmation = confirmation ? confirmations[confirmation] : null;
   const canConfirm =
     confirmation === "revert"
@@ -273,6 +301,19 @@ export function MessageCard({
         </div>
         {queueControls}
         {revertControl}
+        {copyControl}
+        {copyStatus ? (
+          <p
+            className={
+              copyStatus === "failed" ? "timeline-card__error" : undefined
+            }
+            role={copyStatus === "failed" ? "alert" : "status"}
+          >
+            {copyStatus === "copied"
+              ? "Markdown copied to clipboard."
+              : "Could not copy Markdown."}
+          </p>
+        ) : null}
         {actionError && !confirmation ? (
           <p className="timeline-card__error">{actionError}</p>
         ) : null}

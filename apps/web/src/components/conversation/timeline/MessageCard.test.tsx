@@ -1,6 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import type { Message } from "../../../domain";
 import { MessageCard } from "./MessageCard";
 
@@ -18,6 +18,100 @@ function sentUserMessage(): Message {
     itemId: "provider-item-1",
   };
 }
+
+const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
+  navigator,
+  "clipboard",
+);
+
+afterEach(() => {
+  if (originalClipboardDescriptor) {
+    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
+  } else {
+    Reflect.deleteProperty(navigator, "clipboard");
+  }
+});
+
+function mockClipboard(writeText: Clipboard["writeText"]) {
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: { writeText },
+  });
+}
+
+test.each(["owner", "worker"] as const)(
+  "copies exact Markdown from %s timeline messages",
+  async (authorKind) => {
+    const user = userEvent.setup();
+    const body = " \n# Summary\n\n- **exact**\n";
+    const message = { ...sentUserMessage(), authorKind, body };
+    const writeText = vi
+      .fn<Clipboard["writeText"]>()
+      .mockResolvedValue(undefined);
+    mockClipboard(writeText);
+
+    render(<MessageCard message={message} />);
+
+    await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
+
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledWith(body);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Markdown copied to clipboard.",
+    );
+  },
+);
+
+test.each([
+  {
+    label: "user messages",
+    message: sentUserMessage(),
+    presentation: "timeline" as const,
+  },
+  {
+    label: "system messages",
+    message: { ...sentUserMessage(), authorKind: "system" as const },
+    presentation: "timeline" as const,
+  },
+  {
+    label: "lifecycle events",
+    message: {
+      ...sentUserMessage(),
+      authorKind: "owner" as const,
+      kind: "event" as const,
+    },
+    presentation: "timeline" as const,
+  },
+  {
+    label: "queued presentation",
+    message: { ...sentUserMessage(), authorKind: "worker" as const },
+    presentation: "queue" as const,
+  },
+])("omits Copy Markdown for $label", ({ message, presentation }) => {
+  render(<MessageCard message={message} presentation={presentation} />);
+
+  expect(
+    screen.queryByRole("button", { name: "Copy Markdown" }),
+  ).not.toBeInTheDocument();
+});
+
+test("shows feedback when the browser clipboard rejects the copy", async () => {
+  const user = userEvent.setup();
+  const writeText = vi
+    .fn<Clipboard["writeText"]>()
+    .mockRejectedValue(new Error("Clipboard permission denied"));
+  mockClipboard(writeText);
+
+  render(
+    <MessageCard message={{ ...sentUserMessage(), authorKind: "owner" }} />,
+  );
+
+  await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
+
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Could not copy Markdown.",
+  );
+});
 
 describe("MessageCard conversation revert", () => {
   test("requires confirmation and can be cancelled", async () => {
