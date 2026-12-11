@@ -307,7 +307,7 @@ function AgentRow({
     indicatorStatus === "Active" || indicatorStatus === "Running";
   const displayStatus = isWorking
     ? "Working"
-    : indicatorStatus === "Needs Owner"
+    : agent.kind === "worker" && indicatorStatus === "Needs Owner"
       ? "Action required"
       : indicatorStatus;
   const workerPresetLabel =
@@ -318,9 +318,12 @@ function AgentRow({
     agent.kind === "worker"
       ? [workerPresetLabel, displayStatus].filter(Boolean).join(" · ")
       : undefined;
-  const workerSummary = workerMetadata
-    ? `${agent.name} · ${workerMetadata}`
-    : undefined;
+  const rowMetadata =
+    agent.kind === "worker" ? workerMetadata : `Owner · ${displayStatus}`;
+  const workerSummary =
+    rowMetadata && agent.kind === "worker"
+      ? `${agent.name} · ${rowMetadata}`
+      : undefined;
   return (
     <div
       className="tree-row"
@@ -351,24 +354,16 @@ function AgentRow({
           aria-hidden="true"
         />
         <span className="tree-row__content">
-          {workerSummary ? (
-            <>
-              <span className="tree-row__label">{agent.name}</span>
-              <span
-                className={
-                  "tree-row__meta tree-row__meta--worker" +
-                  (isWorking ? " tree-row__meta--working" : "")
-                }
-              >
-                {workerMetadata}
-              </span>
-            </>
-          ) : (
-            <>
-              <span className="tree-row__label">{agent.name}</span>
-              <span className="tree-row__meta">Owner · {agent.status}</span>
-            </>
-          )}
+          <span className="tree-row__label">{agent.name}</span>
+          <span
+            className={
+              "tree-row__meta" +
+              (agent.kind === "worker" ? " tree-row__meta--worker" : "") +
+              (isWorking ? " tree-row__meta--working" : "")
+            }
+          >
+            {rowMetadata}
+          </span>
         </span>
       </button>
     </div>

@@ -555,10 +555,6 @@ p {
   background: var(--success);
 }
 
-.tree-row__meta--working {
-  color: var(--success);
-}
-
 .status-dot[data-status="Error"] {
   background: var(--danger);
 }
