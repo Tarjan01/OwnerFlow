@@ -466,6 +466,9 @@ export class McpBridgeController {
     const token = randomUUID();
     const launch = getMcpServerLaunchSpec();
     const config: JsonRecord = {
+      ...(input.kind === "owner"
+        ? { "features.code_mode_mcp_result_dedup": true }
+        : {}),
       mcp_servers: {
         [MCP_SERVER_NAME]: {
           command: launch.command,

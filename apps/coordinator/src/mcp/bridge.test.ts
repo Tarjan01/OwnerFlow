@@ -169,6 +169,32 @@ function registerWorkerToken(
 }
 
 describe("McpBridgeController", () => {
+  test("enables Code Mode MCP result deduplication only for Owner leases", () => {
+    const controller = new McpBridgeController(
+      createHost(createWorkerProject()),
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const ownerLease = controller.createBindingLease({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      agentId: "owner-a",
+      kind: "owner",
+    });
+    const workerLease = controller.createBindingLease({
+      projectId: "project-a",
+      ownerId: "owner-a",
+      agentId: "worker-a",
+      kind: "worker",
+    });
+
+    expect(ownerLease?.config["features.code_mode_mcp_result_dedup"]).toBe(
+      true,
+    );
+    expect(
+      workerLease?.config["features.code_mode_mcp_result_dedup"],
+    ).toBeUndefined();
+  });
+
   test("keeps creation operation identities out of the model-facing MCP result", async () => {
     const project = createWorkerProject();
     const host = createHost(project);
