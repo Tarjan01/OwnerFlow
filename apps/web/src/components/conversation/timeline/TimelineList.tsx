@@ -210,12 +210,12 @@ export function TimelineList({
   const approvalRef = useRef<HTMLDivElement | null>(null);
   const commandApprovalRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const scrollProgressRef = useRef(1);
   const followedSendIdRef = useRef(followLatestSendId);
   const previousPageRef = useRef(0);
   const previousHistoryLengthRef = useRef(0);
   const previousHistoryPageRef = useRef(0);
   const previousVisibleHistoryIdsRef = useRef<string[]>([]);
-  const previousHistoryMessageIdsRef = useRef(new Set<string>());
   const reportedApprovalDiagnosticRef = useRef<string | null>(null);
   const [pageIndex, setPageIndex] = useState(0);
   const [anchoredHistoryIds, setAnchoredHistoryIds] = useState<string[] | null>(
@@ -347,14 +347,6 @@ export function TimelineList({
   useLayoutEffect(() => {
     const historyGrew = historyItems.length > previousHistoryLengthRef.current;
     const pageStayedPut = previousHistoryPageRef.current === selectedPageIndex;
-    const newMessageArrived = historyItems.some(
-      (item) =>
-        item.kind === "message" &&
-        !previousHistoryMessageIdsRef.current.has(item.id),
-    );
-    if (serverPagingEnabled && selectedPageIndex === 0 && newMessageArrived) {
-      stickToBottomRef.current = true;
-    }
     if (
       !serverPagingEnabled &&
       historyGrew &&
@@ -368,11 +360,6 @@ export function TimelineList({
     previousHistoryLengthRef.current = historyItems.length;
     previousHistoryPageRef.current = selectedPageIndex;
     previousVisibleHistoryIdsRef.current = visibleItems.map((item) => item.id);
-    previousHistoryMessageIdsRef.current = new Set(
-      historyItems.flatMap((item) =>
-        item.kind === "message" ? [item.id] : [],
-      ),
-    );
   }, [
     anchoredHistoryIds,
     currentPageIndex,
@@ -414,6 +401,7 @@ export function TimelineList({
     if (previousPageRef.current !== navigationPageIndex) {
       previousPageRef.current = navigationPageIndex;
       stickToBottomRef.current = false;
+      scrollProgressRef.current = 0;
       element.scrollTop = 0;
       return;
     }
@@ -427,15 +415,33 @@ export function TimelineList({
     } else {
       element.scrollTop = element.scrollHeight;
     }
+    scrollProgressRef.current = 1;
   }, [
     followLatestSendId,
     items,
     navigationPageIndex,
     onRequestServerPage,
+    serverPage?.page,
     selectedPageIndex,
     serverPagingEnabled,
     showWorkingIndicator,
   ]);
+
+  useLayoutEffect(() => {
+    const element = containerRef.current;
+    if (
+      !element ||
+      stickToBottomRef.current ||
+      navigationPageIndex !== previousPageRef.current
+    ) {
+      return;
+    }
+    const maximumScrollTop = Math.max(
+      0,
+      element.scrollHeight - element.clientHeight,
+    );
+    element.scrollTop = maximumScrollTop * scrollProgressRef.current;
+  }, [items, navigationPageIndex, serverPage?.page, showWorkingIndicator]);
 
   useLayoutEffect(() => {
     const context = approvalDiagnosticContext;
@@ -527,9 +533,17 @@ export function TimelineList({
         aria-label="Conversation timeline"
         onScroll={(event) => {
           const element = event.currentTarget;
+          const maximumScrollTop = Math.max(
+            0,
+            element.scrollHeight - element.clientHeight,
+          );
           const distanceFromBottom =
-            element.scrollHeight - element.clientHeight - element.scrollTop;
+            maximumScrollTop - element.scrollTop;
           stickToBottomRef.current = distanceFromBottom < 48;
+          scrollProgressRef.current =
+            maximumScrollTop === 0
+              ? 1
+              : element.scrollTop / maximumScrollTop;
         }}
       >
         {serverPagingEnabled && !serverPage?.page ? (

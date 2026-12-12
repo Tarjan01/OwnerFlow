@@ -130,6 +130,110 @@ describe("TimelineList pagination", () => {
     expect(screen.getByText("Timeline message 256")).toBeInTheDocument();
   }, 10_000);
 
+  test("preserves relative scroll progress when new history arrives away from the bottom", () => {
+    const initialItems = messages(1);
+    const serverPage = {
+      page: {
+        revision: 1,
+        page: 0,
+        pageCount: 1,
+        items: initialItems,
+      },
+      pageIndex: 0,
+      itemIds: initialItems.map((item) => item.id),
+      loading: false,
+    };
+    const { rerender } = render(
+      <TimelineList
+        items={initialItems}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={serverPage}
+      />,
+    );
+
+    const timeline = screen.getByLabelText("Conversation timeline");
+    Object.defineProperties(timeline, {
+      scrollHeight: { configurable: true, writable: true, value: 1000 },
+      clientHeight: { configurable: true, value: 400 },
+      scrollTop: { configurable: true, writable: true, value: 300 },
+    });
+    fireEvent.scroll(timeline);
+
+    Object.defineProperty(timeline, "scrollHeight", {
+      configurable: true,
+      writable: true,
+      value: 1400,
+    });
+    rerender(
+      <TimelineList
+        items={[...initialItems, ...messages(1, 1)]}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={serverPage}
+      />,
+    );
+
+    expect(timeline.scrollTop).toBe(500);
+  });
+
+  test("allows server pages beyond the second page", async () => {
+    const user = userEvent.setup();
+    const firstPageItems = messages(1, 512);
+    const requestPage = vi.fn();
+    const { rerender } = render(
+      <TimelineList
+        items={firstPageItems}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={{
+          page: {
+            revision: 1,
+            page: 0,
+            pageCount: 3,
+            items: firstPageItems,
+          },
+          pageIndex: 0,
+          itemIds: firstPageItems.map((item) => item.id),
+          loading: false,
+        }}
+        onRequestServerPage={requestPage}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(requestPage).toHaveBeenLastCalledWith(1, {
+      beforeItemId: "message-512",
+    });
+
+    const secondPageItems = messages(1, 256);
+    rerender(
+      <TimelineList
+        items={secondPageItems}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={{
+          page: {
+            revision: 1,
+            page: 1,
+            pageCount: 3,
+            items: secondPageItems,
+          },
+          pageIndex: 1,
+          itemIds: secondPageItems.map((item) => item.id),
+          loading: false,
+        }}
+        onRequestServerPage={requestPage}
+      />,
+    );
+
+    expect(screen.getByText("Page 2 of 3")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(requestPage).toHaveBeenLastCalledWith(2, {
+      beforeItemId: "message-256",
+    });
+  }, 10_000);
+
   test("scrolls an older server page to the top", () => {
     const newest = messages(1, 10)[0]!;
     const older = messages(1, 0)[0]!;

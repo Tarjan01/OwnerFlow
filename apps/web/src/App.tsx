@@ -461,9 +461,36 @@ function eventRelevantToTimelineScope(
     return true;
   }
   return scope.projectId
-    ? event.type === "project.upserted" && event.project?.id === scope.projectId
+    ? (event.type === "project.upserted" ||
+        event.type === "workgroup.turnSettled") &&
+        event.project?.id === scope.projectId
     : event.type === "temporarySession.upserted" &&
         event.session?.id === scope.sessionId;
+}
+
+function timelineSnapshotConversation(
+  event: CoordinatorEvent,
+  scope: TimelineScope,
+): Conversation | undefined {
+  if (
+    scope.projectId &&
+    (event.type === "project.upserted" ||
+      event.type === "workgroup.turnSettled") &&
+    event.project?.id === scope.projectId
+  ) {
+    return event.project.conversations.find(
+      (conversation) => conversation.id === scope.conversationId,
+    );
+  }
+  if (
+    scope.sessionId &&
+    event.type === "temporarySession.upserted" &&
+    event.session?.id === scope.sessionId &&
+    event.session.conversation.id === scope.conversationId
+  ) {
+    return event.session.conversation;
+  }
+  return undefined;
 }
 
 function timelineActionIdsFromEvent(
@@ -471,16 +498,7 @@ function timelineActionIdsFromEvent(
   scope: TimelineScope,
 ): string[] {
   if (!eventMatchesConversationScope(event, scope)) {
-    const conversation =
-      event.type === "project.upserted" && event.project?.id === scope.projectId
-        ? event.project?.conversations.find(
-            (entry) => entry.id === scope.conversationId,
-          )
-        : event.type === "temporarySession.upserted" &&
-            event.session?.id === scope.sessionId &&
-            event.session?.conversation.id === scope.conversationId
-          ? event.session.conversation
-          : undefined;
+    const conversation = timelineSnapshotConversation(event, scope);
     return (conversation?.timelineItems ?? conversation?.messages ?? [])
       .filter(isPendingTimelineAction)
       .map((item) => item.id);
@@ -893,6 +911,7 @@ function applyPagedCoordinatorEvent(
   if (
     next !== state &&
     (event.type === "project.upserted" ||
+      event.type === "workgroup.turnSettled" ||
       event.type === "temporarySession.upserted")
   ) {
     return preserveLoadedTimelinePages(state, next, pageStates, event);
@@ -1139,6 +1158,7 @@ function App({ demoMode = false }: AppProps) {
         scope: TimelineScope,
         pageIndex: number,
         anchor?: TimelinePageAnchor,
+        trigger?: CoordinatorEvent,
       ) => void)
     | null
   >(null);
@@ -1681,11 +1701,18 @@ function App({ demoMode = false }: AppProps) {
           activeMessageScope &&
           activeMessageKey === timelineScopeKey(activeMessageScope) &&
           coordinatorStateRef.current &&
-          eventAddsNewHistoryMessage(
-            coordinatorStateRef.current,
-            event,
-            activeMessageScope,
-          ),
+          ((event.type === "workgroup.turnSettled" &&
+            event.projectId === activeMessageScope.projectId &&
+            event.agentId ===
+              findTimelineConversation(
+                coordinatorStateRef.current,
+                activeMessageScope,
+              )?.agentId) ||
+            eventAddsNewHistoryMessage(
+              coordinatorStateRef.current,
+              event,
+              activeMessageScope,
+            )),
         );
 
         queueWorkgroupSettlement(event);
@@ -1745,6 +1772,7 @@ function App({ demoMode = false }: AppProps) {
             activeMessageScope,
             requestedPage,
             anchor,
+            event,
           );
         }
       },
@@ -2258,6 +2286,7 @@ function App({ demoMode = false }: AppProps) {
       scope: TimelineScope,
       requestedPageIndex: number,
       anchor?: TimelinePageAnchor,
+      trigger?: CoordinatorEvent,
     ) => {
       const key = timelineScopeKey(scope);
       if (
@@ -2274,7 +2303,8 @@ function App({ demoMode = false }: AppProps) {
         generation,
         minimumRevision: timelineHistoryRevisionByKeyRef.current.get(key) ?? 0,
         controller,
-        events: [],
+        // A page snapshot may predate the SSE event that prompted the refresh.
+        events: trigger ? [trigger] : [],
         pinnedActionIds: [
           ...new Set([
             ...(timelinePagesRef.current[key]?.pinnedActionIds ?? []),

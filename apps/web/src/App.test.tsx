@@ -1560,7 +1560,7 @@ describe("OwnerFlow live shell", () => {
     expect(messageCardRenderCount.count).toBe(initialMessageCardRenders);
   });
 
-  test("refreshes and follows the latest server page when a message arrives", async () => {
+  test("refreshes the latest page and preserves relative scroll when away from the bottom", async () => {
     const history = Array.from({ length: 256 }, (_, index) => ({
       ...createOwnerMessage("Latest history " + index),
       id: "latest-history-" + index,
@@ -1614,7 +1614,7 @@ describe("OwnerFlow live shell", () => {
     await waitFor(() => {
       expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2);
       expect(screen.getByText("Page 1 of 2")).toBeVisible();
-      expect(timeline.scrollTop).toBe(1200);
+      expect(timeline.scrollTop).toBe(100);
     });
     expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
       {
@@ -1625,6 +1625,80 @@ describe("OwnerFlow live shell", () => {
       expect.any(AbortSignal),
     );
   });
+
+  test("retains the loaded page until a settled turn refreshes its paged timeline", async () => {
+    const message = createOwnerMessage("Before settlement");
+    const conversation = createOwnerConversation({ timelineItems: [message] });
+    const owner = createOwnerAgent({
+      status: "Running",
+      activeTurnId: "settling",
+    });
+    const project = createLiveProjectWithOwner({ conversation, owner });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    render(<App />);
+    expect(await screen.findByText("Before settlement")).toBeVisible();
+
+    const page = createDeferred<ConversationTimelinePage>();
+    fetchConversationTimelineMock.mockReturnValueOnce(page.promise);
+    await emitEvent({
+      revision: 2,
+      type: "workgroup.turnSettled",
+      projectId: project.id,
+      ownerId: owner.id,
+      agentId: owner.id,
+      turnId: "settling",
+      project: withConversation(
+        project,
+        { ...conversation, messages: [], timelineItems: [] },
+        { status: "Idle", activeTurnId: undefined },
+      ),
+    });
+    expect(screen.getByText("Before settlement")).toBeVisible();
+    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2);
+    page.resolve({
+      revision: 2,
+      page: 0,
+      pageCount: 3,
+      items: [
+        message,
+        { ...createOwnerMessage("After settlement"), id: "final" },
+      ],
+    });
+    expect(await screen.findByText("After settlement")).toBeVisible();
+    expect(screen.getByText("Page 1 of 3")).toBeVisible();
+  });
+
+  test("keeps navigating beyond two server pages through the App page state", async () => {
+    const history = Array.from({ length: 768 }, (_, index) => ({
+      ...createOwnerMessage("Long history " + index),
+      id: "long-history-" + index,
+    }));
+    const conversation = createOwnerConversation({ timelineItems: history });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    const user = userEvent.setup();
+
+    render(<App />);
+    expect(await screen.findByText("Long history 767")).toBeVisible();
+    expect(screen.getByText("Page 1 of 3")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(await screen.findByText("Long history 511")).toBeVisible();
+    expect(screen.getByText("Page 2 of 3")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(await screen.findByText("Long history 255")).toBeVisible();
+    expect(screen.getByText("Page 3 of 3")).toBeVisible();
+    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+      {
+        conversationId: conversation.id,
+        page: 0,
+        projectId: project.id,
+        beforeItemId: "long-history-256",
+      },
+      expect.any(AbortSignal),
+    );
+  }, 15_000);
 
   test("refreshes only the active conversation page for new messages", async () => {
     const activeMessage = {
