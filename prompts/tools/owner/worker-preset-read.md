@@ -1,1 +1,1 @@
-Read one confirmed Worker preset by `preset`, including its model, effort, workspace access, optional context token settings, and full system prompt. Omitted context settings inherit Codex configuration when a Worker is created.
+Read one confirmed Worker preset by `preset`, including its model, effort, workspace access, optional context token settings, and a system prompt preview of up to 512 characters. Check `promptTruncated` to see whether the preview is incomplete. Omitted context settings inherit Codex configuration when a Worker is created.

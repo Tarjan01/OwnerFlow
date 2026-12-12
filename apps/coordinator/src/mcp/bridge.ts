@@ -191,6 +191,7 @@ type McpArtifactOperation =
   "artifact_submit" | "artifact_list" | "artifact_read";
 
 const WORKER_MCP_TEXT_LIMIT = 100;
+const WORKER_PRESET_PROMPT_LIMIT = 512;
 
 interface WorkerReadMessage {
   role: "input" | "worker";
@@ -913,6 +914,8 @@ export class McpBridgeController {
       if (!preset) {
         return { accepted: false, error: "Worker preset not found" };
       }
+      const promptTruncated =
+        Array.from(preset.prompt).length > WORKER_PRESET_PROMPT_LIMIT;
       return {
         accepted: true,
         preset: {
@@ -922,7 +925,10 @@ export class McpBridgeController {
           ...(preset.ownerDescription
             ? { ownerDescription: preset.ownerDescription }
             : {}),
-          prompt: preset.prompt,
+          prompt: promptTruncated
+            ? clipMcpText(preset.prompt, WORKER_PRESET_PROMPT_LIMIT - 1)
+            : preset.prompt,
+          promptTruncated,
           workspaceAccess: preset.workspaceAccess,
           ...(preset.modelContextWindow === undefined
             ? {}

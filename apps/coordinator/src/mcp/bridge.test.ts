@@ -288,9 +288,50 @@ describe("McpBridgeController", () => {
         name: "Research Worker",
         ownerDescription: "Researches a focused question and reports evidence.",
         prompt: "Private Worker preset prompt",
+        promptTruncated: false,
       },
     });
   });
+
+  test(
+    "bounds Worker preset read prompts without splitting Unicode characters",
+    async () => {
+      const prompt = "x".repeat(510) + "😀" + "tail".repeat(100);
+      const preset: WorkerPreset = {
+        recordId: "preset-research",
+        name: "Research Worker",
+        model: "inherit-owner",
+        effort: "inherit-owner",
+        prompt,
+        workspaceAccess: "read-only",
+        origin: "seed",
+        createdAt: "2026-10-27T00:00:00.000Z",
+        updatedAt: "2026-10-27T00:00:00.000Z",
+      };
+      const host = createHost(createWorkerProject());
+      const controller = new McpBridgeController(
+        {
+          ...host,
+          getWorkerPreset: async (name) =>
+            name === preset.name ? preset : undefined,
+        },
+        "http://127.0.0.1:9999/api/internal/mcp",
+      );
+      const token = registerOwnerToken(controller);
+
+      const result = await controller.handleBridgeRequest(token, {
+        operation: "worker_preset_read",
+        preset: preset.name,
+      });
+      const returnedPreset = getRecord(getRecord(result)?.preset);
+      const returnedPrompt = getString(returnedPreset?.prompt);
+      expect(returnedPrompt).toBe(
+        Array.from(prompt).slice(0, 511).join("") + "…",
+      );
+      expect(Array.from(returnedPrompt ?? "")).toHaveLength(512);
+      expect(returnedPreset?.promptTruncated).toBe(true);
+    },
+  );
 
   test("returns compact Owner-scoped Worker snapshots through MCP", async () => {
     const project = createWorkerProject();
