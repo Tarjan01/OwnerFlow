@@ -624,6 +624,8 @@ type TimelineActionBase = {
   status: "pending" | "responding" | "resolved" | "failed";
   title: string;
   error?: string;
+  /** Runtime-only gate while Coordinator evaluates automatic command approval. */
+  automaticDecisionPending?: boolean;
 };
 
 export type TimelineActionItem =

@@ -396,8 +396,14 @@ export interface AppServerRouterHost {
       agentId: string,
       source?: QueuePauseSource,
     ): void;
-    dispatchProjectMessages(projectId: string): void;
+    dispatchProjectMessages(projectId: string): Promise<void>;
   };
+  settleWorkgroupTurn(
+    projectId: string,
+    ownerId: string,
+    agentId: string,
+    turnId: string,
+  ): void;
   beginProjectOperation(projectId: string): ProjectOperationHandle;
   finishProjectOperation(operation: ProjectOperationHandle): void;
   rejectPendingProjectCloses(message: string): void;
@@ -1004,7 +1010,15 @@ export class AppServerRouter {
               context.ownerId,
             );
             if (matchesActiveTurn) {
-              this.host.queue.dispatchProjectMessages(context.projectId);
+              await this.host.queue.dispatchProjectMessages(context.projectId);
+              if (turnId && context.parentOwnerId) {
+                this.host.settleWorkgroupTurn(
+                  context.projectId,
+                  context.parentOwnerId,
+                  context.ownerId,
+                  turnId,
+                );
+              }
             }
             if (context.threadId && turnId) {
               this.host.automaticCompaction?.completeTurn({
@@ -1068,7 +1082,7 @@ export class AppServerRouter {
             }
             await this.host.owner.refreshGitStatus(context.projectId);
             if (context.ownerKind === "owner" && matchesActiveTurn) {
-              this.host.queue.dispatchProjectMessages(context.projectId);
+              await this.host.queue.dispatchProjectMessages(context.projectId);
             }
             if (context.threadId && turnId) {
               this.host.automaticCompaction?.completeTurn({
@@ -1081,6 +1095,14 @@ export class AppServerRouter {
                 turnId,
                 itemId: compactionItemId(thread),
               });
+            }
+            if (context.ownerKind === "owner" && matchesActiveTurn && turnId) {
+              this.host.settleWorkgroupTurn(
+                context.projectId,
+                context.ownerId,
+                context.ownerId,
+                turnId,
+              );
             }
           }
         }

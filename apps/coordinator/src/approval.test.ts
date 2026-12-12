@@ -734,6 +734,34 @@ test("does not claim automatic decline when the provider response throws", async
   expect(logs.some((entry) => entry.event === "approval.auto.declined")).toBe(
     false,
   );
+  const recoveredAction = conversation?.timelineItems?.find(
+    (item) => item.kind === "action" && item.id === "20",
+  );
+  expect(recoveredAction).toMatchObject({ kind: "action", status: "pending" });
+  expect(recoveredAction).not.toHaveProperty("automaticDecisionPending");
+
+  transport.responseError = undefined;
+  await expect(
+    runtime.respondAction("20", {
+      actionKind: "item/commandExecution/requestApproval",
+      response: { decision: "accept" },
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+});
+
+test("clears the automatic decision gate when no rule handles a command", async () => {
+  const { runtime, handlers, projectId } = createApprovalRuntime();
+  handlers.onRequest(approvalRequest(22, "thread-1", "turn-1"));
+  await flushAutoApproval();
+
+  const action = runtime
+    .snapshot()
+    .projects.find((project) => project.id === projectId)
+    ?.conversations[1]?.timelineItems?.find(
+      (item) => item.kind === "action" && item.id === "22",
+    );
+  expect(action).toMatchObject({ kind: "action", status: "pending" });
+  expect(action).not.toHaveProperty("automaticDecisionPending");
 });
 
 test("does not claim automatic decline when the action resolved before response", async () => {

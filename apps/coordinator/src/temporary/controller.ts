@@ -1177,16 +1177,28 @@ export class TemporarySessionController {
     const item = this.host.updateTemporaryConversationItem(
       record.sessionId,
       actionId,
-      (current) =>
-        current.kind === "action"
-          ? {
-              ...current,
-              status,
-              ...(status === "failed" && error ? { error } : {}),
-            }
-          : current,
+      (current) => {
+        if (current.kind !== "action") return current;
+        const retainAutomaticMarker =
+          (status === "responding" || status === "failed") &&
+          current.automaticDecisionPending === true;
+        const {
+          automaticDecisionPending: _automaticDecisionPending,
+          ...withoutAutomaticDecisionPending
+        } = current;
+        return {
+          ...withoutAutomaticDecisionPending,
+          ...(retainAutomaticMarker ? { automaticDecisionPending: true } : {}),
+          status,
+          ...(status === "failed" && error ? { error } : {}),
+        };
+      },
     );
-    if (status === "resolved" || status === "failed") {
+    if (
+      status === "resolved" ||
+      (status === "failed" &&
+        !(item?.kind === "action" && item.automaticDecisionPending === true))
+    ) {
       this.pendingActionsByActionId.delete(actionId);
       this.pendingActionsByRequestId.delete(
         this.temporaryActionKey(record.sessionId, record.requestId),
@@ -1199,6 +1211,45 @@ export class TemporarySessionController {
         actionId,
       );
     }
+  }
+
+  restoreAutomaticApprovalForManualDecision(actionId: string): void {
+    const record = this.pendingActionsByActionId.get(actionId);
+    if (!record) return;
+    this.host.updateTemporaryConversationItem(
+      record.sessionId,
+      actionId,
+      (current) => {
+        if (
+          current.kind !== "action" ||
+          (current.status !== "pending" && current.status !== "failed")
+        ) {
+          return current;
+        }
+        const {
+          automaticDecisionPending: _automaticDecisionPending,
+          ...withoutAutomaticDecisionPending
+        } = current;
+        return { ...withoutAutomaticDecisionPending, status: "pending" };
+      },
+    );
+  }
+
+  clearAutomaticDecisionPending(actionId: string): void {
+    const record = this.pendingActionsByActionId.get(actionId);
+    if (!record) return;
+    this.host.updateTemporaryConversationItem(
+      record.sessionId,
+      actionId,
+      (current) => {
+        if (current.kind !== "action") return current;
+        const {
+          automaticDecisionPending: _automaticDecisionPending,
+          ...withoutAutomaticDecisionPending
+        } = current;
+        return withoutAutomaticDecisionPending;
+      },
+    );
   }
 
   resolveActionForRequest(sessionId: string, requestId: string | number): void {

@@ -736,6 +736,7 @@ export interface CoordinatorEvent {
   type:
     | "runtime.changed"
     | "project.upserted"
+    | "workgroup.turnSettled"
     | "project.removed"
     | "turn.updated"
     | "conversation.historyReplaced"
@@ -748,6 +749,8 @@ export interface CoordinatorEvent {
     | "temporarySession.upserted"
     | "temporarySession.removed";
   projectId?: string;
+  ownerId?: string;
+  agentId?: string;
   sessionId?: string;
   conversationId?: string;
   item?: TimelineItem;

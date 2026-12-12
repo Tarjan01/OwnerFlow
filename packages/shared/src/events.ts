@@ -111,6 +111,14 @@ export function applyCoordinatorEvent(
           ? upsertProject(state.projects, event.project)
           : state.projects,
       };
+    case "workgroup.turnSettled":
+      return {
+        ...state,
+        revision: event.revision,
+        projects: event.project
+          ? upsertProject(state.projects, event.project)
+          : state.projects,
+      };
     case "project.removed":
       return {
         ...state,

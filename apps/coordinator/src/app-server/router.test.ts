@@ -99,6 +99,8 @@ function createRouterFixture() {
   const automaticCompletions: AutomaticCompactionIdentity[] = [];
   const automaticTerminalCompletions: AutomaticCompactionTerminalIdentity[] =
     [];
+  const workgroupSettlements: unknown[][] = [];
+  const workgroupSettlementOrder: string[] = [];
   const host = {
     isAcceptingAppServerEvents: () => true,
     now: () => new Date("2026-01-01T00:00:00.000Z"),
@@ -201,7 +203,11 @@ function createRouterFixture() {
     queue: {
       finalizeAcceptedAgentMessages: async () => undefined,
       pauseAgentTarget: () => undefined,
-      dispatchProjectMessages: () => undefined,
+      dispatchProjectMessages: async () => undefined,
+    },
+    settleWorkgroupTurn: (...args: unknown[]) => {
+      workgroupSettlements.push(args);
+      workgroupSettlementOrder.push("settled");
     },
     beginProjectOperation: () => ({}),
     finishProjectOperation: () => undefined,
@@ -212,6 +218,7 @@ function createRouterFixture() {
   return {
     router,
     handlers: router.createHandlers(),
+    host,
     values: {
       get ownerSample() {
         return ownerSample;
@@ -229,6 +236,9 @@ function createRouterFixture() {
       automaticStarts,
       automaticCompletions,
       automaticTerminalCompletions,
+      workgroupSettlements,
+      workgroupSettlementOrder,
+      owners,
     },
   };
 }
@@ -683,5 +693,130 @@ test("associates a live Temporary async choice with its provider turn", async ()
         ],
       },
     ],
+  ]);
+});
+
+test("settles a Worker turn only after its report and Owner queue dispatch finish", async () => {
+  const fixture = createRouterFixture();
+  const worker = fixture.values.owners.find(
+    (owner) => owner.ownerKind === "worker",
+  );
+  if (!worker) throw new Error("Worker fixture is missing");
+  worker.activeTurnId = "worker-turn";
+  worker.parentOwnerId = "owner";
+  const order: string[] = [];
+  let releaseDispatch!: () => void;
+  const dispatchGate = new Promise<void>((resolve) => {
+    releaseDispatch = resolve;
+  });
+  fixture.host.worker.handleTurnCompleted = async () => {
+    order.push("report-enqueued");
+  };
+  fixture.host.queue.finalizeAcceptedAgentMessages = async () => {
+    order.push("queue-finalized");
+  };
+  fixture.host.queue.dispatchProjectMessages = async () => {
+    order.push("dispatch-started");
+    await dispatchGate;
+    order.push("dispatch-finished");
+  };
+  fixture.host.settleWorkgroupTurn = (...args) => {
+    order.push("settled");
+    fixture.values.workgroupSettlements.push(args);
+  };
+
+  fixture.handlers.onNotification({
+    method: "turn/completed",
+    params: {
+      threadId: "worker-thread",
+      turn: { id: "worker-turn", status: "completed", items: [] },
+    },
+  });
+  await flushNotification();
+
+  expect(order).toEqual([
+    "report-enqueued",
+    "queue-finalized",
+    "dispatch-started",
+  ]);
+  expect(fixture.values.workgroupSettlements).toEqual([]);
+
+  releaseDispatch();
+  await flushNotification();
+
+  expect(order).toEqual([
+    "report-enqueued",
+    "queue-finalized",
+    "dispatch-started",
+    "dispatch-finished",
+    "settled",
+  ]);
+  expect(fixture.values.workgroupSettlements).toEqual([
+    ["project", "owner", "worker", "worker-turn"],
+  ]);
+});
+
+test("settles failed Owner turns only after queue finalization and dispatch", async () => {
+  const fixture = createRouterFixture();
+  const owner = fixture.values.owners.find(
+    (entry) => entry.ownerKind === "owner",
+  );
+  if (!owner) throw new Error("Owner fixture is missing");
+  owner.activeTurnId = "owner-turn";
+  const order: string[] = [];
+  let releaseDispatch!: () => void;
+  const dispatchGate = new Promise<void>((resolve) => {
+    releaseDispatch = resolve;
+  });
+  fixture.host.owner.applyTurnSnapshot = () => order.push("owner-terminal");
+  fixture.host.owner.setError = () => order.push("owner-error");
+  fixture.host.queue.finalizeAcceptedAgentMessages = async () => {
+    order.push("queue-finalized");
+  };
+  fixture.host.owner.refreshGitStatus = async () => {
+    order.push("git-refreshed");
+  };
+  fixture.host.queue.dispatchProjectMessages = async () => {
+    order.push("dispatch-started");
+    await dispatchGate;
+    order.push("dispatch-finished");
+  };
+  fixture.host.settleWorkgroupTurn = (...args) => {
+    order.push("settled");
+    fixture.values.workgroupSettlements.push(args);
+  };
+
+  fixture.handlers.onNotification({
+    method: "turn/completed",
+    params: {
+      threadId: "owner-thread",
+      turn: { id: "owner-turn", status: "failed", items: [] },
+    },
+  });
+  await flushNotification();
+
+  expect(order).toEqual([
+    "owner-terminal",
+    "owner-error",
+    "queue-finalized",
+    "git-refreshed",
+    "dispatch-started",
+  ]);
+  expect(fixture.values.workgroupSettlements).toEqual([]);
+
+  releaseDispatch();
+  await flushNotification();
+
+  expect(order).toEqual([
+    "owner-terminal",
+    "owner-error",
+    "queue-finalized",
+    "git-refreshed",
+    "dispatch-started",
+    "dispatch-finished",
+    "settled",
+  ]);
+  expect(fixture.values.workgroupSettlements).toEqual([
+    ["project", "owner", "owner", "owner-turn"],
   ]);
 });

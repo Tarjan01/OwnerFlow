@@ -614,8 +614,8 @@ function BrowserNotificationsSection({
       : permission === "denied"
         ? "Notifications are blocked by the browser."
         : permission === "granted"
-          ? "Approval notifications are enabled."
-          : "Allow approval notifications for this page.";
+          ? "Approval and work group completion notifications are enabled."
+          : "Allow approval and work group completion notifications for this page.";
 
   return (
     <SettingsCollapsibleSection

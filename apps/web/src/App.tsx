@@ -113,6 +113,7 @@ import {
   type Conversation,
   isPinnedTimelineItem,
   rebuildTimelineConversation,
+  type Agent,
   type PromptCatalogEntry,
   type PromptCatalogSnapshot,
   type SystemSettingsSnapshot,
@@ -180,6 +181,158 @@ interface PendingApprovalNotice {
   contextLabel: string;
 }
 
+interface NotificationNavigationTarget {
+  projectId?: string;
+  conversationId: string;
+  sessionId?: string;
+}
+
+interface WorkgroupNotificationRun {
+  pendingTurns: Set<string>;
+}
+
+const activeWorkgroupStatuses = new Set<Agent["status"]>([
+  "Active",
+  "Running",
+  "Interrupting",
+]);
+const finishedWorkgroupStatuses = new Set<Agent["status"]>([
+  "Idle",
+  "Completed",
+  "Error",
+  "Interrupted",
+]);
+
+function workgroupKey(projectId: string, ownerId: string): string {
+  return projectId + "\0" + ownerId;
+}
+
+function workgroupTurnKey(agentId: string, turnId: string): string {
+  return agentId + "\0" + turnId;
+}
+
+function workgroupMembers(project: Project, owner: Agent): Agent[] {
+  return [
+    owner,
+    ...project.agents.filter(
+      (agent) => agent.kind === "worker" && agent.parentOwnerId === owner.id,
+    ),
+  ];
+}
+
+function agentIsWorking(agent: Agent): boolean {
+  return (
+    agent.activeTurnId !== undefined ||
+    activeWorkgroupStatuses.has(agent.status)
+  );
+}
+
+function trackActiveWorkgroups(
+  state: BrowserState,
+  runs: Map<string, WorkgroupNotificationRun>,
+): void {
+  const currentMembersByGroup = new Map<string, Set<string>>();
+  for (const project of state.projects) {
+    for (const owner of project.agents.filter(
+      (agent) => agent.kind === "owner",
+    )) {
+      const key = workgroupKey(project.id, owner.id);
+      const members = workgroupMembers(project, owner);
+      currentMembersByGroup.set(
+        key,
+        new Set(members.map((member) => member.id)),
+      );
+      const workingMembers = members.filter(agentIsWorking);
+      if (workingMembers.length === 0) continue;
+      let run = runs.get(key);
+      if (!run) {
+        run = { pendingTurns: new Set() };
+        runs.set(key, run);
+      }
+      for (const member of workingMembers) {
+        run.pendingTurns.add(
+          workgroupTurnKey(member.id, member.activeTurnId ?? "*"),
+        );
+      }
+    }
+  }
+  for (const [key, run] of runs) {
+    const currentMembers = currentMembersByGroup.get(key);
+    if (!currentMembers) {
+      runs.delete(key);
+      continue;
+    }
+    for (const pendingTurn of run.pendingTurns) {
+      const agentId = pendingTurn.slice(0, pendingTurn.indexOf("\0"));
+      if (!currentMembers.has(agentId)) run.pendingTurns.delete(pendingTurn);
+    }
+  }
+}
+
+function workgroupCompletionBody(
+  project: Project,
+  owner: Agent,
+): string | null {
+  const members = workgroupMembers(project, owner);
+  if (
+    members.some(
+      (member) =>
+        !finishedWorkgroupStatuses.has(member.status) ||
+        member.activeTurnId !== undefined ||
+        member.pendingCompaction === true,
+    )
+  ) {
+    return null;
+  }
+  const memberConversationIds = new Set(
+    members.map((member) => member.conversationId),
+  );
+  for (const conversation of project.conversations) {
+    if (!memberConversationIds.has(conversation.id)) continue;
+    for (const item of conversation.timelineItems ?? conversation.messages) {
+      if (
+        item.kind === "action" &&
+        (item.status === "pending" || item.status === "responding")
+      ) {
+        return null;
+      }
+      if (
+        item.kind === "message" &&
+        (item.deliveryStatus === "queued" ||
+          item.deliveryStatus === "sending" ||
+          item.deliveryStatus === "uncertain")
+      ) {
+        return null;
+      }
+    }
+  }
+  if (
+    project.ownerRequests?.some(
+      (request) =>
+        request.ownerId === owner.id &&
+        (request.status === "queued" || request.status === "processing"),
+    )
+  ) {
+    return null;
+  }
+
+  return (
+    "Work group finished: " +
+    members
+      .map((member) => {
+        const outcome =
+          member.status === "Error"
+            ? "ended with an error"
+            : member.status === "Interrupted"
+              ? "was interrupted"
+              : "completed";
+        return member.name + " " + outcome;
+      })
+      .join("; ") +
+    "."
+  );
+}
+
 type ProjectResourcePreviewMode = "project" | "text" | "mermaid";
 
 function readBrowserNotificationPermission(): BrowserNotificationPermission {
@@ -199,7 +352,11 @@ function pendingApprovalNotices(
   for (const project of state.projects) {
     for (const conversation of project.conversations) {
       for (const item of conversation.timelineItems ?? conversation.messages) {
-        if (item.kind !== "action" || item.status !== "pending") {
+        if (
+          item.kind !== "action" ||
+          item.status !== "pending" ||
+          item.automaticDecisionPending
+        ) {
           continue;
         }
         const action = item as TimelineActionItem;
@@ -219,7 +376,11 @@ function pendingApprovalNotices(
   }
   for (const session of state.temporarySessions ?? []) {
     for (const item of session.conversation.timelineItems ?? []) {
-      if (item.kind !== "action" || item.status !== "pending") {
+      if (
+        item.kind !== "action" ||
+        item.status !== "pending" ||
+        item.automaticDecisionPending
+      ) {
         continue;
       }
       notices.push({
@@ -1179,9 +1340,38 @@ function App({ demoMode = false }: AppProps) {
   const temporaryResumeRequestIds = useRef(new Map<string, string>());
   const knownPendingApprovalIds = useRef(new Set<string>());
   const notificationStateInitialized = useRef(false);
+  const workgroupNotificationRuns = useRef(
+    new Map<string, WorkgroupNotificationRun>(),
+  );
+  const pendingWorkgroupSettlements = useRef<CoordinatorEvent[]>([]);
+  const knownWorkgroupSettlementIds = useRef(new Set<string>());
+  const [workgroupSettlementRevision, setWorkgroupSettlementRevision] =
+    useState(0);
   const notificationNavigationRef = useRef<
-    (notice: PendingApprovalNotice) => void
+    (target: NotificationNavigationTarget) => void
   >(() => undefined);
+
+  const queueWorkgroupSettlement = (event: CoordinatorEvent) => {
+    if (
+      event.type !== "workgroup.turnSettled" ||
+      !event.projectId ||
+      !event.ownerId ||
+      !event.agentId ||
+      !event.turnId
+    ) {
+      return;
+    }
+    const id = [
+      event.projectId,
+      event.ownerId,
+      event.agentId,
+      event.turnId,
+    ].join("\0");
+    if (knownWorkgroupSettlementIds.current.has(id)) return;
+    knownWorkgroupSettlementIds.current.add(id);
+    pendingWorkgroupSettlements.current.push(event);
+    setWorkgroupSettlementRevision((revision) => revision + 1);
+  };
   useEffect(() => {
     const updateViewportMode = () => {
       setMobileViewport(
@@ -1262,6 +1452,13 @@ function App({ demoMode = false }: AppProps) {
           envelope.state,
           pageStatesForSnapshot,
         );
+        if (!notificationStateInitialized.current) {
+          for (const notice of pendingApprovalNotices(nextState)) {
+            knownPendingApprovalIds.current.add(notice.actionId);
+          }
+          trackActiveWorkgroups(nextState, workgroupNotificationRuns.current);
+          notificationStateInitialized.current = true;
+        }
         const pendingEvents = bufferedEvents
           .filter(
             (entry) =>
@@ -1277,6 +1474,10 @@ function App({ demoMode = false }: AppProps) {
             event,
             pageStatesForSnapshot,
           );
+          if (notificationStateInitialized.current) {
+            trackActiveWorkgroups(nextState, workgroupNotificationRuns.current);
+          }
+          queueWorkgroupSettlement(event);
           const pageStates = preservePinnedActionsInPages(
             pageStatesForSnapshot,
             event,
@@ -1433,6 +1634,8 @@ function App({ demoMode = false }: AppProps) {
           return;
         }
 
+        queueWorkgroupSettlement(event);
+
         setCoordinatorState((current) => {
           if (!current) {
             return current;
@@ -1445,6 +1648,9 @@ function App({ demoMode = false }: AppProps) {
             ),
             localSendOverlays.current,
           );
+          if (notificationStateInitialized.current) {
+            trackActiveWorkgroups(next, workgroupNotificationRuns.current);
+          }
           coordinatorStateRef.current = next;
           return next;
         });
@@ -3215,9 +3421,13 @@ function App({ demoMode = false }: AppProps) {
       for (const notice of notices) {
         knownPendingApprovalIds.current.add(notice.actionId);
       }
+      trackActiveWorkgroups(
+        coordinatorState,
+        workgroupNotificationRuns.current,
+      );
       notificationStateInitialized.current = true;
-      return;
     }
+    trackActiveWorkgroups(coordinatorState, workgroupNotificationRuns.current);
     for (const notice of notices) {
       if (knownPendingApprovalIds.current.has(notice.actionId)) {
         continue;
@@ -3243,7 +3453,60 @@ function App({ demoMode = false }: AppProps) {
         // Browser notification construction can fail after permission changes.
       }
     }
-  }, [coordinatorState, notificationPermission]);
+    const settlements = pendingWorkgroupSettlements.current.splice(0);
+    for (const settlement of settlements) {
+      const projectId = settlement.projectId;
+      const ownerId = settlement.ownerId;
+      const agentId = settlement.agentId;
+      const turnId = settlement.turnId;
+      if (!projectId || !ownerId || !agentId || !turnId) continue;
+      const key = workgroupKey(projectId, ownerId);
+      const run = workgroupNotificationRuns.current.get(key);
+      if (!run) continue;
+      run.pendingTurns.delete(workgroupTurnKey(agentId, turnId));
+      run.pendingTurns.delete(workgroupTurnKey(agentId, "*"));
+      if (run.pendingTurns.size > 0) continue;
+
+      const project = coordinatorState.projects.find(
+        (entry) => entry.id === projectId,
+      );
+      const owner = project?.agents.find(
+        (agent) => agent.id === ownerId && agent.kind === "owner",
+      );
+      if (!project || !owner) {
+        workgroupNotificationRuns.current.delete(key);
+        continue;
+      }
+      const body = workgroupCompletionBody(project, owner);
+      if (body === null) continue;
+      workgroupNotificationRuns.current.delete(key);
+
+      if (
+        notificationPermission !== "granted" ||
+        document.visibilityState !== "hidden" ||
+        typeof window === "undefined" ||
+        !("Notification" in window)
+      ) {
+        continue;
+      }
+      try {
+        const notification = new window.Notification(
+          project.name + " · " + owner.name,
+          { body },
+        );
+        notification.onclick = () => {
+          window.focus();
+          notificationNavigationRef.current({
+            projectId,
+            conversationId: owner.conversationId,
+          });
+          notification.close();
+        };
+      } catch {
+        // Browser notification construction can fail after permission changes.
+      }
+    }
+  }, [coordinatorState, notificationPermission, workgroupSettlementRevision]);
 
   const selectMemoryDocument = (projectId: string, documentId: string) => {
     const project = projects.find((entry) => entry.id === projectId);

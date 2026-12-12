@@ -1153,7 +1153,7 @@ export class MessageDispatchController {
     ) {
       const next = this.queuedMessageForTarget(target);
       if (next && !this.isQueueBlocked(next)) {
-        void this.maybeDispatchNextQueuedMessage(target);
+        await this.maybeDispatchNextQueuedMessage(target);
       }
     }
   }
@@ -1303,18 +1303,20 @@ export class MessageDispatchController {
     return results;
   }
 
-  maybeDispatchQueuedMessagesForProject(
+  async maybeDispatchQueuedMessagesForProject(
     projectId: string,
     targets: readonly MessageDispatchTarget[],
-  ): void {
+  ): Promise<void> {
     if (this.host.isShuttingDown()) {
       return;
     }
-    for (const target of targets) {
-      if (target.kind === "agent" && target.projectId === projectId) {
-        void this.maybeDispatchNextQueuedMessage(target);
-      }
-    }
+    await Promise.all(
+      targets
+        .filter(
+          (target) => target.kind === "agent" && target.projectId === projectId,
+        )
+        .map((target) => this.maybeDispatchNextQueuedMessage(target)),
+    );
   }
 
   private async dispatchNextQueuedMessageUnderTargetLock(

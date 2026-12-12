@@ -876,6 +876,130 @@ function getToolbarOpenRepositoryButton() {
   return screen.getAllByRole("button", { name: "Open repository" })[0];
 }
 
+function mockBrowserNotifications(
+  permission: NotificationPermission = "granted",
+) {
+  type TestNotificationInstance = {
+    title: string;
+    options: NotificationOptions;
+    onclick: ((this: TestNotificationInstance, event: Event) => unknown) | null;
+    close: ReturnType<typeof vi.fn>;
+  };
+  const previousNotification = Object.getOwnPropertyDescriptor(
+    window,
+    "Notification",
+  );
+  const notifications: TestNotificationInstance[] = [];
+  class TestNotification {
+    static permission = permission;
+    onclick: TestNotificationInstance["onclick"] = null;
+    close = vi.fn();
+
+    constructor(
+      readonly title: string,
+      readonly options: NotificationOptions = {},
+    ) {
+      notifications.push(this);
+    }
+  }
+  Object.defineProperty(window, "Notification", {
+    configurable: true,
+    value: TestNotification,
+  });
+  onTestFinished(() => {
+    if (previousNotification) {
+      Object.defineProperty(window, "Notification", previousNotification);
+    } else {
+      Reflect.deleteProperty(window, "Notification");
+    }
+  });
+  return notifications;
+}
+
+function setDocumentVisibility(visibilityState: DocumentVisibilityState) {
+  const previousVisibility = Object.getOwnPropertyDescriptor(
+    document,
+    "visibilityState",
+  );
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    value: visibilityState,
+  });
+  onTestFinished(() => {
+    if (previousVisibility) {
+      Object.defineProperty(document, "visibilityState", previousVisibility);
+    }
+  });
+}
+
+function createWorkgroupProject(options: {
+  ownerStatus: Agent["status"];
+  ownerTurnId?: string;
+  ownerTimelineItems?: TimelineItem[];
+  workerMembers?: Array<{
+    id: string;
+    name: string;
+    status: Agent["status"];
+    turnId?: string;
+  }>;
+}): Project {
+  const owner = createOwnerAgent({
+    id: "notification-owner",
+    name: "Backend Owner",
+    conversationId: "notification-owner-conversation",
+    status: options.ownerStatus,
+    activeTurnId: options.ownerTurnId,
+  });
+  const ownerConversation = createOwnerConversation({
+    id: owner.conversationId,
+    agentId: owner.id,
+    title: owner.name,
+    timelineItems: options.ownerTimelineItems ?? [],
+  });
+  const workers = (options.workerMembers ?? []).map((worker) =>
+    createWorkerAgent({
+      id: worker.id,
+      name: worker.name,
+      parentOwnerId: owner.id,
+      conversationId: worker.id + "-conversation",
+      status: worker.status,
+      activeTurnId: worker.turnId,
+    }),
+  );
+  const workerConversations: Conversation[] = workers.map((worker) => ({
+    id: worker.conversationId,
+    kind: "worker",
+    title: worker.name,
+    origin: "live",
+    agentId: worker.id,
+    messages: [],
+    timelineItems: [],
+  }));
+  return createLiveProjectWithOwner({
+    id: "notification-project",
+    name: "Notification Repo",
+    owner,
+    conversation: ownerConversation,
+    conversations: [ownerConversation, ...workerConversations],
+    agents: [owner, ...workers],
+    selection: { kind: "empty" },
+  });
+}
+
+function finishWorkgroupProject(
+  project: Project,
+  statuses: Record<string, Agent["status"]>,
+): Project {
+  return {
+    ...project,
+    agents: project.agents.map((agent) => ({
+      ...agent,
+      status: statuses[agent.id] ?? agent.status,
+      activeTurnId: undefined,
+    })),
+  };
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(mermaid.render).mockResolvedValue({
@@ -1076,6 +1200,322 @@ beforeEach(() => {
 });
 
 describe("OwnerFlow live shell", () => {
+  test("replays a settled workgroup turn against the initial active snapshot", async () => {
+    const notifications = mockBrowserNotifications();
+    setDocumentVisibility("hidden");
+    const project = createWorkgroupProject({
+      ownerStatus: "Running",
+      ownerTurnId: "owner-turn",
+    });
+    const envelope = createEnvelope([project], project.id, 1);
+    const snapshot = createDeferred<StateEnvelope>();
+    currentEnvelope = envelope;
+    fetchCoordinatorStateMock.mockReturnValueOnce(snapshot.promise);
+
+    render(<App />);
+    await waitFor(() => expect(streamHandlers).not.toBeNull());
+    await emitEvent({
+      revision: 2,
+      type: "workgroup.turnSettled",
+      projectId: project.id,
+      ownerId: project.agents[0]!.id,
+      agentId: project.agents[0]!.id,
+      turnId: "owner-turn",
+      project: finishWorkgroupProject(project, {
+        [project.agents[0]!.id]: "Idle",
+      }),
+    });
+
+    snapshot.resolve(envelope);
+    await waitForCoordinatorReady();
+    await waitFor(() => expect(notifications).toHaveLength(1));
+    expect(notifications[0]?.options.body).toContain("Backend Owner completed");
+  });
+
+  test("notifies once after every current workgroup turn settles in the background", async () => {
+    const notifications = mockBrowserNotifications();
+    setDocumentVisibility("hidden");
+    const focus = vi.spyOn(window, "focus").mockImplementation(() => undefined);
+    onTestFinished(() => focus.mockRestore());
+    const project = createWorkgroupProject({
+      ownerStatus: "Running",
+      ownerTurnId: "owner-turn",
+      workerMembers: [
+        {
+          id: "worker-one",
+          name: "Worker One",
+          status: "Running",
+          turnId: "worker-one-turn",
+        },
+        {
+          id: "worker-two",
+          name: "Worker Two",
+          status: "Running",
+          turnId: "worker-two-turn",
+        },
+      ],
+    });
+    const finishedProject = finishWorkgroupProject(project, {
+      [project.agents[0]!.id]: "Error",
+      "worker-one": "Idle",
+      "worker-two": "Interrupted",
+    });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    expect(notifications).toHaveLength(0);
+
+    await emitEvent({
+      revision: 2,
+      type: "workgroup.turnSettled",
+      projectId: project.id,
+      ownerId: project.agents[0]!.id,
+      agentId: project.agents[0]!.id,
+      turnId: "owner-turn",
+      project: finishedProject,
+    });
+    expect(notifications).toHaveLength(0);
+    await emitEvent({
+      revision: 3,
+      type: "workgroup.turnSettled",
+      projectId: project.id,
+      ownerId: project.agents[0]!.id,
+      agentId: "worker-one",
+      turnId: "worker-one-turn",
+      project: finishedProject,
+    });
+    expect(notifications).toHaveLength(0);
+    await emitEvent({
+      revision: 4,
+      type: "workgroup.turnSettled",
+      projectId: project.id,
+      ownerId: project.agents[0]!.id,
+      agentId: "worker-two",
+      turnId: "worker-two-turn",
+      project: finishedProject,
+    });
+
+    await waitFor(() => expect(notifications).toHaveLength(1));
+    expect(notifications[0]?.title).toBe("Notification Repo · Backend Owner");
+    expect(notifications[0]?.options.body).toContain(
+      "Backend Owner ended with an error",
+    );
+    expect(notifications[0]?.options.body).toContain("Worker One completed");
+    expect(notifications[0]?.options.body).toContain(
+      "Worker Two was interrupted",
+    );
+
+    await emitEvent({
+      revision: 5,
+      type: "workgroup.turnSettled",
+      projectId: project.id,
+      ownerId: project.agents[0]!.id,
+      agentId: "worker-two",
+      turnId: "worker-two-turn",
+      project: finishedProject,
+    });
+    expect(notifications).toHaveLength(1);
+
+    const completionNotification = notifications[0]!;
+    await act(async () =>
+      completionNotification.onclick?.call(
+        completionNotification,
+        new Event("click"),
+      ),
+    );
+    expect(focus).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByRole("textbox", { name: "Message" }),
+    ).toBeVisible();
+    expect(notifications[0]?.close).toHaveBeenCalledTimes(1);
+  });
+
+  test("does not notify for an initially idle group", async () => {
+    const notifications = mockBrowserNotifications();
+    setDocumentVisibility("hidden");
+    const idleProject = createWorkgroupProject({ ownerStatus: "Idle" });
+    currentEnvelope = createEnvelope([idleProject], idleProject.id, 1);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    await emitEvent({
+      revision: 2,
+      type: "workgroup.turnSettled",
+      projectId: idleProject.id,
+      ownerId: idleProject.agents[0]!.id,
+      agentId: idleProject.agents[0]!.id,
+      turnId: "old-idle-turn",
+      project: idleProject,
+    });
+    expect(notifications).toHaveLength(0);
+  });
+
+  test("does not notify when the page is visible", async () => {
+    const notifications = mockBrowserNotifications();
+    setDocumentVisibility("visible");
+    const activeProject = createWorkgroupProject({
+      ownerStatus: "Running",
+      ownerTurnId: "visible-turn",
+    });
+    currentEnvelope = createEnvelope([activeProject], activeProject.id, 1);
+    render(<App />);
+    await waitForCoordinatorReady();
+    await emitEvent({
+      revision: 2,
+      type: "workgroup.turnSettled",
+      projectId: activeProject.id,
+      ownerId: activeProject.agents[0]!.id,
+      agentId: activeProject.agents[0]!.id,
+      turnId: "visible-turn",
+      project: finishWorkgroupProject(activeProject, {
+        [activeProject.agents[0]!.id]: "Idle",
+      }),
+    });
+    expect(notifications).toHaveLength(0);
+  });
+
+  test("does not send a completion notification for a Blocked Owner", async () => {
+    const notifications = mockBrowserNotifications();
+    setDocumentVisibility("hidden");
+    const project = createWorkgroupProject({
+      ownerStatus: "Running",
+      ownerTurnId: "blocked-turn",
+    });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    await emitEvent({
+      revision: 2,
+      type: "workgroup.turnSettled",
+      projectId: project.id,
+      ownerId: project.agents[0]!.id,
+      agentId: project.agents[0]!.id,
+      turnId: "blocked-turn",
+      project: finishWorkgroupProject(project, {
+        [project.agents[0]!.id]: "Blocked",
+      }),
+    });
+
+    expect(notifications).toHaveLength(0);
+  });
+
+  test("keeps pending manual approvals actionable without a completion notice", async () => {
+    const notifications = mockBrowserNotifications();
+    setDocumentVisibility("hidden");
+    const project = createWorkgroupProject({
+      ownerStatus: "Running",
+      ownerTurnId: "approval-turn",
+    });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    const action = createMcpFormAction({ id: "manual-pending-action" });
+    const settledProject = finishWorkgroupProject(project, {
+      [project.agents[0]!.id]: "Idle",
+    });
+    settledProject.conversations = settledProject.conversations.map(
+      (conversation) =>
+        conversation.id === project.agents[0]!.conversationId
+          ? { ...conversation, timelineItems: [action] }
+          : conversation,
+    );
+    await emitEvent({
+      revision: 2,
+      type: "workgroup.turnSettled",
+      projectId: project.id,
+      ownerId: project.agents[0]!.id,
+      agentId: project.agents[0]!.id,
+      turnId: "approval-turn",
+      project: settledProject,
+    });
+
+    await waitFor(() => expect(notifications).toHaveLength(1));
+    expect(notifications[0]?.options.body).toBe("Approval needed");
+  });
+
+  test("notifies for new manual actions but suppresses automatic approval checks", async () => {
+    const notifications = mockBrowserNotifications();
+    setDocumentVisibility("visible");
+    const focus = vi.spyOn(window, "focus").mockImplementation(() => undefined);
+    onTestFinished(() => focus.mockRestore());
+    const initialAction = createMcpFormAction({ id: "initial-pending-action" });
+    const conversation = createOwnerConversation({
+      timelineItems: [initialAction],
+    });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    expect(notifications).toHaveLength(0);
+
+    const automaticAction = createCommandApprovalAction({
+      id: "automatic-command-action",
+      automaticDecisionPending: true,
+    });
+    await emitEvent({
+      revision: 2,
+      type: "action.changed",
+      projectId: project.id,
+      conversationId: conversation.id,
+      item: automaticAction,
+    });
+    expect(notifications).toHaveLength(0);
+
+    await emitEvent({
+      revision: 3,
+      type: "action.changed",
+      projectId: project.id,
+      conversationId: conversation.id,
+      item: createCommandApprovalAction({ id: "automatic-command-action" }),
+    });
+    await waitFor(() => expect(notifications).toHaveLength(1));
+
+    const manualAction = createMcpFormAction({ id: "manual-mcp-action" });
+    await emitEvent({
+      revision: 4,
+      type: "action.changed",
+      projectId: project.id,
+      conversationId: conversation.id,
+      item: manualAction,
+    });
+    await waitFor(() => expect(notifications).toHaveLength(2));
+    expect(notifications[0]?.options.body).toBe("Approval needed");
+    expect(notifications[1]?.options.body).toBe("Approval needed");
+
+    const approvalNotification = notifications[1]!;
+    await act(async () =>
+      approvalNotification.onclick?.call(
+        approvalNotification,
+        new Event("click"),
+      ),
+    );
+    expect(focus).toHaveBeenCalledTimes(1);
+    expect(
+      await screen.findByRole("textbox", { name: "Message" }),
+    ).toBeVisible();
+  });
+
+  test("describes approval and workgroup completion in notification settings", async () => {
+    mockBrowserNotifications();
+    const user = userEvent.setup();
+    currentEnvelope = createEnvelope([], "");
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+
+    const section = await openSettingsSection("Browser Notifications", user);
+    expect(
+      within(section).getByText(
+        "Approval and work group completion notifications are enabled.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   test("loads one live page, replays buffered turns, and preserves pinned rows", async () => {
     const history = Array.from({ length: 257 }, (_, index) => ({
       ...createOwnerMessage("Paged reply " + index),

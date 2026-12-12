@@ -1815,6 +1815,10 @@ export class Coordinator {
         this.compactionController.pendingThreadIdForItem(itemId),
       actions: {
         recordOwnerAction: (context, action, requestId) => {
+          const trackedAction =
+            action.actionKind === "item/commandExecution/requestApproval"
+              ? { ...action, automaticDecisionPending: true }
+              : action;
           this.pendingActionsByRequestId.set(String(requestId), {
             actionId: action.id,
             projectId: context.projectId,
@@ -1834,7 +1838,7 @@ export class Coordinator {
           this.upsertConversationItem(
             context.projectId,
             context.conversationId,
-            action,
+            trackedAction,
           );
           return action.id;
         },
@@ -1859,7 +1863,9 @@ export class Coordinator {
         recordTemporaryAction: (context, action, requestId) =>
           this.temporarySessionController.recordActionRequired(
             context,
-            action,
+            action.actionKind === "item/commandExecution/requestApproval"
+              ? { ...action, automaticDecisionPending: true }
+              : action,
             requestId,
           ),
         maybeAutoRespond: (actionId, action, requestId, params) => {
@@ -2089,6 +2095,8 @@ export class Coordinator {
             this.messageDispatchTargetsForProject(projectId),
           ),
       },
+      settleWorkgroupTurn: (projectId, ownerId, agentId, turnId) =>
+        this.emitWorkgroupTurnSettled(projectId, ownerId, agentId, turnId),
       beginProjectOperation: (projectId) =>
         this.beginProjectOperation(projectId),
       finishProjectOperation: (operation) =>
@@ -9784,44 +9792,70 @@ export class Coordinator {
     ) {
       return;
     }
-    const evaluation = await this.approvalRulesCatalog.evaluateCommand(
-      getString(params.command),
-      action.availableDecisions,
-      this.getAutomaticCommandApprovalSettings().mode !== "off",
-    );
-    if (evaluation.error) {
-      await this.log({
-        severity: "warn",
-        component: "runtime",
-        event: "approval.auto.config-error",
-        appServerRequestId: String(requestId),
-        itemId: actionId,
-        detail: evaluation.error,
-        category: "command",
-      });
-      return;
-    }
-    const match = evaluation.match;
-    const decision = evaluation.decision ?? match?.rule.decision;
-    if (decision !== "accept" && decision !== "decline") {
-      return;
-    }
-    const warningTarget =
-      decision === "decline" && match
-        ? this.captureAutomaticApprovalWarningTarget(actionId)
-        : undefined;
-    if (
-      decision === "accept" &&
-      !match &&
-      this.getAutomaticCommandApprovalSettings().mode === "off"
-    ) {
-      return;
-    }
-    let result: ActionResponseResult;
+    let responseAccepted = false;
     try {
-      result = await this.respondAction(actionId, {
+      const evaluation = await this.approvalRulesCatalog.evaluateCommand(
+        getString(params.command),
+        action.availableDecisions,
+        this.getAutomaticCommandApprovalSettings().mode !== "off",
+      );
+      if (evaluation.error) {
+        await this.log({
+          severity: "warn",
+          component: "runtime",
+          event: "approval.auto.config-error",
+          appServerRequestId: String(requestId),
+          itemId: actionId,
+          detail: evaluation.error,
+          category: "command",
+        });
+        return;
+      }
+      const match = evaluation.match;
+      const decision = evaluation.decision ?? match?.rule.decision;
+      if (decision !== "accept" && decision !== "decline") {
+        return;
+      }
+      const warningTarget =
+        decision === "decline" && match
+          ? this.captureAutomaticApprovalWarningTarget(actionId)
+          : undefined;
+      if (
+        decision === "accept" &&
+        !match &&
+        this.getAutomaticCommandApprovalSettings().mode === "off"
+      ) {
+        return;
+      }
+      const result = await this.respondAction(actionId, {
         actionKind: action.actionKind,
         response: { decision },
+      });
+      if (!result.accepted) {
+        await this.logAutomaticApprovalResponseFailure(
+          actionId,
+          requestId,
+          result.error ?? "Approval response was not accepted",
+          "warn",
+        );
+        return;
+      }
+      responseAccepted = true;
+      this.clearAutomaticDecisionPending(actionId);
+      if (decision === "decline" && match) {
+        this.recordAutomaticApprovalWarning(warningTarget, actionId, match);
+      }
+      await this.log({
+        severity: "info",
+        component: "runtime",
+        event:
+          decision === "decline"
+            ? "approval.auto.declined"
+            : "approval.auto.accepted",
+        appServerRequestId: String(requestId),
+        itemId: actionId,
+        detail: match?.rule.reason ?? "Automatic command approval is enabled",
+        category: "command",
       });
     } catch (error) {
       await this.logAutomaticApprovalResponseFailure(
@@ -9830,32 +9864,11 @@ export class Coordinator {
         error instanceof Error ? error.message : String(error),
         "error",
       );
-      return;
+    } finally {
+      if (!responseAccepted) {
+        this.restoreAutomaticApprovalForManualDecision(actionId);
+      }
     }
-    if (!result.accepted) {
-      await this.logAutomaticApprovalResponseFailure(
-        actionId,
-        requestId,
-        result.error ?? "Approval response was not accepted",
-        "warn",
-      );
-      return;
-    }
-    if (decision === "decline" && match) {
-      this.recordAutomaticApprovalWarning(warningTarget, actionId, match);
-    }
-    await this.log({
-      severity: "info",
-      component: "runtime",
-      event:
-        decision === "decline"
-          ? "approval.auto.declined"
-          : "approval.auto.accepted",
-      appServerRequestId: String(requestId),
-      itemId: actionId,
-      detail: match?.rule.reason ?? "Automatic command approval is enabled",
-      category: "command",
-    });
   }
 
   async respondAction(
@@ -9911,6 +9924,65 @@ export class Coordinator {
     return temporaryPending
       ? this.temporarySessionController.trackOperation(operation)
       : operation;
+  }
+
+  private restoreAutomaticApprovalForManualDecision(actionId: string): void {
+    const pending = this.pendingActionsByActionId.get(actionId);
+    if (pending) {
+      const project = findProjectById(this.state.projects, pending.projectId);
+      const conversation = project
+        ? findConversation(project, pending.conversationId)
+        : undefined;
+      const action = (
+        conversation?.timelineItems ??
+        conversation?.messages ??
+        []
+      ).find((item) => item.id === actionId);
+      if (
+        action?.kind !== "action" ||
+        (action.status !== "pending" && action.status !== "failed")
+      ) {
+        return;
+      }
+      this.updateConversationItem(
+        pending.projectId,
+        pending.conversationId,
+        actionId,
+        (item) => {
+          if (item.kind !== "action") return item;
+          const {
+            automaticDecisionPending: _automaticDecisionPending,
+            ...withoutAutomaticDecisionPending
+          } = item;
+          return { ...withoutAutomaticDecisionPending, status: "pending" };
+        },
+      );
+      return;
+    }
+    this.temporarySessionController.restoreAutomaticApprovalForManualDecision(
+      actionId,
+    );
+  }
+
+  private clearAutomaticDecisionPending(actionId: string): void {
+    const pending = this.pendingActionsByActionId.get(actionId);
+    if (pending) {
+      this.updateConversationItem(
+        pending.projectId,
+        pending.conversationId,
+        actionId,
+        (item) => {
+          if (item.kind !== "action") return item;
+          const {
+            automaticDecisionPending: _automaticDecisionPending,
+            ...withoutAutomaticDecisionPending
+          } = item;
+          return withoutAutomaticDecisionPending;
+        },
+      );
+      return;
+    }
+    this.temporarySessionController.clearAutomaticDecisionPending(actionId);
   }
 
   private applyThreadSnapshot(
@@ -10681,6 +10753,25 @@ export class Coordinator {
     });
   }
 
+  private emitWorkgroupTurnSettled(
+    projectId: string,
+    ownerId: string,
+    agentId: string,
+    turnId: string,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    if (!project) return;
+    this.emit({
+      revision: this.nextRevision(),
+      type: "workgroup.turnSettled",
+      projectId,
+      ownerId,
+      agentId,
+      turnId,
+      project,
+    });
+  }
+
   private emitConversationItem(
     projectId: string,
     conversationId: string,
@@ -10919,9 +11010,18 @@ export class Coordinator {
             if (item.kind !== "action") {
               return item;
             }
-
+            const retainAutomaticMarker =
+              (status === "responding" || status === "failed") &&
+              item.automaticDecisionPending === true;
+            const {
+              automaticDecisionPending: _automaticDecisionPending,
+              ...withoutAutomaticDecisionPending
+            } = item;
             updatedAction = {
-              ...item,
+              ...withoutAutomaticDecisionPending,
+              ...(retainAutomaticMarker
+                ? { automaticDecisionPending: true }
+                : {}),
               status,
               ...(status === "failed" && error ? { error } : {}),
             };
@@ -10938,7 +11038,10 @@ export class Coordinator {
       );
     }
 
-    if (status === "resolved" || status === "failed") {
+    if (
+      status === "resolved" ||
+      (status === "failed" && updatedAction?.automaticDecisionPending !== true)
+    ) {
       this.pendingActionsByActionId.delete(actionId);
       const requestId = normalizeRequestId(record.requestId);
       if (requestId) {
