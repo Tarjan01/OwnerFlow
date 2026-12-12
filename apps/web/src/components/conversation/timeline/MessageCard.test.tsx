@@ -95,12 +95,12 @@ test.each([
   ).not.toBeInTheDocument();
 });
 
-test("shows feedback when the browser clipboard rejects the copy", async () => {
+test("explains when the Clipboard API is unavailable", async () => {
   const user = userEvent.setup();
-  const writeText = vi
-    .fn<Clipboard["writeText"]>()
-    .mockRejectedValue(new Error("Clipboard permission denied"));
-  mockClipboard(writeText);
+  Object.defineProperty(navigator, "clipboard", {
+    configurable: true,
+    value: undefined,
+  });
 
   render(
     <MessageCard message={{ ...sentUserMessage(), authorKind: "owner" }} />,
@@ -109,7 +109,53 @@ test("shows feedback when the browser clipboard rejects the copy", async () => {
   await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
 
   expect(screen.getByRole("alert")).toHaveTextContent(
-    "Could not copy Markdown.",
+    "Clipboard API is unavailable in this browser or page context.",
+  );
+});
+
+test("explains NotAllowedError without displaying the browser exception text", async () => {
+  const user = userEvent.setup();
+  const browserError = new DOMException(
+    "A detailed browser-specific permission message that should stay hidden.",
+    "NotAllowedError",
+  );
+  const writeText = vi
+    .fn<Clipboard["writeText"]>()
+    .mockRejectedValue(browserError);
+  mockClipboard(writeText);
+
+  render(
+    <MessageCard message={{ ...sentUserMessage(), authorKind: "owner" }} />,
+  );
+
+  await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
+
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(
+    "Browser denied clipboard access. Check page permissions.",
+  );
+  expect(alert).not.toHaveTextContent(browserError.message);
+});
+
+test("shows concise feedback for other Clipboard API failures", async () => {
+  const user = userEvent.setup();
+  const browserError = new Error("A long browser-specific error message.");
+  const writeText = vi
+    .fn<Clipboard["writeText"]>()
+    .mockRejectedValue(browserError);
+  mockClipboard(writeText);
+
+  render(
+    <MessageCard message={{ ...sentUserMessage(), authorKind: "owner" }} />,
+  );
+
+  await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
+
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent("Clipboard copy failed. Try again.");
+  expect(alert).not.toHaveTextContent(browserError.message);
+  expect(alert.textContent).toHaveLength(
+    "Clipboard copy failed. Try again.".length,
   );
 });
 

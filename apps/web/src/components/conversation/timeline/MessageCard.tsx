@@ -33,6 +33,16 @@ const confirmations = {
 
 type Confirmation = keyof typeof confirmations;
 type MessageActionKind = "retry" | "steer" | Confirmation;
+type CopyStatus = "copied" | "unavailable" | "denied" | "failed";
+
+function copyFailureStatus(error: unknown): "denied" | "failed" {
+  return typeof error === "object" &&
+    error !== null &&
+    "name" in error &&
+    error.name === "NotAllowedError"
+    ? "denied"
+    : "failed";
+}
 
 function deliveryStatusMeta(message: Message): {
   label: string;
@@ -95,9 +105,7 @@ export function MessageCard({
     null,
   );
   const [actionError, setActionError] = useState<string | null>(null);
-  const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(
-    null,
-  );
+  const [copyStatus, setCopyStatus] = useState<CopyStatus | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const retryable =
     ((message.deliveryStatus === "queued" ||
@@ -129,10 +137,15 @@ export function MessageCard({
   const copyMessageBody = async () => {
     setCopyStatus(null);
     try {
-      await navigator.clipboard.writeText(message.body);
+      const clipboard = navigator.clipboard;
+      if (!clipboard || typeof clipboard.writeText !== "function") {
+        setCopyStatus("unavailable");
+        return;
+      }
+      await clipboard.writeText(message.body);
       setCopyStatus("copied");
-    } catch {
-      setCopyStatus("failed");
+    } catch (error) {
+      setCopyStatus(copyFailureStatus(error));
     }
   };
   const runAction = async (action: MessageActionKind) => {
@@ -305,13 +318,17 @@ export function MessageCard({
         {copyStatus ? (
           <p
             className={
-              copyStatus === "failed" ? "timeline-card__error" : undefined
+              copyStatus !== "copied" ? "timeline-card__error" : undefined
             }
-            role={copyStatus === "failed" ? "alert" : "status"}
+            role={copyStatus === "copied" ? "status" : "alert"}
           >
             {copyStatus === "copied"
               ? "Markdown copied to clipboard."
-              : "Could not copy Markdown."}
+              : copyStatus === "unavailable"
+                ? "Clipboard API is unavailable in this browser or page context."
+                : copyStatus === "denied"
+                  ? "Browser denied clipboard access. Check page permissions."
+                  : "Clipboard copy failed. Try again."}
           </p>
         ) : null}
         {actionError && !confirmation ? (
