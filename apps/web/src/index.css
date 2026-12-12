@@ -160,8 +160,70 @@ p {
 }
 
 .project-tab-shell {
+  position: relative;
   display: inline-flex;
   align-items: stretch;
+  flex: 0 0 auto;
+}
+
+.project-tab__drag-handle {
+  width: 24px;
+  min-width: 24px;
+  height: 46px;
+  min-height: 46px;
+  border: 0;
+  border-inline-end: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: grab;
+  touch-action: none;
+}
+
+.project-tab__drag-handle:active {
+  cursor: grabbing;
+}
+
+.project-tab-shell[data-dragging="true"] {
+  opacity: 0.58;
+}
+
+.project-tab-shell[data-drop-position="before"]::before,
+.project-tab-shell[data-drop-position="after"]::after {
+  position: absolute;
+  z-index: 1;
+  top: 4px;
+  bottom: 4px;
+  width: 2px;
+  background: var(--accent);
+  content: "";
+  pointer-events: none;
+}
+
+.project-tab-shell[data-drop-position="before"]::before {
+  inset-inline-start: 0;
+}
+
+.project-tab-shell[data-drop-position="after"]::after {
+  inset-inline-end: 0;
+}
+
+.project-tab-shell--system .project-tab {
+  border-inline-end: 1px solid var(--border);
+  border-start-end-radius: 6px;
+  border-end-end-radius: 6px;
+}
+
+.workspace-tab-reorder-help {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .project-tab {

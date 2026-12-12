@@ -1,5 +1,5 @@
-import { MoreHorizontal, Plus, Settings2, X } from "lucide-react";
-import { useState } from "react";
+import { GripVertical, MoreHorizontal, Plus, Settings2, X } from "lucide-react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Project, TemporarySession } from "../domain";
 import { Badge } from "./Badge";
 
@@ -22,6 +22,74 @@ interface ProjectTabsProps {
   onOpenResumeTemporarySession?: () => void;
 }
 
+interface WorkspaceTab {
+  key: string;
+  kind: "project" | "temporary" | "diff-review" | "settings";
+  label: string;
+  selected: boolean;
+  content: ReactNode;
+  onSelect: () => void;
+  close?: {
+    label: string;
+    title: string;
+    disabled?: boolean;
+    onClick: () => void;
+  };
+}
+
+type DropIndicator = {
+  key: string;
+  position: "before" | "after";
+};
+
+interface PointerDragState {
+  key: string;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  active: boolean;
+  dropIndicator: DropIndicator | null;
+}
+
+function reconcileTabOrder(previous: string[], current: string[]): string[] {
+  const currentSet = new Set(current);
+  const retained = previous.filter((key) => currentSet.has(key));
+  const retainedSet = new Set(retained);
+  return [...retained, ...current.filter((key) => !retainedSet.has(key))];
+}
+
+function moveTab(
+  order: string[],
+  key: string,
+  targetKey: string,
+  position: DropIndicator["position"],
+): string[] {
+  const sourceIndex = order.indexOf(key);
+  if (sourceIndex < 0 || key === targetKey) {
+    return order;
+  }
+
+  const next = order.slice();
+  next.splice(sourceIndex, 1);
+  const targetIndex = next.indexOf(targetKey);
+  if (targetIndex < 0) {
+    return order;
+  }
+  next.splice(targetIndex + (position === "after" ? 1 : 0), 0, key);
+  return next;
+}
+
+function shiftTab(order: string[], key: string, offset: -1 | 1): string[] {
+  const currentIndex = order.indexOf(key);
+  const nextIndex = currentIndex + offset;
+  if (currentIndex < 0 || nextIndex < 0 || nextIndex >= order.length) {
+    return order;
+  }
+  const next = order.slice();
+  [next[currentIndex], next[nextIndex]] = [next[nextIndex], next[currentIndex]];
+  return next;
+}
+
 export function ProjectTabs({
   projects,
   temporarySessions = [],
@@ -40,112 +108,338 @@ export function ProjectTabs({
   onOpenTemporarySession,
   onOpenResumeTemporarySession,
 }: ProjectTabsProps) {
+  const helpId = useId();
   const [menuOpen, setMenuOpen] = useState(false);
-  return (
-    <div className="tabs-bar">
-      <div className="tabs-bar__list" role="tablist" aria-label="Workspace">
-        {projects.map((project) => {
-          const closePending = pendingProjectIds[project.id] === true;
-          return (
-            <div key={project.id} className="project-tab-shell">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={project.id === activeTabId}
-                className="project-tab"
-                data-active={project.id === activeTabId}
-                onClick={() => onSelectProject(project.id)}
-              >
-                <span className="project-tab__label">{project.name}</span>
-                {project.badge === "Demo" ? (
-                  <Badge label="Demo" tone="demo" />
-                ) : null}
-                {closePending ? (
-                  <span className="project-tab__pending">Waiting</span>
-                ) : null}
-              </button>
-              <button
-                type="button"
-                className="icon-button project-tab__close"
-                aria-label={
-                  closePending
-                    ? "Close " + project.name + " (waiting for turn)"
-                    : "Close " + project.name
-                }
-                title={
-                  closePending
-                    ? "Waiting for the current turn to finish"
-                    : "Close " + project.name
-                }
-                disabled={closePending}
-                onClick={() => onCloseProject(project.id)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-          );
-        })}
-        {temporarySessions
-          .filter((session) => session.open)
-          .map((session) => (
-            <div key={session.id} className="project-tab-shell">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={session.id === activeTabId}
-                className="project-tab"
-                data-active={session.id === activeTabId}
-                onClick={() => onSelectTemporarySession?.(session.id)}
-              >
-                <span className="project-tab__label">{session.title}</span>
-                <Badge label="Temporary" tone="status" />
-              </button>
-              <button
-                type="button"
-                className="icon-button project-tab__close"
-                aria-label={"Close " + session.title}
-                title={"Close " + session.title}
-                onClick={() => onCloseTemporarySession?.(session.id)}
-              >
-                <X size={16} />
-              </button>
-            </div>
-          ))}
-        {diffReviewOpen ? (
-          <div className="project-tab-shell" key="diff-review">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTabId === "diff-review"}
-              className="project-tab"
-              data-active={activeTabId === "diff-review"}
-              onClick={onSelectDiffReview}
-            >
+  const [tabOrder, setTabOrder] = useState<string[]>([]);
+  const [draggingKey, setDraggingKey] = useState<string | null>(null);
+  const [dropIndicator, setDropIndicator] = useState<DropIndicator | null>(
+    null,
+  );
+  const [announcement, setAnnouncement] = useState("");
+  const pointerDrag = useRef<PointerDragState | null>(null);
+
+  const currentTabs: WorkspaceTab[] = [
+    ...projects.map((project) => {
+      const closePending = pendingProjectIds[project.id] === true;
+      return {
+        key: `project:${project.id}`,
+        kind: "project" as const,
+        label: project.name,
+        selected: project.id === activeTabId,
+        content: (
+          <>
+            <span className="project-tab__label">{project.name}</span>
+            {project.badge === "Demo" ? (
+              <Badge label="Demo" tone="demo" />
+            ) : null}
+            {closePending ? (
+              <span className="project-tab__pending">Waiting</span>
+            ) : null}
+          </>
+        ),
+        onSelect: () => onSelectProject(project.id),
+        close: {
+          label: closePending
+            ? `Close ${project.name} (waiting for turn)`
+            : `Close ${project.name}`,
+          title: closePending
+            ? "Waiting for the current turn to finish"
+            : `Close ${project.name}`,
+          disabled: closePending,
+          onClick: () => onCloseProject(project.id),
+        },
+      };
+    }),
+    ...temporarySessions
+      .filter((session) => session.open)
+      .map((session) => ({
+        key: `temporary:${session.id}`,
+        kind: "temporary" as const,
+        label: session.title,
+        selected: session.id === activeTabId,
+        content: (
+          <>
+            <span className="project-tab__label">{session.title}</span>
+            <Badge label="Temporary" tone="status" />
+          </>
+        ),
+        onSelect: () => onSelectTemporarySession?.(session.id),
+        close: {
+          label: `Close ${session.title}`,
+          title: `Close ${session.title}`,
+          onClick: () => onCloseTemporarySession?.(session.id),
+        },
+      })),
+    ...(diffReviewOpen
+      ? [
+          {
+            key: "diff-review",
+            kind: "diff-review" as const,
+            label: diffReviewLabel,
+            selected: activeTabId === "diff-review",
+            content: (
               <span className="project-tab__label">{diffReviewLabel}</span>
-            </button>
-            <button
-              type="button"
-              className="icon-button project-tab__close"
-              aria-label={`Close ${diffReviewLabel}`}
-              title={`Close ${diffReviewLabel}`}
-              onClick={onCloseDiffReview}
-            >
-              <X size={16} />
-            </button>
-          </div>
-        ) : null}
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTabId === "system-settings"}
-          className="project-tab project-tab--system"
-          data-active={activeTabId === "system-settings"}
-          onClick={onOpenSettings}
-        >
+            ),
+            onSelect: () => onSelectDiffReview?.(),
+            close: {
+              label: `Close ${diffReviewLabel}`,
+              title: `Close ${diffReviewLabel}`,
+              onClick: () => onCloseDiffReview?.(),
+            },
+          },
+        ]
+      : []),
+    {
+      key: "system-settings",
+      kind: "settings",
+      label: "System Settings",
+      selected: activeTabId === "system-settings",
+      content: (
+        <>
           <Settings2 size={16} />
           <span className="project-tab__label">System Settings</span>
+        </>
+      ),
+      onSelect: onOpenSettings,
+    },
+  ];
+  const currentKeys = currentTabs.map((tab) => tab.key);
+  const currentKeysSignature = JSON.stringify(currentKeys);
+  const orderedKeys = reconcileTabOrder(tabOrder, currentKeys);
+  const tabsByKey = new Map(currentTabs.map((tab) => [tab.key, tab]));
+  const orderedTabs = orderedKeys.flatMap((key) => {
+    const tab = tabsByKey.get(key);
+    return tab ? [tab] : [];
+  });
+
+  useEffect(() => {
+    setTabOrder((current) => {
+      const next = reconcileTabOrder(current, currentKeys);
+      return current.length === next.length &&
+        current.every((key, index) => key === next[index])
+        ? current
+        : next;
+    });
+  }, [currentKeysSignature]);
+
+  const announcePosition = (key: string, nextOrder: string[]) => {
+    const label = tabsByKey.get(key)?.label ?? "Workspace tab";
+    const index = nextOrder.indexOf(key);
+    if (index >= 0) {
+      setAnnouncement(
+        `${label} moved to position ${index + 1} of ${nextOrder.length}.`,
+      );
+    }
+  };
+
+  const reorderByKeyboard = (key: string, label: string, offset: -1 | 1) => {
+    const next = shiftTab(orderedKeys, key, offset);
+    if (next === orderedKeys) {
+      setAnnouncement(
+        `${label} is already at the ${offset < 0 ? "start" : "end"} of Workspace tabs.`,
+      );
+      return;
+    }
+    setTabOrder(next);
+    announcePosition(key, next);
+  };
+
+  const findDropIndicator = (
+    clientX: number,
+    clientY: number,
+  ): DropIndicator | null => {
+    const element = document.elementFromPoint?.(clientX, clientY);
+    const shell = element?.closest<HTMLElement>("[data-workspace-tab-key]");
+    const key = shell?.dataset.workspaceTabKey;
+    if (!shell || !key || !currentKeys.includes(key)) {
+      return null;
+    }
+    const rect = shell.getBoundingClientRect();
+    return {
+      key,
+      position: clientX < rect.left + rect.width / 2 ? "before" : "after",
+    };
+  };
+
+  const beginPointerDrag = (
+    event: React.PointerEvent<HTMLButtonElement>,
+    key: string,
+  ) => {
+    if (event.button > 0) {
+      return;
+    }
+    const pointerId = event.pointerId ?? 0;
+    pointerDrag.current = {
+      key,
+      pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      active: false,
+      dropIndicator: null,
+    };
+    if (Number.isFinite(event.pointerId)) {
+      event.currentTarget.setPointerCapture?.(pointerId);
+    }
+  };
+
+  const updatePointerDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    const current = pointerDrag.current;
+    if (!current || current.pointerId !== (event.pointerId ?? 0)) {
+      return;
+    }
+
+    const moved = Math.hypot(
+      event.clientX - current.startX,
+      event.clientY - current.startY,
+    );
+    if (!current.active && moved < 6) {
+      return;
+    }
+
+    const nextIndicator = findDropIndicator(event.clientX, event.clientY);
+    pointerDrag.current = {
+      ...current,
+      active: true,
+      dropIndicator: nextIndicator,
+    };
+    setDraggingKey(current.key);
+    setDropIndicator(nextIndicator);
+  };
+
+  const finishPointerDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    const current = pointerDrag.current;
+    if (!current || current.pointerId !== (event.pointerId ?? 0)) {
+      return;
+    }
+
+    if (current.active) {
+      const destination = findDropIndicator(event.clientX, event.clientY);
+      if (destination) {
+        const next = moveTab(
+          orderedKeys,
+          current.key,
+          destination.key,
+          destination.position,
+        );
+        if (next !== orderedKeys) {
+          setTabOrder(next);
+          announcePosition(current.key, next);
+        }
+      }
+    }
+
+    pointerDrag.current = null;
+    setDraggingKey(null);
+    setDropIndicator(null);
+  };
+
+  const cancelPointerDrag = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (pointerDrag.current?.pointerId !== (event.pointerId ?? 0)) {
+      return;
+    }
+    pointerDrag.current = null;
+    setDraggingKey(null);
+    setDropIndicator(null);
+  };
+
+  const renderTab = (tab: WorkspaceTab) => {
+    const keyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+      if (
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        (event.key === "ArrowLeft" || event.key === "ArrowRight")
+      ) {
+        event.preventDefault();
+        reorderByKeyboard(
+          tab.key,
+          tab.label,
+          event.key === "ArrowLeft" ? -1 : 1,
+        );
+      }
+    };
+    const tabAttributes = {
+      "aria-describedby": helpId,
+      "aria-keyshortcuts": "Alt+ArrowLeft Alt+ArrowRight",
+      "aria-selected": tab.selected,
+      className:
+        tab.kind === "settings"
+          ? "project-tab project-tab--system"
+          : "project-tab",
+      "data-active": tab.selected,
+      onKeyDown: keyDown,
+      role: "tab" as const,
+      type: "button" as const,
+    };
+    const dragHandle = (
+      <button
+        type="button"
+        className="icon-button project-tab__drag-handle"
+        aria-label={`Drag to reorder ${tab.label}`}
+        aria-describedby={helpId}
+        title="Drag to reorder"
+        onPointerDown={(event) => beginPointerDrag(event, tab.key)}
+      >
+        <GripVertical size={14} aria-hidden="true" />
+      </button>
+    );
+    const shellProps = {
+      className:
+        tab.kind === "settings"
+          ? "project-tab-shell project-tab-shell--system"
+          : "project-tab-shell",
+      "data-workspace-tab-key": tab.key,
+      "data-dragging": draggingKey === tab.key ? "true" : undefined,
+      "data-drop-position":
+        dropIndicator?.key === tab.key ? dropIndicator.position : undefined,
+    };
+
+    return (
+      <div key={tab.key} {...shellProps}>
+        {dragHandle}
+        <button {...tabAttributes} onClick={tab.onSelect}>
+          {tab.content}
         </button>
+        {tab.close ? (
+          <button
+            type="button"
+            className="icon-button project-tab__close"
+            aria-label={tab.close.label}
+            title={tab.close.title}
+            disabled={tab.close.disabled}
+            onClick={tab.close.onClick}
+          >
+            <X size={16} />
+          </button>
+        ) : null}
       </div>
+    );
+  };
+
+  return (
+    <div className="tabs-bar">
+      <div
+        className="tabs-bar__list"
+        role="tablist"
+        aria-label="Workspace"
+        onPointerMove={updatePointerDrag}
+        onPointerUp={finishPointerDrag}
+        onPointerCancel={cancelPointerDrag}
+      >
+        {orderedTabs.map(renderTab)}
+      </div>
+      <span className="workspace-tab-reorder-help" id={helpId}>
+        Drag a tab using its grip. With a tab focused, press Alt+Left Arrow or
+        Alt+Right Arrow to move it.
+      </span>
+      <span
+        className="workspace-tab-reorder-help"
+        role="status"
+        aria-live="polite"
+      >
+        {announcement}
+      </span>
       <div className="tabs-bar__actions">
         <button
           type="button"
