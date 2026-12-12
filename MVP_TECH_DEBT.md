@@ -94,3 +94,9 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Cause | Compromise | Risk | Optimization guide |
 | --- | --- | --- | --- |
 | Keep queue control verification focused on the MVP flow | Verify folding, counts, and confirmed removal in Web DOM tests | The sticky header and confirmation dialog hit targets with overflowing history still need browser coverage | Check the queue header and removal confirmation in Chromium at desktop and narrow widths with overflowing history |
+
+## Conversation input and paging
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Keep long-conversation input responsiveness focused on isolating Composer updates | Verify render isolation and live paging behavior in Web tests; defer browser performance recording | Keystroke-to-paint latency with long live timelines remains unmeasured | Profile Chromium typing with long live conversations and record keystroke-to-paint latency and MessageCard commits |

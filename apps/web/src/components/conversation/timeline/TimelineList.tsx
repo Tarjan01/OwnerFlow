@@ -215,6 +215,7 @@ export function TimelineList({
   const previousHistoryLengthRef = useRef(0);
   const previousHistoryPageRef = useRef(0);
   const previousVisibleHistoryIdsRef = useRef<string[]>([]);
+  const previousHistoryMessageIdsRef = useRef(new Set<string>());
   const reportedApprovalDiagnosticRef = useRef<string | null>(null);
   const [pageIndex, setPageIndex] = useState(0);
   const [anchoredHistoryIds, setAnchoredHistoryIds] = useState<string[] | null>(
@@ -346,6 +347,14 @@ export function TimelineList({
   useLayoutEffect(() => {
     const historyGrew = historyItems.length > previousHistoryLengthRef.current;
     const pageStayedPut = previousHistoryPageRef.current === selectedPageIndex;
+    const newMessageArrived = historyItems.some(
+      (item) =>
+        item.kind === "message" &&
+        !previousHistoryMessageIdsRef.current.has(item.id),
+    );
+    if (serverPagingEnabled && selectedPageIndex === 0 && newMessageArrived) {
+      stickToBottomRef.current = true;
+    }
     if (
       !serverPagingEnabled &&
       historyGrew &&
@@ -359,6 +368,11 @@ export function TimelineList({
     previousHistoryLengthRef.current = historyItems.length;
     previousHistoryPageRef.current = selectedPageIndex;
     previousVisibleHistoryIdsRef.current = visibleItems.map((item) => item.id);
+    previousHistoryMessageIdsRef.current = new Set(
+      historyItems.flatMap((item) =>
+        item.kind === "message" ? [item.id] : [],
+      ),
+    );
   }, [
     anchoredHistoryIds,
     currentPageIndex,

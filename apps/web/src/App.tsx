@@ -533,6 +533,46 @@ function findTimelineConversation(
   return undefined;
 }
 
+function eventAddsNewHistoryMessage(
+  state: BrowserState,
+  event: CoordinatorEvent,
+  scope: TimelineScope,
+): boolean {
+  if (!eventMatchesConversationScope(event, scope)) {
+    return false;
+  }
+
+  const conversation = findTimelineConversation(state, scope);
+  if (!conversation) {
+    return false;
+  }
+
+  const existingMessageIds = new Set<string>();
+  for (const item of conversation.timelineItems ?? conversation.messages) {
+    if (item.kind === "message") {
+      existingMessageIds.add(item.id);
+      if (item.clientUserMessageId) {
+        existingMessageIds.add(item.clientUserMessageId);
+      }
+    }
+  }
+
+  const incomingItems =
+    event.type === "timeline.upserted" && event.item
+      ? [event.item]
+      : event.type === "turn.updated"
+        ? (event.items ?? [])
+        : [];
+
+  return incomingItems.some(
+    (item) =>
+      item.kind === "message" &&
+      !(item.dispatchMode === "queue" && item.deliveryStatus !== "sent") &&
+      !existingMessageIds.has(item.id) &&
+      !existingMessageIds.has(item.clientUserMessageId ?? ""),
+  );
+}
+
 function asyncQuestionsInConversation(conversation: Conversation): Array<{
   item: Message;
   question: AsyncChoiceQuestion;
@@ -1111,9 +1151,10 @@ function App({ demoMode = false }: AppProps) {
   const [repairingRecovery, setRepairingRecovery] = useState(false);
   const recoveryRepairInFlight = useRef(false);
   const [, setSendError] = useState<string | null>(null);
-  const [conversationDrafts, setConversationDrafts] = useState<
-    Record<string, ConversationDraftState>
-  >({});
+  const conversationDraftsRef = useRef<Record<string, ConversationDraftState>>(
+    {},
+  );
+  const [, setConversationDraftRevision] = useState(0);
   const [asyncChoiceStatesByScope, setAsyncChoiceStatesByScope] = useState<
     Record<string, Record<string, AsyncChoiceUiState>>
   >({});
@@ -1634,6 +1675,19 @@ function App({ demoMode = false }: AppProps) {
           return;
         }
 
+        const activeMessageScope = activeTimelineScopeRef.current;
+        const activeMessageKey = activeTimelineKeyRef.current;
+        const refreshActiveMessagePage = Boolean(
+          activeMessageScope &&
+          activeMessageKey === timelineScopeKey(activeMessageScope) &&
+          coordinatorStateRef.current &&
+          eventAddsNewHistoryMessage(
+            coordinatorStateRef.current,
+            event,
+            activeMessageScope,
+          ),
+        );
+
         queueWorkgroupSettlement(event);
 
         setCoordinatorState((current) => {
@@ -1672,6 +1726,26 @@ function App({ demoMode = false }: AppProps) {
               timelinePageLoaderRef.current?.(scope, requestedPage);
             }
           }
+        }
+        if (
+          refreshActiveMessagePage &&
+          activeMessageScope &&
+          activeMessageKey
+        ) {
+          const pageState = timelinePagesRef.current[activeMessageKey];
+          const requestedPage =
+            pageState?.requestedPage ?? pageState?.pageIndex ?? 0;
+          const anchor =
+            requestedPage === 0
+              ? undefined
+              : pageState?.requestedPage !== undefined
+                ? pageState.requestedAnchor
+                : pageState?.anchor;
+          timelinePageLoaderRef.current?.(
+            activeMessageScope,
+            requestedPage,
+            anchor,
+          );
         }
       },
       onError: (detail) => {
@@ -2503,16 +2577,14 @@ function App({ demoMode = false }: AppProps) {
     [activeConversation?.id],
   );
   const activeDraftState = activeConversation
-    ? (conversationDrafts[activeConversation.id] ?? emptyConversationDraft)
+    ? (conversationDraftsRef.current[activeConversation.id] ??
+      emptyConversationDraft)
     : undefined;
   const updateActiveDraft = (next: ConversationDraftState) => {
     if (!activeConversation) {
       return;
     }
-    setConversationDrafts((current) => ({
-      ...current,
-      [activeConversation.id]: next,
-    }));
+    conversationDraftsRef.current[activeConversation.id] = next;
   };
   const clearActiveDraftIfCurrent = (input: {
     clientUserMessageId: string;
@@ -2521,19 +2593,16 @@ function App({ demoMode = false }: AppProps) {
     if (!activeConversation) {
       return;
     }
-    setConversationDrafts((current) => {
-      const existing = current[activeConversation.id];
-      if (
-        !existing ||
-        existing.clientUserMessageId !== input.clientUserMessageId ||
-        existing.draft !== input.body
-      ) {
-        return current;
-      }
-      const next = { ...current };
-      delete next[activeConversation.id];
-      return next;
-    });
+    const existing = conversationDraftsRef.current[activeConversation.id];
+    if (
+      !existing ||
+      existing.clientUserMessageId !== input.clientUserMessageId ||
+      existing.draft !== input.body
+    ) {
+      return;
+    }
+    delete conversationDraftsRef.current[activeConversation.id];
+    setConversationDraftRevision((revision) => revision + 1);
   };
   const selectedAgent =
     activeProject && selectedConversation
@@ -2599,21 +2668,17 @@ function App({ demoMode = false }: AppProps) {
       if (recoveredAnswers.length === 0) {
         continue;
       }
-      setConversationDrafts((current) => {
-        const existing = current[conversation.id];
-        const recovered = recoveredAnswers.join("\n\n");
-        const draft = existing?.draft
-          ? existing.draft + "\n\n" + recovered
-          : recovered;
-        return {
-          ...current,
-          [conversation.id]: {
-            draft,
-            clientUserMessageId: createClientId("user-message"),
-            dispatchMode: existing?.dispatchMode ?? "queue",
-          },
-        };
-      });
+      const existing = conversationDraftsRef.current[conversation.id];
+      const recovered = recoveredAnswers.join("\n\n");
+      const draft = existing?.draft
+        ? existing.draft + "\n\n" + recovered
+        : recovered;
+      conversationDraftsRef.current[conversation.id] = {
+        draft,
+        clientUserMessageId: createClientId("user-message"),
+        dispatchMode: existing?.dispatchMode ?? "queue",
+      };
+      setConversationDraftRevision((revision) => revision + 1);
     }
   }, [coordinatorState]);
 
@@ -4070,17 +4135,13 @@ function App({ demoMode = false }: AppProps) {
     }
 
     clearRevertedTimelineScope(scope, response.revision);
-    setConversationDrafts((current) => {
-      const existing = current[scope.conversationId];
-      return {
-        ...current,
-        [scope.conversationId]: {
-          draft: response.restoredInput,
-          clientUserMessageId: createClientId("user-message"),
-          dispatchMode: existing?.dispatchMode ?? "queue",
-        },
-      };
-    });
+    const existing = conversationDraftsRef.current[scope.conversationId];
+    conversationDraftsRef.current[scope.conversationId] = {
+      draft: response.restoredInput,
+      clientUserMessageId: createClientId("user-message"),
+      dispatchMode: existing?.dispatchMode ?? "queue",
+    };
+    setConversationDraftRevision((revision) => revision + 1);
     if (activeTimelineKeyRef.current === key) {
       timelinePageLoaderRef.current?.(scope, 0);
     }

@@ -1,5 +1,5 @@
 import { Ban, Minimize2, ScanSearch, Send, Trash2 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createClientId } from "../../clientIds";
 import { getPresetLabel } from "../../agentCatalog";
 import {
@@ -185,6 +185,160 @@ function TokenUsageMeter({
   );
 }
 
+function ConversationComposer({
+  conversation,
+  draftState,
+  onDraftChange,
+  onClearDraftIfCurrent,
+  onSendMessage,
+  sendBlocked,
+  submitBlocked,
+  showWorkingIndicator,
+  onAcceptedSend,
+}: {
+  conversation: Conversation;
+  draftState?: ContentPaneProps["draftState"];
+  onDraftChange?: ContentPaneProps["onDraftChange"];
+  onClearDraftIfCurrent?: ContentPaneProps["onClearDraftIfCurrent"];
+  onSendMessage: ContentPaneProps["onSendMessage"];
+  sendBlocked: boolean;
+  submitBlocked: boolean;
+  showWorkingIndicator: boolean;
+  onAcceptedSend: (conversationId: string, messageId: string) => void;
+}) {
+  const [draft, setDraft] = useState(draftState?.draft ?? "");
+  const draftRef = useRef(draftState?.draft ?? "");
+  const clientUserMessageIdRef = useRef(
+    draftState?.clientUserMessageId ?? createClientId("user-message"),
+  );
+  const dispatchModeRef = useRef(draftState?.dispatchMode ?? "queue");
+
+  useLayoutEffect(() => {
+    if (!draftState) {
+      return;
+    }
+    draftRef.current = draftState.draft;
+    clientUserMessageIdRef.current = draftState.clientUserMessageId;
+    dispatchModeRef.current = draftState.dispatchMode;
+    setDraft(draftState.draft);
+  }, [draftState]);
+
+  return (
+    <form
+      className="composer conversation-dock"
+      onSubmit={async (event) => {
+        event.preventDefault();
+        const submittedDraft = draftRef.current;
+        const submittedClientUserMessageId = clientUserMessageIdRef.current;
+        const nextMessage = submittedDraft.trim();
+        const submitter = (event.nativeEvent as SubmitEvent).submitter;
+        const submitMode =
+          showWorkingIndicator && submitter?.getAttribute("value") === "steer"
+            ? "steer"
+            : "queue";
+
+        if (!nextMessage || submitBlocked) {
+          return;
+        }
+
+        try {
+          const sendOutcome = await Promise.resolve(
+            onSendMessage({
+              body: nextMessage,
+              clientUserMessageId: submittedClientUserMessageId,
+              dispatchMode: submitMode,
+            }),
+          );
+          if (sendOutcome === "accepted" && !showWorkingIndicator) {
+            onAcceptedSend(conversation.id, submittedClientUserMessageId);
+          }
+          if (sendOutcome === "accepted" || sendOutcome === "queued") {
+            onClearDraftIfCurrent?.({
+              clientUserMessageId: submittedClientUserMessageId,
+              body: submittedDraft,
+            });
+            if (
+              onClearDraftIfCurrent &&
+              draftRef.current === submittedDraft &&
+              clientUserMessageIdRef.current === submittedClientUserMessageId
+            ) {
+              draftRef.current = "";
+              setDraft("");
+            }
+          }
+        } catch {
+          // Keep the draft and client id so the same delivery can be retried.
+        }
+      }}
+    >
+      <TokenUsageMeter sample={conversation.latestTokenUsage} />
+      <textarea
+        id="message-draft"
+        className="composer__input"
+        aria-label="Message"
+        value={draft}
+        rows={4}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !event.shiftKey) {
+            event.preventDefault();
+            event.currentTarget.form?.requestSubmit();
+          }
+        }}
+        onChange={(event) => {
+          const nextDraft = event.target.value;
+          const nextClientUserMessageId =
+            nextDraft.trim() !== draftRef.current.trim()
+              ? createClientId("user-message")
+              : clientUserMessageIdRef.current;
+          draftRef.current = nextDraft;
+          clientUserMessageIdRef.current = nextClientUserMessageId;
+          setDraft(nextDraft);
+          onDraftChange?.({
+            draft: nextDraft,
+            clientUserMessageId: nextClientUserMessageId,
+            dispatchMode: dispatchModeRef.current,
+          });
+        }}
+      />
+      <div className="composer__actions">
+        {showWorkingIndicator ? (
+          <>
+            <button
+              type="submit"
+              name="dispatchMode"
+              value="queue"
+              className="command-button command-button--primary"
+              disabled={sendBlocked || !draft.trim()}
+            >
+              Queue
+            </button>
+            <button
+              type="submit"
+              name="dispatchMode"
+              value="steer"
+              className="command-button"
+              disabled={sendBlocked || !draft.trim()}
+            >
+              Steer
+            </button>
+          </>
+        ) : (
+          <button
+            type="submit"
+            name="dispatchMode"
+            value="queue"
+            className="command-button command-button--primary"
+            disabled={sendBlocked || !draft.trim()}
+          >
+            <Send size={16} />
+            <span>Send</span>
+          </button>
+        )}
+      </div>
+    </form>
+  );
+}
+
 export function ConversationPane({
   project,
   temporarySession,
@@ -262,23 +416,10 @@ export function ConversationPane({
   onOpenMermaidDiagram?: ContentPaneProps["onOpenMermaidDiagram"];
   formatPath?: FormatPath;
 }) {
-  const draft = draftState?.draft ?? "";
-  const clientUserMessageId =
-    draftState?.clientUserMessageId ?? createClientId("user-message");
-  const dispatchMode = draftState?.dispatchMode ?? "queue";
-  const draftRef = useRef(draft);
-  const clientUserMessageIdRef = useRef(clientUserMessageId);
-  const dispatchModeRef = useRef(dispatchMode);
   const [latestSend, setLatestSend] = useState<{
     conversationId: string;
     messageId: string;
   }>();
-
-  useEffect(() => {
-    draftRef.current = draft;
-    clientUserMessageIdRef.current = clientUserMessageId;
-    dispatchModeRef.current = dispatchMode;
-  }, [clientUserMessageId, dispatchMode, draft]);
 
   const timelineItems = timelineItemsForConversation(conversation);
   const serverPagingEnabled = Boolean(
@@ -424,8 +565,7 @@ export function ConversationPane({
     (agent?.kind === "worker" && agent.status === "Running") ||
     temporarySession?.status === "Running";
   const activeTurnId = temporarySession?.activeTurnId ?? agent?.activeTurnId;
-  const sendDisabled =
-    !draft.trim() ||
+  const submitBlocked =
     projectClosePending ||
     revertVerificationPending ||
     compactPending ||
@@ -439,6 +579,7 @@ export function ConversationPane({
     (temporarySession?.status === "Error" &&
       temporarySession.activeTurnId !== undefined) ||
     temporarySession?.status === "Recovery failed";
+  const sendBlocked = submitBlocked || temporarySession?.open === false;
   const hasQueuedMessages = timelineItems.some(
     (item) =>
       item.kind === "message" &&
@@ -737,128 +878,20 @@ export function ConversationPane({
             Project is closing; reopen it before continuing.
           </p>
         ) : null}
-        <form
-          className="composer conversation-dock"
-          onSubmit={async (event) => {
-            event.preventDefault();
-            const submittedDraft = draftRef.current;
-            const submittedClientUserMessageId = clientUserMessageIdRef.current;
-            const nextMessage = submittedDraft.trim();
-            const submitter = (event.nativeEvent as SubmitEvent).submitter;
-            const submitMode =
-              showWorkingIndicator &&
-              submitter?.getAttribute("value") === "steer"
-                ? "steer"
-                : "queue";
-
-            if (
-              !nextMessage ||
-              projectClosePending ||
-              revertVerificationPending ||
-              compactPending ||
-              liveSendPhase?.phase === "requesting" ||
-              blockingAction ||
-              agent?.status === "Interrupting" ||
-              agent?.status === "Recovery failed" ||
-              (agent?.status === "Error" && agent.activeTurnId !== undefined) ||
-              temporarySession?.status === "Interrupting" ||
-              (temporarySession?.status === "Error" &&
-                temporarySession.activeTurnId !== undefined) ||
-              temporarySession?.status === "Recovery failed"
-            ) {
-              return;
-            }
-
-            try {
-              const sendOutcome = await Promise.resolve(
-                onSendMessage({
-                  body: nextMessage,
-                  clientUserMessageId: submittedClientUserMessageId,
-                  dispatchMode: submitMode,
-                }),
-              );
-              if (sendOutcome === "accepted" && !showWorkingIndicator) {
-                setLatestSend({
-                  conversationId: conversation.id,
-                  messageId: submittedClientUserMessageId,
-                });
-              }
-              if (sendOutcome === "accepted" || sendOutcome === "queued") {
-                onClearDraftIfCurrent?.({
-                  clientUserMessageId: submittedClientUserMessageId,
-                  body: submittedDraft,
-                });
-              }
-            } catch {
-              // Keep the draft and client id so the same delivery can be retried.
-            }
-          }}
-        >
-          <TokenUsageMeter sample={conversation.latestTokenUsage} />
-          <textarea
-            id="message-draft"
-            className="composer__input"
-            aria-label="Message"
-            value={draft}
-            rows={4}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.shiftKey) {
-                event.preventDefault();
-                event.currentTarget.form?.requestSubmit();
-              }
-            }}
-            onChange={(event) => {
-              const nextDraft = event.target.value;
-              const nextClientUserMessageId =
-                nextDraft.trim() !== draftRef.current.trim()
-                  ? createClientId("user-message")
-                  : clientUserMessageIdRef.current;
-              draftRef.current = nextDraft;
-              clientUserMessageIdRef.current = nextClientUserMessageId;
-              onDraftChange?.({
-                draft: nextDraft,
-                clientUserMessageId: nextClientUserMessageId,
-                dispatchMode: dispatchModeRef.current,
-              });
-            }}
-          />
-          <div className="composer__actions">
-            {showWorkingIndicator ? (
-              <>
-                <button
-                  type="submit"
-                  name="dispatchMode"
-                  value="queue"
-                  className="command-button command-button--primary"
-                  disabled={sendDisabled}
-                >
-                  Queue
-                </button>
-                <button
-                  type="submit"
-                  name="dispatchMode"
-                  value="steer"
-                  className="command-button"
-                  disabled={sendDisabled}
-                >
-                  Steer
-                </button>
-              </>
-            ) : null}
-            {!showWorkingIndicator ? (
-              <button
-                type="submit"
-                name="dispatchMode"
-                value="queue"
-                className="command-button command-button--primary"
-                disabled={sendDisabled}
-              >
-                <Send size={16} />
-                <span>Send</span>
-              </button>
-            ) : null}
-          </div>
-        </form>
+        <ConversationComposer
+          key={"composer-" + conversation.id}
+          conversation={conversation}
+          draftState={draftState}
+          onDraftChange={onDraftChange}
+          onClearDraftIfCurrent={onClearDraftIfCurrent}
+          onSendMessage={onSendMessage}
+          sendBlocked={sendBlocked}
+          submitBlocked={submitBlocked}
+          showWorkingIndicator={showWorkingIndicator}
+          onAcceptedSend={(conversationId, messageId) =>
+            setLatestSend({ conversationId, messageId })
+          }
+        />
       </div>
     </>
   );

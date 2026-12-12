@@ -50,6 +50,8 @@ const originalViewportSize = {
   height: window.innerHeight,
 };
 
+const messageCardRenderCount = vi.hoisted(() => ({ count: 0 }));
+
 afterEach(() => {
   Object.defineProperty(window, "innerWidth", {
     configurable: true,
@@ -125,6 +127,24 @@ vi.mock("mermaid", () => ({
     render: vi.fn(async () => ({ svg: '<svg aria-hidden="true"></svg>' })),
   },
 }));
+
+vi.mock(
+  "./components/conversation/timeline/MessageCard",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("./components/conversation/timeline/MessageCard")
+      >();
+    const { createElement } = await import("react");
+    return {
+      ...actual,
+      MessageCard: (props: Parameters<typeof actual.MessageCard>[0]) => {
+        messageCardRenderCount.count += 1;
+        return createElement(actual.MessageCard, props);
+      },
+    };
+  },
+);
 
 const fetchCoordinatorStateMock = vi.mocked(coordinator.fetchCoordinatorState);
 const fetchConversationTimelineMock = vi.mocked(
@@ -1002,6 +1022,7 @@ function finishWorkgroupProject(
 
 beforeEach(() => {
   vi.resetAllMocks();
+  messageCardRenderCount.count = 0;
   vi.mocked(mermaid.render).mockResolvedValue({
     svg: '<svg aria-hidden="true"></svg>',
     diagramType: "flowchart",
@@ -1516,7 +1537,254 @@ describe("OwnerFlow live shell", () => {
     ).toBeInTheDocument();
   });
 
-  test("loads one live page, replays buffered turns, and preserves pinned rows", async () => {
+  test("typing in the composer does not rerender timeline message cards", async () => {
+    const user = userEvent.setup();
+    const message = {
+      ...createOwnerMessage("Stable timeline message"),
+      id: "stable-timeline-message",
+    };
+    const conversation = createOwnerConversation({ timelineItems: [message] });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    expect(await screen.findByText("Stable timeline message")).toBeVisible();
+    await waitFor(() =>
+      expect(messageCardRenderCount.count).toBeGreaterThan(0),
+    );
+    const initialMessageCardRenders = messageCardRenderCount.count;
+
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "Typing");
+
+    expect(messageCardRenderCount.count).toBe(initialMessageCardRenders);
+  });
+
+  test("refreshes and follows the latest server page when a message arrives", async () => {
+    const history = Array.from({ length: 256 }, (_, index) => ({
+      ...createOwnerMessage("Latest history " + index),
+      id: "latest-history-" + index,
+    }));
+    const conversation = createOwnerConversation({ timelineItems: history });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    expect(await screen.findByText("Latest history 255")).toBeVisible();
+    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(1);
+
+    const timeline = screen.getByLabelText("Conversation timeline");
+    Object.defineProperties(timeline, {
+      clientHeight: { configurable: true, value: 400 },
+      scrollHeight: { configurable: true, value: 1200 },
+      scrollTop: { configurable: true, writable: true, value: 100 },
+    });
+    Object.defineProperty(timeline, "scrollTo", {
+      configurable: true,
+      value: ({ top }: ScrollToOptions) => {
+        timeline.scrollTop = top ?? 0;
+      },
+    });
+    fireEvent.scroll(timeline);
+
+    const newMessage = {
+      ...createOwnerMessage("Latest streamed reply"),
+      id: "latest-streamed-reply",
+    };
+    const updatedConversation = {
+      ...conversation,
+      messages: [...history, newMessage],
+      timelineItems: [...history, newMessage],
+    };
+    currentEnvelope = createEnvelope(
+      [withConversation(project, updatedConversation)],
+      project.id,
+      2,
+    );
+    await emitEvent({
+      revision: 2,
+      type: "timeline.upserted",
+      projectId: project.id,
+      conversationId: conversation.id,
+      item: newMessage,
+    });
+
+    expect(await screen.findByText("Latest streamed reply")).toBeVisible();
+    await waitFor(() => {
+      expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(2);
+      expect(screen.getByText("Page 1 of 2")).toBeVisible();
+      expect(timeline.scrollTop).toBe(1200);
+    });
+    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+      {
+        conversationId: conversation.id,
+        page: 0,
+        projectId: project.id,
+      },
+      expect.any(AbortSignal),
+    );
+  });
+
+  test("refreshes only the active conversation page for new messages", async () => {
+    const activeMessage = {
+      ...createOwnerMessage("Active conversation message"),
+      id: "active-conversation-message",
+    };
+    const inactiveMessage = {
+      ...createOwnerMessage("Inactive conversation message"),
+      id: "inactive-conversation-message",
+    };
+    const activeConversation = createOwnerConversation({
+      id: "active-message-conversation",
+      timelineItems: [activeMessage],
+    });
+    const inactiveConversation = createOwnerConversation({
+      id: "inactive-message-conversation",
+      timelineItems: [inactiveMessage],
+    });
+    const activeProject = createLiveProjectWithOwner({
+      id: "active-message-project",
+      conversation: activeConversation,
+    });
+    const inactiveProject = createLiveProjectWithOwner({
+      id: "inactive-message-project",
+      conversation: inactiveConversation,
+    });
+    currentEnvelope = createEnvelope(
+      [activeProject, inactiveProject],
+      activeProject.id,
+      1,
+    );
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    expect(
+      await screen.findByText("Active conversation message"),
+    ).toBeVisible();
+    await waitFor(() =>
+      expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(1),
+    );
+
+    const newMessage = {
+      ...createOwnerMessage("Inactive conversation reply"),
+      id: "inactive-conversation-reply",
+    };
+    const updatedInactiveConversation = {
+      ...inactiveConversation,
+      messages: [...inactiveConversation.messages, newMessage],
+      timelineItems: [...inactiveConversation.timelineItems!, newMessage],
+    };
+    currentEnvelope = createEnvelope(
+      [
+        activeProject,
+        withConversation(inactiveProject, updatedInactiveConversation),
+      ],
+      activeProject.id,
+      2,
+    );
+    await emitEvent({
+      revision: 2,
+      type: "timeline.upserted",
+      projectId: inactiveProject.id,
+      conversationId: inactiveConversation.id,
+      item: newMessage,
+    });
+
+    expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("does not request server history for a static fixture conversation", async () => {
+    const user = userEvent.setup();
+    currentEnvelope = createEnvelope([]);
+
+    render(<App demoMode />);
+    await waitForCoordinatorReady();
+    await user.click(screen.getByRole("tab", { name: /Beacon Mobile/ }));
+    expect(screen.getByLabelText("Conversation timeline")).toBeVisible();
+    expect(fetchConversationTimelineMock).not.toHaveBeenCalled();
+
+    await emitEvent({
+      revision: 2,
+      type: "timeline.upserted",
+      projectId: "project-beacon-mobile",
+      conversationId: "conversation-beacon-group",
+      item: {
+        ...createOwnerMessage("Static session event"),
+        id: "static-session-event",
+      },
+    });
+
+    expect(fetchConversationTimelineMock).not.toHaveBeenCalled();
+  });
+
+  test("refreshes the older server page count without moving its anchor", async () => {
+    const user = userEvent.setup();
+    const history = Array.from({ length: 512 }, (_, index) => ({
+      ...createOwnerMessage("Anchored history " + index),
+      id: "anchored-history-" + index,
+    }));
+    const conversation = createOwnerConversation({ timelineItems: history });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    expect(await screen.findByText("Anchored history 511")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Older messages" }));
+    expect(await screen.findByText("Anchored history 0")).toBeVisible();
+    expect(screen.getByText("Page 2 of 2")).toBeVisible();
+
+    const timeline = screen.getByLabelText("Conversation timeline");
+    Object.defineProperties(timeline, {
+      clientHeight: { configurable: true, value: 400 },
+      scrollHeight: { configurable: true, value: 9000 },
+      scrollTop: { configurable: true, writable: true, value: 320 },
+    });
+    fireEvent.scroll(timeline);
+
+    const newMessage = {
+      ...createOwnerMessage("Anchored history 512"),
+      id: "anchored-history-512",
+    };
+    const updatedConversation = {
+      ...conversation,
+      messages: [...history, newMessage],
+      timelineItems: [...history, newMessage],
+    };
+    currentEnvelope = createEnvelope(
+      [withConversation(project, updatedConversation)],
+      project.id,
+      2,
+    );
+    await emitEvent({
+      revision: 2,
+      type: "timeline.upserted",
+      projectId: project.id,
+      conversationId: conversation.id,
+      item: newMessage,
+    });
+
+    await waitFor(() => {
+      expect(fetchConversationTimelineMock).toHaveBeenCalledTimes(3);
+      expect(screen.getByText("Page 2 of 3")).toBeVisible();
+      expect(screen.getByText("Anchored history 255")).toBeVisible();
+      expect(timeline.scrollTop).toBe(320);
+    });
+    expect(screen.queryByText("Anchored history 256")).toBeNull();
+    expect(screen.queryByText("Anchored history 512")).toBeNull();
+    expect(fetchConversationTimelineMock).toHaveBeenLastCalledWith(
+      {
+        conversationId: conversation.id,
+        page: 0,
+        projectId: project.id,
+        beforeItemId: "anchored-history-256",
+      },
+      expect.any(AbortSignal),
+    );
+  }, 10_000);
+
+  test("refreshes the latest page after a streamed turn and preserves pinned rows", async () => {
     const history = Array.from({ length: 257 }, (_, index) => ({
       ...createOwnerMessage("Paged reply " + index),
       id: "paged-history-" + index,
@@ -1539,6 +1807,10 @@ describe("OwnerFlow live shell", () => {
       timelineItems: [pendingAction, queuedMessage],
     });
     const project = createLiveProjectWithOwner({ conversation });
+    const streamedReply: Message = {
+      ...createOwnerMessage("Turn arrived during page load"),
+      id: "buffered-turn-reply",
+    };
     currentEnvelope = createEnvelope([project], project.id, 1);
     const pageResponse = createDeferred<ConversationTimelinePage>();
     fetchConversationTimelineMock.mockImplementationOnce(
@@ -1548,7 +1820,13 @@ describe("OwnerFlow live shell", () => {
       revision: 2,
       page: 0,
       pageCount: 2,
-      items: [history[0]!],
+      items: [...history.slice(2), streamedReply],
+    });
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 2,
+      page: 0,
+      pageCount: 2,
+      items: history.slice(0, 2),
     });
 
     render(<App />);
@@ -1563,10 +1841,16 @@ describe("OwnerFlow live shell", () => {
       ),
     );
 
-    const streamedReply: Message = {
-      ...createOwnerMessage("Turn arrived during page load"),
-      id: "buffered-turn-reply",
+    const updatedConversation = {
+      ...conversation,
+      messages: [...history, streamedReply],
+      timelineItems: [...history, pendingAction, queuedMessage, streamedReply],
     };
+    currentEnvelope = createEnvelope(
+      [withConversation(project, updatedConversation)],
+      project.id,
+      2,
+    );
     await emitEvent({
       revision: 2,
       type: "turn.updated",
@@ -1575,11 +1859,14 @@ describe("OwnerFlow live shell", () => {
       items: [streamedReply],
       removedItemIds: [],
     });
-    pageResponse.resolve({
-      revision: 1,
-      page: 0,
-      pageCount: 2,
-      items: history.slice(1),
+    await act(async () => {
+      pageResponse.resolve({
+        revision: 1,
+        page: 0,
+        pageCount: 2,
+        items: history.slice(1),
+      });
+      await pageResponse.promise;
     });
 
     expect(
@@ -2417,6 +2704,67 @@ describe("OwnerFlow live shell", () => {
     expect(
       screen.queryByText("> What should the Owner inspect?"),
     ).not.toBeInTheDocument();
+  });
+
+  test("syncs recovered async-choice answers into the active Composer", async () => {
+    const activeTurnId = "async-choice-recovery-turn";
+    const questionMessage: Message = {
+      ...createOwnerMessage("Please provide one detail"),
+      id: "async-choice-recovery-message",
+      turnId: activeTurnId,
+      asyncQuestions: [
+        {
+          id: "async-choice-recovery-question",
+          title: "What should the Owner inspect?",
+          options: null,
+        },
+      ],
+    };
+    const conversation = createOwnerConversation({
+      timelineItems: [questionMessage],
+    });
+    const owner = createOwnerAgent({
+      status: "Running",
+      activeTurnId,
+    });
+    const project = createLiveProjectWithOwner({ conversation, owner });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [questionMessage],
+    });
+    const user = userEvent.setup();
+
+    render(<App />);
+    const question = await screen.findByRole("article", {
+      name: "What should the Owner inspect?",
+    });
+    await user.type(
+      within(question).getByRole("textbox", {
+        name: "Answer: What should the Owner inspect?",
+      }),
+      "Inspect the request handler",
+    );
+    await user.type(
+      screen.getByRole("textbox", { name: "Message" }),
+      "Keep this existing draft",
+    );
+
+    await emitEvent({
+      revision: 2,
+      type: "turn.updated",
+      projectId: project.id,
+      conversationId: conversation.id,
+      agent: { ...owner, status: "Idle", activeTurnId: undefined },
+      items: [],
+      removedItemIds: [],
+    });
+
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "Keep this existing draft\n\n> What should the Owner inspect?\n\nInspect the request handler",
+    );
   });
 
   test("sends async-choice replies with the Shared inputKind marker", async () => {
