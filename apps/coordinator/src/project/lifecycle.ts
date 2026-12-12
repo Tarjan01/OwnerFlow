@@ -317,7 +317,9 @@ export class ProjectLifecycleController {
         this.pendingProjectSessionResumes.add(project.id);
         continue;
       }
-      await this.resumeProjectOwners(project.id, project);
+      await this.resumeProjectOwners(project.id, project, {
+        forceRecovery: true,
+      });
       if (this.host.isShuttingDown()) {
         return;
       }

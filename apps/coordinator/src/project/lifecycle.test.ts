@@ -76,6 +76,32 @@ test("resumes sessions skipped by a failed default-branch restore exactly once",
   );
 });
 
+test("cold start retries a persisted Owner recovery failure exactly once", async () => {
+  const owner = {
+    id: "owner-recovery-retry",
+    recoveryError: "thread/resume failed",
+  } as PersistedProjectV1["owners"][number];
+  const project = {
+    id: "project-recovery-retry",
+    open: true,
+    owners: [owner],
+  } as PersistedProjectV1;
+  const resumeOwnerThread = vi.fn(async () => undefined);
+  const lifecycle = new ProjectLifecycleController({
+    ensureProjectDefaultBranch: vi.fn(async () => true),
+    resumeOwnerThread,
+    resumeWorkerThread: vi.fn(async () => undefined),
+    isShuttingDown: () => false,
+  } as unknown as ProjectLifecycleControllerHost);
+
+  await lifecycle.resumeOpenPersistedProjects([project]);
+
+  expect(resumeOwnerThread).toHaveBeenCalledTimes(1);
+  expect(resumeOwnerThread).toHaveBeenCalledWith(project.id, owner, {
+    forceRecovery: true,
+  });
+});
+
 test("reimporting an already-open project resumes sessions skipped by a failed restore once", async () => {
   tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-lifecycle-import-"));
   const repoRoot = join(tempRoot, "repo");
