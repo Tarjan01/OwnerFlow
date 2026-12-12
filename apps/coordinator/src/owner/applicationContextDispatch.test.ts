@@ -494,7 +494,11 @@ function bindWorkerRead(setup: Awaited<ReturnType<typeof harness>>) {
   const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
   if (!lease || !token) throw new Error("Missing Owner MCP binding");
   lease.handle.register("thread-owner-a");
-  return (options?: { limit?: number; truncate?: number }) =>
+  return (options?: {
+    mode?: "summary" | "detail";
+    limit?: number;
+    truncate?: number;
+  }) =>
     setup.coordinator.handleMcpBridgeRequest(token, {
       operation: "worker_read",
       name: "Research Worker",
@@ -579,8 +583,8 @@ test("worker_read delivers all queued reports once and leaves other input for th
     messages: [{ role: "worker", text: final }],
   };
   const results = await Promise.all([
-    read({ limit: 1, truncate: 2 }),
-    read({ limit: 1, truncate: 2 }),
+    read({ mode: "detail", limit: 1, truncate: 2 }),
+    read({ mode: "detail", limit: 1, truncate: 2 }),
   ]);
   expect(results).toEqual(
     expect.arrayContaining([
@@ -665,7 +669,8 @@ test.each(["thread read", "queue write"])(
     fail = false;
     expect(await read()).toEqual({
       accepted: true,
-      messages: [],
+      mode: "summary",
+      summary: { message: "", editedFiles: [], commands: [] },
       queuedMessages: [{ text: "first-report" }, { text: "second-report" }],
     });
     expect(setup.durableState.queuedMessages).toEqual([]);
@@ -2428,63 +2433,106 @@ test("a later user message queues behind an active Worker notice attempt", async
   ).toHaveLength(1);
 });
 
-test("a real Worker terminal event enqueues and dispatches its report to an idle Owner", async () => {
-  const setup = await harness();
-  setup.idle();
-  const worker = setup.internals.state.projects[0].agents.find(
-    (agent) => agent.id === "worker-a",
-  )!;
-  Object.assign(worker, {
-    status: "Running",
-    activeTurnId: "worker-final-turn",
-  });
-  setup.transport.response = async (method) => {
-    expect(method).toBe("turn/start");
-    return {
-      turn: {
-        id: "owner-terminal-report-turn",
-        status: "inProgress",
-        items: [],
+test.each(["queued", "sent"])(
+  "worker_read recognizes a %s Worker terminal report",
+  async (delivery) => {
+    const setup = await harness();
+    const read = bindWorkerRead(setup);
+    if (delivery === "queued") await setup.turn("active-owner-turn");
+    else setup.idle();
+    const text = "🙂".repeat(110);
+    const turn = {
+      id: "worker-final-turn",
+      status: "completed",
+      items: [
+        {
+          id: "worker-final-answer",
+          type: "agentMessage",
+          phase: "final_answer",
+          text,
+        },
+      ],
+    };
+    const worker = setup.internals.state.projects[0].agents.find(
+      (agent) => agent.id === "worker-a",
+    )!;
+    Object.assign(worker, {
+      status: "Running",
+      activeTurnId: "worker-final-turn",
+    });
+    setup.transport.response = async (method) => {
+      if (method === "thread/read")
+        return { thread: { id: "thread-worker-a", turns: [turn] } };
+      expect(method).toBe("turn/start");
+      return {
+        turn: {
+          id: "owner-terminal-report-turn",
+          status: "inProgress",
+          items: [],
+        },
+      };
+    };
+
+    await setup.internals.appServerRouter.handleNotification({
+      method: "turn/completed",
+      params: { threadId: "thread-worker-a", turn },
+    });
+    const preview = {
+      accepted: true,
+      mode: "summary",
+      summary: {
+        alreadyRead: true,
+        message: "🙂".repeat(100) + "…",
+        editedFiles: [],
+        commands: [],
       },
     };
-  };
-
-  await setup.internals.appServerRouter.handleNotification({
-    method: "turn/completed",
-    params: {
-      threadId: "thread-worker-a",
-      turn: {
-        id: "worker-final-turn",
-        status: "completed",
-        items: [
+    if (delivery === "queued") {
+      expect(await Promise.all([read(), read()])).toEqual(
+        expect.arrayContaining([
           {
-            id: "worker-final-answer",
-            type: "agentMessage",
-            phase: "final_answer",
-            text: "Worker completed its task.",
+            accepted: true,
+            mode: "summary",
+            summary: { message: text, editedFiles: [], commands: [] },
           },
+          preview,
+        ]),
+      );
+      expect(setup.durableState.queuedMessages ?? []).toHaveLength(0);
+      await setup.turn("active-owner-turn", true);
+      expect(
+        setup.transport.requestCalls.some(
+          (call) => call.method === "turn/start",
+        ),
+      ).toBe(false);
+    } else {
+      await vi.waitFor(() =>
+        expect(
+          setup.durableState.userMessageOutcomes?.[0]?.clientUserMessageId,
+        ).toBe("worker-turn:worker-a:worker-final-turn"),
+      );
+      expect(
+        setup.transport.requestCalls.filter(
+          (call) => call.method === "turn/start",
+        ),
+      ).toHaveLength(1);
+      expect(setup.durableState.userMessageAttempts?.[0]).toMatchObject({
+        targetKind: "agent",
+        targetId: "owner-a",
+        members: [
+          expect.objectContaining({
+            clientUserMessageId: "worker-turn:worker-a:worker-final-turn",
+          }),
         ],
-      },
-    },
-  });
-  await vi.waitFor(() =>
-    expect(
-      setup.transport.requestCalls.filter(
-        (call) => call.method === "turn/start",
-      ),
-    ).toHaveLength(1),
-  );
-
-  expect(setup.durableState.userMessageAttempts?.[0]).toMatchObject({
-    targetKind: "agent",
-    targetId: "owner-a",
-    members: [
-      expect.objectContaining({
-        clientUserMessageId: "worker-turn:worker-a:worker-final-turn",
-      }),
-    ],
-  });
-});
+      });
+    }
+    expect(await read()).toEqual(preview);
+    expect(await read({ mode: "detail" })).toEqual({
+      accepted: true,
+      messages: [{ role: "worker", text }],
+    });
+  },
+);
 
 test("Worker terminal reports include only Artifacts first submitted in that turn", async () => {
   const source = await harness();

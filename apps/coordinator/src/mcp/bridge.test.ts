@@ -293,45 +293,42 @@ describe("McpBridgeController", () => {
     });
   });
 
-  test(
-    "bounds Worker preset read prompts without splitting Unicode characters",
-    async () => {
-      const prompt = "x".repeat(510) + "😀" + "tail".repeat(100);
-      const preset: WorkerPreset = {
-        recordId: "preset-research",
-        name: "Research Worker",
-        model: "inherit-owner",
-        effort: "inherit-owner",
-        prompt,
-        workspaceAccess: "read-only",
-        origin: "seed",
-        createdAt: "2026-10-27T00:00:00.000Z",
-        updatedAt: "2026-10-27T00:00:00.000Z",
-      };
-      const host = createHost(createWorkerProject());
-      const controller = new McpBridgeController(
-        {
-          ...host,
-          getWorkerPreset: async (name) =>
-            name === preset.name ? preset : undefined,
-        },
-        "http://127.0.0.1:9999/api/internal/mcp",
-      );
-      const token = registerOwnerToken(controller);
+  test("bounds Worker preset read prompts without splitting Unicode characters", async () => {
+    const prompt = "x".repeat(510) + "😀" + "tail".repeat(100);
+    const preset: WorkerPreset = {
+      recordId: "preset-research",
+      name: "Research Worker",
+      model: "inherit-owner",
+      effort: "inherit-owner",
+      prompt,
+      workspaceAccess: "read-only",
+      origin: "seed",
+      createdAt: "2026-10-27T00:00:00.000Z",
+      updatedAt: "2026-10-27T00:00:00.000Z",
+    };
+    const host = createHost(createWorkerProject());
+    const controller = new McpBridgeController(
+      {
+        ...host,
+        getWorkerPreset: async (name) =>
+          name === preset.name ? preset : undefined,
+      },
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
 
-      const result = await controller.handleBridgeRequest(token, {
-        operation: "worker_preset_read",
-        preset: preset.name,
-      });
-      const returnedPreset = getRecord(getRecord(result)?.preset);
-      const returnedPrompt = getString(returnedPreset?.prompt);
-      expect(returnedPrompt).toBe(
-        Array.from(prompt).slice(0, 511).join("") + "…",
-      );
-      expect(Array.from(returnedPrompt ?? "")).toHaveLength(512);
-      expect(returnedPreset?.promptTruncated).toBe(true);
-    },
-  );
+    const result = await controller.handleBridgeRequest(token, {
+      operation: "worker_preset_read",
+      preset: preset.name,
+    });
+    const returnedPreset = getRecord(getRecord(result)?.preset);
+    const returnedPrompt = getString(returnedPreset?.prompt);
+    expect(returnedPrompt).toBe(
+      Array.from(prompt).slice(0, 511).join("") + "…",
+    );
+    expect(Array.from(returnedPrompt ?? "")).toHaveLength(512);
+    expect(returnedPreset?.promptTruncated).toBe(true);
+  });
 
   test("returns compact Owner-scoped Worker snapshots through MCP", async () => {
     const project = createWorkerProject();
@@ -568,6 +565,7 @@ describe("McpBridgeController", () => {
 
     const defaultResult = await controller.handleBridgeRequest(token, {
       operation: "worker_read",
+      mode: "detail",
       name: worker.name,
     });
     expect(defaultResult).toStrictEqual({
@@ -606,7 +604,7 @@ describe("McpBridgeController", () => {
         method: "tools/call",
         params: {
           name: "worker_read",
-          arguments: { name: worker.name, limit: 2 },
+          arguments: { name: worker.name, mode: "detail", limit: 2 },
         },
       }),
     );
@@ -628,6 +626,7 @@ describe("McpBridgeController", () => {
 
     const limitedResult = await controller.handleBridgeRequest(token, {
       operation: "worker_read",
+      mode: "detail",
       name: worker.name,
       limit: 2,
     });
@@ -643,6 +642,7 @@ describe("McpBridgeController", () => {
 
     const cappedResult = await controller.handleBridgeRequest(token, {
       operation: "worker_read",
+      mode: "detail",
       name: worker.name,
       limit: 25,
     });
@@ -655,6 +655,420 @@ describe("McpBridgeController", () => {
     });
     expect((cappedResult as { messages: unknown[] }).messages).toHaveLength(40);
     expect(host.readThread).toHaveBeenCalledTimes(4);
+  });
+
+  test("returns a compact latest-turn summary by default and preserves queued messages", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    const finalMessage = "猫".repeat(1100);
+    const host = createHost(project);
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        turns: [
+          {
+            items: [
+              { type: "agentMessage", text: "Earlier turn" },
+              { type: "commandExecution", command: "echo ignored" },
+            ],
+          },
+          {
+            items: [
+              { type: "agentMessage", text: "Progress update" },
+              {
+                type: "fileChange",
+                status: "failed",
+                changes: [{ path: "failed.txt" }],
+              },
+              {
+                type: "commandExecution",
+                status: "declined",
+                command: "ignored",
+              },
+              {
+                type: "commandExecution",
+                command: "/usr/bin/ls -la",
+                aggregatedOutput: "private command output",
+              },
+              {
+                type: "fileChange",
+                changes: [
+                  { path: "@/123.md" },
+                  { path: "@/123.md" },
+                  { newPath: "src/new.ts" },
+                  { oldPath: "src/old.ts" },
+                ],
+              },
+              { type: "commandExecution", command: "rm -f scratch.txt" },
+              {
+                type: "commandExecution",
+                command: "/bin/bash -lc 'MODE=test python3 script.py'",
+              },
+              { type: "commandExecution", command: "./tools/ls -1" },
+              { type: "agentMessage", text: finalMessage },
+            ],
+          },
+        ],
+      },
+    });
+    vi.mocked(host.takeQueuedWorkerMessages).mockResolvedValue([
+      {
+        version: 1,
+        clientUserMessageId: "queued-1",
+        targetKind: "agent",
+        targetId: worker.id,
+        conversationId: "owner-a-conversation",
+        body: "Worker message to Owner",
+        sender: { kind: "worker", name: worker.name, workerError: true },
+        dispatchMode: "queue",
+        artifactReferences: ["Alice/result"],
+        createdAt: "2026-12-12T00:00:00.000Z",
+      },
+    ]);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: worker.name,
+      }),
+    ).resolves.toStrictEqual({
+      accepted: true,
+      mode: "summary",
+      summary: {
+        message: finalMessage,
+        editedFiles: ["@/123.md", "src/new.ts", "src/old.ts"],
+        commands: [
+          { name: "ls", count: 2 },
+          { name: "rm", count: 1 },
+          { name: "python3", count: 1 },
+        ],
+      },
+      queuedMessages: [
+        {
+          text: "Worker message to Owner",
+          artifactReferences: ["Alice/result"],
+          workerError: true,
+        },
+      ],
+    });
+    expect(host.takeQueuedWorkerMessages).toHaveBeenCalledWith(
+      project.id,
+      "owner-a",
+      worker.id,
+    );
+  });
+
+  test("previews unchanged output per session, including progress read in detail", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    let token = registerOwnerToken(controller);
+    const read = (mode: "summary" | "detail" = "summary") =>
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: "Worker A",
+        mode,
+      });
+    const text = "猫".repeat(101);
+    const item = { type: "agentMessage", id: "progress", text };
+    const turn = {
+      id: "turn-1",
+      status: "inProgress",
+      items: [
+        item,
+        {
+          type: "commandExecution",
+          id: "cmd",
+          command: "/usr/bin/zsh -lc 'python3 task.py'",
+        },
+      ],
+    };
+    vi.mocked(host.readThread).mockResolvedValue({ thread: { turns: [turn] } });
+    const summary = (message: string, alreadyRead = false) => ({
+      accepted: true,
+      mode: "summary",
+      summary: {
+        message,
+        ...(alreadyRead ? { alreadyRead: true } : {}),
+        editedFiles: [],
+        commands: [{ name: "python3", count: 1 }],
+      },
+    });
+    const detail = { accepted: true, messages: [{ role: "worker", text }] };
+    const preview = summary("猫".repeat(100) + "…", true);
+    expect(await read("detail")).toEqual(detail);
+    expect(await read()).toEqual(preview);
+    expect(await read("detail")).toEqual(detail);
+
+    item.text += " updated";
+    expect(await read()).toEqual(summary(item.text));
+    expect(await read()).toEqual(preview);
+    item.id = "new-message";
+    expect(await read()).toEqual(summary(item.text));
+    turn.id = "turn-2";
+    expect(await read()).toEqual(summary(item.text));
+    expect(await read()).toEqual(preview);
+
+    controller.discardOwnerBindings(project.id, "owner-a");
+    token = registerOwnerToken(controller);
+    expect(await read()).toEqual(summary(item.text));
+    for (const short of ["short", "🙂".repeat(100)]) {
+      item.text = short;
+      expect(await read()).toEqual(summary(short));
+      expect(await read()).toEqual(summary(short, true));
+    }
+  });
+
+  test("only complete successful reads mark direct Worker output as read", async () => {
+    const host = createHost(createWorkerProject());
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+    const read = (mode: string) =>
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: "Worker A",
+        mode,
+      });
+    const text = "Long update ".repeat(20);
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        turns: [
+          {
+            id: "progress",
+            items: [
+              { type: "agentMessage", id: "one", text },
+              {
+                type: "userMessage",
+                content: [{ type: "text", text: "Please continue" }],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(await read("unknown")).toMatchObject({ accepted: false });
+    expect(host.takeQueuedWorkerMessages).not.toHaveBeenCalled();
+    expect(await read("detail")).toMatchObject({
+      messages: [
+        { text: text.slice(0, 100) + "…" },
+        { text: "Please continue" },
+      ],
+    });
+    vi.mocked(host.takeQueuedWorkerMessages).mockRejectedValueOnce(
+      new Error("queue write failed"),
+    );
+    expect(await read("summary")).toEqual({
+      accepted: false,
+      error: "queue write failed",
+    });
+    expect(await read("summary")).toEqual({
+      accepted: true,
+      mode: "summary",
+      summary: { message: text, editedFiles: [], commands: [] },
+    });
+  });
+
+  test.each(["summary", "detail"])(
+    "deduplicates only automatic terminal reports in %s",
+    async (mode) => {
+      const host = createHost(createWorkerProject());
+      const controller = new McpBridgeController(
+        host,
+        "http://127.0.0.1:9999/api/internal/mcp",
+      );
+      const token = registerOwnerToken(controller);
+      const read = () =>
+        controller.handleBridgeRequest(token, {
+          operation: "worker_read",
+          name: "Worker A",
+          mode,
+        });
+      const text = "Worker report".repeat(50);
+      const turn = {
+        id: "t2",
+        status: "completed",
+        items: [{ type: "agentMessage", id: "final", text }],
+      };
+      vi.mocked(host.readThread).mockResolvedValue({
+        thread: { turns: [turn] },
+      });
+      const report = {
+        version: 1 as const,
+        clientUserMessageId: "worker-turn:worker-a:t2",
+        targetKind: "agent" as const,
+        targetId: "owner-a",
+        conversationId: "owner-a-conversation",
+        body: text,
+        sender: {
+          kind: "worker" as const,
+          name: "Worker A",
+          workerId: "worker-a",
+        },
+        dispatchMode: "queue" as const,
+        createdAt: "2026-12-12T00:00:00.000Z",
+      };
+      const pointer =
+        mode === "summary" ? "See summary.message." : "See messages[0].";
+      const expected =
+        mode === "summary"
+          ? { mode, summary: { message: text, editedFiles: [], commands: [] } }
+          : { messages: [{ role: "worker", text }] };
+      const notice =
+        "\nSubmitted Artifacts could not be verified. Use artifact_list to check.";
+      vi.mocked(host.takeQueuedWorkerMessages)
+        .mockResolvedValueOnce([
+          { ...report, clientUserMessageId: "worker-turn:worker-a:t1" },
+          {
+            ...report,
+            clientUserMessageId: "worker-notify-owner:worker-a:other",
+          },
+          {
+            ...report,
+            body: text + "\nArtifacts: Alice/report",
+            artifactReferences: ["Alice/report"],
+          },
+        ])
+        .mockResolvedValueOnce([report])
+        .mockResolvedValueOnce([{ ...report, body: text + notice }])
+        .mockResolvedValueOnce([
+          { ...report, body: text + "\nSeparate content" },
+        ])
+        .mockResolvedValueOnce([
+          { ...report, sender: { ...report.sender, workerError: true } },
+        ]);
+      expect(await read()).toEqual({
+        accepted: true,
+        ...expected,
+        queuedMessages: [
+          { text },
+          { text },
+          {
+            text: pointer + "\nArtifacts: Alice/report",
+            artifactReferences: ["Alice/report"],
+          },
+        ],
+      });
+      const repeated =
+        mode === "summary"
+          ? {
+              mode,
+              summary: {
+                alreadyRead: true,
+                message: text.slice(0, 100) + "…",
+                editedFiles: [],
+                commands: [],
+              },
+            }
+          : expected;
+      expect(await read()).toEqual({ accepted: true, ...repeated });
+      expect(await read()).toEqual({
+        accepted: true,
+        ...repeated,
+        queuedMessages: [{ text: pointer + notice }],
+      });
+      expect(await read()).toEqual({
+        accepted: true,
+        ...repeated,
+        queuedMessages: [{ text: text + "\nSeparate content" }],
+      });
+      expect(await read()).toEqual({
+        accepted: true,
+        ...repeated,
+        queuedMessages: [{ text: pointer, workerError: true }],
+      });
+
+      // The thread snapshot can still be running when the queue receives the report.
+      turn.status = "inProgress";
+      vi.mocked(host.takeQueuedWorkerMessages)
+        .mockResolvedValueOnce([report])
+        .mockResolvedValueOnce([{ ...report, body: text + " (finished)" }]);
+      expect(await read()).toEqual({ accepted: true, ...repeated });
+      expect(await read()).toEqual({
+        accepted: true,
+        ...repeated,
+        queuedMessages: [{ text: text + " (finished)" }],
+      });
+      turn.status = "completed";
+      turn.items[0] = {
+        type: "agentMessage",
+        id: "new-final",
+        text: text + " (finished)",
+      };
+      expect(
+        await controller.handleBridgeRequest(token, {
+          operation: "worker_read",
+          name: "Worker A",
+        }),
+      ).toMatchObject({
+        summary: { alreadyRead: true, message: text.slice(0, 100) + "…" },
+      });
+    },
+  );
+
+  test("preserves complete queued text when detail truncates a report from an earlier turn", async () => {
+    const host = createHost(createWorkerProject());
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+    const text = "earlier report";
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        turns: [
+          {
+            id: "first",
+            status: "completed",
+            items: [{ type: "agentMessage", text }],
+          },
+          {
+            id: "last",
+            status: "completed",
+            items: [{ type: "agentMessage", text: "final" }],
+          },
+        ],
+      },
+    });
+    vi.mocked(host.takeQueuedWorkerMessages).mockResolvedValue(
+      ["first", "last"].map((id) => ({
+        version: 1,
+        clientUserMessageId: "worker-turn:worker-a:" + id,
+        targetKind: "agent",
+        targetId: "owner-a",
+        conversationId: "owner-a-conversation",
+        body: id === "first" ? text : "final",
+        dispatchMode: "queue",
+        createdAt: "2026-12-12T00:00:00.000Z",
+      })),
+    );
+    expect(
+      await controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        name: "Worker A",
+        mode: "detail",
+        truncate: 3,
+      }),
+    ).toEqual({
+      accepted: true,
+      messages: [
+        { role: "worker", text: "ear…" },
+        { role: "worker", text: "final" },
+      ],
+      queuedMessages: [{ text }],
+    });
   });
 
   test("clips non-final Worker read messages by Unicode code point", async () => {
@@ -699,6 +1113,7 @@ describe("McpBridgeController", () => {
     await expect(
       controller.handleBridgeRequest(token, {
         operation: "worker_read",
+        mode: "detail",
         name: worker.name,
       }),
     ).resolves.toStrictEqual({
@@ -713,6 +1128,7 @@ describe("McpBridgeController", () => {
     await expect(
       controller.handleBridgeRequest(token, {
         operation: "worker_read",
+        mode: "detail",
         name: worker.name,
         truncate: 3,
       }),
@@ -737,6 +1153,7 @@ describe("McpBridgeController", () => {
     await expect(
       controller.handleBridgeRequest(token, {
         operation: "worker_read",
+        mode: "detail",
         name: worker.name,
       }),
     ).resolves.toStrictEqual({
@@ -746,6 +1163,7 @@ describe("McpBridgeController", () => {
     await expect(
       controller.handleBridgeRequest(token, {
         operation: "worker_read",
+        mode: "detail",
         name: worker.name,
         truncate: 3,
       }),
@@ -854,6 +1272,7 @@ describe("McpBridgeController", () => {
 
     const result = await controller.handleBridgeRequest(token, {
       operation: "worker_read",
+      mode: "detail",
       name: worker.name,
     });
     expect(result).toStrictEqual({
@@ -904,7 +1323,7 @@ describe("McpBridgeController", () => {
         method: "tools/call",
         params: {
           name: "worker_read",
-          arguments: { name: worker.name },
+          arguments: { name: worker.name, mode: "detail" },
         },
       }),
     );
@@ -942,6 +1361,7 @@ describe("McpBridgeController", () => {
       await expect(
         controller.handleBridgeRequest(token, {
           operation: "worker_read",
+          mode: "detail",
           name: worker.name,
         }),
       ).resolves.toStrictEqual({
@@ -1062,6 +1482,7 @@ describe("McpBridgeController", () => {
     await expect(
       controller.handleBridgeRequest(token, {
         operation: "worker_read",
+        mode: "detail",
         name: worker.name,
       }),
     ).resolves.toStrictEqual({ accepted: true, messages: [] });
@@ -1072,6 +1493,7 @@ describe("McpBridgeController", () => {
     await expect(
       controller.handleBridgeRequest(token, {
         operation: "worker_read",
+        mode: "detail",
         name: worker.name,
       }),
     ).resolves.toMatchObject({
@@ -1106,7 +1528,7 @@ describe("McpBridgeController", () => {
         method: "tools/call",
         params: {
           name: "worker_read",
-          arguments: { name: worker.name },
+          arguments: { name: worker.name, mode: "detail" },
         },
       }),
     );
@@ -1235,9 +1657,17 @@ describe("McpBridgeController", () => {
       await expect(
         controller.handleBridgeRequest(token, {
           operation: "worker_read",
+          mode: "detail",
           name: worker.name,
         }),
       ).resolves.toStrictEqual({ accepted: false, error });
+      await expect(
+        controller.handleBridgeRequest(token, {
+          operation: "worker_read",
+          name: worker.name,
+        }),
+      ).resolves.toStrictEqual({ accepted: false, error });
+      expect(host.takeQueuedWorkerMessages).not.toHaveBeenCalled();
     }
 
     vi.mocked(host.readThread).mockResolvedValue({
@@ -1254,6 +1684,7 @@ describe("McpBridgeController", () => {
     await expect(
       controller.handleBridgeRequest(token, {
         operation: "worker_read",
+        mode: "detail",
         name: worker.name,
         limit: 1,
       }),
@@ -1281,6 +1712,7 @@ describe("McpBridgeController", () => {
     await expect(
       controller.handleBridgeRequest(token, {
         operation: "worker_read",
+        mode: "detail",
         name: worker.name,
       }),
     ).resolves.toStrictEqual({

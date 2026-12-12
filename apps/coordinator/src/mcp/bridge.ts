@@ -8,9 +8,10 @@ import type {
   CreateWorkerRequest,
   CreateWorkerResponse,
   DiagnosticsRecord,
+  Message,
+  MessageSource,
   PersistedQueuedMessageV1,
   Project,
-  MessageSource,
   SendMessageRequest,
   SendMessageResponse,
   WorkerInterruptResponse,
@@ -40,7 +41,9 @@ import {
   normalizeRequestId,
   type JsonRecord,
 } from "../support/json";
-import { isProjectOpen } from "../project/state";
+import { fileChangePath } from "../app-server/protocol";
+import { findConversation, isProjectOpen } from "../project/state";
+import { workerReportExtras, workerTurnMessageId } from "../worker/terminal";
 import { summarizeWorker, workerTurnItemsViewError } from "../worker/state";
 import type {
   WorkerInterruptContext,
@@ -73,6 +76,13 @@ export interface McpBinding {
   agentId: string;
   threadId: string;
   kind: "owner" | "worker";
+  lastWorkerReads: Map<
+    string,
+    {
+      output?: WorkerOutput;
+      report?: Pick<PersistedQueuedMessageV1, "clientUserMessageId" | "body">;
+    }
+  >;
 }
 
 interface McpBindingHandle {
@@ -280,10 +290,32 @@ function incompleteWorkerHistory(detail: string): never {
   throw new Error("Worker history is incomplete: " + detail);
 }
 
-function readWorkerMessages(
+interface WorkerOutput {
+  turnId: string;
+  itemId: string | number;
+  text: string;
+}
+
+function commandName(command: string): string | undefined {
+  // Count the leading executable of each Codex command, never its arguments.
+  const script = command
+    .trim()
+    .replace(/^(?:\S+\/)?(?:ba|z)?sh\s+-l?c\s+/, "")
+    .replace(/^(['"])([\s\S]*)\1$/, "$2")
+    .trim();
+  const executable = script
+    .replace(/^(?:[A-Za-z_]\w*=\S*\s+)+/, "")
+    .split(/[\s;&|]+/, 1)[0];
+  if (!executable || executable.includes("=")) return undefined;
+  return executable.split(/[\\/]/).at(-1);
+}
+
+function readWorkerHistory(
+  workerId: string,
   response: unknown,
   limit: number,
-): WorkerReadMessage[] {
+  mode: "summary" | "detail",
+) {
   const responseRecord = getJsonObject(response);
   const thread = getJsonObject(responseRecord?.thread);
   if (!thread) {
@@ -294,7 +326,12 @@ function readWorkerMessages(
     return incompleteWorkerHistory("thread/read returned no turn list");
   }
   const messages: WorkerReadMessage[] = [];
-  for (const turn of turns.slice(Math.max(0, turns.length - limit))) {
+  const editedFiles = new Set<string>();
+  const commands = new Map<string, number>();
+  let latest: WorkerOutput | undefined;
+  let latestIndex = -1;
+  const reports = new Map<string, number>();
+  for (const turn of turns.slice(-limit)) {
     const turnRecord = getJsonObject(turn);
     if (!turnRecord) {
       return incompleteWorkerHistory("a selected turn is invalid");
@@ -307,7 +344,9 @@ function readWorkerMessages(
     if (!items) {
       return incompleteWorkerHistory("a selected turn has no item list");
     }
-    for (const rawItem of items) {
+    const turnId = getString(turnRecord.id) ?? "";
+    latest = undefined;
+    for (const [index, rawItem] of items.entries()) {
       const item = getJsonObject(rawItem);
       if (!item) {
         return incompleteWorkerHistory(
@@ -335,7 +374,7 @@ function readWorkerMessages(
             textParts.push(text);
           }
         }
-        if (textParts.length > 0) {
+        if (mode === "detail" && textParts.length > 0) {
           messages.push({ role: "input", text: textParts.join("") });
         }
       } else if (item.type === "agentMessage") {
@@ -343,16 +382,82 @@ function readWorkerMessages(
         if (text === undefined) {
           return incompleteWorkerHistory("a Worker message has no text");
         }
+        latest = { turnId, itemId: getString(item.id) ?? index, text };
+        latestIndex = messages.length;
         messages.push({ role: "worker", text });
       } else if (item.type === "mcpToolCall") {
         const message = successfulWorkerNotificationMessage(item);
-        if (message !== undefined) {
+        if (mode === "detail" && message !== undefined) {
           messages.push({ role: "worker", text: message });
         }
+      } else if (
+        mode === "summary" &&
+        item.type === "fileChange" &&
+        (item.status === undefined || item.status === "completed")
+      ) {
+        for (const change of getArray(item.changes) ?? []) {
+          const path = isRecord(change) && fileChangePath(change);
+          if (path) editedFiles.add(path);
+        }
+      } else if (
+        mode === "summary" &&
+        item.type === "commandExecution" &&
+        item.status !== "declined"
+      ) {
+        const name = commandName(getString(item.command) ?? "");
+        if (name) commands.set(name, (commands.get(name) ?? 0) + 1);
       }
     }
+    // A terminal report can arrive after thread/read returned a running turn.
+    if (
+      latest?.turnId &&
+      latest.text &&
+      turnRecord.status !== "failed" &&
+      turnRecord.status !== "interrupted"
+    ) {
+      reports.set(workerTurnMessageId(workerId, turnId), latestIndex);
+    }
   }
-  return messages;
+  return { messages, latest, latestIndex, reports, editedFiles, commands };
+}
+
+type WorkerHistory = ReturnType<typeof readWorkerHistory>;
+
+function readQueuedWorkerMessages(
+  records: PersistedQueuedMessageV1[],
+  history: WorkerHistory,
+  detail?: WorkerReadMessage[],
+) {
+  return records.flatMap((record) => {
+    let text = record.body;
+    const index = history.reports.get(record.clientUserMessageId);
+    if (
+      index !== undefined &&
+      (!detail || detail[index].text === history.messages[index].text)
+    ) {
+      const extra = workerReportExtras(text, history.messages[index].text);
+      if (extra !== undefined) {
+        if (
+          !extra &&
+          !record.artifactReferences?.length &&
+          !record.sender?.workerError
+        ) {
+          return [];
+        }
+        const reference = detail ? `messages[${index}]` : "summary.message";
+        text = "See " + reference + "." + extra;
+      }
+    }
+    return [
+      {
+        text,
+        ...(record.artifactReferences
+          ? { artifactReferences: record.artifactReferences }
+          : {}),
+        ...(record.sender?.workerError ? { workerError: true } : {}),
+      },
+    ];
+  });
 }
 
 function summarizeWorkerPreset(preset: WorkerPreset): WorkerPresetSummary {
@@ -386,28 +491,63 @@ function summarizeWorkerForOwner(
   return summary;
 }
 
-function latestOwnerMessageFromWorker(
+function findOwnerMessageFromWorker(
   project: Project,
   ownerId: string,
   workerId: string,
-): string | undefined {
+  messageId?: string,
+): Message | undefined {
   const owner = project.agents.find(
     (agent) => agent.id === ownerId && agent.kind === "owner",
   );
-  const conversation = owner
-    ? project.conversations.find((entry) => entry.id === owner.conversationId)
-    : undefined;
-  const latestMessage = [
-    ...(conversation?.timelineItems ?? conversation?.messages ?? []),
-  ]
-    .reverse()
-    .find(
-      (item) =>
-        item.kind === "message" &&
-        item.source?.kind === "worker" &&
-        item.source.workerId === workerId,
+  const conversation = owner && findConversation(project, owner.conversationId);
+  const items = conversation?.timelineItems ?? conversation?.messages ?? [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (
+      item.kind === "message" &&
+      item.source?.kind === "worker" &&
+      item.source.workerId === workerId &&
+      (messageId === undefined || item.clientUserMessageId === messageId)
+    ) {
+      return item;
+    }
+  }
+}
+
+function workerSummaryText(
+  binding: McpBinding,
+  workerId: string,
+  history: WorkerHistory,
+  project: Project | undefined,
+) {
+  const { latest, reports } = history;
+  if (!latest?.turnId || !latest.text) return { message: latest?.text ?? "" };
+  const { turnId, itemId, text } = latest;
+  const read = binding.lastWorkerReads.get(workerId);
+  const previous = read?.output;
+  let alreadyRead =
+    previous?.turnId === turnId &&
+    previous.itemId === itemId &&
+    previous.text === text;
+  const reportId = workerTurnMessageId(workerId, turnId);
+  if (!alreadyRead && read?.report?.clientUserMessageId === reportId) {
+    alreadyRead = workerReportExtras(read.report.body, text) !== undefined;
+  }
+  if (!alreadyRead && project && reports.has(reportId)) {
+    const report = findOwnerMessageFromWorker(
+      project,
+      binding.ownerId,
+      workerId,
+      reportId,
     );
-  return latestMessage?.kind === "message" ? latestMessage.body : undefined;
+    alreadyRead =
+      report?.deliveryStatus === "sent" &&
+      workerReportExtras(report.body, text) !== undefined;
+  }
+  return alreadyRead
+    ? { alreadyRead: true, message: clipMcpText(text, WORKER_MCP_TEXT_LIMIT) }
+    : { message: text };
 }
 
 interface AuthorizedMcpBinding {
@@ -500,6 +640,7 @@ export class McpBridgeController {
           this.bindingsByToken.set(token, {
             ...input,
             threadId,
+            lastWorkerReads: new Map(),
           });
           registered = true;
         },
@@ -520,7 +661,9 @@ export class McpBridgeController {
 
   discardWorkerBindings(projectId: string, workerId: string): void {
     for (const [token, binding] of this.bindingsByToken) {
-      if (binding.projectId === projectId && binding.agentId === workerId) {
+      if (binding.projectId !== projectId) continue;
+      binding.lastWorkerReads.delete(workerId);
+      if (binding.agentId === workerId) {
         this.bindingsByToken.delete(token);
       }
     }
@@ -866,11 +1009,11 @@ export class McpBridgeController {
       const workers = (project.workers ?? [])
         .filter((worker) => worker.ownerId === binding.ownerId)
         .map((worker) => {
-          const latestMessage = latestOwnerMessageFromWorker(
+          const latestMessage = findOwnerMessageFromWorker(
             project,
             binding.ownerId,
             worker.id,
-          );
+          )?.body;
           return {
             name: worker.name,
             task: worker.task,
@@ -963,16 +1106,21 @@ export class McpBridgeController {
           error: "Worker not found",
         };
       }
-      const limitValue = body.limit ?? 5;
-      if (
-        typeof limitValue !== "number" ||
-        !Number.isInteger(limitValue) ||
-        limitValue < 1
-      ) {
+      const mode = body.mode ?? "summary";
+      if (mode !== "summary" && mode !== "detail") {
+        return {
+          accepted: false,
+          error: "mode must be summary or detail",
+        };
+      }
+      const limit = mode === "summary" ? 1 : (body.limit ?? 5);
+      if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1) {
         return { accepted: false, error: "limit must be a positive integer" };
       }
-      const limit = Math.min(20, limitValue);
-      const truncate = body.truncate ?? WORKER_MCP_TEXT_LIMIT;
+      const truncate =
+        mode === "detail" && body.truncate !== undefined
+          ? body.truncate
+          : WORKER_MCP_TEXT_LIMIT;
       if (
         typeof truncate !== "number" ||
         !Number.isInteger(truncate) ||
@@ -984,36 +1132,70 @@ export class McpBridgeController {
         };
       }
       try {
-        const messages = readWorkerMessages(
+        const history = readWorkerHistory(
+          worker.id,
           await this.host.readThread(worker.threadId),
-          limit,
-        );
-        const finalWorkerMessageIndex =
-          messages.at(-1)?.role === "worker" ? messages.length - 1 : -1;
-        const history = messages.map((message, index) =>
-          index === finalWorkerMessageIndex
-            ? message
-            : { ...message, text: clipMcpText(message.text, truncate) },
+          Math.min(20, limit),
+          mode,
         );
         const queued = await this.host.takeQueuedWorkerMessages(
           project.id,
           binding.ownerId,
           worker.id,
         );
+        const messages =
+          mode === "detail"
+            ? history.messages.map((message, index) =>
+                index === history.messages.length - 1 &&
+                message.role === "worker"
+                  ? message
+                  : { ...message, text: clipMcpText(message.text, truncate) },
+              )
+            : undefined;
+        const queuedMessages = readQueuedWorkerMessages(
+          queued,
+          history,
+          messages,
+        );
+        const result = messages
+          ? { messages }
+          : {
+              mode,
+              summary: {
+                ...workerSummaryText(
+                  binding,
+                  worker.id,
+                  history,
+                  this.host.getProject(project.id),
+                ),
+                editedFiles: [...history.editedFiles],
+                commands: Array.from(history.commands, ([name, count]) => ({
+                  name,
+                  count,
+                })),
+              },
+            };
+        const read = binding.lastWorkerReads.get(worker.id) ?? {};
+        if (
+          history.latest?.turnId &&
+          (!messages ||
+            messages[history.latestIndex].text === history.latest.text)
+        ) {
+          read.output = history.latest;
+        }
+        // The queue can already contain a newer reply than the thread snapshot.
+        for (const { clientUserMessageId, body } of queued) {
+          if (
+            clientUserMessageId.startsWith(workerTurnMessageId(worker.id, ""))
+          ) {
+            read.report = { clientUserMessageId, body };
+          }
+        }
+        binding.lastWorkerReads.set(worker.id, read);
         return {
           accepted: true,
-          messages: history,
-          ...(queued.length
-            ? {
-                queuedMessages: queued.map((record) => ({
-                  text: record.body,
-                  ...(record.artifactReferences
-                    ? { artifactReferences: record.artifactReferences }
-                    : {}),
-                  ...(record.sender?.workerError ? { workerError: true } : {}),
-                })),
-              }
-            : {}),
+          ...result,
+          ...(queuedMessages.length ? { queuedMessages } : {}),
         };
       } catch (error) {
         return {

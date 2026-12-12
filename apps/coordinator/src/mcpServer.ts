@@ -327,7 +327,6 @@ export class McpServerSession {
               name === "memory_read" ||
               name === "worker_list" ||
               name === "worker_preset_list" ||
-              name === "worker_read" ||
               name === "worker_preset_read" ||
               name === "artifact_list" ||
               name === "artifact_read",
@@ -338,6 +337,7 @@ export class McpServerSession {
             idempotentHint:
               name !== "memory_create" &&
               name !== "create_worker" &&
+              name !== "worker_read" &&
               name !== "worker_notify_owner",
           },
         })),
@@ -400,6 +400,10 @@ export class McpServerSession {
       ...(toolName === "worker_send" &&
       (args.dispatchMode === "queue" || args.dispatchMode === "steer")
         ? { dispatchMode: args.dispatchMode }
+        : {}),
+      ...(toolName === "worker_read" &&
+      (args.mode === "summary" || args.mode === "detail")
+        ? { mode: args.mode }
         : {}),
       ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
       ...(typeof args.truncate === "number" ? { truncate: args.truncate } : {}),

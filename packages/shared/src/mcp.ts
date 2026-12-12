@@ -190,8 +190,21 @@ export const WORKER_TOOL_SCHEMAS: Record<WorkerToolName, McpToolInputSchema> = {
     type: "object",
     properties: {
       name: stringProperty(),
-      limit: numberProperty(),
-      truncate: numberProperty(),
+      mode: {
+        type: "string",
+        enum: ["summary", "detail"],
+        description:
+          'Optional. Omit for a latest-turn summary; use "detail" for recent messages.',
+      },
+      limit: {
+        ...numberProperty(),
+        description: "Detail mode only. Defaults to 5 turns and caps at 20.",
+      },
+      truncate: {
+        ...numberProperty(),
+        description:
+          "Detail mode only. Defaults to 100 Unicode code points for earlier messages.",
+      },
     },
     required: ["name"],
     additionalProperties: false,

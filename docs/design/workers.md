@@ -51,10 +51,22 @@ This document records the current Worker behavior in OwnerFlow.
   earlier Artifacts with `artifact_list`. If Artifact lookup for a terminal
   report fails, the report directs the Owner to `artifact_list`. OwnerFlow does
   not parse a result schema or make an extra model call to summarize the report.
-- A successful `worker_read` also delivers the named Worker's pending messages
-  in `queuedMessages` in FIFO order. The tool returns full text and any
-  Artifact references or Worker error flag. The Coordinator removes those
-  entries together from the Owner queue. The other entries retain their order
+- By default, `worker_read` summarizes the latest turn with the last direct
+  Worker reply, distinct edited paths, and counts by leading command name.
+  Subsequent summaries mark the same reply `alreadyRead` and preview up to
+  100 Unicode code points. The Owner MCP session remembers fully returned
+  replies, including progress updates. Sent terminal reports remain
+  identifiable in restored Owner history by Worker and turn.
+- Use `mode: "detail"` to reread recent messages. The default `limit` is five
+  turns with a maximum of 20. Earlier messages use `truncate` (default 100
+  Unicode code points). A Worker reply at the end is returned in full.
+- Both modes take the named Worker's pending messages in FIFO order.
+  `queuedMessages` includes independent notifications in full. When the
+  summary or detail already covers a terminal report for the same Worker
+  and turn, the tool omits the duplicate queue entry. Any Artifact references,
+  lookup notice or error flag stay in the entry with a pointer to the reply.
+  A clipped detail message keeps its full queued report. The Coordinator
+  removes the delivered entries together. Other entries retain their order
   and delivery state, including messages whose delivery is uncertain.
 - `worker_send` without `dispatchMode` steers an active Worker immediately. If
   no turn is active, it enters the Worker's ordinary FIFO queue. Explicit

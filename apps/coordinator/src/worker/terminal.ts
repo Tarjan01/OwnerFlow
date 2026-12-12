@@ -9,6 +9,27 @@ import {
 
 const MAX_PROCESSED_WORKER_TERMINAL_TURN_KEYS = 256;
 
+export function workerTurnMessageId(workerId: string, turnId: string): string {
+  return "worker-turn:" + workerId + ":" + turnId;
+}
+
+const ARTIFACT_LINE = "\nArtifacts: ";
+const ARTIFACT_LOOKUP_NOTICE =
+  "\nSubmitted Artifacts could not be verified. Use artifact_list to check.";
+
+export function workerReportExtras(
+  body: string,
+  reply: string,
+): string | undefined {
+  if (!body.startsWith(reply)) return undefined;
+  const extra = body.slice(reply.length);
+  return extra === "" ||
+    extra.startsWith(ARTIFACT_LINE) ||
+    extra === ARTIFACT_LOOKUP_NOTICE
+    ? extra
+    : undefined;
+}
+
 export interface WorkerTerminalControllerHost {
   getWorkerSnapshot(
     projectId: string,
@@ -256,16 +277,16 @@ export class WorkerTerminalController {
       artifactLookupFailed = true;
     }
     const artifactLine = artifactReferences.length
-      ? "\nArtifacts: " + artifactReferences.join(", ")
+      ? ARTIFACT_LINE + artifactReferences.join(", ")
       : "";
     const artifactLookupNotice = artifactLookupFailed
-      ? "\nSubmitted Artifacts could not be verified. Use artifact_list to check."
+      ? ARTIFACT_LOOKUP_NOTICE
       : "";
     const message = {
       projectId,
       ownerId: worker.ownerId,
       workerId: worker.id,
-      messageId: "worker-turn:" + worker.id + ":" + turnId,
+      messageId: workerTurnMessageId(worker.id, turnId),
       body: result.summary + artifactLine + artifactLookupNotice,
       ...(artifactReferences.length ? { artifactReferences } : {}),
       ...(result.status === "error" ? { workerError: true } : {}),

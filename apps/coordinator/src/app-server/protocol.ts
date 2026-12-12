@@ -42,6 +42,14 @@ function normalizeFunctionCallOutput(value: unknown): { body: string } {
   return { body };
 }
 
+export function fileChangePath(change: JsonRecord): string | undefined {
+  return (
+    getString(change.path) ??
+    getString(change.newPath) ??
+    getString(change.oldPath)
+  );
+}
+
 function normalizeFileChanges(rawChanges: unknown): {
   paths: Array<string>;
   detail?: string;
@@ -55,10 +63,7 @@ function normalizeFileChanges(rawChanges: unknown): {
       continue;
     }
 
-    const path =
-      getString(change.path) ??
-      getString(change.newPath) ??
-      getString(change.oldPath);
+    const path = fileChangePath(change);
     if (path) {
       paths.push(path);
     }

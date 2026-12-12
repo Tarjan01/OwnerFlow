@@ -185,12 +185,30 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
   expect(workerListTool?.description).toContain("100 Unicode code points");
   expect(workerReadTool?.description).toContain("latest five turns");
   expect(workerReadTool?.description).toContain("truncate");
+  expect(workerReadTool?.description).toContain('mode: "detail"');
+  expect(workerReadTool?.annotations).toMatchObject({
+    readOnlyHint: false,
+    idempotentHint: false,
+  });
   expect(workerReadTool?.inputSchema).toEqual({
     type: "object",
     properties: {
       name: { type: "string" },
-      limit: { type: "number" },
-      truncate: { type: "number" },
+      mode: {
+        type: "string",
+        enum: ["summary", "detail"],
+        description:
+          'Optional. Omit for a latest-turn summary; use "detail" for recent messages.',
+      },
+      limit: {
+        type: "number",
+        description: "Detail mode only. Defaults to 5 turns and caps at 20.",
+      },
+      truncate: {
+        type: "number",
+        description:
+          "Detail mode only. Defaults to 100 Unicode code points for earlier messages.",
+      },
     },
     required: ["name"],
     additionalProperties: false,
@@ -325,7 +343,7 @@ test("forwards Worker tool arguments and the MCP request id", async () => {
       method: "tools/call",
       params: {
         name: "worker_read",
-        arguments: { name: "Alice", limit: 3, truncate: 120 },
+        arguments: { name: "Alice", mode: "detail", limit: 3, truncate: 120 },
       },
     }),
   );
@@ -404,6 +422,7 @@ test("forwards Worker tool arguments and the MCP request id", async () => {
       operation: "worker_read",
       stage: "execute",
       name: "Alice",
+      mode: "detail",
       limit: 3,
       truncate: 120,
     },

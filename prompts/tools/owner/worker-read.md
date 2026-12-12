@@ -1,3 +1,3 @@
-Read recent messages from a Worker by `name`. Omit `limit` for the latest five turns; increase it up to 20 when more turns are needed. Omit `truncate` for the default 100 Unicode-code-point limit; increase it only when earlier messages need more detail.
+Read a Worker by `name`. The default summary gives the latest turn's last reply, edited paths and command counts. `alreadyRead` previews up to 100 Unicode code points.
 
-A successful read also takes the Worker's pending messages from your queue and returns them in `queuedMessages`. These entries contain the full text and any Artifact references or Worker error flag.
+Use `mode: "detail"` to reread the latest five turns. Set `limit` up to 20 and `truncate` for earlier messages (default 100 code points). A final Worker reply stays full. Both modes take pending `queuedMessages` and return independent messages in full. Duplicate terminal reports keep only extra information and a pointer to the reply.
