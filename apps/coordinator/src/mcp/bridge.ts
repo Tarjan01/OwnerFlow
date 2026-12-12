@@ -615,20 +615,12 @@ export class McpBridgeController {
     }
     const project = this.host.getProject(binding.projectId);
     const agent = project?.agents.find((entry) => entry.id === binding.agentId);
-    const agentTargetsSource =
-      project && agent?.worktreePath
-        ? await this.host.sameFilesystemRoot(
-            project.repoPath,
-            agent.worktreePath,
-          )
-        : false;
     if (
       !project ||
       !isProjectOpen(project) ||
       !agent ||
       agent.threadId !== binding.threadId ||
-      !agent.worktreePath ||
-      agentTargetsSource
+      !agent.worktreePath
     ) {
       throw new McpUnauthorizedError();
     }

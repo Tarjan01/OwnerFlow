@@ -1568,6 +1568,24 @@ describe("McpBridgeController", () => {
     expect(host.getProject).toHaveBeenCalledTimes(1);
   });
 
+  test("authorizes a registered Owner binding at the project source root", async () => {
+    const project = createWorkerProject();
+    project.agents[0]!.worktreePath = project.repoPath;
+    const host = createHost(project);
+    host.sameFilesystemRoot = vi.fn(async () => true);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_preset_list",
+      }),
+    ).resolves.toEqual({ accepted: true, presets: [] });
+  });
+
   test("allows only a Worker binding to queue a message for its parent Owner", async () => {
     const project = createWorkerProject();
     const host = createHost(project);
