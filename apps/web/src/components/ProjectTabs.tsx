@@ -1,4 +1,4 @@
-import { GripVertical, MoreHorizontal, Plus, Settings2, X } from "lucide-react";
+import { MoreHorizontal, Plus, Settings2, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Project, TemporarySession } from "../domain";
 import { Badge } from "./Badge";
@@ -47,9 +47,15 @@ interface PointerDragState {
   pointerId: number;
   startX: number;
   startY: number;
-  active: boolean;
+  lastX: number;
+  startedAt: number;
+  pointerType: string;
+  mode: "pending" | "scrolling" | "native-scroll" | "dragging";
   dropIndicator: DropIndicator | null;
 }
+
+const POINTER_MOVE_THRESHOLD = 6;
+const TOUCH_DRAG_DELAY_MS = 350;
 
 function reconcileTabOrder(previous: string[], current: string[]): string[] {
   const currentSet = new Set(current);
@@ -116,6 +122,7 @@ export function ProjectTabs({
     null,
   );
   const [announcement, setAnnouncement] = useState("");
+  const tabList = useRef<HTMLDivElement | null>(null);
   const pointerDrag = useRef<PointerDragState | null>(null);
 
   const currentTabs: WorkspaceTab[] = [
@@ -274,7 +281,10 @@ export function ProjectTabs({
       pointerId,
       startX: event.clientX,
       startY: event.clientY,
-      active: false,
+      lastX: event.clientX,
+      startedAt: event.timeStamp,
+      pointerType: event.pointerType,
+      mode: "pending",
       dropIndicator: null,
     };
     if (Number.isFinite(event.pointerId)) {
@@ -288,18 +298,48 @@ export function ProjectTabs({
       return;
     }
 
-    const moved = Math.hypot(
-      event.clientX - current.startX,
-      event.clientY - current.startY,
-    );
-    if (!current.active && moved < 6) {
+    if (current.mode === "scrolling") {
+      if (tabList.current) {
+        tabList.current.scrollLeft += current.lastX - event.clientX;
+      }
+      pointerDrag.current = { ...current, lastX: event.clientX };
+      return;
+    }
+    if (current.mode === "native-scroll") {
+      return;
+    }
+
+    const deltaX = event.clientX - current.startX;
+    const deltaY = event.clientY - current.startY;
+    const moved = Math.hypot(deltaX, deltaY);
+    const isTouch = current.pointerType === "touch";
+    const heldLongEnough =
+      event.timeStamp - current.startedAt >= TOUCH_DRAG_DELAY_MS;
+    if (isTouch && !heldLongEnough) {
+      if (moved < POINTER_MOVE_THRESHOLD) {
+        return;
+      }
+      const mode =
+        Math.abs(deltaX) >= Math.abs(deltaY) ? "scrolling" : "native-scroll";
+      if (mode === "scrolling" && tabList.current) {
+        tabList.current.scrollLeft += current.startX - event.clientX;
+      }
+      pointerDrag.current = {
+        ...current,
+        lastX: event.clientX,
+        mode,
+      };
+      return;
+    }
+
+    if (moved < POINTER_MOVE_THRESHOLD) {
       return;
     }
 
     const nextIndicator = findDropIndicator(event.clientX, event.clientY);
     pointerDrag.current = {
       ...current,
-      active: true,
+      mode: "dragging",
       dropIndicator: nextIndicator,
     };
     setDraggingKey(current.key);
@@ -312,7 +352,7 @@ export function ProjectTabs({
       return;
     }
 
-    if (current.active) {
+    if (current.mode === "dragging") {
       const destination = findDropIndicator(event.clientX, event.clientY);
       if (destination) {
         const next = moveTab(
@@ -343,6 +383,18 @@ export function ProjectTabs({
   };
 
   const renderTab = (tab: WorkspaceTab) => {
+    const pointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
+      if (event.button > 0) {
+        return;
+      }
+      beginPointerDrag(event, tab.key);
+      tab.onSelect();
+    };
+    const click = (event: React.MouseEvent<HTMLButtonElement>) => {
+      if (event.detail === 0) {
+        tab.onSelect();
+      }
+    };
     const keyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
       if (
         event.altKey &&
@@ -372,18 +424,6 @@ export function ProjectTabs({
       role: "tab" as const,
       type: "button" as const,
     };
-    const dragHandle = (
-      <button
-        type="button"
-        className="icon-button project-tab__drag-handle"
-        aria-label={`Drag to reorder ${tab.label}`}
-        aria-describedby={helpId}
-        title="Drag to reorder"
-        onPointerDown={(event) => beginPointerDrag(event, tab.key)}
-      >
-        <GripVertical size={14} aria-hidden="true" />
-      </button>
-    );
     const shellProps = {
       className:
         tab.kind === "settings"
@@ -397,8 +437,7 @@ export function ProjectTabs({
 
     return (
       <div key={tab.key} {...shellProps}>
-        {dragHandle}
-        <button {...tabAttributes} onClick={tab.onSelect}>
+        <button {...tabAttributes} onClick={click} onPointerDown={pointerDown}>
           {tab.content}
         </button>
         {tab.close ? (
@@ -420,6 +459,7 @@ export function ProjectTabs({
   return (
     <div className="tabs-bar">
       <div
+        ref={tabList}
         className="tabs-bar__list"
         role="tablist"
         aria-label="Workspace"
@@ -430,7 +470,7 @@ export function ProjectTabs({
         {orderedTabs.map(renderTab)}
       </div>
       <span className="workspace-tab-reorder-help" id={helpId}>
-        Drag a tab using its grip. With a tab focused, press Alt+Left Arrow or
+        Drag a tab by its surface. With a tab focused, press Alt+Left Arrow or
         Alt+Right Arrow to move it.
       </span>
       <span

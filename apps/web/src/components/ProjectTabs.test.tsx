@@ -60,15 +60,21 @@ function getOrderedKeys(tabList: HTMLElement) {
 function firePointerEvent(
   target: Element,
   type: "pointerdown" | "pointermove" | "pointerup",
-  init: MouseEventInit & { pointerId?: number },
+  init: MouseEventInit & {
+    pointerId?: number;
+    pointerType?: string;
+    timeStamp?: number;
+  },
 ) {
+  const { pointerId = 0, pointerType = "mouse", timeStamp = 0 } = init;
   const event = new MouseEvent(type, {
     bubbles: true,
     cancelable: true,
     ...init,
   });
-  Object.defineProperty(event, "pointerId", { value: init.pointerId ?? 0 });
-  Object.defineProperty(event, "pointerType", { value: "touch" });
+  Object.defineProperty(event, "pointerId", { value: pointerId });
+  Object.defineProperty(event, "pointerType", { value: pointerType });
+  Object.defineProperty(event, "timeStamp", { value: timeStamp });
   fireEvent(target, event);
 }
 
@@ -80,21 +86,13 @@ test("pointer drag reorders temporary, Diff Review, and System Settings tabs", (
   const userProps = props();
   render(<ProjectTabs {...userProps} />);
   const tabList = getTabList();
+  expect(within(tabList).getByRole("tab", { name: "Project A" })).toBeVisible();
+  expect(within(tabList).getByRole("tab", { name: /Scratch A/ })).toBeVisible();
   expect(
-    within(tabList).getByRole("button", { name: "Drag to reorder Project A" }),
+    within(tabList).getByRole("tab", { name: "Diff Review" }),
   ).toBeVisible();
   expect(
-    within(tabList).getByRole("button", { name: "Drag to reorder Scratch A" }),
-  ).toBeVisible();
-  expect(
-    within(tabList).getByRole("button", {
-      name: "Drag to reorder Diff Review",
-    }),
-  ).toBeVisible();
-  expect(
-    within(tabList).getByRole("button", {
-      name: "Drag to reorder System Settings",
-    }),
+    within(tabList).getByRole("tab", { name: "System Settings" }),
   ).toBeVisible();
   const settingsShell = tabList.querySelector<HTMLElement>(
     '[data-workspace-tab-key="system-settings"]',
@@ -118,27 +116,34 @@ test("pointer drag reorders temporary, Diff Review, and System Settings tabs", (
     toJSON: () => ({}),
   });
 
-  const dragHandle = within(
+  const dragContent = within(
     tabList.querySelector<HTMLElement>(
       '[data-workspace-tab-key="temporary:session-a"]',
     )!,
-  ).getByRole("button", { name: "Drag to reorder Scratch A" });
-  firePointerEvent(dragHandle, "pointerdown", {
+  ).getByText("Scratch A");
+  firePointerEvent(dragContent, "pointerdown", {
     button: 0,
     clientX: 10,
     clientY: 20,
     pointerId: 7,
+    pointerType: "mouse",
+    timeStamp: 100,
   });
-  firePointerEvent(dragHandle, "pointermove", {
+  expect(userProps.onSelectTemporarySession).toHaveBeenCalledOnce();
+  firePointerEvent(dragContent, "pointermove", {
     clientX: 20,
     clientY: 20,
     pointerId: 7,
+    pointerType: "mouse",
+    timeStamp: 110,
   });
   expect(settingsShell).toHaveAttribute("data-drop-position", "before");
-  firePointerEvent(dragHandle, "pointerup", {
+  firePointerEvent(dragContent, "pointerup", {
     clientX: 20,
     clientY: 20,
     pointerId: 7,
+    pointerType: "mouse",
+    timeStamp: 120,
   });
 
   expect(getOrderedKeys(tabList)).toEqual([
@@ -152,6 +157,115 @@ test("pointer drag reorders temporary, Diff Review, and System Settings tabs", (
   expect(screen.getByRole("status")).toHaveTextContent(
     "Scratch A moved to position 4 of 5.",
   );
+});
+
+test("quick horizontal touch swipe scrolls tabs without reordering", () => {
+  const userProps = props();
+  render(<ProjectTabs {...userProps} />);
+  const tabList = getTabList();
+  const sourceShell = tabList.querySelector<HTMLElement>(
+    '[data-workspace-tab-key="temporary:session-a"]',
+  );
+  if (!sourceShell) throw new Error("Temporary tab is missing");
+  const dragContent = within(sourceShell).getByText("Scratch A");
+  tabList.scrollLeft = 100;
+
+  firePointerEvent(dragContent, "pointerdown", {
+    button: 0,
+    clientX: 100,
+    clientY: 20,
+    pointerId: 8,
+    pointerType: "touch",
+    timeStamp: 100,
+  });
+  expect(userProps.onSelectTemporarySession).toHaveBeenCalledOnce();
+  firePointerEvent(dragContent, "pointermove", {
+    clientX: 70,
+    clientY: 20,
+    pointerId: 8,
+    pointerType: "touch",
+    timeStamp: 150,
+  });
+  expect(tabList.scrollLeft).toBe(130);
+  expect(sourceShell).not.toHaveAttribute("data-dragging", "true");
+  firePointerEvent(dragContent, "pointerup", {
+    clientX: 70,
+    clientY: 20,
+    pointerId: 8,
+    pointerType: "touch",
+    timeStamp: 160,
+  });
+
+  expect(getOrderedKeys(tabList)).toEqual([
+    "project:project-a",
+    "project:project-b",
+    "temporary:session-a",
+    "diff-review",
+    "system-settings",
+  ]);
+});
+
+test("held touch drag reorders a tab from its surface", () => {
+  const userProps = props();
+  render(<ProjectTabs {...userProps} />);
+  const tabList = getTabList();
+  const sourceShell = tabList.querySelector<HTMLElement>(
+    '[data-workspace-tab-key="temporary:session-a"]',
+  );
+  const settingsShell = tabList.querySelector<HTMLElement>(
+    '[data-workspace-tab-key="system-settings"]',
+  );
+  if (!sourceShell || !settingsShell) throw new Error("Workspace tab missing");
+
+  Object.defineProperty(document, "elementFromPoint", {
+    configurable: true,
+    value: vi.fn(() => settingsShell),
+  });
+  vi.spyOn(settingsShell, "getBoundingClientRect").mockReturnValue({
+    x: 100,
+    y: 0,
+    left: 100,
+    right: 200,
+    top: 0,
+    bottom: 46,
+    width: 100,
+    height: 46,
+    toJSON: () => ({}),
+  });
+
+  const dragContent = within(sourceShell).getByText("Scratch A");
+  firePointerEvent(dragContent, "pointerdown", {
+    button: 0,
+    clientX: 10,
+    clientY: 20,
+    pointerId: 9,
+    pointerType: "touch",
+    timeStamp: 200,
+  });
+  expect(userProps.onSelectTemporarySession).toHaveBeenCalledOnce();
+  firePointerEvent(dragContent, "pointermove", {
+    clientX: 20,
+    clientY: 20,
+    pointerId: 9,
+    pointerType: "touch",
+    timeStamp: 550,
+  });
+  expect(sourceShell).toHaveAttribute("data-dragging", "true");
+  firePointerEvent(dragContent, "pointerup", {
+    clientX: 20,
+    clientY: 20,
+    pointerId: 9,
+    pointerType: "touch",
+    timeStamp: 560,
+  });
+
+  expect(getOrderedKeys(tabList)).toEqual([
+    "project:project-a",
+    "project:project-b",
+    "diff-review",
+    "temporary:session-a",
+    "system-settings",
+  ]);
 });
 
 test("keyboard reorders any tab and selection and close callbacks remain intact", async () => {
@@ -170,6 +284,8 @@ test("keyboard reorders any tab and selection and close callbacks remain intact"
   expect(settingsTab).toHaveAttribute("aria-describedby");
   await user.click(settingsTab);
   expect(userProps.onOpenSettings).toHaveBeenCalledOnce();
+  await user.keyboard("{Enter}");
+  expect(userProps.onOpenSettings).toHaveBeenCalledTimes(2);
   fireEvent.keyDown(settingsTab, { altKey: true, key: "ArrowLeft" });
   expect(getOrderedKeys(tabList)).toEqual([
     "project:project-a",

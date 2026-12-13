@@ -166,21 +166,13 @@ p {
   flex: 0 0 auto;
 }
 
-.project-tab__drag-handle {
-  width: 24px;
-  min-width: 24px;
-  height: 46px;
-  min-height: 46px;
-  border: 0;
-  border-inline-end: 1px solid var(--border);
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-muted);
+.project-tab {
   cursor: grab;
-  touch-action: none;
+  touch-action: pan-y;
+  user-select: none;
 }
 
-.project-tab__drag-handle:active {
+.project-tab:active {
   cursor: grabbing;
 }
 

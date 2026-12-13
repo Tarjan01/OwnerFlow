@@ -107,3 +107,9 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Cause | Compromise | Risk | Optimization guide |
 | --- | --- | --- | --- |
 | Keep long-conversation input responsiveness focused on isolating Composer updates | Verify render isolation and live paging behavior in Web tests; defer browser performance recording | Keystroke-to-paint latency with long live timelines remains unmeasured | Profile Chromium typing with long live conversations and record keystroke-to-paint latency and MessageCard commits |
+
+## Workspace tabs
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| No browser executable was available for whole-tab dragging verification | Verify pointer selection, quick horizontal swipe scrolling, held touch reorder, immediate mouse drag, and keyboard moves in Web tests | Browser pointer capture and real touch arbitration remain unverified; custom horizontal scrolling has no inertial fling | Exercise mouse dragging and quick-swipe/long-press touch behavior in Chromium on desktop and a touch device; add momentum only if users need it |
