@@ -1,6 +1,6 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import type { Message } from "../../../domain";
 import { MessageCard } from "./MessageCard";
 
@@ -19,144 +19,154 @@ function sentUserMessage(): Message {
   };
 }
 
-const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(
-  navigator,
-  "clipboard",
-);
+describe("MessageCard Markdown source", () => {
+  test.each(["owner", "worker"] as const)(
+    "opens the exact read-only Markdown source for a %s message",
+    async (authorKind) => {
+      const user = userEvent.setup();
+      const body = " \n# Summary\n\n- **exact**\n```ts\nlet value = 1;\n```\n";
+      const authorLabel = authorKind === "owner" ? "Owner" : "Worker Alice";
+      const message = { ...sentUserMessage(), authorKind, authorLabel, body };
 
-afterEach(() => {
-  if (originalClipboardDescriptor) {
-    Object.defineProperty(navigator, "clipboard", originalClipboardDescriptor);
-  } else {
-    Reflect.deleteProperty(navigator, "clipboard");
-  }
-});
+      render(<MessageCard message={message} />);
 
-function mockClipboard(writeText: Clipboard["writeText"]) {
-  Object.defineProperty(navigator, "clipboard", {
-    configurable: true,
-    value: { writeText },
-  });
-}
+      expect(screen.getByRole("heading", { name: "Summary" })).toBeVisible();
+      await user.click(screen.getByRole("button", { name: "View Markdown" }));
 
-test.each(["owner", "worker"] as const)(
-  "copies exact Markdown from %s timeline messages",
-  async (authorKind) => {
+      const source = screen.getByRole("textbox", {
+        name: authorLabel + " Markdown source",
+      });
+      expect(source).toHaveValue(body);
+      expect(source).toHaveAttribute("readonly");
+      expect(source).toHaveAttribute("wrap", "off");
+      expect(source).toHaveFocus();
+      expect((source as HTMLTextAreaElement).selectionStart).toBe(0);
+      expect((source as HTMLTextAreaElement).selectionEnd).toBe(body.length);
+      expect(
+        screen.getByRole("button", { name: "Show rendered message" }),
+      ).toHaveAttribute("aria-expanded", "true");
+    },
+  );
+
+  test("keeps a selected fragment through a same-message rerender and restores rendered Markdown", async () => {
     const user = userEvent.setup();
-    const body = " \n# Summary\n\n- **exact**\n";
-    const message = { ...sentUserMessage(), authorKind, body };
-    const writeText = vi
-      .fn<Clipboard["writeText"]>()
-      .mockResolvedValue(undefined);
-    mockClipboard(writeText);
-
-    render(<MessageCard message={message} />);
-
-    await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
-
-    expect(writeText).toHaveBeenCalledTimes(1);
-    expect(writeText).toHaveBeenCalledWith(body);
-    expect(screen.getByRole("status")).toHaveTextContent(
-      "Markdown copied to clipboard.",
-    );
-  },
-);
-
-test.each([
-  {
-    label: "user messages",
-    message: sentUserMessage(),
-    presentation: "timeline" as const,
-  },
-  {
-    label: "system messages",
-    message: { ...sentUserMessage(), authorKind: "system" as const },
-    presentation: "timeline" as const,
-  },
-  {
-    label: "lifecycle events",
-    message: {
+    const body =
+      "# Summary\n\n- **select this fragment**\n\n[Reference](./guide.md)";
+    const message = {
       ...sentUserMessage(),
       authorKind: "owner" as const,
-      kind: "event" as const,
-    },
-    presentation: "timeline" as const,
-  },
-  {
-    label: "queued presentation",
-    message: { ...sentUserMessage(), authorKind: "worker" as const },
-    presentation: "queue" as const,
-  },
-])("omits Copy Markdown for $label", ({ message, presentation }) => {
-  render(<MessageCard message={message} presentation={presentation} />);
+      authorLabel: "Owner",
+      body,
+    };
+    const { rerender } = render(<MessageCard message={message} />);
 
-  expect(
-    screen.queryByRole("button", { name: "Copy Markdown" }),
-  ).not.toBeInTheDocument();
-});
+    await user.click(screen.getByRole("button", { name: "View Markdown" }));
+    const source = screen.getByRole("textbox", {
+      name: "Owner Markdown source",
+    });
+    const selectionStart = body.indexOf("select this fragment");
+    const selectionEnd = selectionStart + "select this fragment".length;
+    (source as HTMLTextAreaElement).setSelectionRange(
+      selectionStart,
+      selectionEnd,
+    );
+    fireEvent.click(source);
+    expect((source as HTMLTextAreaElement).selectionStart).toBe(selectionStart);
+    expect((source as HTMLTextAreaElement).selectionEnd).toBe(selectionEnd);
+    source.blur();
+    source.focus();
+    expect((source as HTMLTextAreaElement).selectionStart).toBe(selectionStart);
+    expect((source as HTMLTextAreaElement).selectionEnd).toBe(selectionEnd);
 
-test("explains when the Clipboard API is unavailable", async () => {
-  const user = userEvent.setup();
-  Object.defineProperty(navigator, "clipboard", {
-    configurable: true,
-    value: undefined,
+    rerender(
+      <MessageCard message={{ ...message, deliveryStatus: "queued" }} />,
+    );
+
+    const rerenderedSource = screen.getByRole("textbox", {
+      name: "Owner Markdown source",
+    });
+    expect(rerenderedSource).toBe(source);
+    expect(rerenderedSource).toHaveFocus();
+    expect((rerenderedSource as HTMLTextAreaElement).selectionStart).toBe(
+      selectionStart,
+    );
+    expect((rerenderedSource as HTMLTextAreaElement).selectionEnd).toBe(
+      selectionEnd,
+    );
+
+    await user.click(
+      screen.getByRole("button", { name: "Show rendered message" }),
+    );
+    expect(
+      screen.queryByRole("textbox", { name: "Owner Markdown source" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Summary" })).toBeVisible();
+    expect(
+      screen.getByText("select this fragment", { selector: "strong" }),
+    ).toBeVisible();
+    expect(screen.getByRole("link", { name: "Reference" })).toHaveAttribute(
+      "href",
+      "./guide.md",
+    );
   });
 
-  render(
-    <MessageCard message={{ ...sentUserMessage(), authorKind: "owner" }} />,
-  );
+  test.each([
+    {
+      label: "user messages",
+      message: sentUserMessage(),
+      presentation: "timeline" as const,
+    },
+    {
+      label: "system messages",
+      message: { ...sentUserMessage(), authorKind: "system" as const },
+      presentation: "timeline" as const,
+    },
+    {
+      label: "lifecycle events",
+      message: {
+        ...sentUserMessage(),
+        authorKind: "owner" as const,
+        kind: "event" as const,
+      },
+      presentation: "timeline" as const,
+    },
+    {
+      label: "queued presentation",
+      message: { ...sentUserMessage(), authorKind: "worker" as const },
+      presentation: "queue" as const,
+    },
+  ])("omits the source toggle for $label", ({ message, presentation }) => {
+    render(<MessageCard message={message} presentation={presentation} />);
 
-  await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
-
-  expect(screen.getByRole("alert")).toHaveTextContent(
-    "Clipboard API is unavailable in this browser or page context.",
-  );
+    expect(
+      screen.queryByRole("button", { name: "View Markdown" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Show rendered message" }),
+    ).not.toBeInTheDocument();
+  });
 });
 
-test("explains NotAllowedError without displaying the browser exception text", async () => {
-  const user = userEvent.setup();
-  const browserError = new DOMException(
-    "A detailed browser-specific permission message that should stay hidden.",
-    "NotAllowedError",
-  );
-  const writeText = vi
-    .fn<Clipboard["writeText"]>()
-    .mockRejectedValue(browserError);
-  mockClipboard(writeText);
+test("keeps the uncertain retry warning consistent in its label, title, and visible text", () => {
+  const retryLabel = "Send again (may duplicate)";
+  const message = {
+    ...sentUserMessage(),
+    deliveryStatus: "uncertain" as const,
+    dispatchMode: "queue" as const,
+    requiresRetry: true,
+  };
 
   render(
-    <MessageCard message={{ ...sentUserMessage(), authorKind: "owner" }} />,
+    <MessageCard
+      message={message}
+      presentation="queue"
+      onRetryQueuedMessage={() => undefined}
+    />,
   );
 
-  await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
-
-  const alert = screen.getByRole("alert");
-  expect(alert).toHaveTextContent(
-    "Browser denied clipboard access. Check page permissions.",
-  );
-  expect(alert).not.toHaveTextContent(browserError.message);
-});
-
-test("shows concise feedback for other Clipboard API failures", async () => {
-  const user = userEvent.setup();
-  const browserError = new Error("A long browser-specific error message.");
-  const writeText = vi
-    .fn<Clipboard["writeText"]>()
-    .mockRejectedValue(browserError);
-  mockClipboard(writeText);
-
-  render(
-    <MessageCard message={{ ...sentUserMessage(), authorKind: "owner" }} />,
-  );
-
-  await user.click(screen.getByRole("button", { name: "Copy Markdown" }));
-
-  const alert = screen.getByRole("alert");
-  expect(alert).toHaveTextContent("Clipboard copy failed. Try again.");
-  expect(alert).not.toHaveTextContent(browserError.message);
-  expect(alert.textContent).toHaveLength(
-    "Clipboard copy failed. Try again.".length,
-  );
+  const retry = screen.getByRole("button", { name: retryLabel });
+  expect(retry).toHaveAttribute("title", retryLabel);
+  expect(retry.querySelector("span")).toHaveTextContent(retryLabel);
 });
 
 describe("MessageCard conversation revert", () => {

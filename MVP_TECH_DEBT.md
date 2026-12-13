@@ -95,6 +95,12 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | Keep compact queue verification focused on the MVP flow | Verify two-row scrolling, FIFO access, folding, batch Steer, and confirmed removal in Web DOM tests; no browser executable is available in this workspace | Sticky placement, actual scroll geometry, and action hit targets at desktop and narrow widths remain unmeasured | Check the two-row queue cap, scroll reachability, and action targets in Chromium at desktop and narrow widths |
 
+## Markdown source selection
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| The test environment lacks a browser for LAN HTTP checks | Verify the read-only source, initial selection and retained partial selection in DOM tests | Native copy gestures and pasted text remain unverified on desktop and touch devices | Open an Agent reply over LAN HTTP, copy the full Markdown and a selected fragment, then compare both pasted values with the original |
+
 ## Conversation input and paging
 
 | Cause | Compromise | Risk | Optimization guide |

@@ -1685,6 +1685,34 @@ p {
   word-break: break-word;
 }
 
+.message__markdown-source {
+  box-sizing: border-box;
+  display: block;
+  width: 100%;
+  max-width: 720px;
+  height: min(420px, 50vh);
+  min-height: 180px;
+  max-height: 60vh;
+  padding: 10px 12px;
+  overflow: auto;
+  resize: vertical;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font:
+    0.82rem/1.55 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    monospace;
+  white-space: pre;
+}
+
+.message__markdown-source:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .message--queue {
   box-sizing: border-box;
   width: 100%;

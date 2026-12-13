@@ -1,5 +1,5 @@
-import { Copy, Pencil, RefreshCw, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { Code, Eye, Pencil, RefreshCw, Trash2 } from "lucide-react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { parseAsyncQuestionReplies } from "../../../asyncQuestionReply";
 import type { Message } from "../../../domain";
@@ -33,16 +33,6 @@ const confirmations = {
 
 type Confirmation = keyof typeof confirmations;
 type MessageActionKind = "retry" | Confirmation;
-type CopyStatus = "copied" | "unavailable" | "denied" | "failed";
-
-function copyFailureStatus(error: unknown): "denied" | "failed" {
-  return typeof error === "object" &&
-    error !== null &&
-    "name" in error &&
-    error.name === "NotAllowedError"
-    ? "denied"
-    : "failed";
-}
 
 function deliveryStatusMeta(message: Message): {
   label: string;
@@ -103,7 +93,9 @@ export function MessageCard({
     null,
   );
   const [actionError, setActionError] = useState<string | null>(null);
-  const [copyStatus, setCopyStatus] = useState<CopyStatus | null>(null);
+  const [showMarkdownSource, setShowMarkdownSource] = useState(false);
+  const markdownSourceRef = useRef<HTMLTextAreaElement | null>(null);
+  const markdownSourceId = useId();
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const retryable =
     ((message.deliveryStatus === "queued" ||
@@ -130,24 +122,18 @@ export function MessageCard({
     message.dispatchMode !== "steer" &&
     onRevertMessage,
   );
-  const copyable =
+  const markdownSourceToggleAvailable =
     presentation === "timeline" &&
     message.kind === "message" &&
     (message.authorKind === "owner" || message.authorKind === "worker");
-  const copyMessageBody = async () => {
-    setCopyStatus(null);
-    try {
-      const clipboard = navigator.clipboard;
-      if (!clipboard || typeof clipboard.writeText !== "function") {
-        setCopyStatus("unavailable");
-        return;
-      }
-      await clipboard.writeText(message.body);
-      setCopyStatus("copied");
-    } catch (error) {
-      setCopyStatus(copyFailureStatus(error));
+
+  useLayoutEffect(() => {
+    if (!showMarkdownSource) {
+      return;
     }
-  };
+    markdownSourceRef.current?.focus();
+    markdownSourceRef.current?.select();
+  }, [showMarkdownSource]);
   const runAction = async (action: MessageActionKind) => {
     const messageId = message.clientUserMessageId;
     if (!messageId || pendingAction !== null) {
@@ -248,15 +234,26 @@ export function MessageCard({
       </button>
     </div>
   ) : null;
-  const copyControl = copyable ? (
+  const markdownSourceControl = markdownSourceToggleAvailable ? (
     <div className="message__queue-actions">
       <button
         type="button"
         className="text-button"
-        onClick={() => void copyMessageBody()}
+        aria-expanded={showMarkdownSource}
+        aria-controls={markdownSourceId}
+        onClick={() => setShowMarkdownSource((current) => !current)}
       >
-        <Copy size={14} aria-hidden="true" />
-        <span>Copy Markdown</span>
+        {showMarkdownSource ? (
+          <>
+            <Eye size={14} aria-hidden="true" />
+            <span>Show rendered message</span>
+          </>
+        ) : (
+          <>
+            <Code size={14} aria-hidden="true" />
+            <span>View Markdown</span>
+          </>
+        )}
       </button>
     </div>
   ) : null;
@@ -297,54 +294,51 @@ export function MessageCard({
           <div className="message__author">{message.authorLabel}</div>
           <Badge label={delivery.label} tone={delivery.tone} />
         </div>
-        <div
-          className={
-            presentation === "queue"
-              ? "message__body message__body--queue"
-              : "message__body message__markdown"
-          }
-          {...(presentation === "queue"
-            ? { title: body, "aria-label": body }
-            : {})}
-        >
-          {presentation === "queue" ? (
-            actionError && !confirmation ? (
-              <span className="message__queue-error" role="alert">
-                {actionError}
-              </span>
+        {showMarkdownSource ? (
+          <textarea
+            ref={markdownSourceRef}
+            id={markdownSourceId}
+            className="message__markdown-source"
+            aria-label={message.authorLabel + " Markdown source"}
+            value={message.body}
+            readOnly
+            spellCheck={false}
+            wrap="off"
+          />
+        ) : (
+          <div
+            className={
+              presentation === "queue"
+                ? "message__body message__body--queue"
+                : "message__body message__markdown"
+            }
+            {...(presentation === "queue"
+              ? { title: body, "aria-label": body }
+              : {})}
+          >
+            {presentation === "queue" ? (
+              actionError && !confirmation ? (
+                <span className="message__queue-error" role="alert">
+                  {actionError}
+                </span>
+              ) : (
+                body
+              )
             ) : (
-              body
-            )
-          ) : (
-            <MarkdownContent
-              onOpenImageReference={onOpenImageReference}
-              onOpenDocumentReference={onOpenDocumentReference}
-              onOpenMermaidDiagram={onOpenMermaidDiagram}
-              formatPath={formatPath}
-            >
-              {body}
-            </MarkdownContent>
-          )}
-        </div>
+              <MarkdownContent
+                onOpenImageReference={onOpenImageReference}
+                onOpenDocumentReference={onOpenDocumentReference}
+                onOpenMermaidDiagram={onOpenMermaidDiagram}
+                formatPath={formatPath}
+              >
+                {body}
+              </MarkdownContent>
+            )}
+          </div>
+        )}
         {queueControls}
         {revertControl}
-        {copyControl}
-        {copyStatus ? (
-          <p
-            className={
-              copyStatus !== "copied" ? "timeline-card__error" : undefined
-            }
-            role={copyStatus === "copied" ? "status" : "alert"}
-          >
-            {copyStatus === "copied"
-              ? "Markdown copied to clipboard."
-              : copyStatus === "unavailable"
-                ? "Clipboard API is unavailable in this browser or page context."
-                : copyStatus === "denied"
-                  ? "Browser denied clipboard access. Check page permissions."
-                  : "Clipboard copy failed. Try again."}
-          </p>
-        ) : null}
+        {markdownSourceControl}
         {actionError && !confirmation && presentation !== "queue" ? (
           <p className="timeline-card__error">{actionError}</p>
         ) : null}
