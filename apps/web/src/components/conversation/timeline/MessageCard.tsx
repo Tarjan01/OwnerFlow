@@ -1,4 +1,4 @@
-import { Copy, Pencil, RefreshCw, Send, Trash2 } from "lucide-react";
+import { Copy, Pencil, RefreshCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import { parseAsyncQuestionReplies } from "../../../asyncQuestionReply";
@@ -32,7 +32,7 @@ const confirmations = {
 };
 
 type Confirmation = keyof typeof confirmations;
-type MessageActionKind = "retry" | "steer" | Confirmation;
+type MessageActionKind = "retry" | Confirmation;
 type CopyStatus = "copied" | "unavailable" | "denied" | "failed";
 
 function copyFailureStatus(error: unknown): "denied" | "failed" {
@@ -79,7 +79,6 @@ export function MessageCard({
   message,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onSteerQueuedMessage,
   onRevertMessage,
   onOpenImageReference,
   onOpenDocumentReference,
@@ -91,7 +90,6 @@ export function MessageCard({
   message: Message;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
-  onSteerQueuedMessage?: MessageAction;
   onRevertMessage?: RevertMessageAction;
   onOpenImageReference?: (source: string) => boolean;
   onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
@@ -117,8 +115,10 @@ export function MessageCard({
     (message.deliveryStatus === "queued" ||
       message.deliveryStatus === "uncertain" ||
       (message.deliveryStatus === "failed" && message.requiresRetry === true));
-  const steerable =
-    message.deliveryStatus === "queued" && onSteerQueuedMessage !== undefined;
+  const retryButtonLabel =
+    message.deliveryStatus === "uncertain"
+      ? "Send again (may duplicate)"
+      : "Retry";
   const revertable = Boolean(
     presentation === "timeline" &&
     message.kind === "message" &&
@@ -160,9 +160,6 @@ export function MessageCard({
         case "retry":
           await onRetryQueuedMessage?.(messageId);
           break;
-        case "steer":
-          await onSteerQueuedMessage?.(messageId);
-          break;
         case "remove":
           await onRemoveQueuedMessage?.(messageId);
           break;
@@ -198,44 +195,42 @@ export function MessageCard({
 
   const queueControls =
     (retryable && onRetryQueuedMessage) ||
-    (removable && onRemoveQueuedMessage) ||
-    steerable ? (
+    (removable && onRemoveQueuedMessage) ? (
       <div className="message__queue-actions">
         {retryable && onRetryQueuedMessage ? (
           <button
             type="button"
-            className="text-button"
+            className={
+              presentation === "queue"
+                ? "icon-button message__queue-action"
+                : "text-button"
+            }
+            aria-label={presentation === "queue" ? retryButtonLabel : undefined}
+            title={presentation === "queue" ? retryButtonLabel : undefined}
             disabled={pendingAction !== null || sendActionsDisabled}
             onClick={() => void runAction("retry")}
           >
-            <RefreshCw size={14} />
-            <span>
-              {message.deliveryStatus === "uncertain"
-                ? "Send again (may duplicate)"
-                : "Retry"}
+            <RefreshCw size={14} aria-hidden="true" />
+            <span className="message__queue-action-label">
+              {retryButtonLabel}
             </span>
           </button>
         ) : null}
         {removable && onRemoveQueuedMessage ? (
           <button
             type="button"
-            className="text-button"
+            className={
+              presentation === "queue"
+                ? "icon-button message__queue-action"
+                : "text-button"
+            }
+            aria-label={presentation === "queue" ? "Remove" : undefined}
+            title={presentation === "queue" ? "Remove" : undefined}
             disabled={pendingAction !== null}
             onClick={() => openConfirmation("remove")}
           >
-            <Trash2 size={14} />
-            <span>Remove</span>
-          </button>
-        ) : null}
-        {steerable ? (
-          <button
-            type="button"
-            className="text-button"
-            disabled={pendingAction !== null || sendActionsDisabled}
-            onClick={() => void runAction("steer")}
-          >
-            <Send size={14} />
-            <span>Steer</span>
+            <Trash2 size={14} aria-hidden="true" />
+            <span className="message__queue-action-label">Remove</span>
           </button>
         ) : null}
       </div>
@@ -302,15 +297,34 @@ export function MessageCard({
           <div className="message__author">{message.authorLabel}</div>
           <Badge label={delivery.label} tone={delivery.tone} />
         </div>
-        <div className="message__body message__markdown">
-          <MarkdownContent
-            onOpenImageReference={onOpenImageReference}
-            onOpenDocumentReference={onOpenDocumentReference}
-            onOpenMermaidDiagram={onOpenMermaidDiagram}
-            formatPath={formatPath}
-          >
-            {body}
-          </MarkdownContent>
+        <div
+          className={
+            presentation === "queue"
+              ? "message__body message__body--queue"
+              : "message__body message__markdown"
+          }
+          {...(presentation === "queue"
+            ? { title: body, "aria-label": body }
+            : {})}
+        >
+          {presentation === "queue" ? (
+            actionError && !confirmation ? (
+              <span className="message__queue-error" role="alert">
+                {actionError}
+              </span>
+            ) : (
+              body
+            )
+          ) : (
+            <MarkdownContent
+              onOpenImageReference={onOpenImageReference}
+              onOpenDocumentReference={onOpenDocumentReference}
+              onOpenMermaidDiagram={onOpenMermaidDiagram}
+              formatPath={formatPath}
+            >
+              {body}
+            </MarkdownContent>
+          )}
         </div>
         {queueControls}
         {revertControl}
@@ -331,7 +345,7 @@ export function MessageCard({
                   : "Clipboard copy failed. Try again."}
           </p>
         ) : null}
-        {actionError && !confirmation ? (
+        {actionError && !confirmation && presentation !== "queue" ? (
           <p className="timeline-card__error">{actionError}</p>
         ) : null}
       </article>

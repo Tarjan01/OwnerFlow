@@ -4251,7 +4251,7 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
-  const handleSteerQueuedMessage = async (_clientUserMessageId: string) => {
+  const handleSteerQueuedMessages = async () => {
     const target = selectedQueueTarget();
     if (!target) {
       setCoordinatorError("Queue steer failed: No active queue target");
@@ -4988,7 +4988,7 @@ function App({ demoMode = false }: AppProps) {
             }}
             onRetryQueuedMessage={handleRetryQueuedMessage}
             onRemoveQueuedMessage={handleRemoveQueuedMessage}
-            onSteerQueuedMessage={handleSteerQueuedMessage}
+            onSteerQueuedMessages={handleSteerQueuedMessages}
             onInspectContext={() => {
               if (selectedView === "temporary" && activeTemporarySession) {
                 setMemoryPreviewDocumentId(null);

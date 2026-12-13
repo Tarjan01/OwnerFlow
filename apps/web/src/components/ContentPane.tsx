@@ -130,7 +130,7 @@ export function ContentPane({
   onSelectConversation,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onSteerQueuedMessage,
+  onSteerQueuedMessages,
   onOpenImageReference,
   onOpenDocumentReference,
   onOpenMermaidDiagram,
@@ -174,7 +174,7 @@ export function ContentPane({
           onSelectConversation={onSelectConversation}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onSteerQueuedMessage={onSteerQueuedMessage}
+          onSteerQueuedMessages={onSteerQueuedMessages}
           formatPath={formatPath}
         />
       ) : !project ? (
@@ -227,7 +227,7 @@ export function ContentPane({
           onSelectConversation={onSelectConversation}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onSteerQueuedMessage={onSteerQueuedMessage}
+          onSteerQueuedMessages={onSteerQueuedMessages}
           onOpenImageReference={onOpenImageReference}
           onOpenDocumentReference={onOpenDocumentReference}
           onOpenMermaidDiagram={onOpenMermaidDiagram}

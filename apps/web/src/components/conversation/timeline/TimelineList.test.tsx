@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
 import type { ActivityItem, Message } from "../../../domain";
@@ -716,7 +722,7 @@ describe("TimelineList pagination", () => {
         onRespondAction={async () => {}}
         onRetryQueuedMessage={() => undefined}
         onRemoveQueuedMessage={() => undefined}
-        onSteerQueuedMessage={() => undefined}
+        onSteerQueuedMessages={() => undefined}
         sendActionsDisabled
       />,
     );
@@ -739,7 +745,9 @@ describe("TimelineList pagination", () => {
         name: "Retry",
       }),
     ).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Steer" })).toBeDisabled();
+    expect(
+      screen.getByRole("button", { name: "Steer queued messages" }),
+    ).toBeDisabled();
     expect(
       within(failedMessage as HTMLElement).getByRole("button", {
         name: "Remove",
@@ -747,9 +755,87 @@ describe("TimelineList pagination", () => {
     ).toBeEnabled();
   });
 
-  test("limits mounted queue cards while paginating every FIFO entry", async () => {
+  test("keeps an empty, one-row, or two-row queue compact", () => {
+    const queued = Array.from({ length: 2 }, (_, index) => ({
+      id: "compact-queued-" + index,
+      authorKind: "user" as const,
+      authorLabel: "User",
+      body: "Compact queued message " + index,
+      kind: "message" as const,
+      createdAt: "2026-11-09T00:00:00.000Z",
+      deliveryStatus: "queued" as const,
+      dispatchMode: "queue" as const,
+      clientUserMessageId: "compact-queued-client-" + index,
+    }));
+
+    const { rerender } = render(
+      <TimelineList items={[]} onRespondAction={async () => {}} />,
+    );
+    expect(
+      screen.queryByRole("region", { name: "Queued messages" }),
+    ).not.toBeInTheDocument();
+
+    for (const count of [1, 2]) {
+      rerender(
+        <TimelineList
+          items={queued.slice(0, count)}
+          onRespondAction={async () => {}}
+          onSteerQueuedMessages={() => undefined}
+        />,
+      );
+      const queue = screen.getByRole("region", { name: "Queued messages" });
+      expect(
+        queue.querySelector(".timeline-list__queue-layout"),
+      ).toHaveAttribute("data-inline-controls", String(count === 1));
+      expect(queue.querySelectorAll(".message--queue")).toHaveLength(count);
+      expect(
+        within(queue).getByRole("button", {
+          name: "Steer queued messages",
+        }),
+      ).toBeEnabled();
+      expect(
+        within(queue).queryByRole("navigation", {
+          name: "Queued message pages",
+        }),
+      ).not.toBeInTheDocument();
+    }
+  });
+
+  test("shows plain one-line previews with the full body available on hover and to assistive technology", () => {
+    const body =
+      "**Long title**\n\n[Read this](https://example.com)\n\n- one\n- two";
+    const queued = {
+      ...messages(1)[0]!,
+      authorKind: "user" as const,
+      authorLabel: "User",
+      body,
+      deliveryStatus: "queued" as const,
+      dispatchMode: "queue" as const,
+      clientUserMessageId: "plain-queue-preview",
+    };
+    render(
+      <TimelineList
+        items={[queued]}
+        onRespondAction={async () => {}}
+        onRetryQueuedMessage={() => undefined}
+        onRemoveQueuedMessage={() => undefined}
+      />,
+    );
+
+    const row = screen.getByRole("article", { name: "User queued message" });
+    const preview = row.querySelector(".message__body--queue");
+    expect(preview).toHaveTextContent(body.replaceAll(/\s+/g, " "));
+    expect(preview).toHaveAttribute("title", body);
+    expect(preview).toHaveAttribute("aria-label", body);
+    expect(preview?.querySelector("a, strong, ul, p")).toBeNull();
+    expect(row.querySelector(".message__queue-actions")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Remove" })).toBeInTheDocument();
+  });
+
+  test("renders and scrolls the full FIFO queue without per-row Steer controls", async () => {
     const user = userEvent.setup();
     const removeQueuedMessage = vi.fn();
+    const steerQueuedMessages = vi.fn();
     const queued = Array.from({ length: 97 }, (_, index) => ({
       id: "queued-" + index,
       authorKind: "user" as const,
@@ -767,15 +853,25 @@ describe("TimelineList pagination", () => {
         items={queued.slice(0, -1)}
         onRespondAction={async () => {}}
         onRemoveQueuedMessage={removeQueuedMessage}
+        onSteerQueuedMessages={steerQueuedMessages}
       />,
     );
 
     const queue = screen.getByRole("region", { name: "Queued messages" });
-    const summary = within(queue).getByText("Queued messages");
-    const details = summary.closest("details");
-    expect(details).toHaveAttribute("open");
+    const summary = within(queue).getByRole("button", {
+      name: "Collapse queued messages, 96",
+    });
+    expect(queue.querySelector(".timeline-list__queue-layout")).toHaveAttribute(
+      "data-inline-controls",
+      "false",
+    );
+    expect(summary).toHaveAttribute("aria-expanded", "true");
     await user.click(summary);
-    expect(details).not.toHaveAttribute("open");
+    expect(queue.querySelector(".timeline-list__queue-layout")).toHaveAttribute(
+      "data-inline-controls",
+      "true",
+    );
+    expect(summary).toHaveAttribute("aria-expanded", "false");
     expect(within(queue).getByText("96")).toBeVisible();
 
     rerender(
@@ -783,36 +879,95 @@ describe("TimelineList pagination", () => {
         items={queued}
         onRespondAction={async () => {}}
         onRemoveQueuedMessage={removeQueuedMessage}
+        onSteerQueuedMessages={steerQueuedMessages}
       />,
     );
-    expect(details).not.toHaveAttribute("open");
-    expect(within(queue).getByText("97")).toBeVisible();
-    await user.click(summary);
-    expect(details).toHaveAttribute("open");
-    expect(queue.querySelectorAll("article").length).toBe(32);
     expect(
-      within(queue).getAllByRole("button", { name: "Remove" }),
-    ).toHaveLength(32);
+      within(queue).getByRole("button", {
+        name: "Expand queued messages, 97",
+      }),
+    ).toHaveAttribute("aria-expanded", "false");
+    expect(queue.querySelector(".timeline-list__queue-layout")).toHaveAttribute(
+      "data-inline-controls",
+      "true",
+    );
+    expect(within(queue).getByText("97")).toBeVisible();
+    await user.click(
+      within(queue).getByRole("button", {
+        name: "Expand queued messages, 97",
+      }),
+    );
+    expect(queue.querySelector(".timeline-list__queue-layout")).toHaveAttribute(
+      "data-inline-controls",
+      "false",
+    );
+    expect(queue.querySelectorAll(".message--queue")).toHaveLength(97);
     expect(queue).toHaveTextContent("Queued message 0");
-    expect(queue).not.toHaveTextContent("Queued message 96");
-
-    await user.click(
-      screen.getByRole("button", { name: "Later queued messages" }),
-    );
-    expect(queue).toHaveTextContent("Queued message 32");
-    expect(queue).not.toHaveTextContent("Queued message 0");
-
-    await user.click(
-      screen.getByRole("button", { name: "Later queued messages" }),
-    );
-    await user.click(
-      screen.getByRole("button", { name: "Later queued messages" }),
-    );
     expect(queue).toHaveTextContent("Queued message 96");
-    expect(queue.querySelectorAll("article").length).toBe(1);
-    await user.click(within(queue).getByRole("button", { name: "Remove" }));
+    expect(
+      within(queue).queryByRole("navigation", {
+        name: "Queued message pages",
+      }),
+    ).not.toBeInTheDocument();
+    const queueList = within(queue).getByLabelText("Queued message list");
+    const queueSteer = within(queue).getByRole("button", {
+      name: "Steer queued messages",
+    });
+    expect(queueList.contains(queueSteer)).toBe(false);
+    expect(
+      within(queue).getAllByRole("button", {
+        name: "Steer queued messages",
+      }),
+    ).toHaveLength(1);
+    expect(within(queue).queryByRole("button", { name: "Steer" })).toBeNull();
+    await user.click(queueSteer);
+    expect(steerQueuedMessages).toHaveBeenCalledExactlyOnceWith();
+
+    queueList.scrollTop = 300;
+    fireEvent.scroll(queueList);
+    expect(queueList.scrollTop).toBe(300);
+    const lastRow = queue.querySelectorAll(
+      ".message--queue",
+    )[96] as HTMLElement;
+    await user.click(within(lastRow).getByRole("button", { name: "Remove" }));
     expect(removeQueuedMessage).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Remove message" }));
     expect(removeQueuedMessage).toHaveBeenCalledWith("queued-client-96");
+  });
+
+  test("disables queue Steer while the single batch request is pending", async () => {
+    const user = userEvent.setup();
+    let finishSteer!: () => void;
+    const pendingSteer = new Promise<void>((resolve) => {
+      finishSteer = resolve;
+    });
+    const onSteerQueuedMessages = vi.fn(() => pendingSteer);
+    const queued = {
+      ...messages(1)[0]!,
+      authorKind: "user" as const,
+      authorLabel: "User",
+      body: "Pending batch",
+      deliveryStatus: "queued" as const,
+      dispatchMode: "queue" as const,
+      clientUserMessageId: "pending-queue-message",
+    };
+    render(
+      <TimelineList
+        items={[queued]}
+        onRespondAction={async () => {}}
+        onSteerQueuedMessages={onSteerQueuedMessages}
+      />,
+    );
+    const button = screen.getByRole("button", {
+      name: "Steer queued messages",
+    });
+    await user.click(button);
+    expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith();
+    expect(button).toBeDisabled();
+    expect(button).toHaveTextContent("Steering");
+    await user.click(button);
+    expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith();
+    finishSteer();
+    await waitFor(() => expect(button).toBeEnabled());
   });
 });

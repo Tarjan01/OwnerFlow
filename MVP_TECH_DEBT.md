@@ -91,9 +91,9 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 
 ## Queued messages
 
-| Cause | Compromise | Risk | Optimization guide |
-| --- | --- | --- | --- |
-| Keep queue control verification focused on the MVP flow | Verify folding, counts, and confirmed removal in Web DOM tests | The sticky header and confirmation dialog hit targets with overflowing history still need browser coverage | Check the queue header and removal confirmation in Chromium at desktop and narrow widths with overflowing history |
+| Cause                                                   | Compromise                                                                                                                                                | Risk                                                                                                            | Optimization guide                                                                                            |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| Keep compact queue verification focused on the MVP flow | Verify two-row scrolling, FIFO access, folding, batch Steer, and confirmed removal in Web DOM tests; no browser executable is available in this workspace | Sticky placement, actual scroll geometry, and action hit targets at desktop and narrow widths remain unmeasured | Check the two-row queue cap, scroll reachability, and action targets in Chromium at desktop and narrow widths |
 
 ## Conversation input and paging
 

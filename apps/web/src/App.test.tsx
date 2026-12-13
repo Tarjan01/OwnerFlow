@@ -8236,6 +8236,9 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await screen.findByText("Retry this later");
+    expect(
+      screen.queryByRole("button", { name: "Steer queued messages" }),
+    ).toBeNull();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() =>
       expect(retryQueuedMessageMock).toHaveBeenCalledWith(
@@ -8245,7 +8248,7 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
-  test("removes only the confirmed message from the conversation queue", async () => {
+  test("steers the queue once and removes only the confirmed message", async () => {
     const user = userEvent.setup();
     const queuedUserMessage: Message = {
       ...createUserMessage("Remove this queued message", "queued"),
@@ -8288,13 +8291,22 @@ describe("OwnerFlow live shell", () => {
       name: "User queued message",
     });
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-    await user.click(within(row).getByRole("button", { name: "Steer" }));
+    expect(within(row).queryByRole("button", { name: "Steer" })).toBeNull();
+    await user.click(
+      within(queue).getByRole("button", {
+        name: "Steer queued messages",
+      }),
+    );
     await waitFor(() =>
       expect(steerQueuedMessagesMock).toHaveBeenCalledWith({
         kind: "owner",
         id: project.agents[0].id,
       }),
     );
+    expect(steerQueuedMessagesMock).toHaveBeenCalledExactlyOnceWith({
+      kind: "owner",
+      id: project.agents[0].id,
+    });
     const remove = within(row).getByRole("button", { name: "Remove" });
     await user.click(remove);
     const dialog = screen.getByRole("dialog", {
@@ -8316,11 +8328,58 @@ describe("OwnerFlow live shell", () => {
     expect(
       within(queue).getByText("Keep this queued Worker report"),
     ).toBeVisible();
-    await user.click(within(queue).getByText("Queued messages"));
+    await user.click(
+      within(queue).getByRole("button", {
+        name: "Collapse queued messages, 1",
+      }),
+    );
     expect(within(queue).getByText("1")).toBeVisible();
   });
 
-  test("reports partial queue steer failures globally and refreshes each row", async () => {
+  test("steers a temporary session queue through its session target", async () => {
+    const user = userEvent.setup();
+    const queuedMessage: Message = {
+      ...createUserMessage("Temporary queued message", "queued"),
+      id: "temporary-queued-message",
+      clientUserMessageId: "temporary-queued-client",
+      dispatchMode: "queue",
+    };
+    const session = createTemporarySession({
+      title: "Queued scratch session",
+      conversation: {
+        id: "queued-scratch-conversation",
+        kind: "temporary",
+        title: "Queued scratch session",
+        origin: "live",
+        messages: [queuedMessage],
+        timelineItems: [queuedMessage],
+      },
+    });
+    currentEnvelope = createEnvelope([], "", 1, [session]);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    await user.click(
+      screen.getByRole("tab", { name: /Queued scratch session/ }),
+    );
+    const queue = await screen.findByRole("region", {
+      name: "Queued messages",
+    });
+    await user.click(
+      within(queue).getByRole("button", {
+        name: "Steer queued messages",
+      }),
+    );
+
+    await waitFor(() =>
+      expect(steerQueuedMessagesMock).toHaveBeenCalledExactlyOnceWith({
+        kind: "temporary-session",
+        id: session.id,
+      }),
+    );
+  });
+
+  test("reports partial queue steer failures globally and refreshes queued rows", async () => {
     const user = userEvent.setup();
     const firstQueued = {
       ...createUserMessage("Steer first", "queued"),
@@ -8374,10 +8433,10 @@ describe("OwnerFlow live shell", () => {
     ]);
 
     render(<App />);
-    const firstRow = (await screen.findByText("Steer first")).closest(
-      "article",
-    ) as HTMLElement;
-    await user.click(within(firstRow).getByRole("button", { name: "Steer" }));
+    await screen.findByText("Steer first");
+    await user.click(
+      screen.getByRole("button", { name: "Steer queued messages" }),
+    );
 
     await waitFor(() =>
       expect(

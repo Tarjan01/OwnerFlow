@@ -372,7 +372,7 @@ export function ConversationPane({
   onSelectConversation,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onSteerQueuedMessage,
+  onSteerQueuedMessages,
   onOpenImageReference,
   onOpenDocumentReference,
   onOpenMermaidDiagram,
@@ -410,7 +410,7 @@ export function ConversationPane({
   onSelectConversation?: (conversationId: string) => void;
   onRetryQueuedMessage?: ContentPaneProps["onRetryQueuedMessage"];
   onRemoveQueuedMessage?: ContentPaneProps["onRemoveQueuedMessage"];
-  onSteerQueuedMessage?: ContentPaneProps["onSteerQueuedMessage"];
+  onSteerQueuedMessages?: ContentPaneProps["onSteerQueuedMessages"];
   onOpenImageReference?: ContentPaneProps["onOpenImageReference"];
   onOpenDocumentReference?: ContentPaneProps["onOpenDocumentReference"];
   onOpenMermaidDiagram?: ContentPaneProps["onOpenMermaidDiagram"];
@@ -861,7 +861,7 @@ export function ConversationPane({
           }
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onSteerQueuedMessage={onSteerQueuedMessage}
+          onSteerQueuedMessages={onSteerQueuedMessages}
           sendActionsDisabled={compactPending}
           onRevertMessage={canRevertConversation ? onRevertMessage : undefined}
           activeTurnId={activeTurnId}

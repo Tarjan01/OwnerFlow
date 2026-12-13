@@ -1,5 +1,5 @@
-import { ChevronDown, ChevronUp } from "lucide-react";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, ChevronUp, Send } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type {
   AsyncChoiceQuestion,
   TimelineActionItem,
@@ -24,12 +24,9 @@ import { isUnavailableApproval } from "../../../approvalTimeline";
 import { reportWorkerApprovalRender } from "../../../coordinator";
 import { TimelineActionCard } from "../actions/TimelineActionCard";
 import type { CommandApprovalAction, RespondAction } from "../actions/types";
-import { AuxiliarySection } from "../panels/AuxiliarySection";
 import { ActivityCard } from "./ActivityCard";
 import { AsyncChoiceCard } from "./AsyncChoiceCard";
 import { MessageCard, type MessageAction } from "./MessageCard";
-
-export const QUEUE_PAGE_SIZE = 32;
 
 function ContextCompactionDivider() {
   return (
@@ -48,7 +45,6 @@ function TimelineItemView({
   onRespondAction,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onSteerQueuedMessage,
   sendActionsDisabled,
   showWorkingIndicator,
   activeTurnId,
@@ -65,7 +61,6 @@ function TimelineItemView({
   onRespondAction: RespondAction;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
-  onSteerQueuedMessage?: MessageAction;
   sendActionsDisabled?: boolean;
   showWorkingIndicator?: boolean;
   activeTurnId?: string;
@@ -90,7 +85,6 @@ function TimelineItemView({
           message={item}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onSteerQueuedMessage={onSteerQueuedMessage}
           sendActionsDisabled={sendActionsDisabled}
           onRevertMessage={onRevertMessage}
           onOpenImageReference={onOpenImageReference}
@@ -154,7 +148,7 @@ export function TimelineList({
   followLatestSendId,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
-  onSteerQueuedMessage,
+  onSteerQueuedMessages,
   sendActionsDisabled = false,
   asyncChoiceStates,
   onChangeAsyncChoiceAnswer,
@@ -178,7 +172,7 @@ export function TimelineList({
   followLatestSendId?: string;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
-  onSteerQueuedMessage?: MessageAction;
+  onSteerQueuedMessages?: () => Promise<void> | void;
   sendActionsDisabled?: boolean;
   asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
   onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
@@ -221,7 +215,10 @@ export function TimelineList({
   const [anchoredHistoryIds, setAnchoredHistoryIds] = useState<string[] | null>(
     null,
   );
-  const [queuePageIndex, setQueuePageIndex] = useState(0);
+  const [queueOpen, setQueueOpen] = useState(true);
+  const [queueSteerPending, setQueueSteerPending] = useState(false);
+  const queueSteerPendingRef = useRef(false);
+  const queueListId = useId();
   const pendingActions = items.filter(
     (item): item is TimelineActionItem =>
       item.kind === "action" && isPendingTimelineAction(item),
@@ -310,15 +307,9 @@ export function TimelineList({
           .map((id) => historyItems.find((item) => item.id === id))
           .filter((item): item is TimelineItem => item !== undefined)
       : pagedItems;
-  const queuePageCount = Math.max(
-    1,
-    Math.ceil(queuedItems.length / QUEUE_PAGE_SIZE),
-  );
-  const currentQueuePageIndex = Math.min(queuePageIndex, queuePageCount - 1);
-  const visibleQueuedItems = queuedItems.slice(
-    currentQueuePageIndex * QUEUE_PAGE_SIZE,
-    (currentQueuePageIndex + 1) * QUEUE_PAGE_SIZE,
-  );
+  const canSteerQueue =
+    onSteerQueuedMessages !== undefined &&
+    queuedItems.some((item) => item.deliveryStatus === "queued");
 
   useEffect(() => {
     if (!serverPagingEnabled && pageIndex !== currentPageIndex) {
@@ -370,10 +361,10 @@ export function TimelineList({
   ]);
 
   useEffect(() => {
-    if (queuePageIndex !== currentQueuePageIndex) {
-      setQueuePageIndex(currentQueuePageIndex);
+    if (queuedItems.length === 0) {
+      setQueueOpen(true);
     }
-  }, [currentQueuePageIndex, queuePageIndex]);
+  }, [queuedItems.length]);
 
   useLayoutEffect(() => {
     const element = containerRef.current;
@@ -537,13 +528,10 @@ export function TimelineList({
             0,
             element.scrollHeight - element.clientHeight,
           );
-          const distanceFromBottom =
-            maximumScrollTop - element.scrollTop;
+          const distanceFromBottom = maximumScrollTop - element.scrollTop;
           stickToBottomRef.current = distanceFromBottom < 48;
           scrollProgressRef.current =
-            maximumScrollTop === 0
-              ? 1
-              : element.scrollTop / maximumScrollTop;
+            maximumScrollTop === 0 ? 1 : element.scrollTop / maximumScrollTop;
         }}
       >
         {serverPagingEnabled && !serverPage?.page ? (
@@ -611,7 +599,6 @@ export function TimelineList({
             onRespondAction={onRespondAction}
             onRetryQueuedMessage={onRetryQueuedMessage}
             onRemoveQueuedMessage={onRemoveQueuedMessage}
-            onSteerQueuedMessage={onSteerQueuedMessage}
             sendActionsDisabled={sendActionsDisabled}
             showWorkingIndicator={showWorkingIndicator}
             activeTurnId={activeTurnId}
@@ -632,7 +619,6 @@ export function TimelineList({
             onRespondAction={onRespondAction}
             onRetryQueuedMessage={onRetryQueuedMessage}
             onRemoveQueuedMessage={onRemoveQueuedMessage}
-            onSteerQueuedMessage={onSteerQueuedMessage}
             sendActionsDisabled={sendActionsDisabled}
             showWorkingIndicator={showWorkingIndicator}
             activeTurnId={activeTurnId}
@@ -647,67 +633,88 @@ export function TimelineList({
           />
         ))}
         {queuedItems.length > 0 ? (
-          <AuxiliarySection
-            title="Queued messages"
-            ariaLabel="Queued messages"
-            count={queuedItems.length}
-            className="timeline-list__queue"
-            defaultOpen
+          <section
+            className="auxiliary-section timeline-list__queue"
+            role="region"
+            aria-label="Queued messages"
           >
             <div
-              className="timeline-list__queue-items"
-              data-paged={queuePageCount > 1}
+              className="timeline-list__queue-layout"
+              data-inline-controls={!queueOpen || queuedItems.length === 1}
             >
-              {queuePageCount > 1 ? (
-                <nav
-                  className="timeline-pagination"
-                  aria-label="Queued message pages"
+              <div
+                id={queueListId}
+                className="timeline-list__queue-items"
+                aria-label="Queued message list"
+                hidden={!queueOpen}
+                tabIndex={queueOpen ? 0 : -1}
+              >
+                {queuedItems.map((item) => (
+                  <MessageCard
+                    key={item.id}
+                    message={item}
+                    presentation="queue"
+                    onRetryQueuedMessage={onRetryQueuedMessage}
+                    onRemoveQueuedMessage={onRemoveQueuedMessage}
+                    onOpenImageReference={onOpenImageReference}
+                    sendActionsDisabled={sendActionsDisabled}
+                  />
+                ))}
+              </div>
+              <div className="timeline-list__queue-controls">
+                <button
+                  type="button"
+                  className="timeline-list__queue-toggle"
+                  aria-expanded={queueOpen}
+                  aria-controls={queueListId}
+                  aria-label={
+                    (queueOpen ? "Collapse" : "Expand") +
+                    " queued messages, " +
+                    queuedItems.length
+                  }
+                  title={
+                    (queueOpen ? "Collapse" : "Expand") + " queued messages"
+                  }
+                  onClick={() => setQueueOpen((open) => !open)}
                 >
-                  <button
-                    type="button"
-                    className="icon-button timeline-pagination__button"
-                    aria-label="Earlier queued messages"
-                    title="Earlier queued messages"
-                    disabled={currentQueuePageIndex === 0}
-                    onClick={() =>
-                      setQueuePageIndex((current) => Math.max(current - 1, 0))
-                    }
-                  >
-                    <ChevronUp size={16} aria-hidden="true" />
-                  </button>
-                  <span className="timeline-pagination__status">
-                    Queue {currentQueuePageIndex + 1} of {queuePageCount}
+                  <ChevronRight size={16} aria-hidden="true" />
+                  <span>Queue</span>
+                  <span className="timeline-list__queue-count">
+                    {queuedItems.length}
                   </span>
+                </button>
+                {canSteerQueue ? (
                   <button
                     type="button"
-                    className="icon-button timeline-pagination__button"
-                    aria-label="Later queued messages"
-                    title="Later queued messages"
-                    disabled={currentQueuePageIndex >= queuePageCount - 1}
-                    onClick={() =>
-                      setQueuePageIndex((current) =>
-                        Math.min(current + 1, queuePageCount - 1),
-                      )
-                    }
+                    className="timeline-list__queue-steer"
+                    aria-label="Steer queued messages"
+                    title="Steer queued messages"
+                    disabled={queueSteerPending || sendActionsDisabled}
+                    onClick={() => {
+                      if (
+                        !onSteerQueuedMessages ||
+                        queueSteerPendingRef.current ||
+                        sendActionsDisabled
+                      ) {
+                        return;
+                      }
+                      queueSteerPendingRef.current = true;
+                      setQueueSteerPending(true);
+                      void Promise.resolve()
+                        .then(() => onSteerQueuedMessages())
+                        .finally(() => {
+                          queueSteerPendingRef.current = false;
+                          setQueueSteerPending(false);
+                        });
+                    }}
                   >
-                    <ChevronDown size={16} aria-hidden="true" />
+                    <Send size={14} aria-hidden="true" />
+                    <span>{queueSteerPending ? "Steering" : "Steer"}</span>
                   </button>
-                </nav>
-              ) : null}
-              {visibleQueuedItems.map((item) => (
-                <MessageCard
-                  key={item.id}
-                  message={item}
-                  presentation="queue"
-                  onRetryQueuedMessage={onRetryQueuedMessage}
-                  onRemoveQueuedMessage={onRemoveQueuedMessage}
-                  onSteerQueuedMessage={onSteerQueuedMessage}
-                  onOpenImageReference={onOpenImageReference}
-                  sendActionsDisabled={sendActionsDisabled}
-                />
-              ))}
+                ) : null}
+              </div>
             </div>
-          </AuxiliarySection>
+          </section>
         ) : null}
         {showWorkingIndicator ? <TimelineWorkingIndicator /> : null}
       </div>
