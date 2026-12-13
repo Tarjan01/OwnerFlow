@@ -3469,6 +3469,14 @@ p {
   border-bottom: 1px solid var(--border);
 }
 
+.approval-rules-editor__mode-actions {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 .approval-rules-editor__hours {
   min-width: 0;
 }
@@ -3502,6 +3510,10 @@ p {
 
   .approval-rules-editor__mode {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .approval-rules-editor__mode-actions {
+    grid-column: 1 / -1;
   }
 }
 

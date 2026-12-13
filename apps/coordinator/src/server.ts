@@ -279,15 +279,34 @@ function parseAutomaticCommandApprovalRequest(
   if (!isRecord(value)) {
     throw new RequestValidationError("Request body must be an object");
   }
+  if (
+    value.autoApproveMcpFormConfirmations !== undefined &&
+    typeof value.autoApproveMcpFormConfirmations !== "boolean"
+  ) {
+    throw new RequestValidationError(
+      "autoApproveMcpFormConfirmations must be a boolean",
+    );
+  }
+  const autoApproveMcpFormConfirmations =
+    value.autoApproveMcpFormConfirmations === true;
   if (value.mode === "off" || value.mode === "until-disabled") {
-    if (Object.keys(value).some((key) => key !== "mode")) {
+    if (
+      Object.keys(value).some(
+        (key) => key !== "mode" && key !== "autoApproveMcpFormConfirmations",
+      )
+    ) {
       throw new RequestValidationError("Unknown command approval mode field");
     }
-    return { mode: value.mode };
+    return { mode: value.mode, autoApproveMcpFormConfirmations };
   }
   if (value.mode === "timed") {
     if (
-      Object.keys(value).some((key) => key !== "mode" && key !== "hours") ||
+      Object.keys(value).some(
+        (key) =>
+          key !== "mode" &&
+          key !== "hours" &&
+          key !== "autoApproveMcpFormConfirmations",
+      ) ||
       typeof value.hours !== "number" ||
       !Number.isFinite(value.hours) ||
       value.hours <= 0
@@ -296,7 +315,11 @@ function parseAutomaticCommandApprovalRequest(
         "hours must be a positive finite number",
       );
     }
-    return { mode: "timed", hours: value.hours };
+    return {
+      mode: "timed",
+      hours: value.hours,
+      autoApproveMcpFormConfirmations,
+    };
   }
   throw new RequestValidationError("Unsupported command approval mode");
 }

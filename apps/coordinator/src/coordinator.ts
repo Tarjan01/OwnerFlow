@@ -423,10 +423,47 @@ type AutomaticApprovalWarningTarget =
   | { kind: "conversation"; projectId: string; conversationId: string }
   | { kind: "temporary-session"; sessionId: string };
 
-type RuntimeAutomaticCommandApproval =
+type RuntimeAutomaticCommandApproval = {
+  autoApproveMcpFormConfirmations: boolean;
+} & (
   | { mode: "off" }
   | { mode: "until-disabled" }
-  | { mode: "timed"; deadlineMs: number };
+  | { mode: "timed"; deadlineMs: number }
+);
+
+function automaticMcpFormConfirmationContent(
+  action: TimelineActionItem,
+): Record<string, true> | undefined {
+  if (
+    action.actionKind !== "mcpServer/elicitation/request" ||
+    action.mode !== "form"
+  ) {
+    return undefined;
+  }
+  const schemaProperties = action.requestedSchema?.properties;
+  if (!schemaProperties || typeof schemaProperties !== "object") {
+    return undefined;
+  }
+  const properties = Object.entries(schemaProperties);
+  const required = action.requestedSchema.required;
+  if (
+    properties.length !== 1 ||
+    !Array.isArray(required) ||
+    required.length !== 1
+  ) {
+    return undefined;
+  }
+  const [name, property] = properties[0]!;
+  if (
+    required[0] !== name ||
+    !property ||
+    typeof property !== "object" ||
+    property.type !== "boolean"
+  ) {
+    return undefined;
+  }
+  return { [name]: true };
+}
 
 interface PendingMessageRecord {
   clientUserMessageId: string;
@@ -577,6 +614,7 @@ export class Coordinator {
   private readonly approvalRulesCatalog: ApprovalRulesCatalog;
   private automaticCommandApproval: RuntimeAutomaticCommandApproval = {
     mode: "off",
+    autoApproveMcpFormConfirmations: false,
   };
   private readonly projectDevelopmentStageDeliveryCache =
     new ProjectDevelopmentStageDeliveryCache();
@@ -1822,7 +1860,9 @@ export class Coordinator {
           const trackedAction =
             action.actionKind === "item/commandExecution/requestApproval"
               ? { ...action, automaticDecisionPending: true }
-              : action;
+              : this.shouldAutoRespondMcpForm(action)
+                ? { ...action, automaticDecisionPending: true }
+                : action;
           this.pendingActionsByRequestId.set(String(requestId), {
             actionId: action.id,
             projectId: context.projectId,
@@ -1869,7 +1909,9 @@ export class Coordinator {
             context,
             action.actionKind === "item/commandExecution/requestApproval"
               ? { ...action, automaticDecisionPending: true }
-              : action,
+              : this.shouldAutoRespondMcpForm(action)
+                ? { ...action, automaticDecisionPending: true }
+                : action,
             requestId,
           ),
         maybeAutoRespond: (actionId, action, requestId, params) => {
@@ -6098,9 +6140,16 @@ export class Coordinator {
   ): Promise<UpdateAutomaticCommandApprovalResponse> {
     this.assertRuntimeAcceptingRequests();
     if (request.mode === "off") {
-      this.automaticCommandApproval = { mode: "off" };
+      this.automaticCommandApproval = {
+        mode: "off",
+        autoApproveMcpFormConfirmations: false,
+      };
     } else if (request.mode === "until-disabled") {
-      this.automaticCommandApproval = { mode: "until-disabled" };
+      this.automaticCommandApproval = {
+        mode: "until-disabled",
+        autoApproveMcpFormConfirmations:
+          request.autoApproveMcpFormConfirmations ?? false,
+      };
     } else {
       const deadlineMs = this.now().getTime() + request.hours * 60 * 60 * 1000;
       if (
@@ -6114,6 +6163,8 @@ export class Coordinator {
       this.automaticCommandApproval = {
         mode: "timed",
         deadlineMs,
+        autoApproveMcpFormConfirmations:
+          request.autoApproveMcpFormConfirmations ?? false,
       };
     }
     return {
@@ -6126,17 +6177,28 @@ export class Coordinator {
       this.automaticCommandApproval.mode === "timed" &&
       this.now().getTime() >= this.automaticCommandApproval.deadlineMs
     ) {
-      this.automaticCommandApproval = { mode: "off" };
+      this.automaticCommandApproval = {
+        mode: "off",
+        autoApproveMcpFormConfirmations: false,
+      };
     }
+    const mcpFormApproval = this.automaticCommandApproval
+      .autoApproveMcpFormConfirmations
+      ? { autoApproveMcpFormConfirmations: true }
+      : {};
     if (this.automaticCommandApproval.mode === "timed") {
       return {
         mode: "timed",
+        ...mcpFormApproval,
         expiresAt: new Date(
           this.automaticCommandApproval.deadlineMs,
         ).toISOString(),
       };
     }
-    return { mode: this.automaticCommandApproval.mode };
+    return {
+      mode: this.automaticCommandApproval.mode,
+      ...mcpFormApproval,
+    };
   }
 
   async getWorkerPresetCatalog(): Promise<WorkerPresetCatalogSnapshot> {
@@ -9772,6 +9834,7 @@ export class Coordinator {
     requestId: string | number,
     detail: string,
     severity: "warn" | "error",
+    category = "command",
   ): Promise<void> {
     await this.log({
       severity,
@@ -9780,8 +9843,75 @@ export class Coordinator {
       appServerRequestId: String(requestId),
       itemId: actionId,
       detail,
-      category: "command",
+      category,
     });
+  }
+
+  private shouldAutoRespondMcpForm(action: TimelineActionItem): boolean {
+    if (!automaticMcpFormConfirmationContent(action)) {
+      return false;
+    }
+    const settings = this.getAutomaticCommandApprovalSettings();
+    return (
+      settings.mode !== "off" &&
+      settings.autoApproveMcpFormConfirmations === true
+    );
+  }
+
+  private async maybeAutoRespondMcpForm(
+    actionId: string,
+    action: TimelineActionItem,
+    requestId: string | number,
+  ): Promise<void> {
+    const content = automaticMcpFormConfirmationContent(action);
+    if (!content || !this.shouldAutoRespondMcpForm(action)) {
+      return;
+    }
+
+    let responseAccepted = false;
+    try {
+      const result = await this.respondAction(actionId, {
+        actionKind: action.actionKind,
+        response: {
+          action: "accept",
+          content,
+          _meta: "_meta" in action ? (action._meta ?? null) : null,
+        },
+      });
+      if (!result.accepted) {
+        await this.logAutomaticApprovalResponseFailure(
+          actionId,
+          requestId,
+          result.error ?? "MCP form approval response was not accepted",
+          "warn",
+          "mcp-form",
+        );
+        return;
+      }
+      responseAccepted = true;
+      this.clearAutomaticDecisionPending(actionId);
+      await this.log({
+        severity: "info",
+        component: "runtime",
+        event: "approval.mcp-form.auto-accepted",
+        appServerRequestId: String(requestId),
+        itemId: actionId,
+        detail: "Automatic MCP form confirmation is enabled",
+        category: "mcp-form",
+      });
+    } catch (error) {
+      await this.logAutomaticApprovalResponseFailure(
+        actionId,
+        requestId,
+        error instanceof Error ? error.message : String(error),
+        "error",
+        "mcp-form",
+      );
+    } finally {
+      if (!responseAccepted) {
+        this.restoreAutomaticApprovalForManualDecision(actionId);
+      }
+    }
   }
 
   private async maybeAutoRespondAction(
@@ -9790,6 +9920,13 @@ export class Coordinator {
     requestId: string | number,
     params: JsonRecord,
   ): Promise<void> {
+    if (
+      action.kind === "action" &&
+      action.actionKind === "mcpServer/elicitation/request"
+    ) {
+      await this.maybeAutoRespondMcpForm(actionId, action, requestId);
+      return;
+    }
     if (
       action.kind !== "action" ||
       action.actionKind !== "item/commandExecution/requestApproval"

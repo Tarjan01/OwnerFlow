@@ -36,6 +36,8 @@ export function ApprovalRulesSection({
   const [approvalMode, setApprovalMode] =
     useState<AutomaticCommandApprovalMode>("off");
   const [approvalHours, setApprovalHours] = useState("1");
+  const [autoApproveMcpFormConfirmations, setAutoApproveMcpFormConfirmations] =
+    useState(false);
   const [modeSaving, setModeSaving] = useState(false);
   const [modeError, setModeError] = useState<string | null>(null);
   const [modeSaved, setModeSaved] = useState(false);
@@ -50,9 +52,16 @@ export function ApprovalRulesSection({
   useEffect(() => {
     setEffectiveApprovalSettings(automaticCommandApproval);
     setApprovalMode(automaticCommandApproval?.mode ?? "off");
+    setAutoApproveMcpFormConfirmations(
+      automaticCommandApproval?.autoApproveMcpFormConfirmations ?? false,
+    );
     setApprovalHours("1");
     setModeError(null);
-  }, [automaticCommandApproval?.expiresAt, automaticCommandApproval?.mode]);
+  }, [
+    automaticCommandApproval?.autoApproveMcpFormConfirmations,
+    automaticCommandApproval?.expiresAt,
+    automaticCommandApproval?.mode,
+  ]);
 
   useEffect(() => {
     if (
@@ -67,8 +76,12 @@ export function ApprovalRulesSection({
       return;
     }
     const showOff = () => {
-      setEffectiveApprovalSettings({ mode: "off" });
+      setEffectiveApprovalSettings({
+        mode: "off",
+        autoApproveMcpFormConfirmations: false,
+      });
       setApprovalMode("off");
+      setAutoApproveMcpFormConfirmations(false);
       setModeSaved(false);
       setModeError(null);
     };
@@ -123,6 +136,8 @@ export function ApprovalRulesSection({
 
   const saveAutomaticApprovalMode = async () => {
     let request: UpdateAutomaticCommandApprovalRequest;
+    const autoApproveEligibleForms =
+      approvalMode !== "off" && autoApproveMcpFormConfirmations;
     if (approvalMode === "timed") {
       const hours = Number(approvalHours);
       if (!Number.isFinite(hours) || hours <= 0) {
@@ -130,9 +145,16 @@ export function ApprovalRulesSection({
         setModeSaved(false);
         return;
       }
-      request = { mode: "timed", hours };
+      request = {
+        mode: "timed",
+        hours,
+        autoApproveMcpFormConfirmations: autoApproveEligibleForms,
+      };
     } else {
-      request = { mode: approvalMode };
+      request = {
+        mode: approvalMode,
+        autoApproveMcpFormConfirmations: autoApproveEligibleForms,
+      };
     }
 
     setModeSaving(true);
@@ -142,6 +164,9 @@ export function ApprovalRulesSection({
       const updated = await onUpdateAutomaticCommandApproval(request);
       setEffectiveApprovalSettings(updated);
       setApprovalMode(updated.mode);
+      setAutoApproveMcpFormConfirmations(
+        updated.autoApproveMcpFormConfirmations ?? false,
+      );
       setModeSaved(true);
     } catch (error) {
       setModeError(
@@ -158,7 +183,7 @@ export function ApprovalRulesSection({
     <SettingsCollapsibleSection
       title="Global Approval Rules"
       status={snapshot?.status ?? "loading"}
-      message="Decline rules take priority, then Always ask, then Accept. Global automatic approval also accepts unmatched commands while on. When it is off or expires, saved rules still apply and unmatched commands wait for review. Automatic responses require the provider to offer that decision. Changes apply to new requests. File path rules remain manual."
+      message="Decline rules take priority, then Always ask, then Accept. Global automatic approval also accepts unmatched commands while on. When it is off or expires, saved rules still apply and unmatched commands wait for review. The MCP checkbox auto-accepts forms with one required boolean confirmation; other forms stay manual. Automatic responses require the provider to offer that decision. Changes apply to new requests. File path rules remain manual."
     >
       <div className="approval-rules-editor__mode">
         <label className="dialog__field">
@@ -171,6 +196,9 @@ export function ApprovalRulesSection({
               setApprovalMode(
                 event.target.value as AutomaticCommandApprovalMode,
               );
+              if (event.target.value === "off") {
+                setAutoApproveMcpFormConfirmations(false);
+              }
               setModeSaved(false);
               setModeError(null);
             }}
@@ -200,18 +228,39 @@ export function ApprovalRulesSection({
             />
           </label>
         ) : null}
-        <button
-          type="button"
-          className="command-button command-button--primary"
-          onClick={() => void saveAutomaticApprovalMode()}
-          disabled={
-            modeSaving ||
-            (approvalMode !== "timed" &&
-              approvalMode === (effectiveApprovalSettings?.mode ?? "off"))
-          }
-        >
-          {modeSaving ? "Applying..." : "Apply command approval mode"}
-        </button>
+        <div className="approval-rules-editor__mode-actions">
+          <button
+            type="button"
+            className="command-button command-button--primary"
+            onClick={() => void saveAutomaticApprovalMode()}
+            disabled={
+              modeSaving ||
+              (approvalMode !== "timed" &&
+                approvalMode === (effectiveApprovalSettings?.mode ?? "off") &&
+                (approvalMode === "off" ||
+                  autoApproveMcpFormConfirmations ===
+                    (effectiveApprovalSettings?.autoApproveMcpFormConfirmations ??
+                      false)))
+            }
+          >
+            {modeSaving ? "Applying..." : "Apply command approval mode"}
+          </button>
+          <label className="dialog__checkbox">
+            <input
+              type="checkbox"
+              checked={autoApproveMcpFormConfirmations}
+              aria-label="Automatically approve eligible MCP form confirmations"
+              title="Only forms with one required boolean field are auto-approved."
+              onChange={(event) => {
+                setAutoApproveMcpFormConfirmations(event.target.checked);
+                setModeSaved(false);
+                setModeError(null);
+              }}
+              disabled={modeSaving || approvalMode === "off"}
+            />
+            <span>Auto-approve eligible MCP confirmations</span>
+          </label>
+        </div>
         {modeSaved ? <Badge label="Saved" tone="sent" /> : null}
         {approvalMode === "timed" &&
         effectiveApprovalSettings?.mode === "timed" &&

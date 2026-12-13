@@ -7339,6 +7339,7 @@ describe("OwnerFlow live shell", () => {
       expect(updateAutomaticCommandApprovalMock).toHaveBeenNthCalledWith(1, {
         mode: "timed",
         hours: 2.5,
+        autoApproveMcpFormConfirmations: false,
       }),
     );
     expect(await within(section).findByText(/Expires at/)).toBeInTheDocument();
@@ -7352,6 +7353,7 @@ describe("OwnerFlow live shell", () => {
     await waitFor(() =>
       expect(updateAutomaticCommandApprovalMock).toHaveBeenNthCalledWith(2, {
         mode: "off",
+        autoApproveMcpFormConfirmations: false,
       }),
     );
   });

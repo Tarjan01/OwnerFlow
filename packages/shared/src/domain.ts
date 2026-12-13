@@ -200,6 +200,7 @@ export type AutomaticCommandApprovalMode = "off" | "until-disabled" | "timed";
 
 export interface AutomaticCommandApprovalSettings {
   mode: AutomaticCommandApprovalMode;
+  autoApproveMcpFormConfirmations?: boolean;
   expiresAt?: string;
 }
 
@@ -624,7 +625,7 @@ type TimelineActionBase = {
   status: "pending" | "responding" | "resolved" | "failed";
   title: string;
   error?: string;
-  /** Runtime-only gate while Coordinator evaluates automatic command approval. */
+  /** Runtime-only gate while Coordinator evaluates an automatic approval. */
   automaticDecisionPending?: boolean;
 };
 

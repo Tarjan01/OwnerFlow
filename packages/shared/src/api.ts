@@ -716,9 +716,19 @@ export interface UpdateApprovalRulesResponse {
 }
 
 export type UpdateAutomaticCommandApprovalRequest =
-  | { mode: "off" }
-  | { mode: "until-disabled" }
-  | { mode: "timed"; hours: number };
+  | {
+      mode: "off";
+      autoApproveMcpFormConfirmations?: boolean;
+    }
+  | {
+      mode: "until-disabled";
+      autoApproveMcpFormConfirmations?: boolean;
+    }
+  | {
+      mode: "timed";
+      hours: number;
+      autoApproveMcpFormConfirmations?: boolean;
+    };
 
 export interface UpdateAutomaticCommandApprovalResponse {
   automaticCommandApproval: SystemSettingsSnapshot["automaticCommandApproval"];
