@@ -4,6 +4,7 @@ export const MEMORY_TOOL_NAMES = [
   "memory_create",
   "memory_update",
   "memory_delete",
+  "memory_commit",
 ] as const;
 
 export type MemoryToolName = (typeof MEMORY_TOOL_NAMES)[number];
@@ -151,6 +152,11 @@ export const MEMORY_TOOL_SCHEMAS: Record<
       expectedMarkdown: stringProperty(),
     },
     required: ["path", "expectedMarkdown"],
+    additionalProperties: false,
+  },
+  memory_commit: {
+    type: "object",
+    properties: {},
     additionalProperties: false,
   },
 };

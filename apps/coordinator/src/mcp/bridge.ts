@@ -129,6 +129,7 @@ export interface McpBridgeControllerHost {
       path: unknown,
       expectedMarkdown: unknown,
     ): Promise<MemoryOperationResult>;
+    commit(projectId: string): Promise<MemoryOperationResult>;
   };
 
   createWorker(
@@ -1401,13 +1402,17 @@ export class McpBridgeController {
     if (operation === "delete" && stage === "execute") {
       return this.host.memory.delete(projectId, path, expectedMarkdown);
     }
+    if (operation === "commit" && stage === "execute") {
+      return this.host.memory.commit(projectId);
+    }
     return {
       status: "failed",
       operation:
         operation === "read" ||
         operation === "create" ||
         operation === "update" ||
-        operation === "delete"
+        operation === "delete" ||
+        operation === "commit"
           ? operation
           : "list",
       ...(typeof path === "string" ? { path } : {}),

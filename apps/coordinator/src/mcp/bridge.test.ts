@@ -102,6 +102,7 @@ function createHost(project?: Project): McpBridgeControllerHost {
       update: unused,
       prepareDelete: unused,
       delete: unused,
+      commit: unused,
     },
     createWorker: unused,
     getWorkerPreset: async () => undefined,
@@ -2225,5 +2226,31 @@ describe("McpBridgeController", () => {
         markdown: "# Should be Owner-only\n",
       }),
     ).rejects.toBeInstanceOf(McpUnauthorizedError);
+
+    await expect(
+      controller.handleBridgeRequest(token, { operation: "commit" }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+  });
+
+  test("routes explicit Memory commit through the Owner binding", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const commitResult = {
+      status: "succeeded" as const,
+      operation: "commit" as const,
+      commitHash: "abc123",
+      message: "Project Memory changes committed to main as abc123",
+    };
+    host.memory.commit = vi.fn(async () => commitResult);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, { operation: "commit" }),
+    ).resolves.toEqual(commitResult);
+    expect(host.memory.commit).toHaveBeenCalledWith(project.id);
   });
 });

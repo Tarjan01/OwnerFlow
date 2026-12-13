@@ -129,6 +129,16 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
   previousDataDir = process.env.OWNERFLOW_DATA_DIR;
   process.env.OWNERFLOW_DATA_DIR = dataDir;
   execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot });
+  execFileSync("git", ["config", "user.name", "OwnerFlow Test"], {
+    cwd: repoRoot,
+  });
+  execFileSync(
+    "git",
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    {
+      cwd: repoRoot,
+    },
+  );
   await mkdir(join(repoRoot, "FlowMemory"), { recursive: true });
   await writeFile(join(repoRoot, "AGENTS.md"), "# Guidance\n");
   execFileSync("git", ["add", "AGENTS.md"], { cwd: repoRoot });
@@ -154,6 +164,7 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
         name: "Project A",
         repoRoot,
         gitCommonDir: join(repoRoot, ".git"),
+        defaultBranch: "main",
         importedAt: "2026-08-28T00:00:00.000Z",
         trust: "trusted",
         owners: [
@@ -228,6 +239,66 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
     ).resolves.toMatchObject({
       statusCode: 200,
       body: { status: "succeeded" },
+    });
+
+    const initialHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    }).trim();
+    await expect(
+      post("http://127.0.0.1:" + address.port + "/api/internal/mcp", token, {
+        operation: "create",
+        path: "FlowMemory/explicit.md",
+        markdown: "# Explicit commit\n",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded", operation: "create" },
+    });
+    expect(
+      execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(initialHead);
+
+    const committed = await post(
+      "http://127.0.0.1:" + address.port + "/api/internal/mcp",
+      token,
+      { operation: "commit" },
+    );
+    expect(committed).toMatchObject({
+      statusCode: 200,
+      body: {
+        status: "succeeded",
+        operation: "commit",
+        commitHash: expect.any(String),
+      },
+    });
+    const commitHash = (committed.body as { commitHash?: string }).commitHash;
+    expect(
+      execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+      }).trim(),
+    ).toBe(commitHash);
+    expect(
+      execFileSync("git", ["show", "HEAD:FlowMemory/explicit.md"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+      }),
+    ).toBe("# Explicit commit\n");
+    await expect(
+      post("http://127.0.0.1:" + address.port + "/api/internal/mcp", token, {
+        operation: "commit",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: {
+        status: "succeeded",
+        operation: "commit",
+        message: "No pending FlowMemory changes to commit",
+      },
     });
 
     const workerApiSend = await post(

@@ -30,7 +30,8 @@ const FLOW_MEMORY_DIRECTORY = "FlowMemory";
 const ROOT_AGENTS_FILE = "AGENTS.md";
 const UNAVAILABLE_MESSAGE = "Document is unavailable";
 
-export type MemoryOperation = "list" | "read" | "create" | "update" | "delete";
+export type MemoryOperation =
+  "list" | "read" | "create" | "update" | "delete" | "commit";
 
 type MemoryOperationStatus =
   "succeeded" | "conflict" | "rejected" | "failed" | "awaiting_approval";
@@ -46,6 +47,7 @@ export interface MemoryOperationResult {
   operation: MemoryOperation;
   path?: string;
   message: string;
+  commitHash?: string;
   markdown?: string;
   currentMarkdown?: string;
   documents?: Array<MemoryListEntry>;
@@ -783,7 +785,7 @@ export class ProjectMemoryOperations {
   }
 
   private async afterWrite(
-    operation: Exclude<MemoryOperation, "list" | "read">,
+    operation: Exclude<MemoryOperation, "list" | "read" | "commit">,
     path: string,
   ): Promise<MemoryOperationResult> {
     try {

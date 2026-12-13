@@ -153,6 +153,37 @@ describe("coordinator logger", () => {
     expect(result.omittedRawTraceCount).toBe(1);
   });
 
+  test("retains explicit Project Memory commit diagnostics", async () => {
+    const tempDir = await mkdtemp(
+      join(tmpdir(), "ownerflow-memory-commit-log-"),
+    );
+    tempPaths.push(tempDir);
+    const path = join(tempDir, "coordinator.jsonl");
+    await writeFile(
+      path,
+      JSON.stringify({
+        timestamp: "2026-08-18T00:00:00.000Z",
+        severity: "info",
+        component: "runtime",
+        event: "mcp.memory.operation",
+        operation: "commit",
+        actorKind: "owner",
+        actorId: "owner-1",
+        outcome: "succeeded",
+      }) + "\n",
+    );
+
+    const result = await readCoordinatorDiagnostics(
+      {},
+      { path, tailWindowBytes: 4096 },
+    );
+
+    expect(result.records).toMatchObject([
+      { operation: "commit", actorKind: "owner", outcome: "succeeded" },
+    ]);
+    expect(result.skippedRecordCount).toBe(0);
+  });
+
   test("treats a missing diagnostics file as an empty result", async () => {
     const result = await readCoordinatorDiagnostics(
       {},

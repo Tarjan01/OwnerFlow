@@ -135,7 +135,13 @@ export interface DiagnosticsRecord {
   direction?: "incoming" | "outgoing";
   method?: string;
   operation?:
-    "list" | "read" | "create" | "update" | "delete" | "sync_owner_to_source";
+    | "list"
+    | "read"
+    | "create"
+    | "update"
+    | "delete"
+    | "commit"
+    | "sync_owner_to_source";
   actorKind?: "owner" | "worker";
   actorId?: string;
   relativePath?: string;

@@ -131,6 +131,23 @@ describe("prompt registry", () => {
     expect(descriptions.create_worker).toContain("message");
   });
 
+  test("describes explicit Project Memory commit separately from mutations", () => {
+    const descriptions = readMcpToolDescriptions();
+    expect(descriptions.memory_create).toContain(
+      "does not create a Git commit",
+    );
+    expect(descriptions.memory_update).toContain(
+      "does not create a Git commit",
+    );
+    expect(descriptions.memory_delete).toContain("explicit user approval");
+    expect(descriptions.memory_delete.replace(/\s+/g, " ")).toContain(
+      "does not create a Git commit",
+    );
+    expect(descriptions.memory_commit.replace(/\s+/g, " ")).toContain(
+      "does not push",
+    );
+  });
+
   test("explains how to read an Artifact after Worker close", () => {
     const descriptions = readMcpToolDescriptions();
     expect(descriptions.artifact_read).toContain(

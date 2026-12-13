@@ -9,6 +9,65 @@ function response(body: unknown, status = 200): Response {
   });
 }
 
+test("routes memory_commit without arguments or delete elicitation", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "owner-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return response({
+        status: "succeeded",
+        operation: "commit",
+        commitHash: "abc123",
+        message: "Project Memory changes committed to main as abc123",
+      });
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  );
+  const tools =
+    (
+      writes[0]?.result as
+        { tools?: Array<Record<string, unknown>> } | undefined
+    )?.tools ?? [];
+  const commitTool = tools.find((tool) => tool.name === "memory_commit");
+  expect(commitTool?.inputSchema).toEqual({
+    type: "object",
+    properties: {},
+    additionalProperties: false,
+  });
+  expect(commitTool?.annotations).toMatchObject({
+    readOnlyHint: false,
+    idempotentHint: true,
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "memory_commit", arguments: {} },
+    }),
+  );
+
+  expect(requests).toEqual([{ operation: "commit", stage: "execute" }]);
+  expect(writes.at(-1)).toMatchObject({
+    id: 2,
+    result: {
+      isError: false,
+      structuredContent: { operation: "commit", commitHash: "abc123" },
+    },
+  });
+  expect(
+    writes.some((message) => message.method === "elicitation/create"),
+  ).toBe(false);
+});
+
 test("scopes create and close operation IDs per MCP session without exposing them in tool input or output", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const writes: Array<Record<string, unknown>> = [];
@@ -532,10 +591,12 @@ test("filters Owner-only tools from a Worker MCP session", async () => {
       "memory_create",
       "memory_update",
       "memory_delete",
+      "memory_commit",
     ]),
   );
   expect(ownerTools).not.toContain("worker_notify_owner");
   expect(workerTools).not.toContain("sync_owner_to_source");
+  expect(workerTools).not.toContain("memory_commit");
   expect(workerTools).toContain("worker_notify_owner");
   expect(workerTools).toEqual([
     "memory_list",

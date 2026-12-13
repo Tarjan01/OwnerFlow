@@ -40,6 +40,15 @@ export interface ProjectGitMemoryControllerHost {
   ): Project | undefined;
 }
 
+function projectGitFailureMessage(error: unknown, fallback: string): string {
+  if (error instanceof GitError) {
+    if (!error.stderr.trim()) return error.message;
+    const formatted = formatGitError(error, fallback);
+    return formatted === fallback ? error.stderr.trim() : formatted;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
 export class ProjectGitMemoryController {
   private readonly memoryDocumentsByProjectId = new Map<
     string,
@@ -256,9 +265,88 @@ export class ProjectGitMemoryController {
     );
   }
 
+  async commitMemory(projectId: string): Promise<MemoryOperationResult> {
+    const project = this.host.getProject(projectId);
+    if (!project) {
+      return {
+        status: "failed",
+        operation: "commit",
+        message: "Project is no longer available",
+      };
+    }
+    if (!project.defaultBranch) {
+      return {
+        status: "failed",
+        operation: "commit",
+        message:
+          "Project default branch is not initialized; reopen the project before committing Memory",
+      };
+    }
+    if (!project.gitCommonDir) {
+      return {
+        status: "failed",
+        operation: "commit",
+        message: "Project Git metadata is unavailable; reopen the project",
+      };
+    }
+
+    const options = {
+      repoRoot: project.repoPath,
+      gitCommonDir: project.gitCommonDir,
+      defaultBranch: project.defaultBranch,
+    };
+    let commitHash: string | undefined;
+    try {
+      commitHash = await commitProjectMemoryChanges(options);
+    } catch (error) {
+      await this.refreshProjectGitStatus(projectId).catch(() => undefined);
+      return {
+        status: "failed",
+        operation: "commit",
+        message: projectGitFailureMessage(
+          error,
+          "Project Memory commit failed",
+        ),
+      };
+    }
+
+    try {
+      await this.refreshProjectGitStatus(projectId);
+    } catch (error) {
+      return {
+        status: "failed",
+        operation: "commit",
+        ...(commitHash ? { commitHash } : {}),
+        message:
+          (commitHash
+            ? "Project Memory was committed as " + commitHash
+            : "No Project Memory changes needed committing") +
+          ", but Git status refresh failed: " +
+          projectGitFailureMessage(error, "Git status refresh failed"),
+      };
+    }
+
+    return commitHash
+      ? {
+          status: "succeeded",
+          operation: "commit",
+          commitHash,
+          message:
+            "Project Memory changes committed to " +
+            project.defaultBranch +
+            " as " +
+            commitHash,
+        }
+      : {
+          status: "succeeded",
+          operation: "commit",
+          message: "No pending FlowMemory changes to commit",
+        };
+  }
+
   private async runMemoryWrite(
     projectId: string,
-    operation: Exclude<MemoryOperation, "list" | "read">,
+    operation: Exclude<MemoryOperation, "list" | "read" | "commit">,
     path: unknown,
     mutate: () => Promise<MemoryOperationResult>,
   ): Promise<MemoryOperationResult> {
@@ -302,22 +390,6 @@ export class ProjectGitMemoryController {
       return result;
     }
 
-    let memoryCommit: string | undefined;
-    try {
-      memoryCommit = await commitProjectMemoryChanges(commitOptions);
-    } catch (error) {
-      await this.refreshProjectGitStatus(projectId).catch(() => undefined);
-      return {
-        ...result,
-        status: "failed",
-        message:
-          "Project Memory " +
-          operation +
-          " was written and refreshed, but its commit failed: " +
-          formatGitError(error, "Project Memory commit failed"),
-      };
-    }
-
     try {
       await this.refreshProjectGitStatus(projectId);
     } catch (error) {
@@ -327,21 +399,11 @@ export class ProjectGitMemoryController {
         message:
           "Project Memory " +
           operation +
-          (memoryCommit ? " was committed" : " was not changed") +
-          ", but Git status refresh failed: " +
-          formatGitError(error, "Git status refresh failed"),
+          " was written, but Git status refresh failed: " +
+          projectGitFailureMessage(error, "Git status refresh failed"),
       };
     }
 
-    return memoryCommit
-      ? {
-          ...result,
-          message:
-            "Project Memory " +
-            operation +
-            " succeeded, the tree was refreshed, and the change was committed to " +
-            project.defaultBranch,
-        }
-      : result;
+    return result;
   }
 }

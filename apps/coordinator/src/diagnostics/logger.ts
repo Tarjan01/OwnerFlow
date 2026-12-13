@@ -67,6 +67,7 @@ function isDiagnosticsRecord(value: unknown): value is DiagnosticsRecord {
         "create",
         "update",
         "delete",
+        "commit",
         "sync_owner_to_source",
       ].includes(String(record.operation))) &&
     (record.actorKind === undefined ||

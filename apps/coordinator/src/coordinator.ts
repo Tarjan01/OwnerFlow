@@ -1627,6 +1627,10 @@ export class Coordinator {
               expectedMarkdown,
             ),
           ),
+        commit: (projectId) =>
+          withSourceMutation(projectId, () =>
+            this.projectGitMemoryController.commitMemory(projectId),
+          ),
       },
       createWorker: (projectId, ownerId, request, context) =>
         this.createWorker(projectId, ownerId, request, context),
