@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { realpath } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { resolve } from "node:path";
 import type {
   ActionResponseRequest,
@@ -5226,7 +5226,11 @@ export class Coordinator {
         ...(owner.worktreePath ? [owner.worktreePath] : []),
         this.temporaryDocumentStore.ownerDirectory(projectId, owner.id),
       ]);
-    return readLocalTextResource(request, [project.repoPath, ...ownerRoots]);
+    return readLocalTextResource(request, [
+      project.repoPath,
+      ...ownerRoots,
+      tmpdir(),
+    ]);
   }
 
   private projectForResourceRead(projectId: string): Project {

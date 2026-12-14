@@ -349,6 +349,26 @@ test("reads text only from the project and its active Owner roots", async () => 
     expect(confirmed.headers["content-type"]).toBe("text/markdown");
     expect(confirmed.body).toHaveLength(1_000_001);
 
+    const temporaryPath = join(externalRoot, "outside-project.md");
+    const temporaryText = "# Temporary document\n";
+    await writeFile(temporaryPath, temporaryText);
+    const temporaryResult = await server!.runtime.readProjectTextReference(
+      "project-source",
+      { path: temporaryPath },
+    );
+    expect(temporaryResult.kind).toBe("content");
+    if (temporaryResult.kind === "content") {
+      expect(temporaryResult.metadata).toEqual({
+        path: temporaryPath,
+        sizeBytes: Buffer.byteLength(temporaryText),
+        mediaType: "text/markdown",
+      });
+      expect(temporaryResult.bytes.toString("utf8")).toBe(temporaryText);
+      expect(temporaryResult.bytes.byteLength).toBe(
+        Buffer.byteLength(temporaryText),
+      );
+    }
+
     const unsupportedPath = join(ownerWorktree, "binary.txt");
     await writeFile(unsupportedPath, Buffer.from([0, 1, 2, 3]));
     expect(
@@ -356,8 +376,7 @@ test("reads text only from the project and its active Owner roots", async () => 
         .status,
     ).toBe(415);
 
-    const outsidePath = join(externalRoot, "outside.md");
-    await writeFile(outsidePath, "outside authorized roots\n");
+    const outsidePath = join(tmpdir(), "..", "outside-authorized-roots.md");
     for (const rejectedPath of [
       outsidePath,
       join(ownerWorktree, "linked.ts"),
