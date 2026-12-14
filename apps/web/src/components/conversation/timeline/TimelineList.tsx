@@ -1,6 +1,8 @@
 import { ChevronDown, ChevronRight, ChevronUp, Send } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { summarizeCommands } from "@ownerflow/shared";
 import type {
+  ActivityItem,
   AsyncChoiceQuestion,
   TimelineActionItem,
   TimelineItem,
@@ -24,7 +26,7 @@ import { isUnavailableApproval } from "../../../approvalTimeline";
 import { reportWorkerApprovalRender } from "../../../coordinator";
 import { TimelineActionCard } from "../actions/TimelineActionCard";
 import type { CommandApprovalAction, RespondAction } from "../actions/types";
-import { ActivityCard } from "./ActivityCard";
+import { ActivityCard, CommandActivityDisclosure } from "./ActivityCard";
 import { AsyncChoiceCard } from "./AsyncChoiceCard";
 import { MessageCard, type MessageAction } from "./MessageCard";
 
@@ -37,6 +39,146 @@ function ContextCompactionDivider() {
     >
       <span>Context Compacted</span>
     </div>
+  );
+}
+
+type TimelineRenderEntry =
+  | { kind: "item"; item: TimelineItem }
+  | {
+      kind: "commandGroup";
+      id: string;
+      activities: ActivityItem[];
+      trailing: boolean;
+    };
+
+function isCommandActivity(item: TimelineItem): item is ActivityItem {
+  return item.kind === "activity" && item.activityType === "command";
+}
+
+function timelineRenderEntries(
+  visibleItems: TimelineItem[],
+  sourceItems: TimelineItem[],
+): TimelineRenderEntry[] {
+  const sourceIndexes = new Map(
+    sourceItems.map((item, index) => [item.id, index]),
+  );
+  const entries: TimelineRenderEntry[] = [];
+
+  for (let index = 0; index < visibleItems.length;) {
+    const item = visibleItems[index];
+    if (!item) {
+      index += 1;
+      continue;
+    }
+    if (!isCommandActivity(item)) {
+      entries.push({ kind: "item", item });
+      index += 1;
+      continue;
+    }
+
+    const firstSourceIndex = sourceIndexes.get(item.id);
+    const activities = [item];
+    let lastSourceIndex = firstSourceIndex;
+    let nextIndex = index + 1;
+    while (nextIndex < visibleItems.length) {
+      const next = visibleItems[nextIndex];
+      const nextSourceIndex = next ? sourceIndexes.get(next.id) : undefined;
+      if (
+        !next ||
+        !isCommandActivity(next) ||
+        lastSourceIndex === undefined ||
+        nextSourceIndex !== lastSourceIndex + 1
+      ) {
+        break;
+      }
+      activities.push(next);
+      lastSourceIndex = nextSourceIndex;
+      nextIndex += 1;
+    }
+
+    let sourceRunEnd = firstSourceIndex;
+    if (sourceRunEnd !== undefined) {
+      while (
+        sourceRunEnd + 1 < sourceItems.length &&
+        isCommandActivity(sourceItems[sourceRunEnd + 1]!)
+      ) {
+        sourceRunEnd += 1;
+      }
+    }
+    entries.push({
+      kind: "commandGroup",
+      id: "command-group-" + item.id,
+      activities,
+      trailing:
+        sourceRunEnd !== undefined && sourceRunEnd === sourceItems.length - 1,
+    });
+    index = nextIndex;
+  }
+
+  return entries;
+}
+
+function TimelineCommandGroup({
+  activities,
+  trailing,
+  formatPath,
+}: {
+  activities: ActivityItem[];
+  trailing: boolean;
+  formatPath?: FormatPath;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const title = trailing ? "Running commands" : "Ran commands";
+  const commandCounts = summarizeCommands(
+    activities.map((activity) => activity.body ?? ""),
+  );
+  const countLabel = commandCounts
+    .map(({ name, count }) => name + "*" + count)
+    .join(", ");
+
+  return (
+    <article className="timeline-card timeline-card--activity timeline-command-group">
+      <button
+        type="button"
+        className="timeline-command-group__toggle"
+        aria-label={title + (countLabel ? ": " + countLabel : "")}
+        aria-expanded={expanded}
+        aria-controls={detailsId}
+        onClick={() => setExpanded((current) => !current)}
+      >
+        <span className="timeline-command-group__title">{title}</span>
+        {commandCounts.length > 0 ? (
+          <code className="timeline-command-group__counts">
+            {commandCounts.map(({ name, count }) => (
+              <span key={name} className="timeline-command-group__count">
+                {name}*{count}
+              </span>
+            ))}
+          </code>
+        ) : null}
+        {expanded ? (
+          <ChevronDown size={16} aria-hidden="true" />
+        ) : (
+          <ChevronRight size={16} aria-hidden="true" />
+        )}
+      </button>
+      <div
+        id={detailsId}
+        className="timeline-command-group__commands"
+        hidden={!expanded}
+      >
+        {expanded
+          ? activities.map((activity) => (
+              <CommandActivityDisclosure
+                key={activity.id}
+                activity={activity}
+                formatPath={formatPath}
+              />
+            ))
+          : null}
+      </div>
+    </article>
   );
 }
 
@@ -516,6 +658,28 @@ export function TimelineList({
     );
   };
 
+  const renderTimelineItem = (item: TimelineItem) => (
+    <TimelineItemView
+      key={item.id}
+      item={item}
+      onRespondAction={onRespondAction}
+      onRetryQueuedMessage={onRetryQueuedMessage}
+      onRemoveQueuedMessage={onRemoveQueuedMessage}
+      sendActionsDisabled={sendActionsDisabled}
+      showWorkingIndicator={showWorkingIndicator}
+      activeTurnId={activeTurnId}
+      asyncChoiceStates={asyncChoiceStates}
+      onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+      onSubmitAsyncChoice={onSubmitAsyncChoice}
+      onRevertMessage={onRevertMessage}
+      onOpenImageReference={onOpenImageReference}
+      onOpenDocumentReference={onOpenDocumentReference}
+      onOpenMermaidDiagram={onOpenMermaidDiagram}
+      formatPath={formatPath}
+    />
+  );
+  const renderEntries = timelineRenderEntries(visibleItems, items);
+
   return (
     <>
       <div
@@ -612,26 +776,18 @@ export function TimelineList({
             formatPath={formatPath}
           />
         ))}
-        {visibleItems.map((item) => (
-          <TimelineItemView
-            key={item.id}
-            item={item}
-            onRespondAction={onRespondAction}
-            onRetryQueuedMessage={onRetryQueuedMessage}
-            onRemoveQueuedMessage={onRemoveQueuedMessage}
-            sendActionsDisabled={sendActionsDisabled}
-            showWorkingIndicator={showWorkingIndicator}
-            activeTurnId={activeTurnId}
-            asyncChoiceStates={asyncChoiceStates}
-            onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
-            onSubmitAsyncChoice={onSubmitAsyncChoice}
-            onRevertMessage={onRevertMessage}
-            onOpenImageReference={onOpenImageReference}
-            onOpenDocumentReference={onOpenDocumentReference}
-            onOpenMermaidDiagram={onOpenMermaidDiagram}
-            formatPath={formatPath}
-          />
-        ))}
+        {renderEntries.map((entry) =>
+          entry.kind === "commandGroup" ? (
+            <TimelineCommandGroup
+              key={entry.id}
+              activities={entry.activities}
+              trailing={entry.trailing}
+              formatPath={formatPath}
+            />
+          ) : (
+            renderTimelineItem(entry.item)
+          ),
+        )}
         {queuedItems.length > 0 ? (
           <section
             className="auxiliary-section timeline-list__queue"

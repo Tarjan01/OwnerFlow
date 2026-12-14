@@ -426,6 +426,56 @@ function ActivityDetails({
   );
 }
 
+export function CommandActivityDisclosure({
+  activity,
+  formatPath,
+}: {
+  activity: ActivityItem;
+  formatPath?: FormatPath;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const command = displayCommand(activity.body);
+
+  useEffect(() => {
+    setExpanded(false);
+  }, [activity.id]);
+
+  return (
+    <div className="timeline-command-group__command-item">
+      <button
+        type="button"
+        className="timeline-command-group__command"
+        aria-label={command || "Command " + activity.id}
+        aria-expanded={expanded}
+        aria-controls={detailsId}
+        onClick={() => setExpanded((current) => !current)}
+      >
+        <code title={command}>{command}</code>
+        {expanded ? (
+          <ChevronDown size={16} aria-hidden="true" />
+        ) : (
+          <ChevronRight size={16} aria-hidden="true" />
+        )}
+      </button>
+      <div
+        id={detailsId}
+        className="timeline-command-group__command-details"
+        hidden={!expanded}
+      >
+        {expanded ? (
+          <>
+            <pre className="timeline-activity-bubble__full-command">
+              {command}
+            </pre>
+            <ActivityDetails activity={activity} formatPath={formatPath} />
+          </>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 function ExpandableActivityCard({
   activity,
   formatPath,

@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { ActivityItem } from "../../../domain";
-import { ActivityCard } from "./ActivityCard";
+import { ActivityCard, CommandActivityDisclosure } from "./ActivityCard";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -1046,6 +1046,37 @@ describe("ActivityCard expandable activities", () => {
     await user.keyboard("{Enter}");
     expect(control).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("@@ patch @@")).not.toBeInTheDocument();
+  });
+});
+
+describe("CommandActivityDisclosure", () => {
+  test("opens command details with keyboard input", async () => {
+    const user = userEvent.setup();
+    render(
+      <CommandActivityDisclosure
+        activity={commandActivity({
+          body: "pnpm test",
+          detail: "PASS src/App.test.tsx",
+          cwd: "/work/project",
+          exitCode: 0,
+        })}
+      />,
+    );
+
+    const control = screen.getByRole("button", { name: "pnpm test" });
+    expect(control).toHaveAttribute("aria-expanded", "false");
+    control.focus();
+    await user.keyboard("{Enter}");
+
+    expect(control).toHaveAttribute("aria-expanded", "true");
+    expect(
+      document.querySelector(".timeline-activity-bubble__full-command"),
+    ).toHaveTextContent("pnpm test");
+    expect(screen.getByText("PASS src/App.test.tsx")).toBeInTheDocument();
+    expect(screen.getByText("/work/project")).toBeInTheDocument();
+    expect(
+      screen.getByText("0", { selector: ".timeline-card__meta-value" }),
+    ).toBeInTheDocument();
   });
 });
 

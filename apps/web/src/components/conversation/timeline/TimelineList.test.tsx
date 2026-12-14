@@ -61,6 +61,25 @@ function fileChangeApproval(
   };
 }
 
+function commandActivity(
+  id: string,
+  body: string,
+  overrides: Partial<ActivityItem> = {},
+): ActivityItem {
+  return {
+    kind: "activity",
+    id,
+    activityType: "command",
+    title: "Ran command",
+    body,
+    detail: "Command output for " + id,
+    cwd: "/workspace/project",
+    exitCode: 0,
+    status: "completed",
+    ...overrides,
+  };
+}
+
 describe("TimelineList pagination", () => {
   test("does not show an async choice when there is no active turn identity", () => {
     const message: Message = {
@@ -498,7 +517,7 @@ describe("TimelineList pagination", () => {
           }),
         ).toHaveLength(1);
         expect(
-          screen.getByRole("article", { name: "Ran command" }),
+          screen.getByRole("button", { name: "Ran commands: pnpm*1" }),
         ).toBeInTheDocument();
       } else {
         expect(
@@ -969,5 +988,126 @@ describe("TimelineList pagination", () => {
     expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith();
     finishSteer();
     await waitFor(() => expect(button).toBeEnabled());
+  });
+});
+
+describe("TimelineList command groups", () => {
+  test("groups only consecutive commands and counts normalized names", () => {
+    const message = messages(1)[0]!;
+    const event = {
+      ...message,
+      id: "event-1",
+      kind: "event" as const,
+      body: "Timeline event 0",
+    };
+    const mcp: ActivityItem = {
+      kind: "activity",
+      id: "mcp-1",
+      activityType: "mcpTool",
+      title: "MCP tool",
+      body: "worker_read",
+    };
+    render(
+      <TimelineList
+        items={[
+          commandActivity("sed-1", "/usr/bin/sed -n '1,2p' file"),
+          commandActivity("sed-2", "./tools/sed -n '3,4p' file"),
+          commandActivity("rg-1", "rg pattern"),
+          mcp,
+          commandActivity("grep-1", "grep another-pattern"),
+          message,
+          commandActivity("cat-1", "cat file"),
+          event,
+          commandActivity("awk-1", "awk '{print $1}' file"),
+          commandApproval(),
+          commandActivity("python-1", "python3 script.py"),
+        ]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    const firstGroup = screen.getByRole("button", {
+      name: "Ran commands: sed*2, rg*1",
+    });
+    expect(firstGroup).toBeInTheDocument();
+    expect(
+      Array.from(
+        firstGroup.querySelectorAll(".timeline-command-group__counts > span"),
+        (line) => line.textContent,
+      ),
+    ).toEqual(["sed*2", "rg*1"]);
+    for (const count of ["grep*1", "cat*1", "awk*1"]) {
+      expect(
+        screen.getByRole("button", { name: "Ran commands: " + count }),
+      ).toBeInTheDocument();
+    }
+    expect(
+      screen.getByRole("button", { name: "Running commands: python3*1" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("worker_read")).toBeInTheDocument();
+    expect(screen.getByText("Timeline message 0")).toBeInTheDocument();
+    expect(screen.getByText("Command execution approval")).toBeInTheDocument();
+  });
+
+  test("a trailing group stays Running until a later non-command closes it", () => {
+    const command = commandActivity("command-1", "sed -n '1p' file");
+    const { rerender } = render(
+      <TimelineList items={[command]} onRespondAction={async () => {}} />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "Running commands: sed*1" }),
+    ).toBeInTheDocument();
+    rerender(
+      <TimelineList
+        items={[command, messages(1)[0]!]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    expect(
+      screen.getByRole("button", { name: "Ran commands: sed*1" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Running commands: sed*1" }),
+    ).not.toBeInTheDocument();
+  });
+
+  test("outer and nested command disclosures toggle independently", async () => {
+    const user = userEvent.setup();
+    render(
+      <TimelineList
+        items={[
+          commandActivity("command-1", "pnpm test", {
+            detail: "PASS src/App.test.tsx",
+            cwd: "/work/project",
+            exitCode: 0,
+          }),
+        ]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    const group = screen.getByRole("button", {
+      name: "Running commands: pnpm*1",
+    });
+    group.focus();
+    await user.keyboard("{Enter}");
+    const command = screen.getByRole("button", { name: "pnpm test" });
+    expect(group).toHaveAttribute("aria-expanded", "true");
+    await user.click(command);
+
+    expect(command).toHaveAttribute("aria-expanded", "true");
+    expect(group).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("PASS src/App.test.tsx")).toBeInTheDocument();
+    expect(screen.getByText("/work/project")).toBeInTheDocument();
+    expect(
+      screen.getByText("0", { selector: ".timeline-card__meta-value" }),
+    ).toBeInTheDocument();
+
+    command.focus();
+    await user.keyboard("{Enter}");
+    expect(command).toHaveAttribute("aria-expanded", "false");
+    expect(group).toHaveAttribute("aria-expanded", "true");
   });
 });

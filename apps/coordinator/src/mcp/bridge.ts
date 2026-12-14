@@ -18,7 +18,11 @@ import type {
   WorkerPreset,
   WorkerPresetSummary,
 } from "@ownerflow/shared";
-import { OWNER_MCP_TOOL_NAMES, WORKER_MCP_TOOL_NAMES } from "@ownerflow/shared";
+import {
+  OWNER_MCP_TOOL_NAMES,
+  summarizeCommands,
+  WORKER_MCP_TOOL_NAMES,
+} from "@ownerflow/shared";
 import {
   formatAppServerError,
   redactAppServerErrorText,
@@ -28,7 +32,7 @@ import {
   ArtifactReferenceCollisionError,
 } from "../artifacts/store";
 import { getMcpServerLaunchSpec, MCP_SERVER_NAME } from "../mcpServer";
-import type { MemoryOperationResult } from "../memory/store";
+import type { MemoryOperationResult, MemoryReadOptions } from "../memory/store";
 import type { CoordinatorLogRecord } from "../diagnostics/logger";
 import type { ProjectOperationHandle } from "../project/lifecycle";
 import {
@@ -107,7 +111,11 @@ export interface McpBridgeControllerHost {
 
   memory: {
     list(projectId: string): Promise<MemoryOperationResult>;
-    read(projectId: string, path: unknown): Promise<MemoryOperationResult>;
+    read(
+      projectId: string,
+      path: unknown,
+      options?: MemoryReadOptions,
+    ): Promise<MemoryOperationResult>;
     create(
       projectId: string,
       path: unknown,
@@ -297,20 +305,6 @@ interface WorkerOutput {
   text: string;
 }
 
-function commandName(command: string): string | undefined {
-  // Count the leading executable of each Codex command, never its arguments.
-  const script = command
-    .trim()
-    .replace(/^(?:\S+\/)?(?:ba|z)?sh\s+-l?c\s+/, "")
-    .replace(/^(['"])([\s\S]*)\1$/, "$2")
-    .trim();
-  const executable = script
-    .replace(/^(?:[A-Za-z_]\w*=\S*\s+)+/, "")
-    .split(/[\s;&|]+/, 1)[0];
-  if (!executable || executable.includes("=")) return undefined;
-  return executable.split(/[\\/]/).at(-1);
-}
-
 function readWorkerHistory(
   workerId: string,
   response: unknown,
@@ -328,7 +322,7 @@ function readWorkerHistory(
   }
   const messages: WorkerReadMessage[] = [];
   const editedFiles = new Set<string>();
-  const commands = new Map<string, number>();
+  const commands: string[] = [];
   let latest: WorkerOutput | undefined;
   let latestIndex = -1;
   const reports = new Map<string, number>();
@@ -405,8 +399,7 @@ function readWorkerHistory(
         item.type === "commandExecution" &&
         item.status !== "declined"
       ) {
-        const name = commandName(getString(item.command) ?? "");
-        if (name) commands.set(name, (commands.get(name) ?? 0) + 1);
+        commands.push(getString(item.command) ?? "");
       }
     }
     // A terminal report can arrive after thread/read returned a running turn.
@@ -1170,10 +1163,7 @@ export class McpBridgeController {
                   this.host.getProject(project.id),
                 ),
                 editedFiles: [...history.editedFiles],
-                commands: Array.from(history.commands, ([name, count]) => ({
-                  name,
-                  count,
-                })),
+                commands: summarizeCommands(history.commands),
               },
             };
         const read = binding.lastWorkerReads.get(worker.id) ?? {};
@@ -1371,7 +1361,11 @@ export class McpBridgeController {
       return this.host.memory.list(projectId);
     }
     if (operation === "read" && stage === "execute") {
-      return this.host.memory.read(projectId, path);
+      return this.host.memory.read(projectId, path, {
+        ...(body.startLine !== undefined ? { startLine: body.startLine } : {}),
+        ...(body.lineCount !== undefined ? { lineCount: body.lineCount } : {}),
+        ...(body.full !== undefined ? { full: body.full } : {}),
+      });
     }
     if (operation === "create" && stage === "execute") {
       return this.host.memory.create(projectId, path, markdown);

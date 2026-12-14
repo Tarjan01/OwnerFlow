@@ -223,31 +223,33 @@ export function MarkdownContent({
   }
 
   return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
-      rehypePlugins={trackSourceLines ? [addSourceLines] : undefined}
-      components={components}
-      urlTransform={(url, key, node) => {
-        if (
-          onOpenImageReference &&
-          /^file:/i.test(url) &&
-          ((key === "src" && node.tagName === "img") ||
-            (key === "href" && node.tagName === "a" && isLocalImageLink(url)))
-        ) {
-          return url;
-        }
-        if (
-          onOpenDocumentReference &&
-          key === "href" &&
-          node.tagName === "a" &&
-          projectDocumentReference(url)
-        ) {
-          return url;
-        }
-        return defaultUrlTransform(url);
-      }}
-    >
-      {children}
-    </ReactMarkdown>
+    <div className="markdown-content">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        rehypePlugins={trackSourceLines ? [addSourceLines] : undefined}
+        components={components}
+        urlTransform={(url, key, node) => {
+          if (
+            onOpenImageReference &&
+            /^file:/i.test(url) &&
+            ((key === "src" && node.tagName === "img") ||
+              (key === "href" && node.tagName === "a" && isLocalImageLink(url)))
+          ) {
+            return url;
+          }
+          if (
+            onOpenDocumentReference &&
+            key === "href" &&
+            node.tagName === "a" &&
+            projectDocumentReference(url)
+          ) {
+            return url;
+          }
+          return defaultUrlTransform(url);
+        }}
+      >
+        {children}
+      </ReactMarkdown>
+    </div>
   );
 }

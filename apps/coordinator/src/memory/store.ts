@@ -20,10 +20,11 @@ import {
   resolve,
   sep,
 } from "node:path";
-import type {
-  MemoryDocument,
-  MemoryNode,
-  ProjectMemoryDocumentResponse,
+import {
+  MEMORY_READ_MAX_LINES,
+  type MemoryDocument,
+  type MemoryNode,
+  type ProjectMemoryDocumentResponse,
 } from "@ownerflow/shared";
 
 const FLOW_MEMORY_DIRECTORY = "FlowMemory";
@@ -49,8 +50,20 @@ export interface MemoryOperationResult {
   message: string;
   commitHash?: string;
   markdown?: string;
+  startLine?: number;
+  lineCount?: number;
+  totalLines?: number;
+  totalBytes?: number;
+  nextStartLine?: number;
+  truncated?: boolean;
   currentMarkdown?: string;
   documents?: Array<MemoryListEntry>;
+}
+
+export interface MemoryReadOptions {
+  startLine?: unknown;
+  lineCount?: unknown;
+  full?: unknown;
 }
 
 export interface MemoryDocumentSource {
@@ -522,6 +535,49 @@ function operationResult(
   };
 }
 
+function validateMemoryReadOptions(options: MemoryReadOptions = {}): {
+  full: boolean;
+  startLine?: number;
+  lineCount?: number;
+} {
+  const { startLine, lineCount, full } = options;
+  if (full !== undefined && typeof full !== "boolean") {
+    throw new Error("full must be a boolean");
+  }
+  if (full === true && (startLine !== undefined || lineCount !== undefined)) {
+    throw new Error("full cannot be combined with startLine or lineCount");
+  }
+  if ((startLine === undefined) !== (lineCount === undefined)) {
+    throw new Error("startLine and lineCount must be provided together");
+  }
+  if (startLine === undefined && lineCount === undefined) {
+    return { full: full === true };
+  }
+  if (
+    typeof startLine !== "number" ||
+    !Number.isInteger(startLine) ||
+    startLine < 1 ||
+    typeof lineCount !== "number" ||
+    !Number.isInteger(lineCount) ||
+    lineCount < 1
+  ) {
+    throw new Error("startLine and lineCount must be positive integers");
+  }
+  if (lineCount > MEMORY_READ_MAX_LINES) {
+    throw new Error("lineCount must be at most " + MEMORY_READ_MAX_LINES);
+  }
+  return { full: false, startLine, lineCount };
+}
+
+function memoryLineStarts(markdown: string): number[] {
+  if (markdown.length === 0) return [];
+  const starts = [0];
+  for (let index = 0; index < markdown.length - 1; index += 1) {
+    if (markdown[index] === "\n") starts.push(index + 1);
+  }
+  return starts;
+}
+
 export class ProjectMemoryOperations {
   private queueTail: Promise<void> = Promise.resolve();
 
@@ -542,9 +598,13 @@ export class ProjectMemoryOperations {
     );
   }
 
-  async read(path: unknown): Promise<MemoryOperationResult> {
+  async read(
+    path: unknown,
+    options?: MemoryReadOptions,
+  ): Promise<MemoryOperationResult> {
     let resolved: ResolvedMemoryPath;
     try {
+      const readOptions = validateMemoryReadOptions(options);
       resolved = await resolveMemoryToolPath(this.repoRoot, path, "read");
       if (!resolved.exists) {
         return operationResult(
@@ -555,12 +615,38 @@ export class ProjectMemoryOperations {
         );
       }
       const markdown = await readFile(resolved.absolutePath, "utf8");
+      const lineStarts = memoryLineStarts(markdown);
+      const totalLines = lineStarts.length;
+      const startLine = readOptions.full ? 1 : (readOptions.startLine ?? 1);
+      const requestedLineCount = readOptions.full
+        ? totalLines
+        : (readOptions.lineCount ?? MEMORY_READ_MAX_LINES);
+      if (startLine > totalLines && !(totalLines === 0 && startLine === 1)) {
+        throw new Error("startLine is beyond the document");
+      }
+      const startIndex = startLine - 1;
+      const endIndex = Math.min(startIndex + requestedLineCount, totalLines);
+      const startOffset = lineStarts[startIndex] ?? markdown.length;
+      const endOffset = lineStarts[endIndex] ?? markdown.length;
+      const returnedMarkdown = markdown.slice(startOffset, endOffset);
+      const returnedLineCount = endIndex - startIndex;
+      const truncated = startIndex > 0 || endIndex < totalLines;
       return operationResult(
         "read",
         "succeeded",
         "Project Memory document read",
         resolved.relativePath,
-        { markdown },
+        {
+          markdown: returnedMarkdown,
+          startLine,
+          lineCount: returnedLineCount,
+          totalLines,
+          totalBytes: Buffer.byteLength(markdown, "utf8"),
+          ...(endIndex < totalLines
+            ? { nextStartLine: startLine + returnedLineCount }
+            : {}),
+          truncated,
+        },
       );
     } catch (error) {
       return operationResult(

@@ -1858,6 +1858,31 @@ p {
   margin: 0;
 }
 
+.message__markdown > .markdown-content {
+  display: contents;
+}
+
+.message__markdown > .markdown-content > * {
+  margin: 0;
+}
+
+.markdown-content :not(pre) > code {
+  padding: 0.1em 0.3em;
+  border-radius: 3px;
+  background: var(--surface-strong);
+}
+
+.markdown-content table {
+  border-collapse: collapse;
+  border: 1px solid var(--border);
+}
+
+.markdown-content th,
+.markdown-content td {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+}
+
 .message__image-reference {
   display: inline-flex;
   width: fit-content;
@@ -3445,6 +3470,12 @@ p {
   color: var(--accent);
   cursor: pointer;
   font-size: 0.75rem;
+}
+
+.message__queue-actions .text-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .approval-rules-editor {

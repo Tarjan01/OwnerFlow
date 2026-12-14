@@ -80,6 +80,8 @@ export interface MemoryToolStringProperty {
   description?: string;
   enum?: Array<string>;
   enumTitles?: Array<string>;
+  default?: string | number | boolean;
+  maximum?: number;
   minimum?: number;
   multipleOf?: number;
 }
@@ -101,13 +103,18 @@ export interface McpToolInputSchema {
 const stringProperty = (): MemoryToolStringProperty => ({ type: "string" });
 const booleanProperty = (): MemoryToolStringProperty => ({ type: "boolean" });
 const numberProperty = (
-  constraints: Pick<MemoryToolStringProperty, "minimum" | "multipleOf"> = {},
+  constraints: Pick<
+    MemoryToolStringProperty,
+    "maximum" | "minimum" | "multipleOf"
+  > = {},
 ): MemoryToolStringProperty => ({ type: "number", ...constraints });
 
 const positiveIntegerProperty = (): MemoryToolStringProperty =>
   numberProperty({ minimum: 1, multipleOf: 1 });
 
 export const WORKER_PRESET_INHERIT_OWNER = "inherit-owner" as const;
+
+export const MEMORY_READ_MAX_LINES = 100;
 
 export const MEMORY_TOOL_SCHEMAS: Record<
   MemoryToolName,
@@ -122,6 +129,28 @@ export const MEMORY_TOOL_SCHEMAS: Record<
     type: "object",
     properties: {
       path: stringProperty(),
+      startLine: {
+        ...positiveIntegerProperty(),
+        default: 1,
+        description:
+          "Optional 1-based range start. Provide with lineCount; the default preview starts at line 1.",
+      },
+      lineCount: {
+        ...numberProperty({
+          minimum: 1,
+          maximum: MEMORY_READ_MAX_LINES,
+          multipleOf: 1,
+        }),
+        default: MEMORY_READ_MAX_LINES,
+        description:
+          "Optional range size, from 1 to 100 lines. The default preview returns at most 100 lines.",
+      },
+      full: {
+        ...booleanProperty(),
+        default: false,
+        description:
+          "Read the exact complete document. Cannot be combined with startLine or lineCount.",
+      },
     },
     required: ["path"],
     additionalProperties: false,

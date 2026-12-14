@@ -46,6 +46,10 @@ test("lists and reads source Project Memory, including read-only AGENTS.md", asy
   await expect(operations.read("AGENTS.md")).resolves.toMatchObject({
     status: "succeeded",
     markdown: "# Guidance\n",
+    startLine: 1,
+    lineCount: 1,
+    totalLines: 1,
+    truncated: false,
   });
   await expect(
     operations.read("FlowMemory/nested/note.md"),
@@ -53,6 +57,100 @@ test("lists and reads source Project Memory, including read-only AGENTS.md", asy
     status: "succeeded",
     markdown: "# Note\nold\n",
   });
+});
+
+test("bounds default reads and returns metadata for progressive line ranges", async () => {
+  const root = await createRoot();
+  const operations = new ProjectMemoryOperations(root, async () => {});
+  const markdown =
+    Array.from({ length: 205 }, (_, index) => "行 " + (index + 1)).join("\n") +
+    "\n";
+  await writeFile(join(root, "FlowMemory", "long.md"), markdown);
+
+  const preview = await operations.read("FlowMemory/long.md");
+  expect(preview).toMatchObject({
+    status: "succeeded",
+    markdown:
+      Array.from({ length: 100 }, (_, index) => "行 " + (index + 1)).join(
+        "\n",
+      ) + "\n",
+    startLine: 1,
+    lineCount: 100,
+    totalLines: 205,
+    totalBytes: Buffer.byteLength(markdown, "utf8"),
+    nextStartLine: 101,
+    truncated: true,
+  });
+  expect(preview.markdown).not.toBe(markdown);
+
+  await expect(
+    operations.read("FlowMemory/long.md", { startLine: 101, lineCount: 100 }),
+  ).resolves.toMatchObject({
+    markdown:
+      Array.from({ length: 100 }, (_, index) => "行 " + (index + 101)).join(
+        "\n",
+      ) + "\n",
+    startLine: 101,
+    lineCount: 100,
+    totalLines: 205,
+    totalBytes: Buffer.byteLength(markdown, "utf8"),
+    nextStartLine: 201,
+    truncated: true,
+  });
+  await expect(
+    operations.read("FlowMemory/long.md", { startLine: 201, lineCount: 100 }),
+  ).resolves.toMatchObject({
+    markdown: "行 201\n行 202\n行 203\n行 204\n行 205\n",
+    startLine: 201,
+    lineCount: 5,
+    totalLines: 205,
+    truncated: true,
+  });
+
+  await expect(
+    operations.read("FlowMemory/long.md", { full: true }),
+  ).resolves.toMatchObject({
+    markdown,
+    startLine: 1,
+    lineCount: 205,
+    totalLines: 205,
+    totalBytes: Buffer.byteLength(markdown, "utf8"),
+    truncated: false,
+  });
+});
+
+test("validates line ranges and keeps memory updates exact-content guarded", async () => {
+  const root = await createRoot();
+  const operations = new ProjectMemoryOperations(root, async () => {});
+  const markdown =
+    Array.from({ length: 101 }, (_, index) => "line " + (index + 1)).join(
+      "\n",
+    ) + "\n";
+  const path = "FlowMemory/long.md";
+  await writeFile(join(root, path), markdown);
+
+  for (const options of [
+    { full: true, startLine: 1, lineCount: 1 },
+    { startLine: 1 },
+    { lineCount: 1 },
+    { startLine: 0, lineCount: 1 },
+    { startLine: 1, lineCount: 101 },
+    { startLine: 102, lineCount: 1 },
+    { full: "yes" },
+  ]) {
+    await expect(operations.read(path, options)).resolves.toMatchObject({
+      status: "failed",
+      operation: "read",
+    });
+  }
+
+  const preview = await operations.read(path);
+  await expect(
+    operations.update(path, preview.markdown, "# Replacement\n"),
+  ).resolves.toMatchObject({ status: "conflict", currentMarkdown: markdown });
+  await expect(
+    operations.update(path, markdown, "# Replacement\n"),
+  ).resolves.toMatchObject({ status: "succeeded" });
 });
 
 test("creates without overwriting and updates only with exact expected text", async () => {

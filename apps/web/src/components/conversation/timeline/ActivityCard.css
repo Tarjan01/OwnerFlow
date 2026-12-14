@@ -57,3 +57,97 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
+.timeline-command-group {
+  padding: 0;
+  overflow: hidden;
+}
+
+.timeline-command-group__toggle,
+.timeline-command-group__command {
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.timeline-command-group__toggle {
+  min-height: 44px;
+  padding: 10px 12px;
+}
+
+.timeline-command-group__toggle:focus-visible,
+.timeline-command-group__command:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.timeline-command-group__title {
+  flex: none;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.timeline-command-group__command code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.timeline-command-group__counts {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.timeline-command-group__count {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.timeline-command-group__toggle > svg,
+.timeline-command-group__command > svg {
+  flex: none;
+}
+
+.timeline-command-group__commands:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 12px 12px;
+}
+
+.timeline-command-group__command-item {
+  min-width: 0;
+}
+
+.timeline-command-group__command {
+  min-height: 36px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-muted);
+}
+
+.timeline-command-group__command code {
+  flex: 1 1 auto;
+}
+
+.timeline-command-group__command-details:not([hidden]) {
+  padding: 0 8px 8px;
+}

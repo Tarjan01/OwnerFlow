@@ -178,6 +178,15 @@ function validateArguments(
       );
     }
     if (
+      property.maximum !== undefined &&
+      args[key] !== undefined &&
+      (args[key] as number) > property.maximum
+    ) {
+      throw new Error(
+        name + " argument " + key + " must be at most " + property.maximum,
+      );
+    }
+    if (
       property.multipleOf !== undefined &&
       args[key] !== undefined &&
       (args[key] as number) % property.multipleOf !== 0
@@ -372,6 +381,13 @@ export class McpServerSession {
       stage: "execute",
       ...(path ? { path } : {}),
       ...(typeof args.markdown === "string" ? { markdown: args.markdown } : {}),
+      ...(typeof args.startLine === "number"
+        ? { startLine: args.startLine }
+        : {}),
+      ...(typeof args.lineCount === "number"
+        ? { lineCount: args.lineCount }
+        : {}),
+      ...(typeof args.full === "boolean" ? { full: args.full } : {}),
       ...(typeof args.expectedMarkdown === "string"
         ? { expectedMarkdown: args.expectedMarkdown }
         : {}),

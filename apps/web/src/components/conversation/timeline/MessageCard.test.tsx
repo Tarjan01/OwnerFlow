@@ -31,7 +31,12 @@ describe("MessageCard Markdown source", () => {
       render(<MessageCard message={message} />);
 
       expect(screen.getByRole("heading", { name: "Summary" })).toBeVisible();
-      await user.click(screen.getByRole("button", { name: "View Markdown" }));
+      const viewMarkdown = screen.getByRole("button", {
+        name: "View Markdown",
+      });
+      expect(viewMarkdown).toHaveClass("text-button");
+      expect(viewMarkdown.parentElement).toHaveClass("message__queue-actions");
+      await user.click(viewMarkdown);
 
       const source = screen.getByRole("textbox", {
         name: authorLabel + " Markdown source",
@@ -94,9 +99,14 @@ describe("MessageCard Markdown source", () => {
       selectionEnd,
     );
 
-    await user.click(
-      screen.getByRole("button", { name: "Show rendered message" }),
+    const showRenderedMessage = screen.getByRole("button", {
+      name: "Show rendered message",
+    });
+    expect(showRenderedMessage).toHaveClass("text-button");
+    expect(showRenderedMessage.parentElement).toHaveClass(
+      "message__queue-actions",
     );
+    await user.click(showRenderedMessage);
     expect(
       screen.queryByRole("textbox", { name: "Owner Markdown source" }),
     ).not.toBeInTheDocument();
@@ -167,6 +177,8 @@ test("keeps the uncertain retry warning consistent in its label, title, and visi
   const retry = screen.getByRole("button", { name: retryLabel });
   expect(retry).toHaveAttribute("title", retryLabel);
   expect(retry.querySelector("span")).toHaveTextContent(retryLabel);
+  expect(retry).toHaveClass("icon-button", "message__queue-action");
+  expect(retry).not.toHaveClass("text-button");
 });
 
 describe("MessageCard conversation revert", () => {
@@ -181,7 +193,10 @@ describe("MessageCard conversation revert", () => {
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const editButton = screen.getByRole("button", { name: "Edit" });
+    expect(editButton).toHaveClass("text-button");
+    expect(editButton.parentElement).toHaveClass("message__queue-actions");
+    await user.click(editButton);
     const dialog = screen.getByRole("dialog", {
       name: "Edit conversation message",
     });

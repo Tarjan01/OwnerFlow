@@ -1637,7 +1637,8 @@ export class Coordinator {
         ),
       memory: {
         list: (projectId) => memoryOperations(projectId).list(),
-        read: (projectId, path) => memoryOperations(projectId).read(path),
+        read: (projectId, path, options) =>
+          memoryOperations(projectId).read(path, options),
         create: (projectId, path, markdown) =>
           withSourceMutation(projectId, () =>
             this.projectGitMemoryController.createMemory(

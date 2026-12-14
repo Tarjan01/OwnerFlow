@@ -690,6 +690,11 @@ describe("McpBridgeController", () => {
               },
               {
                 type: "commandExecution",
+                status: "failed",
+                command: "/usr/bin/sed failure",
+              },
+              {
+                type: "commandExecution",
                 command: "/usr/bin/ls -la",
                 aggregatedOutput: "private command output",
               },
@@ -746,6 +751,7 @@ describe("McpBridgeController", () => {
         message: finalMessage,
         editedFiles: ["@/123.md", "src/new.ts", "src/old.ts"],
         commands: [
+          { name: "sed", count: 1 },
           { name: "ls", count: 2 },
           { name: "rm", count: 1 },
           { name: "python3", count: 1 },
@@ -2230,6 +2236,44 @@ describe("McpBridgeController", () => {
     await expect(
       controller.handleBridgeRequest(token, { operation: "commit" }),
     ).rejects.toBeInstanceOf(McpUnauthorizedError);
+  });
+
+  test("keeps range reads available to authorized Worker bindings", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const readResult = {
+      status: "succeeded" as const,
+      operation: "read" as const,
+      path: "FlowMemory/notes.md",
+      message: "Project Memory document read",
+      markdown: "line 101\n",
+      startLine: 101,
+      lineCount: 1,
+      totalLines: 101,
+      totalBytes: 900,
+      truncated: true,
+    };
+    host.memory.read = vi.fn(async () => readResult);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerWorkerToken(controller);
+
+    expect(WORKER_MCP_TOOL_NAMES).toContain("memory_read");
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "read",
+        path: "FlowMemory/notes.md",
+        startLine: 101,
+        lineCount: 1,
+      }),
+    ).resolves.toEqual(readResult);
+    expect(host.memory.read).toHaveBeenCalledWith(
+      project.id,
+      "FlowMemory/notes.md",
+      { startLine: 101, lineCount: 1 },
+    );
   });
 
   test("routes explicit Memory commit through the Owner binding", async () => {

@@ -84,6 +84,12 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Keep the first Mermaid release focused on conversation flowcharts | Validate a basic flowchart and a syntax error in Chromium                                   | Large graphs, other diagram types, and mobile layout have limited coverage | Add representative browser cases as these workflows are used                       |
 | Reuse the workspace file access boundary for cited documents      | Read from the project checkout, live Owner worktrees, and their managed temporary documents | Citations to files outside these roots show a preview error                | Define explicit access for additional locations when a supported workflow needs it |
 
+## Project Memory reads
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Keep progressive Project Memory reads aligned with sed-style line ranges | Limit each default preview and range to 100 lines while preserving complete line text | A single very long line can exceed the intended context budget | Measure oversized lines and define byte-offset continuation if they become a practical issue |
+
 ## Path display
 
 | Cause                                                  | Compromise                                                    | Risk                                            | Optimization guide                                               |
@@ -107,6 +113,7 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Cause | Compromise | Risk | Optimization guide |
 | --- | --- | --- | --- |
 | Keep long-conversation input responsiveness focused on isolating Composer updates | Verify render isolation and live paging behavior in Web tests; defer browser performance recording | Keystroke-to-paint latency with long live timelines remains unmeasured | Profile Chromium typing with long live conversations and record keystroke-to-paint latency and MessageCard commits |
+| Keep command grouping within existing page-sized timeline rendering | Group the visible page slice while using full timeline positions for separators and trailing status | A consecutive command run spanning pages appears as page-local groups with page-local counts | Add a page-boundary behavior test and revisit grouping if long runs make the split confusing |
 
 ## Workspace tabs
 

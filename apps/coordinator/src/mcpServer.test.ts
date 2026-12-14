@@ -68,6 +68,122 @@ test("routes memory_commit without arguments or delete elicitation", async () =>
   ).toBe(false);
 });
 
+test("publishes and forwards bounded memory_read ranges", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const readResult = {
+    status: "succeeded",
+    operation: "read",
+    path: "FlowMemory/note.md",
+    message: "Project Memory document read",
+    markdown: "line 101\n",
+    startLine: 101,
+    lineCount: 1,
+    totalLines: 101,
+    totalBytes: 900,
+    truncated: true,
+  };
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)));
+      return response(readResult);
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  );
+  const tools =
+    (
+      writes[0]?.result as {
+        tools?: Array<{
+          name: string;
+          inputSchema: { properties: Record<string, Record<string, unknown>> };
+        }>;
+      }
+    ).tools ?? [];
+  const readTool = tools.find((tool) => tool.name === "memory_read");
+  expect(readTool?.inputSchema.properties).toMatchObject({
+    startLine: { type: "number", default: 1, minimum: 1, multipleOf: 1 },
+    lineCount: {
+      type: "number",
+      default: 100,
+      minimum: 1,
+      maximum: 100,
+      multipleOf: 1,
+    },
+    full: { type: "boolean", default: false },
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "memory_read",
+        arguments: {
+          path: "FlowMemory/note.md",
+          startLine: 101,
+          lineCount: 1,
+        },
+      },
+    }),
+  );
+  expect(requests[0]).toEqual({
+    operation: "read",
+    stage: "execute",
+    path: "FlowMemory/note.md",
+    startLine: 101,
+    lineCount: 1,
+  });
+  expect(writes.at(-1)).toMatchObject({
+    id: 2,
+    result: {
+      content: [{ type: "text", text: "line 101\n" }],
+      structuredContent: readResult,
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "memory_read",
+        arguments: { path: "FlowMemory/note.md", full: true },
+      },
+    }),
+  );
+  expect(requests[1]).toEqual({
+    operation: "read",
+    stage: "execute",
+    path: "FlowMemory/note.md",
+    full: true,
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "memory_read",
+        arguments: { path: "FlowMemory/note.md", lineCount: 101 },
+      },
+    }),
+  );
+  expect(writes.at(-1)).toMatchObject({
+    id: 4,
+    error: { message: "memory_read argument lineCount must be at most 100" },
+  });
+  expect(requests).toHaveLength(2);
+});
+
 test("scopes create and close operation IDs per MCP session without exposing them in tool input or output", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const writes: Array<Record<string, unknown>> = [];

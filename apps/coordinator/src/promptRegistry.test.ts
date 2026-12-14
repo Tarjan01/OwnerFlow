@@ -139,6 +139,9 @@ describe("prompt registry", () => {
     expect(descriptions.memory_update).toContain(
       "does not create a Git commit",
     );
+    expect(descriptions.memory_update).toContain(
+      "`memory_read` with `full: true`",
+    );
     expect(descriptions.memory_delete).toContain("explicit user approval");
     expect(descriptions.memory_delete.replace(/\s+/g, " ")).toContain(
       "does not create a Git commit",
