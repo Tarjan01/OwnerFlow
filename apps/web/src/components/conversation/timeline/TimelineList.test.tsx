@@ -1049,6 +1049,47 @@ describe("TimelineList command groups", () => {
     expect(screen.getByText("Command execution approval")).toBeInTheDocument();
   });
 
+  test("shows the readable command when it cannot derive a command name", () => {
+    render(
+      <TimelineList
+        items={[commandActivity("environment-command", "MODE=test ")]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    const summary = screen.getByRole("button", {
+      name: "Running commands: MODE=test",
+    });
+    expect(summary).toBeInTheDocument();
+    expect(
+      summary.querySelector(".timeline-command-group__count--command"),
+    ).toHaveTextContent("MODE=test");
+  });
+
+  test("shows each recovered command action in the collapsed summary", () => {
+    render(
+      <TimelineList
+        items={[
+          commandActivity(
+            "recovered-commands",
+            "rg pattern src\nsed -n '1,20p' src/file.ts",
+          ),
+        ]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    const summary = screen.getByRole("button", {
+      name: /Running commands: rg\*1/,
+    });
+    expect(
+      Array.from(
+        summary.querySelectorAll(".timeline-command-group__count--command"),
+        (line) => line.textContent,
+      ),
+    ).toEqual(["rg pattern src\nsed -n '1,20p' src/file.ts"]);
+  });
+
   test("a trailing group stays Running until a later non-command closes it", () => {
     const command = commandActivity("command-1", "sed -n '1p' file");
     const { rerender } = render(

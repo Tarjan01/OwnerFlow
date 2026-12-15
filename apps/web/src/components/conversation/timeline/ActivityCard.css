@@ -120,6 +120,10 @@
   overflow-wrap: anywhere;
 }
 
+.timeline-command-group__count--command {
+  white-space: pre-wrap;
+}
+
 .timeline-command-group__toggle > svg,
 .timeline-command-group__command > svg {
   flex: none;

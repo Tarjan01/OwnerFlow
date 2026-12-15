@@ -80,6 +80,17 @@ function normalizeFileChanges(rawChanges: unknown): {
   };
 }
 
+function commandExecutionText(rawItem: JsonRecord): string {
+  const command = getString(rawItem.command);
+  if (command?.trim()) {
+    return command;
+  }
+  return (getArray(rawItem.commandActions) ?? [])
+    .map((action) => getString(getRecord(action)?.command)?.trim() ?? "")
+    .filter(Boolean)
+    .join("\n");
+}
+
 export function isUnsupportedAppServerRequestError(error: unknown): boolean {
   const safe = getAppServerErrorInfo(error, "Unexpected app-server failure");
   const category = safe.category?.toLowerCase() ?? "";
@@ -309,7 +320,7 @@ export function normalizeThreadItem(
         body: getString(rawItem.text) ?? "",
       };
     case "commandExecution": {
-      const command = getString(rawItem.command) ?? "";
+      const command = commandExecutionText(rawItem);
       const cwd = getString(rawItem.cwd) ?? "";
       const output = getString(rawItem.aggregatedOutput) ?? "";
 

@@ -70,6 +70,50 @@ test("normalizes image view records to a path-only activity", () => {
 const now = () => new Date("2026-11-10T00:00:00.000Z");
 
 describe("app-server protocol timeline normalization", () => {
+  test("restores a missing command from protocol commandActions", () => {
+    const item = normalizeThreadItem(
+      {
+        id: "command-actions-only",
+        type: "commandExecution",
+        cwd: "/work/project",
+        commandActions: [
+          { type: "search", command: "rg pattern src" },
+          { type: "read", command: "sed -n '1,20p' src/file.ts" },
+        ],
+        aggregatedOutput: "matches",
+      },
+      "Owner",
+      now,
+    );
+
+    expect(item).toMatchObject({
+      kind: "activity",
+      activityType: "command",
+      body: "rg pattern src\nsed -n '1,20p' src/file.ts",
+      detail: "matches",
+      cwd: "/work/project",
+    });
+  });
+
+  test("preserves the protocol command when commandActions are also present", () => {
+    const item = normalizeThreadItem(
+      {
+        id: "command-and-actions",
+        type: "commandExecution",
+        command: "/usr/bin/bash -lc 'rg pattern src && sed -n 1p file'",
+        commandActions: [{ type: "search", command: "rg pattern src" }],
+      },
+      "Owner",
+      now,
+    );
+
+    expect(item).toMatchObject({
+      kind: "activity",
+      activityType: "command",
+      body: "/usr/bin/bash -lc 'rg pattern src && sed -n 1p file'",
+    });
+  });
+
   test("normalizes agentMessage async questions with stable Codex question IDs", () => {
     const item = normalizeThreadItem(
       {

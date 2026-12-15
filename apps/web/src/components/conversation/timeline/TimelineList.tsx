@@ -26,6 +26,7 @@ import { isUnavailableApproval } from "../../../approvalTimeline";
 import { reportWorkerApprovalRender } from "../../../coordinator";
 import { TimelineActionCard } from "../actions/TimelineActionCard";
 import type { CommandApprovalAction, RespondAction } from "../actions/types";
+import { displayCommand } from "../commandDisplay";
 import { ActivityCard, CommandActivityDisclosure } from "./ActivityCard";
 import { AsyncChoiceCard } from "./AsyncChoiceCard";
 import { MessageCard, type MessageAction } from "./MessageCard";
@@ -136,23 +137,42 @@ function TimelineCommandGroup({
   const countLabel = commandCounts
     .map(({ name, count }) => name + "*" + count)
     .join(", ");
+  const readableFallbacks = activities.flatMap((activity) => {
+    const command = displayCommand(activity.body).trim();
+    return command &&
+      (summarizeCommands([activity.body ?? ""]).length === 0 ||
+        command.includes("\n"))
+      ? [command]
+      : [];
+  });
+  const accessibleSummary = [countLabel, ...readableFallbacks]
+    .filter(Boolean)
+    .join(", ");
 
   return (
     <article className="timeline-card timeline-card--activity timeline-command-group">
       <button
         type="button"
         className="timeline-command-group__toggle"
-        aria-label={title + (countLabel ? ": " + countLabel : "")}
+        aria-label={title + (accessibleSummary ? ": " + accessibleSummary : "")}
         aria-expanded={expanded}
         aria-controls={detailsId}
         onClick={() => setExpanded((current) => !current)}
       >
         <span className="timeline-command-group__title">{title}</span>
-        {commandCounts.length > 0 ? (
+        {commandCounts.length > 0 || readableFallbacks.length > 0 ? (
           <code className="timeline-command-group__counts">
             {commandCounts.map(({ name, count }) => (
               <span key={name} className="timeline-command-group__count">
                 {name}*{count}
+              </span>
+            ))}
+            {readableFallbacks.map((command, index) => (
+              <span
+                key={command + "-" + index}
+                className="timeline-command-group__count timeline-command-group__count--command"
+              >
+                {command}
               </span>
             ))}
           </code>
