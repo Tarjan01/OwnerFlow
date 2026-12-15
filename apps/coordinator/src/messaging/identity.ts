@@ -14,6 +14,7 @@ type MessageIdentity = Pick<
   | "sender"
   | "requestedDispatchMode"
   | "artifactReferences"
+  | "inlineImages"
 > & { dispatchMode?: PersistedUserMessageOutcomeV1["dispatchMode"] };
 
 export function samePersistedMessageIdentity(
@@ -37,7 +38,9 @@ export function samePersistedMessageIdentity(
       (right.artifactReferences?.length ?? 0) &&
     (left.artifactReferences ?? []).every(
       (reference, index) => reference === right.artifactReferences?.[index],
-    )
+    ) &&
+    JSON.stringify(left.inlineImages ?? []) ===
+      JSON.stringify(right.inlineImages ?? [])
   );
 }
 
@@ -57,6 +60,9 @@ export function acceptedOutcomeFromQueuedMessage(
     targetId: record.targetId,
     ...(record.projectId ? { projectId: record.projectId } : {}),
     body: evidence.body,
+    ...(evidence.inlineImages?.length
+      ? { inlineImages: evidence.inlineImages.map((image) => ({ ...image })) }
+      : {}),
     ...(evidence.inputKind ? { inputKind: evidence.inputKind } : {}),
     ...(evidence.sender ? { sender: evidence.sender } : {}),
     dispatchMode: "queue",

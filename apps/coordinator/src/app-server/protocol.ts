@@ -14,11 +14,13 @@ import {
 import { nowIso, shortId } from "../support/identity";
 
 import { getAppServerErrorInfo, redactAppServerErrorText } from "./client";
+import { messageImageIdFromStoredPath } from "../messaging/attachments";
 
 import {
   type Agent,
   type AsyncChoiceQuestion,
   type CommandExecutionApprovalDecisionName,
+  type MessageImageAttachmentReference,
   type PermissionsApprovalRequest,
   type TemporarySessionStatus,
   type TimelineActionItem,
@@ -259,14 +261,35 @@ export function normalizeThreadItem(
   switch (rawItem.type) {
     case "userMessage": {
       const content = getArray(rawItem.content) ?? [];
-      const body = content
-        .map((entry) => {
-          if (isRecord(entry) && typeof entry.text === "string") {
-            return entry.text;
+      let body = "";
+      let nextImageNumber = 1;
+      const inlineImages: MessageImageAttachmentReference[] = [];
+      const usedMarkerStarts = new Set<number>();
+      for (const entry of content) {
+        if (!isRecord(entry)) continue;
+        if (typeof entry.text === "string") {
+          body += entry.text;
+          for (const match of entry.text.matchAll(/\[Image #(\d+)\]/g)) {
+            nextImageNumber = Math.max(nextImageNumber, Number(match[1]) + 1);
           }
-          return "";
-        })
-        .join("");
+        }
+        const imageId =
+          typeof entry.path === "string"
+            ? messageImageIdFromStoredPath(entry.path)
+            : undefined;
+        if (!imageId) continue;
+
+        const marker = Array.from(body.matchAll(/\[Image #\d+\]/g)).find(
+          (match) =>
+            match.index !== undefined && !usedMarkerStarts.has(match.index),
+        );
+        const placeholder = marker?.[0] ?? `[Image #${nextImageNumber++}]`;
+        const start = marker?.index ?? body.length;
+        if (!marker) body += placeholder;
+        const end = start + placeholder.length;
+        usedMarkerStarts.add(start);
+        inlineImages.push({ id: imageId, placeholder, start, end });
+      }
 
       return {
         id,
@@ -274,6 +297,7 @@ export function normalizeThreadItem(
         authorKind: "user",
         authorLabel: "User",
         body,
+        ...(inlineImages.length ? { inlineImages } : {}),
         createdAt: nowIso(now),
         deliveryStatus: "sent",
         clientUserMessageId: getString(rawItem.clientId) ?? undefined,

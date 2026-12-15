@@ -65,6 +65,13 @@ afterEach(() => {
 
 vi.mock("./coordinator", () => ({
   compactOwner: vi.fn(),
+  conversationMessageImageUrl: vi.fn(
+    (conversationId: string, imageId: string) =>
+      "/api/conversations/" +
+      encodeURIComponent(conversationId) +
+      "/images/" +
+      encodeURIComponent(imageId),
+  ),
   createOwner: vi.fn(),
   closeProject: vi.fn(),
   closeTemporarySession: vi.fn(),
@@ -96,6 +103,7 @@ vi.mock("./coordinator", () => ({
   fetchOwnerDiffPreview: vi.fn(),
   mergeOwnerToDefaultBranch: vi.fn(),
   updateProjectDevelopmentStage: vi.fn(),
+  uploadConversationMessageImage: vi.fn(),
   updateAutomaticCommandApproval: vi.fn(),
   reportWorkerApprovalRender: vi.fn(),
   fetchArtifact: vi.fn(),
@@ -209,6 +217,9 @@ const closeProjectMock = vi.mocked(coordinator.closeProject);
 const closeTemporarySessionMock = vi.mocked(coordinator.closeTemporarySession);
 const deleteOwnerMock = vi.mocked(coordinator.deleteOwner);
 const compactOwnerMock = vi.mocked(coordinator.compactOwner);
+const uploadConversationMessageImageMock = vi.mocked(
+  coordinator.uploadConversationMessageImage,
+);
 const sendMessageMock = vi.mocked(coordinator.sendMessage);
 const revertOwnerConversationMock = vi.mocked(
   coordinator.revertOwnerConversation,
@@ -1023,6 +1034,13 @@ function finishWorkgroupProject(
 beforeEach(() => {
   vi.resetAllMocks();
   messageCardRenderCount.count = 0;
+  vi.mocked(coordinator.conversationMessageImageUrl).mockImplementation(
+    (conversationId, imageId) =>
+      "/api/conversations/" +
+      encodeURIComponent(conversationId) +
+      "/images/" +
+      encodeURIComponent(imageId),
+  );
   vi.mocked(mermaid.render).mockResolvedValue({
     svg: '<svg aria-hidden="true"></svg>',
     diagramType: "flowchart",
@@ -6390,6 +6408,129 @@ describe("OwnerFlow live shell", () => {
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
       "Keep this draft",
     );
+  });
+
+  test("keeps image Blob drafts scoped to their conversation across switches", async () => {
+    const user = userEvent.setup();
+    const firstConversation = createOwnerConversation({
+      id: "image-draft-conversation-a",
+      title: "Image Draft Owner A",
+    });
+    const first = createLiveProjectWithOwner({
+      id: "image-draft-project-a",
+      name: "Image Draft Repo A",
+      conversation: firstConversation,
+      owner: createOwnerAgent({
+        id: "image-draft-owner-a",
+        conversationId: firstConversation.id,
+      }),
+    });
+    const secondConversation = createOwnerConversation({
+      id: "image-draft-conversation-b",
+      title: "Image Draft Owner B",
+    });
+    const second = createLiveProjectWithOwner({
+      id: "image-draft-project-b",
+      name: "Image Draft Repo B",
+      conversation: secondConversation,
+      owner: createOwnerAgent({
+        id: "image-draft-owner-b",
+        conversationId: secondConversation.id,
+      }),
+    });
+    const file = new File(["png bytes"], "draft.png", { type: "image/png" });
+    currentEnvelope = createEnvelope([first, second], first.id);
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "beforeafter");
+    (composer as HTMLTextAreaElement).setSelectionRange(6, 6);
+    await user.click(screen.getByRole("button", { name: "Add image" }));
+    fireEvent.change(
+      document.querySelector<HTMLInputElement>('input[type="file"]')!,
+      {
+        target: { files: [file] },
+      },
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Image Draft Repo B/ }));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
+    await user.click(screen.getByRole("tab", { name: /Image Draft Repo A/ }));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "before[Image #1]after",
+    );
+  });
+
+  test("retries a failed image send with the same uploaded ID and Blob", async () => {
+    const user = userEvent.setup();
+    const project = createLiveProjectWithOwner();
+    const file = new File(["png bytes"], "sample.png", { type: "image/png" });
+    const events: string[] = [];
+    currentEnvelope = createEnvelope([project], project.id);
+    uploadConversationMessageImageMock.mockImplementation(
+      async (_conversationId, imageId, blob) => {
+        events.push("upload");
+        return { id: imageId, mediaType: blob.type, byteSize: blob.size };
+      },
+    );
+    sendMessageMock
+      .mockImplementationOnce(async () => {
+        events.push("send");
+        throw new Error("Send failed");
+      })
+      .mockImplementationOnce(async (_ownerId, request) => {
+        events.push("send");
+        return {
+          accepted: true,
+          turnId: "image-send-turn",
+          clientUserMessageId: request.clientUserMessageId,
+        };
+      });
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "beforeafter");
+    (composer as HTMLTextAreaElement).setSelectionRange(6, 6);
+    await user.click(screen.getByRole("button", { name: "Add image" }));
+    fireEvent.change(
+      document.querySelector<HTMLInputElement>('input[type="file"]')!,
+      {
+        target: { files: [file] },
+      },
+    );
+
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByText("Failed: Send failed")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("img", { name: "Image #1" }),
+    ).toHaveAttribute(
+      "src",
+      expect.stringContaining(
+        "/api/conversations/owner-1-conversation/images/",
+      ),
+    );
+    expect(composer).toHaveValue("before[Image #1]after");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
+    expect(events).toEqual(["upload", "send", "upload", "send"]);
+    const firstUpload = uploadConversationMessageImageMock.mock.calls[0];
+    const retryUpload = uploadConversationMessageImageMock.mock.calls[1];
+    expect(retryUpload?.[1]).toBe(firstUpload?.[1]);
+    expect(retryUpload?.[2]).toBe(file);
+    expect(sendMessageMock.mock.calls[0]?.[1]?.inlineImages).toEqual(
+      sendMessageMock.mock.calls[1]?.[1]?.inlineImages,
+    );
+    expect(sendMessageMock.mock.calls[0]?.[1]?.inlineImages?.[0]).toMatchObject(
+      {
+        placeholder: "[Image #1]",
+        start: 6,
+        end: 16,
+      },
+    );
+    expect(composer).toHaveValue("");
   });
 
   test("does not resurrect a sent draft after switching conversations during a delayed send", async () => {

@@ -1152,3 +1152,37 @@ describe("TimelineList command groups", () => {
     expect(group).toHaveAttribute("aria-expanded", "true");
   });
 });
+
+describe("TimelineList inline images", () => {
+  test("passes the conversation ID to persisted message images", () => {
+    const body = "Before [Image #1] after";
+    const start = body.indexOf("[Image #1]");
+    const message: Message = {
+      ...messages(1)[0]!,
+      body,
+      inlineImages: [
+        {
+          id: "stored-image-1",
+          placeholder: "[Image #1]",
+          start,
+          end: start + "[Image #1]".length,
+        },
+      ],
+    };
+
+    render(
+      <TimelineList
+        conversationId="conversation-1"
+        items={[message]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    expect(screen.getByRole("img", { name: "Image #1" })).toHaveAttribute(
+      "src",
+      expect.stringContaining(
+        "/api/conversations/conversation-1/images/stored-image-1",
+      ),
+    );
+  });
+});

@@ -8,6 +8,7 @@ import type {
   UserDispatchMode,
   UserMessageInputKind,
   MessageSource,
+  MessageImageAttachmentReference,
   ProjectDevelopmentStage,
 } from "./domain";
 import type {
@@ -29,6 +30,7 @@ export interface PersistedQueuedMessageV1 {
   conversationId: string;
   threadId?: string;
   body: string;
+  inlineImages?: MessageImageAttachmentReference[];
   inputKind?: UserMessageInputKind;
   sender?: PersistedMessageSenderV1;
   dispatchMode: "queue";
@@ -46,6 +48,7 @@ export interface PersistedUserMessageAttemptMemberV1 extends Pick<
   PersistedQueuedMessageV1,
   | "clientUserMessageId"
   | "body"
+  | "inlineImages"
   | "inputKind"
   | "sender"
   | "dispatchMode"
@@ -75,6 +78,7 @@ export interface PersistedUserMessageOutcomeV1 {
   targetId: string;
   projectId?: string;
   body: string;
+  inlineImages?: MessageImageAttachmentReference[];
   inputKind?: UserMessageInputKind;
   sender?: PersistedMessageSenderV1;
   dispatchMode: UserDispatchMode;

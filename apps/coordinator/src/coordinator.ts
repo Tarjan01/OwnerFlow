@@ -36,6 +36,7 @@ import type {
   ImportProjectResponse,
   InterruptOwnerResponse,
   Message,
+  MessageImageAttachmentReference,
   ModelCatalogState,
   AutomaticCommandApprovalSettings,
   SystemSettingsSnapshot,
@@ -299,6 +300,14 @@ import {
   renderMessageInput,
   renderSingleMessageInput,
 } from "./messaging/render";
+import {
+  buildMessageAppServerInput,
+  MessageAttachmentStore,
+  MessageImageStoreError,
+  shiftMessageImageReferences,
+  validateMessageImageReferences,
+  type StoredMessageImage,
+} from "./messaging/attachments";
 import { projectUserMessageEcho as expandUserMessageEcho } from "./messaging/projection";
 import {
   CompactionController,
@@ -471,6 +480,7 @@ interface PendingMessageRecord {
   conversationId: string;
   ownerId: string;
   body: string;
+  inlineImages?: MessageImageAttachmentReference[];
   inputKind?: SendMessageRequest["inputKind"];
   dispatchMode: UserDispatchMode;
   sender?: PersistedMessageSenderV1;
@@ -482,6 +492,7 @@ interface PendingSendOperationRecord {
   ownerId: string;
   clientUserMessageId: string;
   body: string;
+  inlineImages?: MessageImageAttachmentReference[];
   inputKind?: SendMessageRequest["inputKind"];
   dispatchMode: UserDispatchMode;
   promise: Promise<SendMessageResponse>;
@@ -651,6 +662,7 @@ export class Coordinator {
   private persistedMutationChain: Promise<void> = Promise.resolve();
   private persistedWriteChain: Promise<void> = Promise.resolve();
   private readonly artifactStorageLock = new ArtifactStorageLock();
+  private readonly messageAttachmentStore = new MessageAttachmentStore();
   private readonly workerNameReservations = new Set<string>();
   private bootPromise: Promise<void> | null = null;
   private recoveryRepairPromise: Promise<void> | null = null;
@@ -2726,6 +2738,8 @@ export class Coordinator {
                 entryTarget.sessionId === target.sessionId),
           );
         }),
+      removeMessageImageDrafts: (conversationId, inlineImages) =>
+        this.removeConversationMessageImageDrafts(conversationId, inlineImages),
       persistQueuedMessage: (record) =>
         this.persistStateUpdate((state) => {
           const existing = state.queuedMessages?.find(
@@ -3032,6 +3046,7 @@ export class Coordinator {
             !record.acceptedTurnId && record.requiresRetry === true,
             record.sender,
             record.inputKind,
+            record.inlineImages,
           ),
         );
         if (error && !record.acceptedTurnId) {
@@ -3081,6 +3096,7 @@ export class Coordinator {
             !record.acceptedTurnId && record.requiresRetry === true,
             record.sender,
             record.inputKind,
+            record.inlineImages,
           ),
         );
         if (error && !record.acceptedTurnId) {
@@ -3260,6 +3276,7 @@ export class Coordinator {
             false,
             record.sender,
             record.inputKind,
+            record.inlineImages,
           ),
         );
       },
@@ -3278,6 +3295,7 @@ export class Coordinator {
             false,
             record.sender,
             record.inputKind,
+            record.inlineImages,
           ),
         );
       },
@@ -3362,6 +3380,13 @@ export class Coordinator {
             {
               clientUserMessageId: record.clientUserMessageId,
               body: record.body,
+              ...(record.inlineImages?.length
+                ? {
+                    inlineImages: record.inlineImages.map((image) => ({
+                      ...image,
+                    })),
+                  }
+                : {}),
               ...(record.inputKind ? { inputKind: record.inputKind } : {}),
               dispatchMode: "steer",
             },
@@ -3378,6 +3403,13 @@ export class Coordinator {
           {
             clientUserMessageId: record.clientUserMessageId,
             body: record.body,
+            ...(record.inlineImages?.length
+              ? {
+                  inlineImages: record.inlineImages.map((image) => ({
+                    ...image,
+                  })),
+                }
+              : {}),
             ...(record.inputKind ? { inputKind: record.inputKind } : {}),
             dispatchMode: "steer",
           },
@@ -4531,6 +4563,7 @@ export class Coordinator {
             sessionId: target.sessionId,
           },
           body: target.body,
+          inlineImages: target.inlineImages,
           inputKind: target.inputKind,
           dispatchMode: target.dispatchMode,
         }),
@@ -4705,6 +4738,26 @@ export class Coordinator {
       now: () => this.now(),
       createDeferredPromise: <T>() => createDeferredPromise<T>(),
       log: (record) => this.log(record),
+      buildMessageImageInput: (conversationId, body, inlineImages) =>
+        this.buildConversationMessageImageInput(
+          conversationId,
+          body,
+          inlineImages,
+        ),
+      validateMessageImages: (conversationId, body, inlineImages) =>
+        this.validateConversationMessageImages(
+          conversationId,
+          body,
+          inlineImages,
+        ),
+      promoteMessageImages: (conversationId, body, inlineImages) =>
+        this.promoteConversationMessageImages(
+          conversationId,
+          body,
+          inlineImages,
+        ),
+      removeMessageImageDrafts: (conversationId, inlineImages) =>
+        this.removeConversationMessageImageDrafts(conversationId, inlineImages),
       queue,
     };
   }
@@ -5216,6 +5269,153 @@ export class Coordinator {
     return readLocalImage(request);
   }
 
+  async saveConversationMessageImage(
+    conversationId: string,
+    id: string,
+    bytes: Buffer,
+  ): Promise<Omit<StoredMessageImage, "path">> {
+    if (!this.hasConversationId(conversationId)) {
+      throw new MessageImageStoreError("not-found", "Conversation not found");
+    }
+    return this.messageAttachmentStore.saveDraft(conversationId, id, bytes);
+  }
+
+  async readConversationMessageImage(
+    conversationId: string,
+    id: string,
+  ): Promise<StoredMessageImage & { bytes: Buffer }> {
+    if (!this.hasConversationId(conversationId)) {
+      throw new MessageImageStoreError("not-found", "Conversation not found");
+    }
+    try {
+      return await this.messageAttachmentStore.readHistory(conversationId, id);
+    } catch (error) {
+      if (
+        !(error instanceof MessageImageStoreError) ||
+        error.code !== "not-found"
+      ) {
+        throw error;
+      }
+      return this.messageAttachmentStore.readDraft(conversationId, id);
+    }
+  }
+
+  async validateConversationMessageImages(
+    conversationId: string,
+    body: string,
+    inlineImages?: MessageImageAttachmentReference[],
+  ): Promise<void> {
+    if (!this.hasConversationId(conversationId)) {
+      throw new MessageImageStoreError("not-found", "Conversation not found");
+    }
+    if (!inlineImages?.length) return;
+    await validateMessageImageReferences({
+      body,
+      inlineImages,
+      resolveImage: async (id) => {
+        try {
+          return await this.messageAttachmentStore.resolveHistory(
+            conversationId,
+            id,
+          );
+        } catch (error) {
+          if (
+            !(error instanceof MessageImageStoreError) ||
+            error.code !== "not-found"
+          ) {
+            throw error;
+          }
+          return this.messageAttachmentStore.resolveDraft(conversationId, id);
+        }
+      },
+    });
+  }
+
+  async promoteConversationMessageImages(
+    conversationId: string,
+    body: string,
+    inlineImages?: MessageImageAttachmentReference[],
+  ): Promise<void> {
+    if (!this.hasConversationId(conversationId)) {
+      throw new MessageImageStoreError("not-found", "Conversation not found");
+    }
+    if (!inlineImages?.length) return;
+    const images = await validateMessageImageReferences({
+      body,
+      inlineImages,
+      resolveImage: async (id) => {
+        try {
+          return await this.messageAttachmentStore.resolveHistory(
+            conversationId,
+            id,
+          );
+        } catch (error) {
+          if (
+            !(error instanceof MessageImageStoreError) ||
+            error.code !== "not-found"
+          ) {
+            throw error;
+          }
+          return this.messageAttachmentStore.resolveDraft(conversationId, id);
+        }
+      },
+    });
+    for (const image of images) {
+      await this.messageAttachmentStore.promote(conversationId, image.id);
+    }
+  }
+
+  async removeConversationMessageImageDrafts(
+    conversationId: string,
+    inlineImages?: readonly MessageImageAttachmentReference[],
+  ): Promise<void> {
+    for (const image of inlineImages ?? []) {
+      try {
+        await this.messageAttachmentStore.removeDraft(conversationId, image.id);
+      } catch (error) {
+        await this.log({
+          severity: "warn",
+          component: "runtime",
+          event: "message.image.draft.cleanup.failed",
+          itemId: image.id,
+          detail:
+            error instanceof Error
+              ? error.message
+              : "Message image draft cleanup failed",
+        });
+      }
+    }
+  }
+
+  async buildConversationMessageImageInput(
+    conversationId: string,
+    body: string,
+    inlineImages?: MessageImageAttachmentReference[],
+  ): Promise<Record<string, unknown>[]> {
+    if (!this.hasConversationId(conversationId)) {
+      throw new MessageImageStoreError("not-found", "Conversation not found");
+    }
+    return buildMessageAppServerInput({
+      body,
+      inlineImages,
+      resolveImage: (id) =>
+        this.messageAttachmentStore.resolveHistory(conversationId, id),
+    });
+  }
+
+  private hasConversationId(conversationId: string): boolean {
+    return (
+      this.state.projects.some((project) =>
+        project.conversations.some(
+          (conversation) => conversation.id === conversationId,
+        ),
+      ) ||
+      (this.state.temporarySessions ?? []).some(
+        (session) => session.conversation.id === conversationId,
+      )
+    );
+  }
+
   async readProjectTextReference(
     projectId: string,
     request: ProjectResourceContentRequest,
@@ -5523,6 +5723,7 @@ export class Coordinator {
   }
 
   private async boot(): Promise<void> {
+    await this.messageAttachmentStore.cleanupDrafts();
     let persistedState: PersistedStateV1;
     try {
       persistedState = await this.persistedStateReader();
@@ -6794,6 +6995,7 @@ export class Coordinator {
       !this.messageDispatchController.messageTargetMatches(source, {
         target,
         body: source.body,
+        inlineImages: source.inlineImages,
         inputKind: source.inputKind,
         sender: source.sender,
         dispatchMode: source.requestedDispatchMode ?? source.dispatchMode,
@@ -6828,6 +7030,9 @@ export class Coordinator {
         conversationId: conversation.id,
         threadId: agent.threadId,
         body: source.body,
+        ...(source.inlineImages?.length
+          ? { inlineImages: source.inlineImages.map((image) => ({ ...image })) }
+          : {}),
         ...(source.inputKind ? { inputKind: source.inputKind } : {}),
         ...(source.sender ? { sender: source.sender } : {}),
         dispatchMode: "queue",
@@ -6852,6 +7057,9 @@ export class Coordinator {
         conversationId: session.conversation.id,
         ...(session.threadId ? { threadId: session.threadId } : {}),
         body: source.body,
+        ...(source.inlineImages?.length
+          ? { inlineImages: source.inlineImages.map((image) => ({ ...image })) }
+          : {}),
         ...(source.inputKind ? { inputKind: source.inputKind } : {}),
         ...(source.sender ? { sender: source.sender } : {}),
         dispatchMode: "queue",
@@ -7971,6 +8179,13 @@ export class Coordinator {
                 members: queuedBatch.members.map((member) => ({
                   clientUserMessageId: member.clientUserMessageId,
                   body: member.body,
+                  ...(member.inlineImages?.length
+                    ? {
+                        inlineImages: member.inlineImages.map((image) => ({
+                          ...image,
+                        })),
+                      }
+                    : {}),
                   ...(member.inputKind ? { inputKind: member.inputKind } : {}),
                   ...(member.sender ? { sender: member.sender } : {}),
                   dispatchMode: member.dispatchMode,
@@ -8097,6 +8312,13 @@ export class Coordinator {
                           {
                             clientUserMessageId: record.clientUserMessageId,
                             body: record.body,
+                            ...(record.inlineImages?.length
+                              ? {
+                                  inlineImages: record.inlineImages.map(
+                                    (image) => ({ ...image }),
+                                  ),
+                                }
+                              : {}),
                             ...(record.inputKind
                               ? { inputKind: record.inputKind }
                               : {}),
@@ -8125,6 +8347,17 @@ export class Coordinator {
                 : {}),
             };
           }, true);
+          if (
+            record.inlineImages?.length &&
+            this.messageDispatchController.findPersistedQueuedMessage(
+              record.clientUserMessageId,
+            )
+          ) {
+            await this.removeConversationMessageImageDrafts(
+              record.conversationId,
+              record.inlineImages,
+            );
+          }
         }
         if (queuedBatch) {
           await this.compactionController.waitForCompletionWrites(
@@ -8316,10 +8549,26 @@ export class Coordinator {
               )
             : undefined,
         );
+        if (first.inlineImages?.length) {
+          await this.promoteConversationMessageImages(
+            first.conversationId,
+            first.body,
+            first.inlineImages,
+          );
+        }
+        const appServerInput = await this.buildConversationMessageImageInput(
+          first.conversationId,
+          inputText,
+          shiftMessageImageReferences(
+            first.body,
+            inputText,
+            first.inlineImages,
+          ),
+        );
         const params: JsonRecord = {
           threadId: currentOwner.threadId,
           clientUserMessageId: batch.wireRequestId,
-          input: [{ type: "text", text: inputText, text_elements: [] }],
+          input: appServerInput,
           ...(operationMode === "steer" && currentOwner.activeTurnId
             ? { expectedTurnId: currentOwner.activeTurnId }
             : {}),
@@ -8386,6 +8635,13 @@ export class Coordinator {
                   members: batch.members.map((member) => ({
                     clientUserMessageId: member.clientUserMessageId,
                     body: member.body,
+                    ...(member.inlineImages?.length
+                      ? {
+                          inlineImages: member.inlineImages.map((image) => ({
+                            ...image,
+                          })),
+                        }
+                      : {}),
                     ...(member.inputKind
                       ? { inputKind: member.inputKind }
                       : {}),
@@ -8971,6 +9227,7 @@ export class Coordinator {
         agentId: ownerId,
       },
       body: request.body,
+      inlineImages: request.inlineImages,
       inputKind: request.inputKind,
       sender: context.sender,
       dispatchMode: request.dispatchMode,
@@ -9104,6 +9361,7 @@ export class Coordinator {
           {
             ownerId: existingMessage.owner.id,
             body: existingMessage.message.body,
+            inlineImages: existingMessage.message.inlineImages,
             clientUserMessageId: request.clientUserMessageId,
             dispatchMode: existingMessage.message.dispatchMode,
             inputKind: existingMessage.message.inputKind,
@@ -9117,6 +9375,7 @@ export class Coordinator {
                 ? (persistedQueued?.dispatchMode ?? request.dispatchMode)
                 : request.dispatchMode,
             inputKind: request.inputKind,
+            inlineImages: request.inlineImages,
           },
         )
       ) {
@@ -9160,6 +9419,7 @@ export class Coordinator {
           clientUserMessageId: request.clientUserMessageId,
           dispatchMode: request.dispatchMode,
           inputKind: request.inputKind,
+          inlineImages: request.inlineImages,
         })
       ) {
         throw new Error(
@@ -9169,8 +9429,15 @@ export class Coordinator {
       return pendingSend.promise;
     }
 
-    this.assertProjectLifecycleAllowsMutation(project.id);
     const activeAtSubmission = owner.activeTurnId !== undefined;
+    if (request.inlineImages?.length) {
+      await this.validateConversationMessageImages(
+        conversation.id,
+        request.body,
+        request.inlineImages,
+      );
+    }
+    this.assertProjectLifecycleAllowsMutation(project.id);
     if (
       !context.dispatchQueued &&
       (pendingCompaction || !(dispatchMode === "steer" && activeAtSubmission))
@@ -9184,6 +9451,11 @@ export class Coordinator {
         conversationId: conversation.id,
         threadId: owner.threadId,
         body: request.body,
+        ...(request.inlineImages?.length
+          ? {
+              inlineImages: request.inlineImages.map((image) => ({ ...image })),
+            }
+          : {}),
         ...(request.inputKind ? { inputKind: request.inputKind } : {}),
         ...(context.sender ? { sender: context.sender } : {}),
         dispatchMode: "queue",
@@ -9193,6 +9465,13 @@ export class Coordinator {
           : {}),
         createdAt: nowIso(this.now),
       };
+      if (request.inlineImages?.length) {
+        await this.promoteConversationMessageImages(
+          conversation.id,
+          request.body,
+          request.inlineImages,
+        );
+      }
       return this.messageDispatchController.enqueueMessage(queuedRecord);
     }
     if (context.dispatchQueued && context.expectedSteerTurnId !== undefined) {
@@ -9215,6 +9494,7 @@ export class Coordinator {
       false,
       context.sender,
       request.inputKind,
+      request.inlineImages,
     );
     this.upsertConversationItem(project.id, conversation.id, draft);
     this.pendingMessagesByClientId.set(request.clientUserMessageId, {
@@ -9223,6 +9503,9 @@ export class Coordinator {
       conversationId: conversation.id,
       ownerId,
       body: request.body,
+      ...(request.inlineImages?.length
+        ? { inlineImages: request.inlineImages.map((image) => ({ ...image })) }
+        : {}),
       inputKind: request.inputKind,
       dispatchMode,
       sender: context.sender,
@@ -9234,6 +9517,9 @@ export class Coordinator {
       ownerId,
       clientUserMessageId: request.clientUserMessageId,
       body: request.body,
+      ...(request.inlineImages?.length
+        ? { inlineImages: request.inlineImages.map((image) => ({ ...image })) }
+        : {}),
       inputKind: request.inputKind,
       dispatchMode,
       promise: deferred.promise,
@@ -9311,6 +9597,13 @@ export class Coordinator {
             conversationId: conversation.id,
             threadId,
             body: request.body,
+            ...(request.inlineImages?.length
+              ? {
+                  inlineImages: request.inlineImages.map((image) => ({
+                    ...image,
+                  })),
+                }
+              : {}),
             ...(request.inputKind ? { inputKind: request.inputKind } : {}),
             ...(context.sender ? { sender: context.sender } : {}),
             dispatchMode: "queue",
@@ -9377,22 +9670,34 @@ export class Coordinator {
           temporaryDocumentsPath,
         );
       }
+      const renderedBody = this.messageBodyForAgent(
+        request.body,
+        context.sender,
+        request.inputKind,
+      );
+      const renderedInlineImages = shiftMessageImageReferences(
+        request.body,
+        renderedBody,
+        request.inlineImages,
+      );
+      if (request.inlineImages?.length) {
+        await this.promoteConversationMessageImages(
+          conversation.id,
+          request.body,
+          request.inlineImages,
+        );
+      }
+      const appServerInput = await this.buildConversationMessageImageInput(
+        conversation.id,
+        renderedBody,
+        renderedInlineImages,
+      );
       if (operationMode === "steer" && currentOwner.activeTurnId) {
         this.assertProjectLifecycleAllowsMutation(currentProject.id);
         const steerResult = await dispatch("turn/steer", {
           threadId: currentOwner.threadId,
           clientUserMessageId: request.clientUserMessageId,
-          input: [
-            {
-              type: "text",
-              text: this.messageBodyForAgent(
-                request.body,
-                context.sender,
-                request.inputKind,
-              ),
-              text_elements: [],
-            },
-          ],
+          input: appServerInput,
           expectedTurnId:
             context.expectedSteerTurnId ?? currentOwner.activeTurnId,
           ...(steerWorkerPermission
@@ -9420,6 +9725,13 @@ export class Coordinator {
           targetId: ownerId,
           projectId: project.id,
           body: request.body,
+          ...(request.inlineImages?.length
+            ? {
+                inlineImages: request.inlineImages.map((image) => ({
+                  ...image,
+                })),
+              }
+            : {}),
           ...(request.inputKind ? { inputKind: request.inputKind } : {}),
           ...(context.sender ? { sender: context.sender } : {}),
           dispatchMode,
@@ -9438,6 +9750,10 @@ export class Coordinator {
           turnId,
           createdAt: nowIso(this.now),
         });
+        await this.removeConversationMessageImageDrafts(
+          conversation.id,
+          request.inlineImages,
+        );
         return {
           accepted: true,
           turnId,
@@ -9493,17 +9809,7 @@ export class Coordinator {
       const startResult = await dispatch("turn/start", {
         threadId: currentOwner.threadId,
         clientUserMessageId: request.clientUserMessageId,
-        input: [
-          {
-            type: "text",
-            text: this.messageBodyForAgent(
-              request.body,
-              context.sender,
-              request.inputKind,
-            ),
-            text_elements: [],
-          },
-        ],
+        input: appServerInput,
         ...(currentOwner.model ? { model: currentOwner.model } : {}),
         ...(resolveOwnerEffort(this.state.runtime.modelCatalog, currentOwner)
           ? {
@@ -9549,6 +9855,11 @@ export class Coordinator {
         targetId: ownerId,
         projectId: project.id,
         body: request.body,
+        ...(request.inlineImages?.length
+          ? {
+              inlineImages: request.inlineImages.map((image) => ({ ...image })),
+            }
+          : {}),
         ...(request.inputKind ? { inputKind: request.inputKind } : {}),
         ...(context.sender ? { sender: context.sender } : {}),
         dispatchMode,
@@ -9566,6 +9877,10 @@ export class Coordinator {
         turnId,
         createdAt: nowIso(this.now),
       });
+      await this.removeConversationMessageImageDrafts(
+        conversation.id,
+        request.inlineImages,
+      );
       return {
         accepted: true,
         turnId,
@@ -9609,6 +9924,7 @@ export class Coordinator {
                   conversationId: conversation.id,
                   clientUserMessageId: request.clientUserMessageId,
                   body: request.body,
+                  inlineImages: request.inlineImages,
                   dispatchMode: request.dispatchMode,
                   inputKind: request.inputKind,
                   sender: context.sender,

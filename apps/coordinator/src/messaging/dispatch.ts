@@ -15,6 +15,7 @@ import type {
   SendMessageResponse,
   TemporarySessionStatus,
   UserDispatchMode,
+  MessageImageAttachmentReference,
 } from "@ownerflow/shared";
 import {
   AppServerRequestError,
@@ -43,6 +44,7 @@ export type QueuePauseSource =
 export interface MessageDispatchMessageTarget {
   target: MessageDispatchTarget;
   body: string;
+  inlineImages?: MessageImageAttachmentReference[];
   inputKind?: PersistedQueuedMessageV1["inputKind"];
   sender?: PersistedMessageSenderV1;
   dispatchMode?: UserDispatchMode;
@@ -54,7 +56,7 @@ export function splitQueuedMessageBatchMembers(
   const batches: PersistedQueuedMessageV1[][] = [];
   let ordinaryBatch: PersistedQueuedMessageV1[] = [];
   for (const record of records) {
-    if (record.inputKind) {
+    if (record.inputKind || record.inlineImages?.length) {
       if (ordinaryBatch.length > 0) {
         batches.push(ordinaryBatch);
         ordinaryBatch = [];
@@ -158,6 +160,10 @@ export interface MessageDispatchControllerHost {
   listQueuedMessages(
     target: MessageDispatchTarget,
   ): readonly PersistedQueuedMessageV1[];
+  removeMessageImageDrafts(
+    conversationId: string,
+    inlineImages?: readonly MessageImageAttachmentReference[],
+  ): Promise<void>;
   persistQueuedMessage(record: PersistedQueuedMessageV1): Promise<void>;
   persistQueuedMessageAttempt(
     attempt: PersistedUserMessageAttemptV1,
@@ -266,6 +272,7 @@ export class MessageDispatchController {
     body: string;
     dispatchMode?: UserDispatchMode;
     inputKind?: PersistedQueuedMessageV1["inputKind"];
+    inlineImages?: MessageImageAttachmentReference[];
     sender?: PersistedMessageSenderV1;
     error: string;
   }): Promise<void> {
@@ -307,6 +314,9 @@ export class MessageDispatchController {
       conversationId: input.conversationId,
       threadId: input.owner.threadId,
       body: input.body,
+      ...(input.inlineImages?.length
+        ? { inlineImages: input.inlineImages.map((image) => ({ ...image })) }
+        : {}),
       ...(input.inputKind ? { inputKind: input.inputKind } : {}),
       ...(input.sender ? { sender: input.sender } : {}),
       dispatchMode: "queue",
@@ -418,6 +428,7 @@ export class MessageDispatchController {
       dispatchMode: UserDispatchMode;
       requestedDispatchMode?: UserDispatchMode;
       artifactReferences?: string[];
+      inlineImages?: MessageImageAttachmentReference[];
     },
     target: MessageDispatchMessageTarget,
   ): boolean {
@@ -426,6 +437,8 @@ export class MessageDispatchController {
       persistedTarget &&
       this.sameTarget(persistedTarget, target.target) &&
       record.body === target.body &&
+      JSON.stringify(record.inlineImages ?? []) ===
+        JSON.stringify(target.inlineImages ?? []) &&
       record.inputKind === target.inputKind &&
       this.sameSender(record.sender, target.sender) &&
       (record.requestedDispatchMode ?? record.dispatchMode) ===
@@ -498,6 +511,10 @@ export class MessageDispatchController {
     if (existingQueued || existingOutcome) {
       const existing = existingQueued ?? existingOutcome;
       if (existing && this.samePersistedMessageIdentity(existing, record)) {
+        await this.host.removeMessageImageDrafts(
+          record.conversationId,
+          record.inlineImages,
+        );
         return;
       }
       throw new Error("clientUserMessageId conflicts with an existing message");
@@ -513,6 +530,10 @@ export class MessageDispatchController {
         : undefined;
     try {
       await this.host.persistQueuedMessage(record);
+      await this.host.removeMessageImageDrafts(
+        record.conversationId,
+        record.inlineImages,
+      );
     } finally {
       if (operation) {
         this.host.finishProjectQueueOperation(operation);
@@ -737,6 +758,12 @@ export class MessageDispatchController {
           ownerContext,
         );
         if (persisted) {
+          for (const member of attempt.members) {
+            await this.host.removeMessageImageDrafts(
+              attempt.conversationId,
+              member.inlineImages,
+            );
+          }
           onAttemptPersisted();
           this.host.markQueuedMessagesSending(members);
         }
@@ -766,6 +793,9 @@ export class MessageDispatchController {
       targetId: attempt.targetId,
       ...(attempt.projectId ? { projectId: attempt.projectId } : {}),
       body: member.body,
+      ...(member.inlineImages?.length
+        ? { inlineImages: member.inlineImages.map((image) => ({ ...image })) }
+        : {}),
       ...(member.inputKind ? { inputKind: member.inputKind } : {}),
       ...(member.sender ? { sender: member.sender } : {}),
       dispatchMode: "queue" as const,
@@ -1748,6 +1778,9 @@ export class MessageDispatchController {
       ...(member
         ? {
             body: member.body,
+            inlineImages: member.inlineImages
+              ? member.inlineImages.map((image) => ({ ...image }))
+              : undefined,
             inputKind: member.inputKind,
             sender: member.sender,
             dispatchMode: member.dispatchMode,

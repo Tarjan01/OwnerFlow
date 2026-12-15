@@ -59,6 +59,8 @@ import type {
   SteerQueuedMessagesResponse,
   SendTemporarySessionMessageRequest,
   SendTemporarySessionMessageResponse,
+  MessageImageUploadResponse,
+  MessageImageAttachmentReference,
   ResumeTemporarySessionRequest,
   ResumeTemporarySessionResponse,
   TemporarySessionPermissionProfile,
@@ -90,6 +92,7 @@ import type {
 } from "@ownerflow/shared";
 import {
   isProjectDevelopmentStage,
+  MESSAGE_IMAGE_MAX_BYTES,
   selectTimelinePage,
   TimelinePageAnchorNotFoundError,
 } from "@ownerflow/shared";
@@ -103,6 +106,7 @@ import {
   type CoordinatorOptions,
 } from "./coordinator";
 import { ProjectResourceError } from "./project/resources";
+import { MessageImageStoreError } from "./messaging/attachments";
 import { GitError } from "./git/repository";
 import {
   AppServerRequestError,
@@ -142,6 +146,13 @@ class RequestValidationError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "RequestValidationError";
+  }
+}
+
+class RequestBodyTooLargeError extends Error {
+  constructor() {
+    super("Message image exceeds the 24 MiB limit");
+    this.name = "RequestBodyTooLargeError";
   }
 }
 
@@ -815,12 +826,53 @@ function parseSendMessageRequest(value: unknown): SendMessageRequest {
     );
   }
 
+  const body = requireNonEmptyString(value, "body");
+  const inlineImages = parseMessageImageReferences(value.inlineImages, body);
   return {
     clientUserMessageId: requireNonEmptyString(value, "clientUserMessageId"),
-    body: requireNonEmptyString(value, "body"),
+    body,
+    ...(inlineImages ? { inlineImages } : {}),
     ...(inputKind === undefined ? {} : { inputKind }),
     ...(dispatchMode === undefined ? {} : { dispatchMode }),
   };
+}
+
+function parseMessageImageReferences(
+  value: unknown,
+  body: string,
+): MessageImageAttachmentReference[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) {
+    throw new RequestValidationError("inlineImages must be an array");
+  }
+  const ids = new Set<string>();
+  let cursor = 0;
+  return value.map((entry) => {
+    if (!isRecord(entry)) {
+      throw new RequestValidationError("inlineImages entries must be objects");
+    }
+    const { id, placeholder, start, end } = entry;
+    if (
+      typeof id !== "string" ||
+      !/^[A-Za-z0-9_-]{1,128}$/.test(id) ||
+      ids.has(id) ||
+      typeof placeholder !== "string" ||
+      !placeholder ||
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      (start as number) < cursor ||
+      (end as number) <= (start as number) ||
+      (end as number) > body.length ||
+      body.slice(start as number, end as number) !== placeholder
+    ) {
+      throw new RequestValidationError(
+        "inlineImages must match distinct image markers in the message body",
+      );
+    }
+    ids.add(id);
+    cursor = end as number;
+    return { id, placeholder, start: start as number, end: end as number };
+  });
 }
 
 function parseRevertOwnerConversationRequest(
@@ -1166,6 +1218,27 @@ async function readJsonBody(request: IncomingMessage): Promise<unknown> {
   }
 }
 
+async function readRawBody(
+  request: IncomingMessage,
+  maxBytes: number,
+): Promise<Buffer> {
+  const contentLength = Number(request.headers["content-length"]);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new RequestBodyTooLargeError();
+  }
+  const chunks: Buffer[] = [];
+  let byteLength = 0;
+  for await (const chunk of request) {
+    const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    byteLength += bytes.byteLength;
+    if (byteLength > maxBytes) {
+      throw new RequestBodyTooLargeError();
+    }
+    chunks.push(bytes);
+  }
+  return Buffer.concat(chunks, byteLength);
+}
+
 const MAX_SSE_BUFFERED_BYTES = 1024 * 1024;
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
 const SSE_COMMAND_OUTPUT_INTERVAL_MS = 50;
@@ -1379,6 +1452,40 @@ export async function createCoordinatorServer(
           "content-length": String(result.bytes.byteLength),
         });
         response.end(result.bytes);
+        return;
+      }
+
+      const messageImageMatch = url.pathname.match(
+        /^\/api\/conversations\/([^/]+)\/images\/([^/]+)$/,
+      );
+      if (
+        messageImageMatch &&
+        (request.method === "POST" || request.method === "GET")
+      ) {
+        parseNoQuery(url);
+        await runtime.start();
+        const conversationId = decodeURIComponent(messageImageMatch[1] ?? "");
+        const imageId = decodeURIComponent(messageImageMatch[2] ?? "");
+        if (request.method === "POST") {
+          const bytes = await readRawBody(request, MESSAGE_IMAGE_MAX_BYTES);
+          const saved = await runtime.saveConversationMessageImage(
+            conversationId,
+            imageId,
+            bytes,
+          );
+          jsonResponse(response, 200, saved as MessageImageUploadResponse);
+        } else {
+          const image = await runtime.readConversationMessageImage(
+            conversationId,
+            imageId,
+          );
+          response.writeHead(200, {
+            "content-type": image.mediaType,
+            "content-length": String(image.byteSize),
+            "cache-control": "private, max-age=31536000, immutable",
+          });
+          response.end(image.bytes);
+        }
         return;
       }
 
@@ -2421,6 +2528,18 @@ export async function createCoordinatorServer(
         error instanceof ApprovalRulesValidationError
       ) {
         errorResponse(response, 400, "Invalid request body", message);
+      } else if (error instanceof RequestBodyTooLargeError) {
+        errorResponse(response, 413, message);
+      } else if (error instanceof MessageImageStoreError) {
+        const status =
+          error.code === "too-large"
+            ? 413
+            : error.code === "unsupported"
+              ? 415
+              : error.code === "not-found"
+                ? 404
+                : 400;
+        errorResponse(response, status, message);
       } else if (error instanceof URIError) {
         errorResponse(response, 400, "Invalid route parameter");
       } else if (error instanceof TimelinePageAnchorNotFoundError) {

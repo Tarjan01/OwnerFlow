@@ -1866,6 +1866,17 @@ p {
   margin: 0;
 }
 
+.message__markdown img,
+.message__inline-image {
+  display: inline-block;
+  max-width: 100%;
+  max-height: 480px;
+  height: auto;
+  border-radius: 6px;
+  object-fit: contain;
+  vertical-align: middle;
+}
+
 .markdown-content :not(pre) > code {
   padding: 0.1em 0.3em;
   border-radius: 3px;
@@ -2836,6 +2847,20 @@ p {
   min-height: 88px;
   padding: 10px 12px;
   resize: vertical;
+}
+
+.composer__attachment-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+.composer__image-count {
+  overflow-wrap: anywhere;
 }
 
 .text-field {

@@ -1,7 +1,9 @@
 import { describe, expect, test, vi } from "vitest";
 import type {
+  MessageImageAttachmentReference,
   PersistedQueuedMessageV1,
   PersistedUserMessageAttemptV1,
+  PersistedUserMessageOutcomeV1,
   SendMessageResponse,
 } from "@ownerflow/shared";
 import {
@@ -10,6 +12,14 @@ import {
   type MessageDispatchControllerHost,
 } from "./dispatch";
 import { renderMessageInput } from "./render";
+import { samePersistedMessageIdentity } from "./identity";
+
+const imageReference: MessageImageAttachmentReference = {
+  id: "image-1",
+  placeholder: "[Image #1]",
+  start: 0,
+  end: 10,
+};
 
 function queuedRecord(id: string): PersistedQueuedMessageV1 {
   return {
@@ -52,11 +62,54 @@ test("dispatch batching keeps structured user inputs singleton between FIFO runs
   ]);
 });
 
-test("retry restores structured input kind from the prepared attempt", async () => {
+test("dispatch batching keeps image messages singleton between FIFO runs", () => {
+  expect(
+    splitQueuedMessageBatchMembers([
+      queuedRecord("before"),
+      { ...queuedRecord("image"), inlineImages: [imageReference] },
+      queuedRecord("after"),
+    ]).map((batch) => batch.map((record) => record.clientUserMessageId)),
+  ).toEqual([["before"], ["image"], ["after"]]);
+});
+
+test("persisted message identity includes image references", () => {
+  const message = {
+    targetKind: "agent" as const,
+    targetId: "owner",
+    projectId: "project",
+    body: imageReference.placeholder,
+    inlineImages: [imageReference],
+    dispatchMode: "queue" as const,
+  };
+  expect(
+    samePersistedMessageIdentity(message, {
+      ...message,
+      inlineImages: [{ ...imageReference }],
+    }),
+  ).toBe(true);
+  expect(
+    samePersistedMessageIdentity(message, {
+      ...message,
+      inlineImages: [{ ...imageReference, id: "different-image" }],
+    }),
+  ).toBe(false);
+});
+
+test("retry restores structured input kind and image refs from the prepared attempt", async () => {
   const envelope =
-    '<send_user_message_question_reply>[{"questionItemId":"q","question":"Where?","answer":"Use main"}]</send_user_message_question_reply>';
+    '<send_user_message_question_reply>[{"questionItemId":"q","question":"Where?","answer":"Use main"}]</send_user_message_question_reply> [Image #1]';
+  const inlineImages = [
+    {
+      ...imageReference,
+      start: envelope.indexOf(imageReference.placeholder),
+      end:
+        envelope.indexOf(imageReference.placeholder) +
+        imageReference.placeholder.length,
+    },
+  ];
   const record: PersistedQueuedMessageV1 = {
     ...queuedRecord("answer"),
+    body: envelope,
     latestAttemptId: "previous-attempt",
     requiresRetry: true,
     error: "previous attempt failed",
@@ -74,6 +127,7 @@ test("retry restores structured input kind from the prepared attempt", async () 
       {
         clientUserMessageId: record.clientUserMessageId,
         body: envelope,
+        inlineImages,
         inputKind: "codex-async-question-reply",
         dispatchMode: "queue",
         requestedDispatchMode: "queue",
@@ -91,6 +145,9 @@ test("retry restores structured input kind from the prepared attempt", async () 
   const acceptedOutcomes = new Map<string, unknown>();
   const dispatchedInputs: string[] = [];
   const dispatchedMembers: string[][] = [];
+  const dispatchedImages: Array<MessageImageAttachmentReference[] | undefined> =
+    [];
+  const preparedAttempts: PersistedUserMessageAttemptV1[] = [];
   const host = {
     assertAcceptingRequests: vi.fn(),
     assertAppServerAvailable: vi.fn(),
@@ -124,6 +181,7 @@ test("retry restores structured input kind from the prepared attempt", async () 
     persistQueuedMessageAttempt: async (
       attempt: PersistedUserMessageAttemptV1,
     ) => {
+      preparedAttempts.push(attempt);
       attempts.set(attempt.wireRequestId, attempt);
       record.latestAttemptId = attempt.wireRequestId;
       return true;
@@ -167,6 +225,7 @@ test("retry restores structured input kind from the prepared attempt", async () 
         batch.members.map((member) => member.clientUserMessageId),
       );
       const first = batch.members[0]!;
+      dispatchedImages.push(first.inlineImages);
       const attempt: PersistedUserMessageAttemptV1 = {
         version: 1,
         wireRequestId: batch.wireRequestId,
@@ -179,6 +238,13 @@ test("retry restores structured input kind from the prepared attempt", async () 
         members: batch.members.map((member) => ({
           clientUserMessageId: member.clientUserMessageId,
           body: member.body,
+          ...(member.inlineImages
+            ? {
+                inlineImages: member.inlineImages.map((image) => ({
+                  ...image,
+                })),
+              }
+            : {}),
           ...(member.inputKind ? { inputKind: member.inputKind } : {}),
           dispatchMode: member.dispatchMode,
           requestedDispatchMode: member.requestedDispatchMode,
@@ -209,9 +275,15 @@ test("retry restores structured input kind from the prepared attempt", async () 
 
   expect(dispatchedMembers).toEqual([["answer"]]);
   expect(dispatchedInputs).toEqual([envelope]);
+  expect(preparedAttempts[0]?.members[0]?.inlineImages).toEqual(inlineImages);
   expect(attempts.get(record.latestAttemptId!)?.members[0]?.inputKind).toBe(
     "codex-async-question-reply",
   );
+  expect(dispatchedImages[0]).toEqual(inlineImages);
+  expect(
+    (acceptedOutcomes.get("answer") as PersistedUserMessageOutcomeV1)
+      .inlineImages,
+  ).toEqual(inlineImages);
 });
 
 describe("MessageDispatchController queue visibility", () => {

@@ -120,3 +120,10 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Cause | Compromise | Risk | Optimization guide |
 | --- | --- | --- | --- |
 | No browser executable was available for whole-tab dragging verification | Verify pointer selection, quick horizontal swipe scrolling, held touch reorder, immediate mouse drag, and keyboard moves in Web tests | Browser pointer capture and real touch arbitration remain unverified; custom horizontal scrolling has no inertial fling | Exercise mouse dragging and quick-swipe/long-press touch behavior in Chromium on desktop and a touch device; add momentum only if users need it |
+
+## Inline message images
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Verify core image insertion paths without native desktop automation or live Coordinator wiring | Exercise file input selection, real clipboard write plus Control+V, browser DataTransfer drop, and Web upload/send ordering with mocked Coordinator calls | Native OS chooser, desktop drag, and browser-to-live Coordinator upload/send remain unverified | Run chooser and desktop drag plus a live Web-to-Coordinator image send in Chromium |
+| Promote staged images before durable message acceptance | Keep uploads in a separate draft root; retain drafts through failed persistence, clear them on Coordinator startup, and promote before durable references or App Server dispatch | A persistence failure after copy-only promotion can leave an unreferenced history copy while its draft remains retryable; a crash between promotion and persistence or uploads in the pre-split history root can also leave orphans | Remove history files after message removal or revert, and sweep orphaned pre-split uploads and failed-promotion copies |

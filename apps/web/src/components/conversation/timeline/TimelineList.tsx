@@ -204,6 +204,7 @@ function TimelineCommandGroup({
 
 function TimelineItemView({
   item,
+  conversationId,
   onRespondAction,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
@@ -220,6 +221,7 @@ function TimelineItemView({
   formatPath,
 }: {
   item: TimelineItem;
+  conversationId?: string;
   onRespondAction: RespondAction;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
@@ -245,6 +247,7 @@ function TimelineItemView({
       <>
         <MessageCard
           message={item}
+          conversationId={conversationId}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
           sendActionsDisabled={sendActionsDisabled}
@@ -303,6 +306,7 @@ function TimelineItemView({
 }
 
 export function TimelineList({
+  conversationId,
   items,
   onRespondAction,
   showWorkingIndicator,
@@ -327,6 +331,7 @@ export function TimelineList({
   onOpenMermaidDiagram,
   formatPath,
 }: {
+  conversationId?: string;
   items: TimelineItem[];
   onRespondAction: RespondAction;
   showWorkingIndicator?: boolean;
@@ -682,6 +687,7 @@ export function TimelineList({
     <TimelineItemView
       key={item.id}
       item={item}
+      conversationId={conversationId}
       onRespondAction={onRespondAction}
       onRetryQueuedMessage={onRetryQueuedMessage}
       onRemoveQueuedMessage={onRemoveQueuedMessage}
@@ -780,6 +786,7 @@ export function TimelineList({
           <TimelineItemView
             key={item.id}
             item={item}
+            conversationId={conversationId}
             onRespondAction={onRespondAction}
             onRetryQueuedMessage={onRetryQueuedMessage}
             onRemoveQueuedMessage={onRemoveQueuedMessage}
@@ -829,6 +836,7 @@ export function TimelineList({
                   <MessageCard
                     key={item.id}
                     message={item}
+                    conversationId={conversationId}
                     presentation="queue"
                     onRetryQueuedMessage={onRetryQueuedMessage}
                     onRemoveQueuedMessage={onRemoveQueuedMessage}

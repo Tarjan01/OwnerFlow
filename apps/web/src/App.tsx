@@ -21,6 +21,7 @@ import {
 import { ContentPane } from "./components/ContentPane";
 import type {
   ConversationDraftState,
+  ComposerImageAttachment,
   MessageSendOutcome,
   AsyncChoiceQuestionViewState,
 } from "./components/contentPaneTypes";
@@ -64,6 +65,7 @@ import {
   fetchWorkerPresetCatalog,
   fetchProjectMemoryDocument,
   fetchProjectArtifacts,
+  uploadConversationMessageImage,
   fetchArtifact,
   updateProjectArtifactStorage,
   importProject,
@@ -962,6 +964,12 @@ interface LocalSendOverlay {
   message: Message;
 }
 
+function composerImageIds(
+  images: ComposerImageAttachment[] | undefined,
+): string[] {
+  return images?.map((image) => image.reference.id) ?? [];
+}
+
 function localSendKey(target: LocalSendTarget, messageId: string): string {
   return [
     target.projectId ?? "",
@@ -1393,6 +1401,7 @@ function App({ demoMode = false }: AppProps) {
         body: string;
         dispatchMode: UserDispatchMode;
         inputKind?: UserMessageInputKind;
+        imageIds: string[];
         promise: Promise<MessageSendOutcome | undefined>;
       }
     >(),
@@ -2707,6 +2716,9 @@ function App({ demoMode = false }: AppProps) {
         draft,
         clientUserMessageId: createClientId("user-message"),
         dispatchMode: existing?.dispatchMode ?? "queue",
+        ...(existing?.inlineImageDrafts
+          ? { inlineImageDrafts: existing.inlineImageDrafts }
+          : {}),
       };
       setConversationDraftRevision((revision) => revision + 1);
     }
@@ -2719,6 +2731,7 @@ function App({ demoMode = false }: AppProps) {
       clientUserMessageId: string;
       dispatchMode: UserDispatchMode;
       inputKind?: UserMessageInputKind;
+      inlineImages?: ComposerImageAttachment[];
     },
     result?: LocalSendResult,
     error?: string,
@@ -2749,6 +2762,9 @@ function App({ demoMode = false }: AppProps) {
       clientUserMessageId: messageId,
       dispatchMode: request.dispatchMode,
       ...(request.inputKind ? { inputKind: request.inputKind } : {}),
+      ...(request.inlineImages?.length
+        ? { inlineImages: request.inlineImages.map((image) => image.reference) }
+        : {}),
       ...(result?.turnId ? { turnId: result.turnId } : {}),
     };
     localSendOverlays.current.set(localSendKey(target, messageId), {
@@ -3880,11 +3896,37 @@ function App({ demoMode = false }: AppProps) {
     void refreshCoordinatorState();
   };
 
+  const prepareApiMessageRequest = async (
+    conversationId: string,
+    request: {
+      body: string;
+      clientUserMessageId: string;
+      dispatchMode: UserDispatchMode;
+      inputKind?: UserMessageInputKind;
+      inlineImages?: ComposerImageAttachment[];
+    },
+  ) => {
+    const { inlineImages, ...messageRequest } = request;
+    if (!inlineImages?.length) return messageRequest;
+    await Promise.all(
+      inlineImages.map(({ reference, blob }) =>
+        blob
+          ? uploadConversationMessageImage(conversationId, reference.id, blob)
+          : Promise.resolve(undefined),
+      ),
+    );
+    return {
+      ...messageRequest,
+      inlineImages: inlineImages.map((image) => image.reference),
+    };
+  };
+
   const handleSendMessage = async (request: {
     body: string;
     clientUserMessageId: string;
     dispatchMode: UserDispatchMode;
     inputKind?: UserMessageInputKind;
+    inlineImages?: ComposerImageAttachment[];
   }) => {
     if (activeTemporarySession && activeConversation) {
       const sessionId = activeTemporarySession.id;
@@ -3898,7 +3940,9 @@ function App({ demoMode = false }: AppProps) {
           existingPending.clientUserMessageId === request.clientUserMessageId &&
           existingPending.body === request.body &&
           existingPending.dispatchMode === request.dispatchMode &&
-          existingPending.inputKind === request.inputKind
+          existingPending.inputKind === request.inputKind &&
+          existingPending.imageIds.join("\0") ===
+            composerImageIds(request.inlineImages).join("\0")
         ) {
           return existingPending.promise;
         }
@@ -3916,8 +3960,20 @@ function App({ demoMode = false }: AppProps) {
       }));
       const promise = (async () => {
         let resultForError: LocalSendResult | undefined;
+        let requestForOverlay: typeof request = {
+          ...request,
+          inlineImages: undefined,
+        };
         try {
-          const result = await sendTemporarySessionMessage(sessionId, request);
+          const apiRequest = await prepareApiMessageRequest(
+            activeConversation.id,
+            request,
+          );
+          requestForOverlay = request;
+          const result = await sendTemporarySessionMessage(
+            sessionId,
+            apiRequest,
+          );
           resultForError = result;
           if (!result.accepted) {
             const message = result.error ?? "Message was not accepted";
@@ -3942,7 +3998,7 @@ function App({ demoMode = false }: AppProps) {
         } catch (error) {
           applyLocalSendResult(
             sendTarget,
-            request,
+            requestForOverlay,
             resultForError,
             error instanceof Error ? error.message : "Send message failed",
             requestOutcomeFromError(error),
@@ -3966,6 +4022,7 @@ function App({ demoMode = false }: AppProps) {
         body: request.body,
         dispatchMode: request.dispatchMode,
         inputKind: request.inputKind,
+        imageIds: composerImageIds(request.inlineImages),
         promise,
       });
       return promise;
@@ -3999,7 +4056,9 @@ function App({ demoMode = false }: AppProps) {
         existingPending.clientUserMessageId === request.clientUserMessageId &&
         existingPending.body === request.body &&
         existingPending.dispatchMode === request.dispatchMode &&
-        existingPending.inputKind === request.inputKind
+        existingPending.inputKind === request.inputKind &&
+        existingPending.imageIds.join("\0") ===
+          composerImageIds(request.inlineImages).join("\0")
       ) {
         return existingPending.promise;
       }
@@ -4025,11 +4084,20 @@ function App({ demoMode = false }: AppProps) {
     };
     const promise = (async () => {
       let resultForError: LocalSendResult | undefined;
+      let requestForOverlay: typeof request = {
+        ...request,
+        inlineImages: undefined,
+      };
       try {
+        const apiRequest = await prepareApiMessageRequest(
+          selectedConversation.id,
+          request,
+        );
+        requestForOverlay = request;
         const result =
           selectedAgent.kind === "worker"
-            ? await sendWorkerMessage(agentId, request)
-            : await sendMessage(agentId, request);
+            ? await sendWorkerMessage(agentId, apiRequest)
+            : await sendMessage(agentId, apiRequest);
         resultForError = result;
         if (!result.accepted) {
           const message = result.error ?? "Message was not accepted";
@@ -4054,7 +4122,7 @@ function App({ demoMode = false }: AppProps) {
       } catch (error) {
         applyLocalSendResult(
           sendTarget,
-          request,
+          requestForOverlay,
           resultForError,
           error instanceof Error ? error.message : "Send message failed",
           requestOutcomeFromError(error),
@@ -4079,6 +4147,7 @@ function App({ demoMode = false }: AppProps) {
       body: request.body,
       dispatchMode: request.dispatchMode,
       inputKind: request.inputKind,
+      imageIds: composerImageIds(request.inlineImages),
       promise,
     });
 
@@ -4170,6 +4239,14 @@ function App({ demoMode = false }: AppProps) {
       draft: response.restoredInput,
       clientUserMessageId: createClientId("user-message"),
       dispatchMode: existing?.dispatchMode ?? "queue",
+      ...(message.inlineImages?.length
+        ? {
+            inlineImageDrafts: message.inlineImages.map((image) => ({
+              id: image.id,
+              placeholder: image.placeholder,
+            })),
+          }
+        : {}),
     };
     setConversationDraftRevision((revision) => revision + 1);
     if (activeTimelineKeyRef.current === key) {

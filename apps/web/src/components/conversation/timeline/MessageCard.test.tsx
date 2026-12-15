@@ -53,6 +53,73 @@ describe("MessageCard Markdown source", () => {
     },
   );
 
+  test("renders persisted images at their markers and keeps the Markdown source literal", async () => {
+    const user = userEvent.setup();
+    const body = "Before [Image #1] after";
+    const start = body.indexOf("[Image #1]");
+    const message: Message = {
+      ...sentUserMessage(),
+      authorKind: "owner",
+      authorLabel: "Owner",
+      body,
+      inlineImages: [
+        {
+          id: "stored-image-1",
+          placeholder: "[Image #1]",
+          start,
+          end: start + "[Image #1]".length,
+        },
+      ],
+    };
+
+    render(<MessageCard message={message} conversationId="conversation-1" />);
+
+    expect(screen.getByRole("img", { name: "Image #1" })).toHaveAttribute(
+      "src",
+      expect.stringContaining(
+        "/api/conversations/conversation-1/images/stored-image-1",
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: "View Markdown" }));
+    expect(
+      screen.getByRole("textbox", { name: "Owner Markdown source" }),
+    ).toHaveValue(body);
+  });
+
+  test("renders queued images from their persisted attachment IDs", () => {
+    const body = "Queued [Image #1]";
+    const start = body.indexOf("[Image #1]");
+    const message: Message = {
+      ...sentUserMessage(),
+      body,
+      deliveryStatus: "queued",
+      requiresRetry: true,
+      inlineImages: [
+        {
+          id: "queued-image-1",
+          placeholder: "[Image #1]",
+          start,
+          end: start + "[Image #1]".length,
+        },
+      ],
+    };
+
+    render(
+      <MessageCard
+        message={message}
+        conversationId="conversation-1"
+        presentation="queue"
+      />,
+    );
+
+    expect(screen.getByRole("img", { name: "Image #1" })).toHaveAttribute(
+      "src",
+      expect.stringContaining(
+        "/api/conversations/conversation-1/images/queued-image-1",
+      ),
+    );
+  });
+
   test("keeps a selected fragment through a same-message rerender and restores rendered Markdown", async () => {
     const user = userEvent.setup();
     const body =

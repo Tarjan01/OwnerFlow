@@ -33,6 +33,7 @@ import type {
   OwnerDiffPreviewResponse,
   MergeOwnerToDefaultBranchRequest,
   MergeOwnerToDefaultBranchResponse,
+  MessageImageUploadResponse,
   UpdateProjectDevelopmentStageResponse,
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
@@ -840,6 +841,33 @@ export async function sendTemporarySessionMessage(
   return requestJson<SendTemporarySessionMessageResponse>(
     "/api/temporary-sessions/" + encodeURIComponent(sessionId) + "/messages",
     request,
+  );
+}
+
+export function conversationMessageImageUrl(
+  conversationId: string,
+  imageId: string,
+): string {
+  return (
+    "/api/conversations/" +
+    encodeURIComponent(conversationId) +
+    "/images/" +
+    encodeURIComponent(imageId)
+  );
+}
+
+export async function uploadConversationMessageImage(
+  conversationId: string,
+  imageId: string,
+  blob: Blob,
+): ApiResult<MessageImageUploadResponse> {
+  return parseJsonResponse(
+    await fetch(conversationMessageImageUrl(conversationId, imageId), {
+      method: "POST",
+      headers: { "content-type": blob.type || "application/octet-stream" },
+      body: blob,
+    }),
+    "Message image upload failed",
   );
 }
 

@@ -93,6 +93,50 @@ test("filters stale and removed batch members and preserves local delivery state
   ]);
 });
 
+test("restores image marker references from persisted message records after restart", () => {
+  const reference = {
+    id: "image-after-restart",
+    placeholder: "[Image #1]",
+    start: 5,
+    end: 15,
+  };
+  const item: TimelineItem = {
+    ...echo,
+    body: "Say: [Image #1]",
+    clientUserMessageId: "queued-image",
+  };
+  const projected = projectUserMessageEcho({
+    item,
+    attempts: [],
+    queuedMessages: [
+      {
+        version: 1,
+        clientUserMessageId: "queued-image",
+        targetKind: "agent",
+        targetId: "owner-a",
+        projectId: "project-a",
+        conversationId: "owner-a-conversation",
+        threadId: "thread-a",
+        body: item.body,
+        inlineImages: [reference],
+        dispatchMode: "queue",
+        createdAt: "2026-11-08T00:00:00.000Z",
+      },
+    ],
+    outcomes: [],
+    timelineItems: [],
+  });
+
+  expect(projected).toMatchObject([
+    {
+      id: "queued-image",
+      body: "Say: [Image #1]",
+      inlineImages: [reference],
+      deliveryStatus: "queued",
+    },
+  ]);
+});
+
 test("an unlinked direct Owner attempt projects its current delivery record", () => {
   const directAttempt: PersistedUserMessageAttemptV1 = {
     version: 1,

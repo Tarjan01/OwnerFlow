@@ -6,6 +6,7 @@ import type {
   Conversation,
   MemoryDocument,
   Message,
+  MessageImageAttachmentReference,
   ModelCatalogState,
   Project,
   TemporarySession,
@@ -19,6 +20,18 @@ export interface ConversationDraftState {
   draft: string;
   clientUserMessageId: string;
   dispatchMode: UserDispatchMode;
+  inlineImageDrafts?: ConversationImageDraft[];
+}
+
+export interface ConversationImageDraft {
+  id: string;
+  placeholder: string;
+  blob?: Blob;
+}
+
+export interface ComposerImageAttachment {
+  reference: MessageImageAttachmentReference;
+  blob?: Blob;
 }
 
 export type MessageSendOutcome = "accepted" | "queued";
@@ -92,6 +105,7 @@ export interface ContentPaneProps {
     clientUserMessageId: string;
     dispatchMode: UserDispatchMode;
     inputKind?: UserMessageInputKind;
+    inlineImages?: ComposerImageAttachment[];
   }) => Promise<MessageSendOutcome | undefined> | void;
   onInterruptAgent: () => void;
   onRespondAction: (

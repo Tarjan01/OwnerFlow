@@ -1,7 +1,14 @@
 import { Code, Eye, Pencil, RefreshCw, Trash2 } from "lucide-react";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
 import { parseAsyncQuestionReplies } from "../../../asyncQuestionReply";
+import { conversationMessageImageUrl } from "../../../coordinator";
 import type { Message } from "../../../domain";
 import type { ProjectDocumentReference } from "../../../projectDocumentReference";
 import type { FormatPath } from "../../../displayPath";
@@ -33,6 +40,56 @@ const confirmations = {
 
 type Confirmation = keyof typeof confirmations;
 type MessageActionKind = "retry" | Confirmation;
+
+function inlineImageAlt(placeholder: string): string {
+  return placeholder.replace(/^\[|\]$/g, "") || "Image";
+}
+
+function inlineImageUrl(conversationId: string, imageId: string): string {
+  return new URL(
+    conversationMessageImageUrl(conversationId, imageId),
+    window.location.href,
+  ).href;
+}
+
+function markdownBodyWithInlineImages(
+  message: Message,
+  conversationId: string | undefined,
+): string {
+  if (!conversationId || !message.inlineImages?.length) return message.body;
+  return [...message.inlineImages].reverse().reduce((body, image) => {
+    const alt = inlineImageAlt(image.placeholder)
+      .replaceAll("\\", "\\\\")
+      .replaceAll("]", "\\]");
+    const markdownImage = `![${alt}](${inlineImageUrl(conversationId, image.id)})`;
+    return body.slice(0, image.start) + markdownImage + body.slice(image.end);
+  }, message.body);
+}
+
+function queueBodyWithInlineImages(
+  body: string,
+  message: Message,
+  conversationId: string | undefined,
+): ReactNode {
+  if (!conversationId || !message.inlineImages?.length) return body;
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (const [index, image] of message.inlineImages.entries()) {
+    parts.push(body.slice(cursor, image.start));
+    parts.push(
+      <img
+        key={image.id + "-" + index}
+        className="message__inline-image"
+        src={inlineImageUrl(conversationId, image.id)}
+        alt={inlineImageAlt(image.placeholder)}
+        loading="lazy"
+      />,
+    );
+    cursor = image.end;
+  }
+  parts.push(body.slice(cursor));
+  return parts;
+}
 
 function deliveryStatusMeta(message: Message): {
   label: string;
@@ -67,6 +124,7 @@ function deliveryStatusMeta(message: Message): {
 
 export function MessageCard({
   message,
+  conversationId,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
   onRevertMessage,
@@ -78,6 +136,7 @@ export function MessageCard({
   presentation = "timeline",
 }: {
   message: Message;
+  conversationId?: string;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
   onRevertMessage?: RevertMessageAction;
@@ -283,6 +342,9 @@ export function MessageCard({
         .map(({ question, answer }) => `> ${question}\n\n${answer}`)
         .join("\n\n")
     : message.body;
+  const renderedMarkdownBody = replies
+    ? body
+    : markdownBodyWithInlineImages(message, conversationId);
   return (
     <>
       <article
@@ -321,8 +383,10 @@ export function MessageCard({
                 <span className="message__queue-error" role="alert">
                   {actionError}
                 </span>
-              ) : (
+              ) : replies ? (
                 body
+              ) : (
+                queueBodyWithInlineImages(body, message, conversationId)
               )
             ) : (
               <MarkdownContent
@@ -331,7 +395,7 @@ export function MessageCard({
                 onOpenMermaidDiagram={onOpenMermaidDiagram}
                 formatPath={formatPath}
               >
-                {body}
+                {renderedMarkdownBody}
               </MarkdownContent>
             )}
           </div>

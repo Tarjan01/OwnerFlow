@@ -10,6 +10,7 @@ import type {
   DiagnosticsRecord,
   DeleteOwnerRequest,
   Message,
+  MessageImageAttachmentReference,
   PersistedStateV1,
   PersistedOwnerV1,
   PersistedQueuedMessageV1,
@@ -28,6 +29,7 @@ import { Coordinator, type AppServerTransport } from "../coordinator";
 import { AppServerRequestError } from "../app-server/client";
 import { ArtifactStore } from "../artifacts/store";
 import { CoordinatorLogger } from "../diagnostics/logger";
+import { MessageAttachmentStore } from "../messaging/attachments";
 import type { McpBridgeController } from "../mcp/bridge";
 import { removePersistedWorker } from "../worker/closeState";
 import { TemporaryDocumentStore } from "../storage/temporaryDocuments";
@@ -3741,6 +3743,353 @@ test("temporary-session target uses the shared batch adapter and restore project
       (message) => message.id === "temporary-provider-item",
     ),
   ).toBe(false);
+});
+
+test("temporary queued image input reaches App Server and persists its reference", async () => {
+  const setup = await harness();
+  const session = await addRunningTemporarySession(setup);
+  const body = "before [Image #1] after";
+  const marker = "[Image #1]";
+  const inlineImage: MessageImageAttachmentReference = {
+    id: "temporary-image-a",
+    placeholder: marker,
+    start: body.indexOf(marker),
+    end: body.indexOf(marker) + marker.length,
+  };
+  await setup.coordinator.saveConversationMessageImage(
+    session.conversation.id,
+    inlineImage.id,
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  );
+  const stagedImage = await setup.coordinator.readConversationMessageImage(
+    session.conversation.id,
+    inlineImage.id,
+  );
+  expect(stagedImage.path).toContain("message-image-drafts");
+  await setup.coordinator.sendTemporarySessionMessage(session.id, {
+    clientUserMessageId: "temporary-image-message",
+    body,
+    inlineImages: [inlineImage],
+  });
+  const storedImage = await setup.coordinator.readConversationMessageImage(
+    session.conversation.id,
+    inlineImage.id,
+  );
+  expect(storedImage.path).toContain("message-images");
+  await expect(
+    new MessageAttachmentStore(dataDir!).resolveDraft(
+      session.conversation.id,
+      inlineImage.id,
+    ),
+  ).rejects.toMatchObject({ code: "not-found" });
+
+  const currentSession = setup.internals.state.temporarySessions![0];
+  setup.internals.state.temporarySessions = [
+    { ...currentSession, status: "Idle", activeTurnId: undefined },
+  ];
+  await setup.internals.messageDispatchController.maybeDispatchNextQueuedMessage(
+    { kind: "temporary-session", sessionId: session.id },
+  );
+  await flush();
+
+  const start = setup.transport.requestCalls.find(
+    (call) => call.method === "turn/start",
+  );
+  expect((start?.params as { input: unknown[] }).input).toEqual([
+    {
+      type: "text",
+      text: "user: before [Image #1]",
+      text_elements: [
+        {
+          byteRange: { start: 13, end: 23 },
+          placeholder: marker,
+        },
+      ],
+    },
+    { type: "localImage", path: storedImage.path },
+    { type: "text", text: " after", text_elements: [] },
+  ]);
+
+  const attempt = setup.durableState.userMessageAttempts?.find((entry) =>
+    entry.members.some(
+      (member) => member.clientUserMessageId === "temporary-image-message",
+    ),
+  );
+  expect(attempt).toMatchObject({
+    targetKind: "temporary-session",
+    inputText: "user: before [Image #1] after",
+    members: [
+      {
+        clientUserMessageId: "temporary-image-message",
+        body,
+        inlineImages: [inlineImage],
+      },
+    ],
+  });
+  expect(
+    setup.durableState.userMessageOutcomes?.find(
+      (entry) => entry.clientUserMessageId === "temporary-image-message",
+    ),
+  ).toMatchObject({
+    targetKind: "temporary-session",
+    body,
+    inlineImages: [inlineImage],
+    outcome: "accepted",
+  });
+});
+
+test("temporary direct image send promotes before steering and persists accepted refs", async () => {
+  const setup = await harness();
+  const session = await addRunningTemporarySession(setup);
+  const body = "before [Image #1] after";
+  const placeholder = "[Image #1]";
+  const inlineImage: MessageImageAttachmentReference = {
+    id: "temporary-direct-image",
+    placeholder,
+    start: body.indexOf(placeholder),
+    end: body.indexOf(placeholder) + placeholder.length,
+  };
+  await setup.coordinator.saveConversationMessageImage(
+    session.conversation.id,
+    inlineImage.id,
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  );
+
+  const result = await setup.coordinator.sendTemporarySessionMessage(
+    session.id,
+    {
+      clientUserMessageId: "temporary-direct-image-message",
+      body,
+      inlineImages: [inlineImage],
+      dispatchMode: "steer",
+    },
+  );
+
+  expect(result).toMatchObject({ accepted: true, outcome: "accepted" });
+  const store = (
+    setup.coordinator as unknown as {
+      messageAttachmentStore: MessageAttachmentStore;
+    }
+  ).messageAttachmentStore;
+  const historyImage = await store.resolveHistory(
+    session.conversation.id,
+    inlineImage.id,
+  );
+  await expect(
+    store.resolveDraft(session.conversation.id, inlineImage.id),
+  ).rejects.toMatchObject({ code: "not-found" });
+  const steer = setup.transport.requestCalls.find(
+    (call) => call.method === "turn/steer",
+  );
+  expect(
+    (steer?.params as { input: Array<Record<string, unknown>> }).input,
+  ).toContainEqual({ type: "localImage", path: historyImage.path });
+  expect(
+    setup.durableState.userMessageOutcomes?.find(
+      (entry) => entry.clientUserMessageId === "temporary-direct-image-message",
+    ),
+  ).toMatchObject({ inlineImages: [inlineImage], outcome: "accepted" });
+});
+
+test.each(["owner-a", "worker-a"] as const)(
+  "direct %s image sends preserve submission classification during async validation",
+  async (targetId) => {
+    const setup = await harness();
+    const project = setup.internals.state.projects[0]!;
+    const target = project.agents.find((agent) => agent.id === targetId)!;
+    target.status = "Running";
+    target.activeTurnId = "active-turn";
+    const conversationId = target.conversationId;
+    const body = "before [Image #1] after";
+    const placeholder = "[Image #1]";
+    const inlineImage: MessageImageAttachmentReference = {
+      id: `direct-${targetId}-image`,
+      placeholder,
+      start: body.indexOf(placeholder),
+      end: body.indexOf(placeholder) + placeholder.length,
+    };
+    await setup.coordinator.saveConversationMessageImage(
+      conversationId,
+      inlineImage.id,
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+
+    const sending = setup.coordinator.sendMessage(targetId, {
+      clientUserMessageId: `direct-${targetId}-message`,
+      body,
+      inlineImages: [inlineImage],
+      dispatchMode: "steer",
+    });
+    target.activeTurnId = undefined;
+    const result = await sending;
+
+    expect(result).toMatchObject({ accepted: true, outcome: "accepted" });
+    const store = (
+      setup.coordinator as unknown as {
+        messageAttachmentStore: MessageAttachmentStore;
+      }
+    ).messageAttachmentStore;
+    const historyImage = await store.resolveHistory(
+      conversationId,
+      inlineImage.id,
+    );
+    await expect(
+      store.resolveDraft(conversationId, inlineImage.id),
+    ).rejects.toMatchObject({
+      code: "not-found",
+    });
+    const start = setup.transport.requestCalls.find(
+      (call) => call.method === "turn/start",
+    );
+    const params = start?.params as {
+      clientUserMessageId: string;
+      input: Array<Record<string, unknown>>;
+    };
+    expect(params.clientUserMessageId).toBe(`direct-${targetId}-message`);
+    expect(
+      setup.durableState.queuedMessages?.some(
+        (entry) => entry.clientUserMessageId === `direct-${targetId}-message`,
+      ),
+    ).toBeFalsy();
+    const input = params.input;
+    expect(input).toContainEqual({
+      type: "localImage",
+      path: historyImage.path,
+    });
+    expect(
+      setup.durableState.userMessageOutcomes?.find(
+        (entry) => entry.clientUserMessageId === `direct-${targetId}-message`,
+      ),
+    ).toMatchObject({ inlineImages: [inlineImage], outcome: "accepted" });
+  },
+);
+
+test.each(["owner-a", "worker-a"] as const)(
+  "queued %s image sends promote before persisting refs and dispatch with history paths",
+  async (targetId) => {
+    const conversationId =
+      targetId === "owner-a" ? "owner-a-conversation" : "worker-a-conversation";
+    const body = "queued [Image #1]";
+    const placeholder = "[Image #1]";
+    const imageId = `queued-${targetId}-image`;
+    let historyExistedWhenQueued = false;
+    const setup = await harness({
+      write: async (state) => {
+        if (
+          state.queuedMessages?.some(
+            (entry) =>
+              entry.clientUserMessageId === `queued-${targetId}-message`,
+          )
+        ) {
+          await new MessageAttachmentStore(dataDir!).resolveHistory(
+            conversationId,
+            imageId,
+          );
+          historyExistedWhenQueued = true;
+        }
+      },
+    });
+    const target = setup.internals.state.projects[0]!.agents.find(
+      (agent) => agent.id === targetId,
+    )!;
+    target.status = "Idle";
+    target.activeTurnId = undefined;
+    const inlineImage: MessageImageAttachmentReference = {
+      id: imageId,
+      placeholder,
+      start: body.indexOf(placeholder),
+      end: body.indexOf(placeholder) + placeholder.length,
+    };
+    await setup.coordinator.saveConversationMessageImage(
+      conversationId,
+      imageId,
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+
+    await setup.coordinator.sendMessage(targetId, {
+      clientUserMessageId: `queued-${targetId}-message`,
+      body,
+      inlineImages: [inlineImage],
+    });
+    await flush();
+
+    expect(historyExistedWhenQueued).toBe(true);
+    const store = new MessageAttachmentStore(dataDir!);
+    const historyImage = await store.resolveHistory(conversationId, imageId);
+    await expect(
+      store.resolveDraft(conversationId, imageId),
+    ).rejects.toMatchObject({
+      code: "not-found",
+    });
+    const start = setup.transport.requestCalls.find(
+      (call) => call.method === "turn/start",
+    );
+    expect(
+      (start?.params as { input: Array<Record<string, unknown>> }).input,
+    ).toContainEqual({ type: "localImage", path: historyImage.path });
+    expect(
+      setup.durableState.userMessageAttempts?.some((attempt) =>
+        attempt.members.some(
+          (member) =>
+            member.clientUserMessageId === `queued-${targetId}-message` &&
+            member.inlineImages?.[0]?.id === imageId,
+        ),
+      ),
+    ).toBe(true);
+  },
+);
+
+test("keeps staged image available when queue persistence fails", async () => {
+  const clientUserMessageId = "image-queue-write-failure";
+  const imageId = "image-queue-write-failure-image";
+  let rejectQueueWrite = false;
+  const setup = await harness({
+    write: async (state) => {
+      if (
+        rejectQueueWrite &&
+        state.queuedMessages?.some(
+          (record) => record.clientUserMessageId === clientUserMessageId,
+        )
+      ) {
+        throw new Error("queue persistence failed");
+      }
+    },
+  });
+  const body = "failed [Image #1]";
+  const placeholder = "[Image #1]";
+  const inlineImage: MessageImageAttachmentReference = {
+    id: imageId,
+    placeholder,
+    start: body.indexOf(placeholder),
+    end: body.indexOf(placeholder) + placeholder.length,
+  };
+  await setup.coordinator.saveConversationMessageImage(
+    "owner-a-conversation",
+    imageId,
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  );
+  rejectQueueWrite = true;
+
+  await expect(
+    setup.coordinator.sendMessage("owner-a", {
+      clientUserMessageId,
+      body,
+      inlineImages: [inlineImage],
+    }),
+  ).rejects.toThrow("queue persistence failed");
+
+  const store = new MessageAttachmentStore(dataDir!);
+  expect(
+    (await store.readDraft("owner-a-conversation", imageId)).bytes,
+  ).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  expect(
+    (await store.readHistory("owner-a-conversation", imageId)).bytes,
+  ).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  expect(
+    setup.durableState.queuedMessages?.some(
+      (record) => record.clientUserMessageId === clientUserMessageId,
+    ),
+  ).toBeFalsy();
 });
 
 test("Worker target sends one rendered batch through its permission adapter", async () => {

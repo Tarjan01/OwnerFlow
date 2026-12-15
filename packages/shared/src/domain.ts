@@ -353,7 +353,23 @@ export interface Message {
   dispatchMode?: UserDispatchMode;
   inputKind?: UserMessageInputKind;
   itemId?: string;
+  inlineImages?: MessageImageAttachmentReference[];
   asyncQuestions?: AsyncChoiceQuestion[];
+}
+
+export interface MessageImageAttachmentReference {
+  id: string;
+  placeholder: string;
+  start: number;
+  end: number;
+}
+
+export const MESSAGE_IMAGE_MAX_BYTES = 24 * 1024 * 1024;
+
+export interface MessageImageUploadResponse {
+  id: string;
+  mediaType: string;
+  byteSize: number;
 }
 
 export interface ActivityItem {

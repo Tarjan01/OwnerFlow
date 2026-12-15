@@ -32,6 +32,7 @@ import type {
   ToolRequestUserInputAnswer,
   UserDispatchMode,
   UserMessageInputKind,
+  MessageImageAttachmentReference,
 } from "./domain";
 import type {
   OwnerDeleteWorktreeMode,
@@ -515,6 +516,7 @@ export interface CloseWorkerResponse {
 export interface SendMessageRequest {
   clientUserMessageId: string;
   body: string;
+  inlineImages?: MessageImageAttachmentReference[];
   inputKind?: UserMessageInputKind;
   /** Optional only for legacy callers; Web and CLI always send it. */
   dispatchMode?: UserDispatchMode;
@@ -637,6 +639,7 @@ export interface CreateTemporarySessionResponse {
 export interface SendTemporarySessionMessageRequest {
   clientUserMessageId: string;
   body: string;
+  inlineImages?: MessageImageAttachmentReference[];
   inputKind?: UserMessageInputKind;
   /** Optional only for legacy callers; Web and CLI always send it. */
   dispatchMode?: UserDispatchMode;

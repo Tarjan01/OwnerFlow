@@ -1,5 +1,25 @@
-import { describe, expect, test } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { afterEach, describe, expect, test } from "vitest";
 import { normalizeActionRequest, normalizeThreadItem } from "./protocol";
+import { MessageAttachmentStore } from "../messaging/attachments";
+
+let dataRoot: string | undefined;
+let previousDataDir: string | undefined;
+
+afterEach(async () => {
+  if (previousDataDir === undefined) {
+    delete process.env.OWNERFLOW_DATA_DIR;
+  } else {
+    process.env.OWNERFLOW_DATA_DIR = previousDataDir;
+  }
+  previousDataDir = undefined;
+  if (dataRoot) {
+    await rm(dataRoot, { recursive: true, force: true });
+    dataRoot = undefined;
+  }
+});
 
 describe("normalizeActionRequest", () => {
   test("preserves provider command approval decision variants", () => {
@@ -70,6 +90,85 @@ test("normalizes image view records to a path-only activity", () => {
 const now = () => new Date("2026-11-10T00:00:00.000Z");
 
 describe("app-server protocol timeline normalization", () => {
+  test("restores stored localImage paths as image markers and references", async () => {
+    dataRoot = await mkdtemp(join(tmpdir(), "ownerflow-history-images-"));
+    previousDataDir = process.env.OWNERFLOW_DATA_DIR;
+    process.env.OWNERFLOW_DATA_DIR = dataRoot;
+    const store = new MessageAttachmentStore(dataRoot);
+    await store.saveDraft(
+      "conversation-a",
+      "history-image-a",
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+    const stored = await store.promote("conversation-a", "history-image-a");
+
+    const item = normalizeThreadItem(
+      {
+        id: "user-message-image",
+        type: "userMessage",
+        content: [
+          { type: "text", text: "Before: [Image #7] after" },
+          { type: "localImage", path: stored.path },
+        ],
+      },
+      "Owner",
+      now,
+    );
+    expect(item).toMatchObject({
+      kind: "message",
+      body: "Before: [Image #7] after",
+      inlineImages: [
+        {
+          id: "history-image-a",
+          placeholder: "[Image #7]",
+          start: 8,
+          end: 18,
+        },
+      ],
+    });
+
+    const missingMarker = normalizeThreadItem(
+      {
+        id: "user-message-image-no-marker",
+        type: "userMessage",
+        content: [
+          { type: "text", text: "Before " },
+          { type: "localImage", path: stored.path },
+        ],
+      },
+      "Owner",
+      now,
+    );
+    expect(missingMarker).toMatchObject({
+      body: "Before [Image #1]",
+      inlineImages: [
+        {
+          id: "history-image-a",
+          placeholder: "[Image #1]",
+          start: 7,
+          end: 17,
+        },
+      ],
+    });
+
+    const externalImage = normalizeThreadItem(
+      {
+        id: "user-message-external-image",
+        type: "userMessage",
+        content: [
+          { type: "text", text: "External image" },
+          { type: "localImage", path: "/tmp/unrelated/image.png" },
+        ],
+      },
+      "Owner",
+      now,
+    );
+    expect(externalImage).toMatchObject({
+      body: "External image",
+    });
+    expect(externalImage).not.toHaveProperty("inlineImages");
+  });
+
   test("restores a missing command from protocol commandActions", () => {
     const item = normalizeThreadItem(
       {

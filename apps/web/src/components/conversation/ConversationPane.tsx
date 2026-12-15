@@ -1,4 +1,11 @@
-import { Ban, Minimize2, ScanSearch, Send, Trash2 } from "lucide-react";
+import {
+  Ban,
+  Image as ImageIcon,
+  Minimize2,
+  ScanSearch,
+  Send,
+  Trash2,
+} from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createClientId } from "../../clientIds";
 import { getPresetLabel } from "../../agentCatalog";
@@ -17,10 +24,15 @@ import type {
   TemporarySession,
   Worker,
 } from "../../domain";
+import { MESSAGE_IMAGE_MAX_BYTES } from "../../domain";
 import { getOwnerRequestsForOwner, getWorkerAttention } from "../../selectors";
 import { Badge, type BadgeTone } from "../Badge";
 import { ContentHeader } from "../ContentHeader";
-import type { ContentPaneProps } from "../contentPaneTypes";
+import type {
+  ComposerImageAttachment,
+  ContentPaneProps,
+  ConversationImageDraft,
+} from "../contentPaneTypes";
 import { AuxiliarySection } from "./panels/AuxiliarySection";
 import { OwnerQueue } from "./panels/OwnerQueue";
 import { timelineItemsForConversation } from "./timeline/selector";
@@ -208,6 +220,16 @@ function ConversationComposer({
 }) {
   const [draft, setDraft] = useState(draftState?.draft ?? "");
   const draftRef = useRef(draftState?.draft ?? "");
+  const [inlineImageDrafts, setInlineImageDrafts] = useState<
+    ConversationImageDraft[]
+  >(draftState?.inlineImageDrafts ?? []);
+  const inlineImageDraftsRef = useRef(inlineImageDrafts);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInsertionRangeRef = useRef<{ start: number; end: number } | null>(
+    null,
+  );
+  const [imageError, setImageError] = useState<string | null>(null);
   const clientUserMessageIdRef = useRef(
     draftState?.clientUserMessageId ?? createClientId("user-message"),
   );
@@ -220,8 +242,123 @@ function ConversationComposer({
     draftRef.current = draftState.draft;
     clientUserMessageIdRef.current = draftState.clientUserMessageId;
     dispatchModeRef.current = draftState.dispatchMode;
+    inlineImageDraftsRef.current = draftState.inlineImageDrafts ?? [];
+    setInlineImageDrafts(draftState.inlineImageDrafts ?? []);
     setDraft(draftState.draft);
   }, [draftState]);
+
+  const publishDraft = (
+    nextDraft: string,
+    nextImages: ConversationImageDraft[],
+    nextClientUserMessageId = clientUserMessageIdRef.current,
+  ) => {
+    draftRef.current = nextDraft;
+    inlineImageDraftsRef.current = nextImages;
+    clientUserMessageIdRef.current = nextClientUserMessageId;
+    setDraft(nextDraft);
+    setInlineImageDrafts(nextImages);
+    onDraftChange?.({
+      draft: nextDraft,
+      clientUserMessageId: nextClientUserMessageId,
+      dispatchMode: dispatchModeRef.current,
+      inlineImageDrafts: nextImages,
+    });
+  };
+
+  const textareaSelection = () => {
+    const textarea = textareaRef.current;
+    const start = textarea?.selectionStart ?? draftRef.current.length;
+    return {
+      start,
+      end: textarea?.selectionEnd ?? start,
+    };
+  };
+
+  const insertImageFiles = (
+    files: File[],
+    insertionRange = imageInsertionRangeRef.current ?? textareaSelection(),
+  ) => {
+    if (files.length === 0) return;
+    const acceptedTypes = new Set([
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp",
+    ]);
+    let nextImages = [...inlineImageDraftsRef.current];
+    let totalBytes = nextImages.reduce(
+      (sum, image) => sum + (image.blob?.size ?? 0),
+      0,
+    );
+    const added: ConversationImageDraft[] = [];
+    let rejected = false;
+    let nextImageNumber = 1;
+    for (const match of draftRef.current.matchAll(/\[Image #(\d+)\]/g)) {
+      nextImageNumber = Math.max(nextImageNumber, Number(match[1]) + 1);
+    }
+    for (const file of files) {
+      if (!acceptedTypes.has(file.type) || file.size <= 0) {
+        rejected = true;
+        continue;
+      }
+      if (file.size + totalBytes > MESSAGE_IMAGE_MAX_BYTES) {
+        rejected = true;
+        continue;
+      }
+      const placeholder = `[Image #${nextImageNumber++}]`;
+      totalBytes += file.size;
+      added.push({
+        id: createClientId("message-image"),
+        placeholder,
+        blob: file,
+      });
+    }
+    if (rejected) {
+      setImageError(
+        "Images must be PNG, JPEG, GIF, or WebP and fit within 24 MiB total.",
+      );
+    } else {
+      setImageError(null);
+    }
+    imageInsertionRangeRef.current = null;
+    if (added.length === 0) return;
+
+    const { start, end } = insertionRange;
+    const inserted = added.map((image) => image.placeholder).join("");
+    const nextDraft =
+      draftRef.current.slice(0, start) + inserted + draftRef.current.slice(end);
+    nextImages = [...nextImages, ...added];
+    publishDraft(nextDraft, nextImages, createClientId("user-message"));
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(
+        start + inserted.length,
+        start + inserted.length,
+      );
+    });
+  };
+
+  const composerImagesForBody = (body: string): ComposerImageAttachment[] => {
+    const matches = inlineImageDraftsRef.current.flatMap((image) => {
+      const start = body.indexOf(image.placeholder);
+      return start < 0
+        ? []
+        : [
+            {
+              reference: {
+                id: image.id,
+                placeholder: image.placeholder,
+                start,
+                end: start + image.placeholder.length,
+              },
+              blob: image.blob,
+            },
+          ];
+    });
+    return matches.sort(
+      (left, right) => left.reference.start - right.reference.start,
+    );
+  };
 
   return (
     <form
@@ -240,6 +377,7 @@ function ConversationComposer({
         if (!nextMessage || submitBlocked) {
           return;
         }
+        const inlineImages = composerImagesForBody(nextMessage);
 
         try {
           const sendOutcome = await Promise.resolve(
@@ -247,6 +385,7 @@ function ConversationComposer({
               body: nextMessage,
               clientUserMessageId: submittedClientUserMessageId,
               dispatchMode: submitMode,
+              ...(inlineImages.length ? { inlineImages } : {}),
             }),
           );
           if (sendOutcome === "accepted" && !showWorkingIndicator) {
@@ -263,7 +402,9 @@ function ConversationComposer({
               clientUserMessageIdRef.current === submittedClientUserMessageId
             ) {
               draftRef.current = "";
+              inlineImageDraftsRef.current = [];
               setDraft("");
+              setInlineImageDrafts([]);
             }
           }
         } catch {
@@ -273,6 +414,7 @@ function ConversationComposer({
     >
       <TokenUsageMeter sample={conversation.latestTokenUsage} />
       <textarea
+        ref={textareaRef}
         id="message-draft"
         className="composer__input"
         aria-label="Message"
@@ -282,6 +424,35 @@ function ConversationComposer({
           if (event.key === "Enter" && !event.shiftKey) {
             event.preventDefault();
             event.currentTarget.form?.requestSubmit();
+          }
+        }}
+        onDragOver={(event) => {
+          if (Array.from(event.dataTransfer.types).includes("Files")) {
+            event.preventDefault();
+          }
+        }}
+        onDrop={(event) => {
+          const insertionRange = textareaSelection();
+          const files = Array.from(event.dataTransfer.files).filter((file) =>
+            file.type.startsWith("image/"),
+          );
+          if (files.length > 0) {
+            event.preventDefault();
+            insertImageFiles(files, insertionRange);
+          }
+        }}
+        onPaste={(event) => {
+          const insertionRange = textareaSelection();
+          const files = Array.from(event.clipboardData.items)
+            .filter((item) => item.kind === "file")
+            .map((item) => item.getAsFile())
+            .filter((file): file is File => file !== null);
+          if (files.some((file) => file.type.startsWith("image/"))) {
+            event.preventDefault();
+            insertImageFiles(
+              files.filter((file) => file.type.startsWith("image/")),
+              insertionRange,
+            );
           }
         }}
         onChange={(event) => {
@@ -297,9 +468,41 @@ function ConversationComposer({
             draft: nextDraft,
             clientUserMessageId: nextClientUserMessageId,
             dispatchMode: dispatchModeRef.current,
+            inlineImageDrafts: inlineImageDraftsRef.current,
           });
         }}
       />
+      <div className="composer__attachment-actions">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/gif,image/webp"
+          multiple
+          hidden
+          onChange={(event) => {
+            insertImageFiles(Array.from(event.currentTarget.files ?? []));
+            event.currentTarget.value = "";
+          }}
+        />
+        <button
+          type="button"
+          className="text-button"
+          onClick={() => {
+            imageInsertionRangeRef.current = textareaSelection();
+            fileInputRef.current?.click();
+          }}
+        >
+          <ImageIcon size={16} aria-hidden="true" />
+          <span>Add image</span>
+        </button>
+        {inlineImageDrafts.length > 0 ? (
+          <span className="composer__image-count">
+            {inlineImageDrafts.length} image
+            {inlineImageDrafts.length === 1 ? "" : "s"} attached
+          </span>
+        ) : null}
+        {imageError ? <span role="status">{imageError}</span> : null}
+      </div>
       <div className="composer__actions">
         {showWorkingIndicator ? (
           <>
@@ -833,6 +1036,7 @@ export function ConversationPane({
         </div>
         <TimelineList
           key={conversation.id}
+          conversationId={conversation.id}
           items={timelineItems}
           serverPagingEnabled={serverPagingEnabled}
           serverPage={serverPagingEnabled ? timelinePage : undefined}

@@ -11,6 +11,7 @@ import {
   type UpdateOwnerModelRequest,
   type UserDispatchMode,
   type UserMessageInputKind,
+  type MessageImageAttachmentReference,
 } from "@ownerflow/shared";
 
 export function nowIso(now: () => Date): string {
@@ -131,6 +132,7 @@ export function sameSendIdentity(
     clientUserMessageId: string;
     dispatchMode?: UserDispatchMode;
     inputKind?: UserMessageInputKind;
+    inlineImages?: MessageImageAttachmentReference[];
   },
   right: {
     ownerId: string;
@@ -138,6 +140,7 @@ export function sameSendIdentity(
     clientUserMessageId: string;
     dispatchMode?: UserDispatchMode;
     inputKind?: UserMessageInputKind;
+    inlineImages?: MessageImageAttachmentReference[];
   },
 ): boolean {
   return (
@@ -145,7 +148,9 @@ export function sameSendIdentity(
     left.body === right.body &&
     left.clientUserMessageId === right.clientUserMessageId &&
     (left.dispatchMode ?? "queue") === (right.dispatchMode ?? "queue") &&
-    left.inputKind === right.inputKind
+    left.inputKind === right.inputKind &&
+    JSON.stringify(left.inlineImages ?? []) ===
+      JSON.stringify(right.inlineImages ?? [])
   );
 }
 
@@ -172,6 +177,7 @@ export function sameTemporarySendIdentity(
     clientUserMessageId: string;
     dispatchMode?: UserDispatchMode;
     inputKind?: UserMessageInputKind;
+    inlineImages?: MessageImageAttachmentReference[];
   },
   right: {
     sessionId: string;
@@ -179,6 +185,7 @@ export function sameTemporarySendIdentity(
     clientUserMessageId: string;
     dispatchMode?: UserDispatchMode;
     inputKind?: UserMessageInputKind;
+    inlineImages?: MessageImageAttachmentReference[];
   },
 ): boolean {
   return (
@@ -186,6 +193,8 @@ export function sameTemporarySendIdentity(
     left.body === right.body &&
     left.clientUserMessageId === right.clientUserMessageId &&
     (left.dispatchMode ?? "queue") === (right.dispatchMode ?? "queue") &&
-    left.inputKind === right.inputKind
+    left.inputKind === right.inputKind &&
+    JSON.stringify(left.inlineImages ?? []) ===
+      JSON.stringify(right.inlineImages ?? [])
   );
 }

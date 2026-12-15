@@ -3,6 +3,7 @@ import type {
   PersistedUserMessageAttemptMemberV1,
   PersistedUserMessageAttemptV1,
   PersistedUserMessageOutcomeV1,
+  MessageImageAttachmentReference,
   TimelineItem,
   UserDispatchMode,
 } from "@ownerflow/shared";
@@ -14,6 +15,7 @@ type CurrentMessageRecord =
 interface ProjectedMessageSnapshot {
   clientUserMessageId: string;
   body: string;
+  inlineImages?: MessageImageAttachmentReference[];
   sender?: PersistedUserMessageAttemptMemberV1["sender"];
   dispatchMode: UserDispatchMode;
   createdAt: string;
@@ -91,6 +93,11 @@ export function projectUserMessageEcho(input: {
     ? {
         clientUserMessageId: current.clientUserMessageId,
         body: current.body,
+        ...(current.inlineImages
+          ? {
+              inlineImages: current.inlineImages.map((image) => ({ ...image })),
+            }
+          : {}),
         ...(current.sender ? { sender: current.sender } : {}),
         dispatchMode: current.dispatchMode,
         ...(current.requestedDispatchMode
@@ -147,6 +154,8 @@ function projectMemberMessage(
   existing: Message | undefined,
 ): Message {
   const sender = member.sender ?? current?.sender ?? existing?.source;
+  const inlineImages =
+    member.inlineImages ?? current?.inlineImages ?? existing?.inlineImages;
   const accepted = Boolean(
     current &&
     (("outcome" in current && current.outcome === "accepted") ||
@@ -170,6 +179,9 @@ function projectMemberMessage(
     id: member.clientUserMessageId,
     kind: "message",
     body: member.body,
+    ...(inlineImages?.length
+      ? { inlineImages: inlineImages.map((image) => ({ ...image })) }
+      : {}),
     authorKind: sender?.kind ?? existing?.authorKind ?? "user",
     authorLabel: sender
       ? (sender.kind === "owner" ? "Owner " : "Worker ") + sender.name

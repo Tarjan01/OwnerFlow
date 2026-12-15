@@ -9,6 +9,7 @@ import type {
   CloseTemporarySessionRequest,
   CloseTemporarySessionResponse,
   Message,
+  MessageImageAttachmentReference,
   PersistedQueuedMessageV1,
   PersistedTemporarySessionV1,
   PersistedUserMessageAttemptV1,
@@ -67,6 +68,7 @@ import type {
   QueuedMessageBatchDispatch,
 } from "../messaging/dispatch";
 import { renderSingleMessageInput } from "../messaging/render";
+import { shiftMessageImageReferences } from "../messaging/attachments";
 
 export interface TemporarySessionRequestContext {
   requestId?: string;
@@ -140,6 +142,7 @@ export interface TemporarySessionQueueAdapter {
     target: {
       sessionId: string;
       body: string;
+      inlineImages?: MessageImageAttachmentReference[];
       inputKind?: SendTemporarySessionMessageRequest["inputKind"];
       dispatchMode?: UserDispatchMode;
     },
@@ -234,6 +237,25 @@ export interface TemporarySessionControllerHost {
   now: () => Date;
   createDeferredPromise: <T>() => DeferredPromise<T>;
   log(record: CoordinatorLogRecord): Promise<void>;
+  buildMessageImageInput(
+    conversationId: string,
+    body: string,
+    inlineImages?: MessageImageAttachmentReference[],
+  ): Promise<Record<string, unknown>[]>;
+  validateMessageImages(
+    conversationId: string,
+    body: string,
+    inlineImages?: MessageImageAttachmentReference[],
+  ): Promise<void>;
+  promoteMessageImages(
+    conversationId: string,
+    body: string,
+    inlineImages?: MessageImageAttachmentReference[],
+  ): Promise<void>;
+  removeMessageImageDrafts(
+    conversationId: string,
+    inlineImages?: readonly MessageImageAttachmentReference[],
+  ): Promise<void>;
   queue: TemporarySessionQueueAdapter;
 }
 
@@ -644,6 +666,22 @@ export class TemporarySessionController {
           if (!first) {
             throw new Error("Queued message batch is empty");
           }
+          if (first.inlineImages?.length) {
+            await this.host.promoteMessageImages(
+              first.conversationId,
+              first.body,
+              first.inlineImages,
+            );
+          }
+          const input = await this.host.buildMessageImageInput(
+            first.conversationId,
+            inputText,
+            shiftMessageImageReferences(
+              first.body,
+              inputText,
+              first.inlineImages,
+            ),
+          );
           const attempt: PersistedUserMessageAttemptV1 = {
             version: 1,
             wireRequestId: batch.wireRequestId,
@@ -655,6 +693,13 @@ export class TemporarySessionController {
             members: batch.members.map((member) => ({
               clientUserMessageId: member.clientUserMessageId,
               body: member.body,
+              ...(member.inlineImages?.length
+                ? {
+                    inlineImages: member.inlineImages.map((image) => ({
+                      ...image,
+                    })),
+                  }
+                : {}),
               ...(member.inputKind ? { inputKind: member.inputKind } : {}),
               ...(member.sender ? { sender: member.sender } : {}),
               dispatchMode: member.dispatchMode,
@@ -675,7 +720,7 @@ export class TemporarySessionController {
           const result = await lease.request("turn/start", {
             threadId,
             clientUserMessageId: batch.wireRequestId,
-            input: [{ type: "text", text: inputText, text_elements: [] }],
+            input,
             model: session.model,
             ...(session.effort ? { effort: session.effort } : {}),
             sandboxPolicy: policy.sandboxPolicy,
@@ -1644,6 +1689,7 @@ export class TemporarySessionController {
     const target = {
       sessionId,
       body: request.body,
+      inlineImages: request.inlineImages,
       inputKind: request.inputKind,
       dispatchMode: request.dispatchMode,
     };
@@ -1718,6 +1764,7 @@ export class TemporarySessionController {
           {
             sessionId: existing.session.id,
             body: existing.message.body,
+            inlineImages: existing.message.inlineImages,
             clientUserMessageId: request.clientUserMessageId,
             dispatchMode: existing.message.dispatchMode,
             inputKind: existing.message.inputKind,
@@ -1725,6 +1772,7 @@ export class TemporarySessionController {
           {
             sessionId,
             body: request.body,
+            inlineImages: request.inlineImages,
             clientUserMessageId: request.clientUserMessageId,
             dispatchMode:
               existing.message.deliveryStatus === "queued"
@@ -1766,6 +1814,8 @@ export class TemporarySessionController {
       if (
         pending.sessionId !== sessionId ||
         pending.request.body !== request.body ||
+        JSON.stringify(pending.request.inlineImages ?? []) !==
+          JSON.stringify(request.inlineImages ?? []) ||
         (pending.request.dispatchMode ?? "queue") !== dispatchMode ||
         pending.request.inputKind !== request.inputKind
       ) {
@@ -1777,6 +1827,13 @@ export class TemporarySessionController {
     }
 
     const activeAtSubmission = session.activeTurnId !== undefined;
+    if (request.inlineImages?.length) {
+      await this.host.validateMessageImages(
+        session.conversation.id,
+        request.body,
+        request.inlineImages,
+      );
+    }
     if (
       !context.dispatchQueued &&
       !(dispatchMode === "steer" && activeAtSubmission)
@@ -1789,6 +1846,11 @@ export class TemporarySessionController {
         conversationId: session.conversation.id,
         ...(session.threadId ? { threadId: session.threadId } : {}),
         body: request.body,
+        ...(request.inlineImages?.length
+          ? {
+              inlineImages: request.inlineImages.map((image) => ({ ...image })),
+            }
+          : {}),
         ...(request.inputKind ? { inputKind: request.inputKind } : {}),
         ...(context.sender ? { sender: context.sender } : {}),
         dispatchMode: "queue",
@@ -1798,6 +1860,13 @@ export class TemporarySessionController {
           : {}),
         createdAt: nowIso(this.host.now),
       };
+      if (request.inlineImages?.length) {
+        await this.host.promoteMessageImages(
+          session.conversation.id,
+          request.body,
+          request.inlineImages,
+        );
+      }
       return this.track(this.host.queue.enqueueMessage(queuedRecord));
     }
     const busy = this.busySessions.get(sessionId);
@@ -1814,6 +1883,9 @@ export class TemporarySessionController {
       ...(context.sender ? { source: context.sender } : {}),
       kind: "message",
       body: request.body,
+      ...(request.inlineImages?.length
+        ? { inlineImages: request.inlineImages.map((image) => ({ ...image })) }
+        : {}),
       createdAt: nowIso(this.host.now),
       deliveryStatus: "sending",
       clientUserMessageId: request.clientUserMessageId,
@@ -1852,6 +1924,28 @@ export class TemporarySessionController {
           }
           let turnId: string | undefined;
           let turnIsActive = dispatchMode === "steer";
+          const renderedBody = this.messageBodyForAgent(
+            request.body,
+            context.sender,
+            request.inputKind,
+          );
+          const renderedInlineImages = shiftMessageImageReferences(
+            request.body,
+            renderedBody,
+            request.inlineImages,
+          );
+          if (request.inlineImages?.length) {
+            await this.host.promoteMessageImages(
+              session.conversation.id,
+              request.body,
+              request.inlineImages,
+            );
+          }
+          const input = await this.host.buildMessageImageInput(
+            session.conversation.id,
+            renderedBody,
+            renderedInlineImages,
+          );
           const currentSession = this.host.getTemporarySessionById(sessionId);
           if (
             context.expectedSteerTurnId &&
@@ -1863,17 +1957,7 @@ export class TemporarySessionController {
             const result = await lease.request("turn/steer", {
               threadId,
               clientUserMessageId: request.clientUserMessageId,
-              input: [
-                {
-                  type: "text",
-                  text: this.messageBodyForAgent(
-                    request.body,
-                    context.sender,
-                    request.inputKind,
-                  ),
-                  text_elements: [],
-                },
-              ],
+              input,
               expectedTurnId:
                 context.expectedSteerTurnId ?? currentSession.activeTurnId,
             });
@@ -1886,17 +1970,7 @@ export class TemporarySessionController {
             const result = await lease.request("turn/start", {
               threadId,
               clientUserMessageId: request.clientUserMessageId,
-              input: [
-                {
-                  type: "text",
-                  text: this.messageBodyForAgent(
-                    request.body,
-                    context.sender,
-                    request.inputKind,
-                  ),
-                  text_elements: [],
-                },
-              ],
+              input,
               model: session.model,
               ...(session.effort ? { effort: session.effort } : {}),
               sandboxPolicy: policy.sandboxPolicy,
@@ -1924,6 +1998,13 @@ export class TemporarySessionController {
             targetKind: "temporary-session",
             targetId: sessionId,
             body: request.body,
+            ...(request.inlineImages?.length
+              ? {
+                  inlineImages: request.inlineImages.map((image) => ({
+                    ...image,
+                  })),
+                }
+              : {}),
             ...(request.inputKind ? { inputKind: request.inputKind } : {}),
             ...(context.sender ? { sender: context.sender } : {}),
             dispatchMode,
@@ -1942,6 +2023,10 @@ export class TemporarySessionController {
             turnId,
             createdAt: nowIso(this.host.now),
           });
+          await this.host.removeMessageImageDrafts(
+            session.conversation.id,
+            request.inlineImages,
+          );
           return {
             accepted: true,
             turnId,

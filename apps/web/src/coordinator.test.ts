@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   CoordinatorApiError,
+  conversationMessageImageUrl,
   createOwner,
   fetchConversationTimeline,
   fetchCoordinatorState,
@@ -12,6 +13,7 @@ import {
   openCoordinatorEventStream,
   revertOwnerConversation,
   sendMessage,
+  uploadConversationMessageImage,
 } from "./coordinator";
 
 afterEach(() => {
@@ -19,6 +21,34 @@ afterEach(() => {
 });
 
 describe("Coordinator HTTP client", () => {
+  test("uploads a conversation image as raw Blob data to its scoped route", async () => {
+    const response = {
+      id: "image-1",
+      mediaType: "image/png",
+      byteSize: 3,
+    };
+    const blob = new Blob(["png"], { type: "image/png" });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => response });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      uploadConversationMessageImage("conversation/1", "image/1", blob),
+    ).resolves.toEqual(response);
+    expect(conversationMessageImageUrl("conversation/1", "image/1")).toBe(
+      "/api/conversations/conversation%2F1/images/image%2F1",
+    );
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/conversations/conversation%2F1/images/image%2F1",
+      {
+        method: "POST",
+        headers: { "content-type": "image/png" },
+        body: blob,
+      },
+    );
+  });
+
   test("posts direct-checkout Owner creation through the existing endpoint", async () => {
     const request = {
       clientCreateOwnerId: "create-owner-1",

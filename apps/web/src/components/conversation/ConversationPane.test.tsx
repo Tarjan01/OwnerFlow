@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, test, vi } from "vitest";
 import type { Agent, Conversation, TemporarySession } from "../../domain";
@@ -203,6 +209,133 @@ describe("ConversationPane token usage meter", () => {
       screen.getByRole("textbox", { name: "Message" }),
     ).toBeInTheDocument();
     expect(screen.queryByText("Message")).not.toBeInTheDocument();
+  });
+});
+
+describe("ConversationPane inline image composer", () => {
+  test("inserts a picked image at the caret and sends its literal marker offsets", async () => {
+    const user = userEvent.setup();
+    const onDraftChange = vi.fn();
+    const onSendMessage = vi.fn(() => undefined);
+    const file = new File(["png bytes"], "sample.png", { type: "image/png" });
+    const body = "beforeafter";
+    const { container } = renderPane(buildSession().conversation, {
+      draftState: {
+        draft: body,
+        clientUserMessageId: "image-client",
+        dispatchMode: "queue",
+      },
+      onDraftChange,
+      onSendMessage,
+    });
+
+    const textarea = screen.getByRole("textbox", { name: "Message" });
+    (textarea as HTMLTextAreaElement).setSelectionRange(6, 6);
+    await user.click(screen.getByRole("button", { name: "Add image" }));
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [file] },
+    });
+
+    expect(textarea).toHaveValue("before[Image #1]after");
+    expect(onDraftChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        draft: "before[Image #1]after",
+        inlineImageDrafts: [
+          expect.objectContaining({ placeholder: "[Image #1]", blob: file }),
+        ],
+      }),
+    );
+
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    expect(onSendMessage).toHaveBeenCalledWith({
+      body: "before[Image #1]after",
+      clientUserMessageId: expect.any(String),
+      dispatchMode: "queue",
+      inlineImages: [
+        {
+          reference: {
+            id: expect.any(String),
+            placeholder: "[Image #1]",
+            start: 6,
+            end: 16,
+          },
+          blob: file,
+        },
+      ],
+    });
+  });
+
+  test.each(["drop", "paste"] as const)(
+    "inserts an image from %s at the current selection",
+    (method) => {
+      const file = new File(["png bytes"], "sample.png", {
+        type: "image/png",
+      });
+      const onDraftChange = vi.fn();
+      renderPane(buildSession().conversation, {
+        draftState: {
+          draft: "xy",
+          clientUserMessageId: "image-client",
+          dispatchMode: "queue",
+        },
+        onDraftChange,
+      });
+
+      const textarea = screen.getByRole("textbox", { name: "Message" });
+      (textarea as HTMLTextAreaElement).setSelectionRange(1, 1);
+      if (method === "drop") {
+        fireEvent.drop(textarea, { dataTransfer: { files: [file] } });
+      } else {
+        fireEvent.paste(textarea, {
+          clipboardData: {
+            items: [{ kind: "file", getAsFile: () => file }],
+          },
+        });
+      }
+
+      expect(textarea).toHaveValue("x[Image #1]y");
+      expect(onDraftChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          inlineImageDrafts: [
+            expect.objectContaining({ placeholder: "[Image #1]", blob: file }),
+          ],
+        }),
+      );
+    },
+  );
+
+  test("accepts restored image references without a Blob when adding another image", async () => {
+    const user = userEvent.setup();
+    const file = new File(["png bytes"], "sample.png", { type: "image/png" });
+    const onDraftChange = vi.fn();
+    const { container } = renderPane(buildSession().conversation, {
+      draftState: {
+        draft: "[Image #1]",
+        clientUserMessageId: "restored-client",
+        dispatchMode: "queue",
+        inlineImageDrafts: [{ id: "stored-image", placeholder: "[Image #1]" }],
+      },
+      onDraftChange,
+    });
+
+    const textarea = screen.getByRole("textbox", { name: "Message" });
+    const insertion = (textarea as HTMLTextAreaElement).value.length;
+    (textarea as HTMLTextAreaElement).setSelectionRange(insertion, insertion);
+    await user.click(screen.getByRole("button", { name: "Add image" }));
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [file] },
+    });
+
+    expect(textarea).toHaveValue("[Image #1][Image #2]");
+    expect(onDraftChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        inlineImageDrafts: [
+          { id: "stored-image", placeholder: "[Image #1]" },
+          expect.objectContaining({ placeholder: "[Image #2]", blob: file }),
+        ],
+      }),
+    );
   });
 });
 

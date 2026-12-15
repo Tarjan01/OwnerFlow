@@ -3,6 +3,7 @@ import type {
   Conversation,
   DeliveryStatus,
   Message,
+  MessageImageAttachmentReference,
   PersistedMessageSenderV1,
   TimelineItem,
   UserDispatchMode,
@@ -178,6 +179,7 @@ export function createMessageDraft(
   requiresRetry = false,
   sender?: PersistedMessageSenderV1,
   inputKind?: UserMessageInputKind,
+  inlineImages?: MessageImageAttachmentReference[],
 ): Message {
   return {
     id,
@@ -196,5 +198,8 @@ export function createMessageDraft(
     clientUserMessageId: id,
     dispatchMode,
     ...(inputKind ? { inputKind } : {}),
+    ...(inlineImages?.length
+      ? { inlineImages: inlineImages.map((image) => ({ ...image })) }
+      : {}),
   };
 }
