@@ -1,0 +1,8 @@
+.message__timestamp {
+  margin-inline-start: 8px;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+  white-space: nowrap;
+}

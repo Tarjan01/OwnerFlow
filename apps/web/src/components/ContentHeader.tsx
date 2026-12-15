@@ -2,6 +2,7 @@ import { ArrowLeft } from "lucide-react";
 import type { ReactNode } from "react";
 import type { Origin, Project, TemporarySession } from "../domain";
 import { Badge, type BadgeTone } from "./Badge";
+import { WorkingStatusBadge } from "./WorkingStatusBadge";
 
 export function ContentHeader({
   title,
@@ -13,6 +14,7 @@ export function ContentHeader({
   actions,
   subtitle,
   status,
+  activeTurnStartedAt,
   runtimeError,
   formatPath,
 }: {
@@ -26,6 +28,7 @@ export function ContentHeader({
   actions?: ReactNode;
   subtitle?: string;
   status?: { label: string; tone: BadgeTone };
+  activeTurnStartedAt?: string;
   runtimeError?: string;
   formatPath?: (path: string) => string;
 }) {
@@ -63,7 +66,14 @@ export function ContentHeader({
             ) : null}
             {status ? (
               <span className="content-header__status" aria-live="polite">
-                <Badge label={status.label} tone={status.tone} />
+                {status.label === "Working" && activeTurnStartedAt ? (
+                  <WorkingStatusBadge
+                    startedAt={activeTurnStartedAt}
+                    tone={status.tone}
+                  />
+                ) : (
+                  <Badge label={status.label} tone={status.tone} />
+                )}
               </span>
             ) : null}
           </div>

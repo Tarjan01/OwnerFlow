@@ -951,6 +951,7 @@ test("bootstrap releases an Owner recovery pause only after queued reconciliatio
     threadId: "thread-owner-a",
     latestAttemptId: acceptedAttemptId,
     acceptedTurnId: "accepted-before-restart-turn",
+    acceptedAt: "2026-11-08T00:00:09.000Z",
   };
   persistedState.userMessageAttempts = [acceptedAttempt];
   const workerQueuedMessage: PersistedQueuedMessageV1 = {
@@ -1105,6 +1106,7 @@ test("bootstrap releases an Owner recovery pause only after queued reconciliatio
     expect.objectContaining({
       clientUserMessageId: acceptedId,
       turnId: "accepted-before-restart-turn",
+      acceptedAt: "2026-11-08T00:00:09.000Z",
     }),
   );
   expect(
@@ -3894,11 +3896,22 @@ test("temporary direct image send promotes before steering and persists accepted
   expect(
     (steer?.params as { input: Array<Record<string, unknown>> }).input,
   ).toContainEqual({ type: "localImage", path: historyImage.path });
+  const acceptedOutcome = setup.durableState.userMessageOutcomes?.find(
+    (entry) => entry.clientUserMessageId === "temporary-direct-image-message",
+  );
+  expect(acceptedOutcome).toMatchObject({
+    inlineImages: [inlineImage],
+    outcome: "accepted",
+    acceptedAt: expect.any(String),
+  });
   expect(
-    setup.durableState.userMessageOutcomes?.find(
-      (entry) => entry.clientUserMessageId === "temporary-direct-image-message",
+    setup.internals.state.temporarySessions?.[0]?.conversation.messages.find(
+      (message) => message.id === "temporary-direct-image-message",
     ),
-  ).toMatchObject({ inlineImages: [inlineImage], outcome: "accepted" });
+  ).toMatchObject({
+    deliveryStatus: "sent",
+    timestamp: acceptedOutcome?.acceptedAt,
+  });
 });
 
 test.each(["owner-a", "worker-a"] as const)(
@@ -4807,8 +4820,20 @@ test("direct user steer keeps its original ID and body while rendering user pref
       clientUserMessageId: "direct-user",
       body: "keep this body",
       deliveryStatus: "sent",
+      timestamp: expect.any(String),
     },
   ]);
+  const acceptedAt = setup.durableState.userMessageOutcomes?.find(
+    (outcome) => outcome.clientUserMessageId === "direct-user",
+  )?.acceptedAt;
+  expect(setup.durableState.userMessageOutcomes).toContainEqual(
+    expect.objectContaining({
+      clientUserMessageId: "direct-user",
+      outcome: "accepted",
+      acceptedAt: expect.any(String),
+    }),
+  );
+  expect(conversation.messages[0]?.timestamp).toBe(acceptedAt);
   expect(setup.owner().contextLifecycle?.snapshot?.clientUserMessageId).toBe(
     "direct-user",
   );
@@ -4865,8 +4890,12 @@ test("direct Owner steer stays steer in pending, accepted, and repeated echo pro
       clientUserMessageId: "direct-steer-mode",
       dispatchMode: "steer",
       turnId: "direct-turn",
+      acceptedAt: expect.any(String),
     }),
   );
+  const acceptedAt = setup.durableState.userMessageOutcomes?.find(
+    (outcome) => outcome.clientUserMessageId === "direct-steer-mode",
+  )?.acceptedAt;
   await echo();
 
   const conversation = setup.internals.state.projects[0].conversations.find(
@@ -4881,6 +4910,7 @@ test("direct Owner steer stays steer in pending, accepted, and repeated echo pro
     itemId: "provider-direct-steer-item",
     turnId: "direct-turn",
     deliveryStatus: "sent",
+    timestamp: acceptedAt,
   });
 });
 
@@ -7589,6 +7619,186 @@ test("turn updates include the Worker row and replay its duplicated status", asy
   expect(applyCoordinatorEvent(before, event)).toEqual(setup.internals.state);
 });
 
+test("turn timing follows provider and live lifecycle starts for Owner, Worker, and Temporary", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const initialTime = new Date("2026-12-15T12:34:56.000Z");
+  vi.setSystemTime(initialTime);
+  try {
+    const setup = await harness();
+    const providerStartedAt = "2026-12-15T12:30:00.000Z";
+    await setup.internals.appServerRouter.handleNotification({
+      method: "turn/started",
+      params: {
+        threadId: "thread-owner-a",
+        turn: {
+          id: "timed-owner-turn",
+          status: "inProgress",
+          startedAt: Date.parse(providerStartedAt) / 1000,
+          items: [],
+        },
+      },
+    });
+    expect(setup.liveOwner()).toMatchObject({
+      activeTurnId: "timed-owner-turn",
+      activeTurnStartedAt: providerStartedAt,
+    });
+
+    vi.setSystemTime(new Date(initialTime.getTime() + 5 * 60_000));
+    await setup.turn("timed-owner-turn");
+    expect(setup.liveOwner().activeTurnStartedAt).toBe(providerStartedAt);
+    await setup.turn("timed-owner-turn", true);
+    expect(setup.liveOwner().activeTurnId).toBeUndefined();
+    expect(setup.liveOwner().activeTurnStartedAt).toBeUndefined();
+
+    const resumedAt = new Date(initialTime.getTime() + 45 * 60_000);
+    vi.setSystemTime(resumedAt);
+    await setup.turn("timed-owner-next-turn");
+    expect(setup.liveOwner()).toMatchObject({
+      activeTurnId: "timed-owner-next-turn",
+      activeTurnStartedAt: resumedAt.toISOString(),
+    });
+
+    const workerStartedAt = new Date(initialTime.getTime() + 60 * 60_000);
+    vi.setSystemTime(workerStartedAt);
+    await setup.internals.appServerRouter.handleNotification({
+      method: "turn/started",
+      params: {
+        threadId: "thread-worker-a",
+        turn: {
+          id: "timed-worker-turn",
+          status: "inProgress",
+          startedAt: workerStartedAt.getTime() / 1000,
+          items: [],
+        },
+      },
+    });
+    expect(setup.liveWorker()).toMatchObject({
+      activeTurnId: "timed-worker-turn",
+      activeTurnStartedAt: workerStartedAt.toISOString(),
+    });
+    await setup.internals.appServerRouter.handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-worker-a",
+        turn: {
+          id: "timed-worker-turn",
+          status: "completed",
+          items: [],
+        },
+      },
+    });
+    expect(setup.liveWorker().activeTurnStartedAt).toBeUndefined();
+
+    const session = await addRunningTemporarySession(setup);
+    Object.assign(session, {
+      status: "Idle",
+      activeTurnId: undefined,
+      activeTurnStartedAt: undefined,
+    });
+    const beforeTemporaryStart = structuredClone(setup.internals.state);
+    const temporaryEvents: CoordinatorEvent[] = [];
+    setup.coordinator.subscribe((event) => temporaryEvents.push(event));
+    const temporaryStartedAt = new Date(initialTime.getTime() + 90 * 60_000);
+    vi.setSystemTime(temporaryStartedAt);
+    await setup.internals.appServerRouter.handleNotification({
+      method: "turn/started",
+      params: {
+        threadId: session.threadId,
+        turn: {
+          id: "timed-temporary-turn",
+          status: "inProgress",
+          startedAt: temporaryStartedAt.getTime() / 1000,
+          items: [
+            {
+              id: "timed-temporary-message",
+              type: "agentMessage",
+              text: "Working",
+            },
+          ],
+        },
+      },
+    });
+    expect(setup.internals.state.temporarySessions?.[0]).toMatchObject({
+      activeTurnId: "timed-temporary-turn",
+      activeTurnStartedAt: temporaryStartedAt.toISOString(),
+    });
+    const startedEvent = temporaryEvents.find(
+      (event) => event.type === "turn.updated",
+    );
+    expect(startedEvent).toMatchObject({
+      temporarySession: {
+        activeTurnId: "timed-temporary-turn",
+        activeTurnStartedAt: temporaryStartedAt.toISOString(),
+      },
+    });
+    expect(applyCoordinatorEvent(beforeTemporaryStart, startedEvent!)).toEqual(
+      setup.internals.state,
+    );
+    await setup.internals.appServerRouter.handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: session.threadId,
+        turn: {
+          id: "timed-temporary-turn",
+          status: "completed",
+          items: [
+            {
+              id: "timed-temporary-message",
+              type: "agentMessage",
+              text: "Finished",
+            },
+          ],
+        },
+      },
+    });
+    expect(
+      setup.internals.state.temporarySessions?.[0]?.activeTurnStartedAt,
+    ).toBeUndefined();
+    const temporaryTurnEvents = temporaryEvents.filter(
+      (event) => event.type === "turn.updated",
+    );
+    expect(temporaryTurnEvents).toMatchObject([
+      {
+        type: "turn.updated",
+        temporarySession: {
+          activeTurnStartedAt: temporaryStartedAt.toISOString(),
+        },
+      },
+      {
+        type: "turn.updated",
+        temporarySession: { activeTurnStartedAt: null },
+      },
+    ]);
+    expect(
+      temporaryEvents.reduce(applyCoordinatorEvent, beforeTemporaryStart),
+    ).toEqual(setup.internals.state);
+
+    const recoveredStartedAt = new Date(initialTime.getTime() + 120 * 60_000);
+    setup.internals.temporarySessionController.applyThreadSnapshot(
+      session.id,
+      {
+        id: session.threadId,
+        status: { type: "active" },
+        turns: [
+          {
+            id: "recovered-temporary-turn",
+            status: "inProgress",
+            startedAt: recoveredStartedAt.getTime() / 1000,
+            items: [],
+          },
+        ],
+      },
+      false,
+    );
+    expect(setup.internals.state.temporarySessions?.[0]).toMatchObject({
+      activeTurnId: "recovered-temporary-turn",
+      activeTurnStartedAt: recoveredStartedAt.toISOString(),
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("assistant text notifications emit scoped deltas without accumulated message bodies", async () => {
   const setup = await harness();
   const project = setup.internals.state.projects[0]!;
@@ -7639,6 +7849,76 @@ test("assistant text notifications emit scoped deltas without accumulated messag
   expect(applyCoordinatorEvent(before, events[0]!)).toEqual(
     setup.internals.state,
   );
+});
+
+test("incoming message timestamps use first live receipt and survive snapshots", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const firstReceivedAt = new Date("2026-12-15T12:00:00.000Z");
+  vi.setSystemTime(firstReceivedAt);
+  try {
+    const setup = await harness();
+    const before = structuredClone(setup.internals.state);
+    const events: CoordinatorEvent[] = [];
+    setup.coordinator.subscribe((event) => events.push(event));
+    const notify = (method: "item/started" | "item/completed", text: string) =>
+      setup.internals.appServerRouter.handleNotification({
+        method,
+        params: {
+          threadId: "thread-owner-a",
+          turnId: "incoming-turn",
+          item: {
+            id: "incoming-owner-message",
+            type: "agentMessage",
+            text,
+          },
+        },
+      });
+    const findMessage = () =>
+      setup.internals.state.projects[0]?.conversations
+        .find((conversation) => conversation.id === "owner-a-conversation")
+        ?.messages.find((message) => message.id === "incoming-owner-message");
+
+    await notify("item/started", "");
+    expect(findMessage()?.timestamp).toBe(firstReceivedAt.toISOString());
+
+    vi.setSystemTime(new Date(firstReceivedAt.getTime() + 60_000));
+    await notify("item/completed", "Completed reply");
+    expect(findMessage()).toMatchObject({
+      body: "Completed reply",
+      timestamp: firstReceivedAt.toISOString(),
+    });
+    expect(
+      events
+        .filter((event) => event.type === "timeline.upserted")
+        .reduce(applyCoordinatorEvent, before),
+    ).toEqual(setup.internals.state);
+
+    setup.internals.applyThreadSnapshot(
+      "project-a",
+      "owner-a",
+      {
+        id: "thread-owner-a",
+        status: { type: "active" },
+        turns: [
+          {
+            id: "incoming-turn",
+            status: "inProgress",
+            items: [
+              {
+                id: "incoming-owner-message",
+                type: "agentMessage",
+                text: "Completed reply",
+              },
+            ],
+          },
+        ],
+      },
+      false,
+    );
+    expect(findMessage()?.timestamp).toBe(firstReceivedAt.toISOString());
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 test("authoritative Owner thread rebuild emits a scoped history invalidation after the wide event", async () => {

@@ -2,7 +2,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, test } from "vitest";
-import { normalizeActionRequest, normalizeThreadItem } from "./protocol";
+import {
+  normalizeActionRequest,
+  normalizeThreadItem,
+  providerTurnStartedAt,
+} from "./protocol";
 import { MessageAttachmentStore } from "../messaging/attachments";
 
 let dataRoot: string | undefined;
@@ -88,6 +92,13 @@ test("normalizes image view records to a path-only activity", () => {
 });
 
 const now = () => new Date("2026-11-10T00:00:00.000Z");
+
+test("converts provider turn start seconds to the trusted ISO timestamp", () => {
+  expect(providerTurnStartedAt({ startedAt: 1_797_337_800 })).toBe(
+    "2026-12-15T12:30:00.000Z",
+  );
+  expect(providerTurnStartedAt({ startedAt: null })).toBeUndefined();
+});
 
 describe("app-server protocol timeline normalization", () => {
   test("restores stored localImage paths as image markers and references", async () => {
@@ -379,5 +390,52 @@ describe("app-server protocol timeline normalization", () => {
     ) as { phase?: string; result?: unknown };
     expect(detail.phase).toBe("request");
     expect(detail.result).toBeUndefined();
+  });
+
+  test("preserves provider message timestamps without substituting hydration time", () => {
+    const providerTime = "2026-11-08T12:34:00.000Z";
+    const item = normalizeThreadItem(
+      {
+        id: "historical-owner-message",
+        type: "agentMessage",
+        text: "Historical reply",
+        timestamp: providerTime,
+      },
+      "Owner",
+      now,
+    );
+
+    expect(item).toMatchObject({
+      id: "historical-owner-message",
+      createdAt: now().toISOString(),
+      timestamp: providerTime,
+    });
+  });
+
+  test("uses live receipt time for incoming replies and not user enqueue echoes", () => {
+    const receivedAt = "2026-11-10T00:01:00.000Z";
+    const reply = normalizeThreadItem(
+      {
+        id: "live-owner-message",
+        type: "agentMessage",
+        text: "Live reply",
+      },
+      "Owner",
+      now,
+      receivedAt,
+    );
+    const userMessage = normalizeThreadItem(
+      {
+        id: "live-user-message",
+        type: "userMessage",
+        content: [{ text: "Queued question" }],
+      },
+      "Owner",
+      now,
+      receivedAt,
+    );
+
+    expect(reply).toMatchObject({ timestamp: receivedAt });
+    expect(userMessage).not.toHaveProperty("timestamp");
   });
 });

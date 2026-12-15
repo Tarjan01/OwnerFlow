@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -7,7 +8,12 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, onTestFinished, test, vi } from "vitest";
-import type { Agent, Conversation, TemporarySession } from "../../domain";
+import type {
+  Agent,
+  Conversation,
+  Project,
+  TemporarySession,
+} from "../../domain";
 import type { CommandApprovalAction } from "./actions/types";
 import { ConversationPane } from "./ConversationPane";
 
@@ -57,7 +63,7 @@ function commandApproval(
   };
 }
 
-function renderPane(
+function paneElement(
   conversation: Conversation,
   overrides: Partial<ConversationPaneProps> = {},
 ) {
@@ -65,7 +71,7 @@ function renderPane(
     "temporarySession" in overrides
       ? overrides.temporarySession
       : buildSession();
-  return render(
+  return (
     <ConversationPane
       temporarySession={session}
       conversation={conversation}
@@ -78,9 +84,143 @@ function renderPane(
       onInterruptAgent={() => undefined}
       onRespondAction={async () => undefined}
       {...overrides}
-    />,
+    />
   );
 }
+
+function renderPane(
+  conversation: Conversation,
+  overrides: Partial<ConversationPaneProps> = {},
+) {
+  return render(paneElement(conversation, overrides));
+}
+
+function liveOwnerPaneOverrides(
+  conversation: Conversation,
+  agent: Agent,
+): Partial<ConversationPaneProps> {
+  const project: Project = {
+    id: "project-live",
+    name: "Live Project",
+    repoPath: "/workspace/live-project",
+    origin: "live",
+    badge: "Live",
+    selection: { kind: "conversation", conversationId: conversation.id },
+    memory: [],
+    expandedFolderIds: [],
+    conversations: [conversation],
+    agents: [agent],
+    ownerRequests: [],
+  };
+  return { project, agent, temporarySession: undefined };
+}
+
+describe("ConversationPane Working duration", () => {
+  test("ticks from the active turn and retains elapsed time when reopened", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 15, 12, 0));
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-conversation",
+      kind: "owner",
+      origin: "live",
+    };
+    const startedAt = new Date(Date.now() - 5 * 60_000 - 30_000).toISOString();
+    const agent: Agent = {
+      id: "owner-1",
+      kind: "owner",
+      name: "Owner One",
+      prompt: "Owner prompt",
+      status: "Running",
+      origin: "live",
+      conversationId: conversation.id,
+      activeTurnId: "turn-1",
+      activeTurnStartedAt: startedAt,
+    };
+    const overrides = liveOwnerPaneOverrides(conversation, agent);
+    const view = renderPane(conversation, overrides);
+
+    expect(screen.getByText("Live")).toBeVisible();
+    expect(screen.getByText("Working 5m")).toBeVisible();
+
+    act(() => vi.advanceTimersByTime(30_000));
+    expect(screen.getByText("Working 6m")).toBeVisible();
+
+    view.unmount();
+    renderPane(conversation, overrides);
+    expect(screen.getByText("Working 6m")).toBeVisible();
+  });
+
+  test("clears at turn completion and starts a new duration without idle time", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 15, 12, 0));
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-conversation",
+      kind: "owner",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "owner-1",
+      kind: "owner",
+      name: "Owner One",
+      prompt: "Owner prompt",
+      status: "Running",
+      origin: "live",
+      conversationId: conversation.id,
+      activeTurnId: "turn-1",
+      activeTurnStartedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+    };
+    const overrides = liveOwnerPaneOverrides(conversation, agent);
+    const view = renderPane(conversation, overrides);
+    expect(screen.getByText("Working 10m")).toBeVisible();
+
+    view.rerender(
+      paneElement(
+        conversation,
+        liveOwnerPaneOverrides(conversation, {
+          ...agent,
+          status: "Idle",
+          activeTurnId: undefined,
+          activeTurnStartedAt: undefined,
+        }),
+      ),
+    );
+    expect(screen.getByText("Idle")).toBeVisible();
+    act(() => vi.advanceTimersByTime(45 * 60_000));
+
+    view.rerender(
+      paneElement(
+        conversation,
+        liveOwnerPaneOverrides(conversation, {
+          ...agent,
+          status: "Running",
+          activeTurnId: "turn-2",
+          activeTurnStartedAt: new Date(Date.now()).toISOString(),
+        }),
+      ),
+    );
+    expect(screen.getByText("Working 0m")).toBeVisible();
+    act(() => vi.advanceTimersByTime(60_000));
+    expect(screen.getByText("Working 1m")).toBeVisible();
+  });
+
+  test("omits elapsed minutes when the active turn start is unknown", () => {
+    const session = { ...buildSession(), status: "Running" as const };
+    renderPane(session.conversation, { temporarySession: session });
+
+    expect(screen.getByText("Working")).toBeVisible();
+    expect(screen.queryByText(/Working \d+m/)).not.toBeInTheDocument();
+  });
+});
 
 describe("ConversationPane token usage meter", () => {
   test("shows the last reported input estimate and clamps only the bar", () => {

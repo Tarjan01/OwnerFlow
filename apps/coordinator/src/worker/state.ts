@@ -78,7 +78,9 @@ export function applyWorkerRuntimeAgent(
     ...(values.runtimeError === undefined
       ? {}
       : { runtimeError: values.runtimeError ?? undefined }),
-    ...(values.status === "Recovery failed" ? { activeTurnId: undefined } : {}),
+    ...(values.status === "Recovery failed"
+      ? { activeTurnId: undefined, activeTurnStartedAt: undefined }
+      : {}),
   };
 }
 

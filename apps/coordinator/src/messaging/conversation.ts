@@ -118,6 +118,27 @@ export function rebuildConversationMessages(
   return rebuildTimelineConversation(conversation);
 }
 
+export function preserveTrustedMessageTimestamp(
+  existing: TimelineItem | undefined,
+  incoming: TimelineItem,
+): TimelineItem {
+  const hasAcceptedOutgoingTimestamp =
+    incoming.kind === "message" &&
+    incoming.deliveryStatus === "sent" &&
+    incoming.clientUserMessageId !== undefined &&
+    incoming.timestamp !== undefined;
+  if (incoming.kind === "message" && existing?.kind === "message") {
+    return {
+      ...incoming,
+      createdAt: existing.createdAt,
+      ...(existing.timestamp !== undefined && !hasAcceptedOutgoingTimestamp
+        ? { timestamp: existing.timestamp }
+        : {}),
+    };
+  }
+  return incoming;
+}
+
 export function upsertTimelineItem(
   conversation: Conversation,
   item: TimelineItem,
@@ -125,7 +146,7 @@ export function upsertTimelineItem(
   const existing = (conversation.timelineItems ?? conversation.messages).find(
     (entry) => entry.id === item.id,
   );
-  let nextItem = item;
+  let nextItem = preserveTrustedMessageTimestamp(existing, item);
   if (
     item.kind === "activity" &&
     item.activityType === "mcpTool" &&
@@ -199,6 +220,7 @@ export function createMessageDraft(
   sender?: PersistedMessageSenderV1,
   inputKind?: UserMessageInputKind,
   inlineImages?: MessageImageAttachmentReference[],
+  timestamp?: string,
 ): Message {
   return {
     id,
@@ -212,6 +234,7 @@ export function createMessageDraft(
     kind: "message",
     body,
     createdAt,
+    ...(timestamp ? { timestamp } : {}),
     deliveryStatus: status,
     ...(requiresRetry ? { requiresRetry: true } : {}),
     clientUserMessageId: id,

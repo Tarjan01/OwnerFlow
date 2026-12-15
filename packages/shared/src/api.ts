@@ -799,6 +799,7 @@ export interface TemporarySessionTurnState {
   open: boolean;
   status: TemporarySession["status"];
   activeTurnId: string | null;
+  activeTurnStartedAt?: string | null;
   runtimeError: string | null;
   updatedAt: string;
 }

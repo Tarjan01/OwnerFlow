@@ -17,7 +17,8 @@ import {
   type JsonRecord,
 } from "../support/json";
 import { formatAppServerErrorInfo, getAppServerErrorInfo } from "./client";
-import { normalizeTurnStatus } from "./protocol";
+import { normalizeTurnStatus, providerTurnStartedAt } from "./protocol";
+import { nowIso } from "../support/identity";
 import { normalizeSnapshotItems } from "./snapshotItems";
 import type { TerminalErrorState } from "./threadSnapshot";
 
@@ -117,6 +118,7 @@ export function projectTurnSnapshot(input: TurnSnapshotInput): {
     turn,
     agentName: agent.name,
     now: input.now,
+    receivedAt: nowIso(input.now),
     pendingCompaction: input.pendingCompaction,
     isRejectedCompactionItem: (itemId) =>
       input.isRejectedCompactionItem(itemId, turnId),
@@ -158,6 +160,17 @@ export function projectTurnSnapshot(input: TurnSnapshotInput): {
               ? undefined
               : turnStatus === "inProgress" && !preserveFailedTurnSnapshot
                 ? (turnId ?? undefined)
+                : undefined,
+            activeTurnStartedAt: preservedRejectedState
+              ? undefined
+              : turnStatus === "inProgress" &&
+                  turnId !== undefined &&
+                  !preserveFailedTurnSnapshot
+                ? (providerTurnStartedAt(turn) ??
+                  (agent.activeTurnId === turnId
+                    ? agent.activeTurnStartedAt
+                    : undefined) ??
+                  nowIso(input.now))
                 : undefined,
             runtimeError: preservedRejectedState
               ? preservedRejectedState.runtimeError

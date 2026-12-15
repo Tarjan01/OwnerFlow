@@ -148,6 +148,7 @@ test("retry restores structured input kind and image refs from the prepared atte
   const dispatchedImages: Array<MessageImageAttachmentReference[] | undefined> =
     [];
   const preparedAttempts: PersistedUserMessageAttemptV1[] = [];
+  let clock = new Date(record.createdAt);
   const host = {
     assertAcceptingRequests: vi.fn(),
     assertAppServerAvailable: vi.fn(),
@@ -178,6 +179,7 @@ test("retry restores structured input kind and image refs from the prepared atte
     findUserMessageAttempt: (id: string) => attempts.get(id),
     listQueuedMessages: () => [record],
     persistQueuedMessage: async () => undefined,
+    removeMessageImageDrafts: async () => undefined,
     persistQueuedMessageAttempt: async (
       attempt: PersistedUserMessageAttemptV1,
     ) => {
@@ -253,6 +255,7 @@ test("retry restores structured input kind and image refs from the prepared atte
         createdAt: first.createdAt,
       };
       await batch.persistPreparedAttempt(attempt);
+      clock = new Date("2026-01-01T00:02:00.000Z");
       return { turnId: "retried-turn" };
     },
     dispatchQueuedMessage: async () => undefined,
@@ -260,7 +263,7 @@ test("retry restores structured input kind and image refs from the prepared atte
       accepted: true,
       clientUserMessageId: record.clientUserMessageId,
     }),
-    now: () => new Date(record.createdAt),
+    now: () => clock,
     log: async () => undefined,
   } as unknown as MessageDispatchControllerHost;
   const controller = new MessageDispatchController(host);
@@ -284,6 +287,16 @@ test("retry restores structured input kind and image refs from the prepared atte
     (acceptedOutcomes.get("answer") as PersistedUserMessageOutcomeV1)
       .inlineImages,
   ).toEqual(inlineImages);
+  expect(acceptedOutcomes.get("answer")).toMatchObject({
+    createdAt: record.createdAt,
+    acceptedAt: "2026-01-01T00:02:00.000Z",
+  });
+  expect(host.markQueuedMessagesAccepted).toHaveBeenCalledWith([
+    expect.objectContaining({
+      clientUserMessageId: "answer",
+      acceptedAt: "2026-01-01T00:02:00.000Z",
+    }),
+  ]);
 });
 
 describe("MessageDispatchController queue visibility", () => {
@@ -333,6 +346,7 @@ describe("MessageDispatchController queue visibility", () => {
       persistQueuedMessage: async (record: PersistedQueuedMessageV1) => {
         records.push(record);
       },
+      removeMessageImageDrafts: async () => undefined,
       persistAcceptedUserMessageOutcomes: async () => {
         if (acceptedPersistenceFailures) {
           throw new Error("accepted outcome persistence failed");

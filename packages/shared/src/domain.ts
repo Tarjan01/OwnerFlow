@@ -345,6 +345,7 @@ export interface Message {
   kind: MessageKind;
   body: string;
   createdAt: string;
+  timestamp?: string;
   deliveryStatus: DeliveryStatus;
   deliveryError?: string;
   requiresRetry?: boolean;
@@ -758,6 +759,8 @@ export interface TemporarySession {
   open: boolean;
   status: TemporarySessionStatus;
   activeTurnId?: string;
+  /** Runtime-only timestamp captured when the active turn starts. */
+  activeTurnStartedAt?: string;
   runtimeError?: string;
   /** Runtime-only lock while the provider is actively compacting this session. */
   pendingCompaction?: boolean;
@@ -783,6 +786,8 @@ export interface Agent {
   threadId?: string;
   worktreeOrigin?: OwnerWorktreeOrigin;
   activeTurnId?: string;
+  /** Runtime-only timestamp captured when the active turn starts. */
+  activeTurnStartedAt?: string;
   runtimeError?: string;
   /** Runtime-only notice correlation for current Worker error attention. */
   runtimeErrorNoticeId?: string;

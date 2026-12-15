@@ -29,6 +29,36 @@ import {
   type McpElicitationSchema,
 } from "@ownerflow/shared";
 
+function trustedMessageTimestamp(
+  rawItem: JsonRecord,
+  receivedAt?: string,
+): string | undefined {
+  const providerTimestamp =
+    getString(rawItem.timestamp) ?? getString(rawItem.createdAt);
+  if (providerTimestamp && Number.isFinite(Date.parse(providerTimestamp))) {
+    return providerTimestamp;
+  }
+  return receivedAt && Number.isFinite(Date.parse(receivedAt))
+    ? receivedAt
+    : undefined;
+}
+
+export function providerTurnStartedAt(
+  turn: JsonRecord | undefined,
+): string | undefined {
+  const providerStart = turn?.startedAt;
+  if (typeof providerStart === "number" && Number.isFinite(providerStart)) {
+    const startedAt = new Date(providerStart * 1000);
+    return Number.isFinite(startedAt.getTime())
+      ? startedAt.toISOString()
+      : undefined;
+  }
+  const startedAt = getString(providerStart);
+  return startedAt && Number.isFinite(Date.parse(startedAt))
+    ? startedAt
+    : undefined;
+}
+
 function normalizeFunctionCallOutput(value: unknown): { body: string } {
   const body =
     typeof value === "string"
@@ -251,6 +281,7 @@ export function normalizeThreadItem(
   rawItem: unknown,
   ownerName: string,
   now: () => Date,
+  receivedAt?: string,
 ): TimelineItem | null {
   if (!isRecord(rawItem) || typeof rawItem.type !== "string") {
     return null;
@@ -291,6 +322,7 @@ export function normalizeThreadItem(
         inlineImages.push({ id: imageId, placeholder, start, end });
       }
 
+      const timestamp = trustedMessageTimestamp(rawItem);
       return {
         id,
         kind: "message",
@@ -299,6 +331,7 @@ export function normalizeThreadItem(
         body,
         ...(inlineImages.length ? { inlineImages } : {}),
         createdAt: nowIso(now),
+        ...(timestamp ? { timestamp } : {}),
         deliveryStatus: "sent",
         clientUserMessageId: getString(rawItem.clientId) ?? undefined,
         itemId: id,
@@ -309,6 +342,7 @@ export function normalizeThreadItem(
         id,
         rawItem.questions,
       );
+      const timestamp = trustedMessageTimestamp(rawItem, receivedAt);
       return {
         id,
         kind: "message",
@@ -316,6 +350,7 @@ export function normalizeThreadItem(
         authorLabel: ownerName,
         body: getString(rawItem.text) ?? "",
         createdAt: nowIso(now),
+        ...(timestamp ? { timestamp } : {}),
         deliveryStatus: "sent",
         itemId: id,
         ...(asyncQuestions ? { asyncQuestions } : {}),
@@ -487,10 +522,11 @@ export function normalizeTurnItems(
   rawTurnItems: unknown,
   ownerName: string,
   now: () => Date,
+  receivedAt?: string,
 ): Array<TimelineItem> {
   const items = getArray(rawTurnItems) ?? [];
   return items
-    .map((item) => normalizeThreadItem(item, ownerName, now))
+    .map((item) => normalizeThreadItem(item, ownerName, now, receivedAt))
     .filter((item): item is TimelineItem => item !== null);
 }
 

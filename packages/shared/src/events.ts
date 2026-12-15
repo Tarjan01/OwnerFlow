@@ -156,6 +156,14 @@ export function applyCoordinatorEvent(
               conversation = upsertTimelineItem(conversation, item);
             }
             const temporarySessionState = event.temporarySession;
+            const activeTurnStartedAt =
+              temporarySessionState === undefined
+                ? session.activeTurnStartedAt
+                : temporarySessionState.activeTurnStartedAt === undefined
+                  ? temporarySessionState.activeTurnId === session.activeTurnId
+                    ? session.activeTurnStartedAt
+                    : undefined
+                  : (temporarySessionState.activeTurnStartedAt ?? undefined);
             return {
               ...session,
               ...(temporarySessionState
@@ -164,6 +172,7 @@ export function applyCoordinatorEvent(
                     status: temporarySessionState.status,
                     activeTurnId:
                       temporarySessionState.activeTurnId ?? undefined,
+                    activeTurnStartedAt,
                     runtimeError:
                       temporarySessionState.runtimeError ?? undefined,
                     updatedAt: temporarySessionState.updatedAt,

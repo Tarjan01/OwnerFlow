@@ -1,6 +1,8 @@
 import { describe, expect, test } from "vitest";
 import type {
   Agent,
+  Conversation,
+  Message,
   Project,
   TimelineActionItem,
   TimelineItem,
@@ -51,6 +53,102 @@ function snapshotInput(): ThreadSnapshotInput {
 }
 
 describe("projectThreadSnapshot", () => {
+  test("preserves trusted message times and leaves unknown history times absent", () => {
+    const input = snapshotInput();
+    const providerTime = "2026-01-01T00:01:00.000Z";
+    const liveReceiptTime = "2026-01-01T00:02:00.000Z";
+    const earlierTime = "2026-01-01T00:00:00.000Z";
+    const existingProviderMessage: Message = {
+      id: "provider-time",
+      kind: "message",
+      authorKind: "owner",
+      authorLabel: "Owner",
+      body: "Provider timestamp",
+      createdAt: earlierTime,
+      timestamp: earlierTime,
+      deliveryStatus: "sent",
+    };
+    const existingLiveReceipt: Message = {
+      ...existingProviderMessage,
+      id: "live-receipt",
+      body: "First live receipt",
+      timestamp: liveReceiptTime,
+    };
+    const conversation: Conversation = {
+      id: input.agent.conversationId,
+      kind: "owner",
+      title: "Owner",
+      origin: "live",
+      agentId: input.agent.id,
+      messages: [existingProviderMessage, existingLiveReceipt],
+      timelineItems: [existingProviderMessage, existingLiveReceipt],
+    };
+    input.project.conversations = [conversation];
+    input.thread = {
+      status: { type: "active" },
+      turns: [
+        {
+          id: "turn",
+          status: "inProgress",
+          items: [
+            {
+              id: "provider-time",
+              type: "agentMessage",
+              text: "Provider timestamp",
+              timestamp: providerTime,
+            },
+            {
+              id: "live-receipt",
+              type: "agentMessage",
+              text: "First live receipt",
+            },
+            {
+              id: "unknown-time",
+              type: "agentMessage",
+              text: "No timestamp available",
+            },
+          ],
+        },
+      ],
+    };
+
+    const result = projectThreadSnapshot(input);
+    const messages = result.project.conversations[0]?.timelineItems ?? [];
+    expect(messages.find((item) => item.id === "provider-time")).toMatchObject({
+      timestamp: providerTime,
+    });
+    expect(messages.find((item) => item.id === "live-receipt")).toMatchObject({
+      timestamp: liveReceiptTime,
+    });
+    expect(
+      messages.find((item) => item.id === "unknown-time"),
+    ).not.toHaveProperty("timestamp");
+    expect(result.project.agents[0]?.activeTurnStartedAt).toBeUndefined();
+  });
+
+  test("restores provider start time for an already-running turn", () => {
+    const input = snapshotInput();
+    const startedAt = "2026-01-01T00:03:00.000Z";
+    input.thread = {
+      status: { type: "active" },
+      turns: [
+        {
+          id: "running-turn",
+          status: "inProgress",
+          startedAt: Date.parse(startedAt) / 1000,
+          items: [],
+        },
+      ],
+    };
+
+    const result = projectThreadSnapshot(input);
+
+    expect(result.project.agents[0]).toMatchObject({
+      activeTurnId: "running-turn",
+      activeTurnStartedAt: startedAt,
+    });
+  });
+
   test("preserves approval actions omitted from the provider thread snapshot", () => {
     const input = snapshotInput();
     const agent: Agent = {

@@ -769,6 +769,8 @@ export function ConversationPane({
     liveSendPhase,
     compactPending,
   );
+  const activeTurnStartedAt =
+    temporarySession?.activeTurnStartedAt ?? agent?.activeTurnStartedAt;
   const showWorkingIndicator =
     liveSendPhase?.phase === "requesting" ||
     isWorkingOwner(agent) ||
@@ -827,6 +829,7 @@ export function ConversationPane({
         }
         subtitle={subtitle}
         status={liveStatus ?? undefined}
+        activeTurnStartedAt={activeTurnStartedAt}
         runtimeError={temporarySession?.runtimeError ?? agent?.runtimeError}
         formatPath={formatPath}
         actions={

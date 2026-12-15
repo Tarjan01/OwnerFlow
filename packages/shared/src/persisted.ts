@@ -37,6 +37,7 @@ export interface PersistedQueuedMessageV1 {
   requestedDispatchMode?: UserDispatchMode;
   artifactReferences?: string[];
   createdAt: string;
+  acceptedAt?: string;
   requiresRetry?: boolean;
   error?: string;
   outcomeUnknown?: boolean;
@@ -87,6 +88,7 @@ export interface PersistedUserMessageOutcomeV1 {
   outcome: "accepted";
   turnId?: string;
   createdAt: string;
+  acceptedAt?: string;
   latestAttemptId?: string;
 }
 

@@ -42,6 +42,7 @@ import {
 import {
   normalizeTemporaryThreadStatus,
   normalizeTurnItems,
+  providerTurnStartedAt,
   updateFileChangeItem,
 } from "../app-server/protocol";
 import {
@@ -124,6 +125,7 @@ export interface TemporarySessionViewPatch {
   threadId?: string;
   effectivePolicy?: TemporarySessionEffectivePolicy;
   activeTurnId?: string | null;
+  activeTurnStartedAt?: string | null;
   runtimeError?: string | null;
   updatedAt: string;
   mergeTimelineItems?: TimelineItem[];
@@ -600,7 +602,7 @@ export class TemporarySessionController {
     this.updateSession(sessionId, {
       status,
       ...(clearActiveTurnId
-        ? { activeTurnId: null }
+        ? { activeTurnId: null, activeTurnStartedAt: null }
         : activeTurnId === undefined
           ? {}
           : { activeTurnId }),
@@ -733,9 +735,16 @@ export class TemporarySessionController {
           if (turnRecord) {
             this.applyTemporaryTurnSnapshot(sessionId, turnRecord, false);
           }
+          const currentSession = this.host.getTemporarySessionById(sessionId);
           this.updateSession(sessionId, {
             status: "Running",
             activeTurnId: turnId,
+            activeTurnStartedAt:
+              providerTurnStartedAt(turnRecord) ??
+              (currentSession?.activeTurnId === turnId
+                ? currentSession.activeTurnStartedAt
+                : undefined) ??
+              nowIso(this.host.now),
             runtimeError: null,
             ...(threadId !== session.threadId ? { threadId } : {}),
           });
@@ -803,7 +812,10 @@ export class TemporarySessionController {
     return promise;
   }
 
-  private markMessageAccepted(clientUserMessageId: string): void {
+  private markMessageAccepted(
+    clientUserMessageId: string,
+    acceptedAt: string,
+  ): void {
     const pending = this.pendingMessages.get(clientUserMessageId);
     if (!pending) {
       return;
@@ -812,7 +824,9 @@ export class TemporarySessionController {
       pending.sessionId,
       clientUserMessageId,
       (item) =>
-        item.kind === "message" ? { ...item, deliveryStatus: "sent" } : item,
+        item.kind === "message"
+          ? { ...item, timestamp: acceptedAt, deliveryStatus: "sent" }
+          : item,
     );
     this.pendingMessages.delete(clientUserMessageId);
   }
@@ -992,6 +1006,16 @@ export class TemporarySessionController {
           ? normalizeTemporaryThreadStatus(thread.status, false)
           : "Closed";
     const turns = getArray(thread.turns) ?? [];
+    const activeTurn = turns
+      .map(getRecord)
+      .find((turn) => getString(turn?.id) === activeTurnId);
+    const activeTurnStartedAt = activeTurnId
+      ? (providerTurnStartedAt(activeTurn) ??
+        (session.activeTurnId === activeTurnId
+          ? session.activeTurnStartedAt
+          : undefined) ??
+        null)
+      : null;
     const snapshotItems = turns.flatMap((turn) =>
       normalizeTurnItems(
         getArray(getRecord(turn)?.items),
@@ -1016,6 +1040,7 @@ export class TemporarySessionController {
     this.updateSession(sessionId, {
       status: status === "Idle" && !session.open ? "Closed" : status,
       activeTurnId: activeTurnId ?? null,
+      activeTurnStartedAt,
       runtimeError:
         status === "Error" || status === "Recovery failed" ? undefined : null,
       mergeTimelineItems: snapshotItems,
@@ -1034,10 +1059,12 @@ export class TemporarySessionController {
     }
     const turnId = getString(turn.id);
     const turnStatus = getString(turn.status);
-    const items = normalizeTurnItems(
+    const receivedAt = nowIso(this.host.now);
+    const normalizedItems = normalizeTurnItems(
       getArray(turn.items),
       session.title,
       this.host.now,
+      receivedAt,
     ).flatMap((item) => this.host.projectUserMessageEcho(sessionId, item));
     let nextStatus: TemporarySessionStatus;
     if (turnStatus === "inProgress") {
@@ -1052,6 +1079,18 @@ export class TemporarySessionController {
     const previousItems =
       session.conversation.timelineItems ?? session.conversation.messages;
     const previousById = new Map(previousItems.map((item) => [item.id, item]));
+    const items = normalizedItems.map((item) => {
+      const previousItem = previousById.get(item.id);
+      return item.kind === "message" && previousItem?.kind === "message"
+        ? {
+            ...item,
+            createdAt: previousItem.createdAt,
+            ...(previousItem.timestamp
+              ? { timestamp: previousItem.timestamp }
+              : {}),
+          }
+        : item;
+    });
     const hasChangedItems = items.some((item) => {
       const previousItem = previousById.get(item.id);
       return (
@@ -1060,18 +1099,27 @@ export class TemporarySessionController {
       );
     });
     const nextActiveTurnId = turnStatus === "inProgress" ? turnId : undefined;
+    const activeTurnStartedAt = nextActiveTurnId
+      ? (providerTurnStartedAt(turn) ??
+        (session.activeTurnId === nextActiveTurnId
+          ? session.activeTurnStartedAt
+          : undefined) ??
+        receivedAt)
+      : null;
     const clearsRuntimeError =
       nextStatus !== "Error" && nextStatus !== "Recovery failed";
     const changesState =
       session.status !== (session.open ? nextStatus : "Closed") ||
-      session.activeTurnId !== nextActiveTurnId ||
-      (clearsRuntimeError && session.runtimeError !== undefined);
+      (session.activeTurnId ?? undefined) !== nextActiveTurnId ||
+      session.activeTurnStartedAt !== (activeTurnStartedAt ?? undefined) ||
+      (clearsRuntimeError && session.runtimeError != null);
     if (!hasChangedItems && !changesState) {
       return;
     }
     const nextSession = this.updateSession(sessionId, {
       status: session.open ? nextStatus : "Closed",
       activeTurnId: turnStatus === "inProgress" ? turnId : null,
+      activeTurnStartedAt,
       runtimeError:
         nextStatus === "Error" || nextStatus === "Recovery failed"
           ? undefined
@@ -1161,6 +1209,7 @@ export class TemporarySessionController {
       open: false,
       status: "Recovery failed",
       activeTurnId: null,
+      activeTurnStartedAt: null,
       runtimeError: message,
     });
   }
@@ -1924,6 +1973,7 @@ export class TemporarySessionController {
           }
           let turnId: string | undefined;
           let turnIsActive = dispatchMode === "steer";
+          let turnRecord: JsonRecord | undefined;
           const renderedBody = this.messageBodyForAgent(
             request.body,
             context.sender,
@@ -1975,7 +2025,7 @@ export class TemporarySessionController {
               ...(session.effort ? { effort: session.effort } : {}),
               sandboxPolicy: policy.sandboxPolicy,
             });
-            const turnRecord = getRecord(getRecord(result)?.turn);
+            turnRecord = getRecord(getRecord(result)?.turn);
             turnId = getString(turnRecord?.id);
             turnIsActive =
               !turnRecord || getString(turnRecord.status) === "inProgress";
@@ -1985,13 +2035,22 @@ export class TemporarySessionController {
           if (!turnId)
             throw new Error("Temporary turn request did not return a turn id");
           acceptedTurnId = turnId;
-          this.markMessageAccepted(request.clientUserMessageId);
-          if (turnIsActive)
+          const acceptedAt = nowIso(this.host.now);
+          this.markMessageAccepted(request.clientUserMessageId, acceptedAt);
+          if (turnIsActive) {
+            const currentSession = this.host.getTemporarySessionById(sessionId);
             this.updateSession(sessionId, {
               status: "Running",
               activeTurnId: turnId,
+              activeTurnStartedAt:
+                providerTurnStartedAt(turnRecord) ??
+                (currentSession?.activeTurnId === turnId
+                  ? currentSession.activeTurnStartedAt
+                  : undefined) ??
+                nowIso(this.host.now),
               runtimeError: null,
             });
+          }
           await this.host.queue.persistAcceptedUserMessage({
             version: 1,
             clientUserMessageId: request.clientUserMessageId,
@@ -2022,6 +2081,7 @@ export class TemporarySessionController {
             outcome: "accepted",
             turnId,
             createdAt: nowIso(this.host.now),
+            acceptedAt,
           });
           await this.host.removeMessageImageDrafts(
             session.conversation.id,

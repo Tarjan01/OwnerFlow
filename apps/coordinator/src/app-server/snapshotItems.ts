@@ -6,6 +6,7 @@ export function normalizeSnapshotItems(input: {
   turn: JsonRecord | undefined;
   agentName: string;
   now: () => Date;
+  receivedAt?: string;
   pendingCompaction: boolean;
   isRejectedCompactionItem: (itemId: string) => boolean;
   attributeMessage: (item: TimelineItem) => TimelineItem;
@@ -16,6 +17,7 @@ export function normalizeSnapshotItems(input: {
     getArray(input.turn?.items),
     input.agentName,
     input.now,
+    input.receivedAt,
   )
     .flatMap((item) => {
       const attributed = input.attributeMessage(

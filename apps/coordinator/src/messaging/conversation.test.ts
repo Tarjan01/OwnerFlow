@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import type { ActivityItem, Conversation } from "@ownerflow/shared";
+import type { ActivityItem, Conversation, Message } from "@ownerflow/shared";
 import { upsertTimelineItem } from "./conversation";
 
 function conversation(): Conversation {
@@ -60,5 +60,33 @@ describe("command timeline upserts", () => {
     );
 
     expect(updated.timelineItems?.[0]).toMatchObject({ body: "rg new" });
+  });
+});
+
+test("preserves the first trusted message time across later item updates", () => {
+  const firstReceivedAt = "2026-12-15T10:00:00.000Z";
+  const original: Message = {
+    id: "message-1",
+    kind: "message",
+    authorKind: "owner",
+    authorLabel: "Owner",
+    body: "Streaming reply",
+    createdAt: firstReceivedAt,
+    timestamp: firstReceivedAt,
+    deliveryStatus: "sent",
+  };
+  const updated = upsertTimelineItem(
+    { ...conversation(), timelineItems: [original] },
+    {
+      ...original,
+      body: "Completed reply",
+      timestamp: "2026-12-15T10:01:00.000Z",
+    },
+  );
+
+  expect(updated.timelineItems?.[0]).toMatchObject({
+    body: "Completed reply",
+    createdAt: firstReceivedAt,
+    timestamp: firstReceivedAt,
   });
 });

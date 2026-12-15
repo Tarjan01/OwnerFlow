@@ -19,6 +19,92 @@ function sentUserMessage(): Message {
   };
 }
 
+describe("MessageCard message timestamps", () => {
+  const timestamp = new Date(2026, 11, 15, 21, 6).toISOString();
+
+  test.each([
+    { authorKind: "user" as const, authorLabel: "User" },
+    { authorKind: "owner" as const, authorLabel: "Owner" },
+    { authorKind: "worker" as const, authorLabel: "Worker Alice" },
+  ])(
+    "renders a local 24-hour time for a sent $authorKind message",
+    (author) => {
+      const { container } = render(
+        <MessageCard
+          message={{
+            ...sentUserMessage(),
+            authorKind: author.authorKind,
+            authorLabel: author.authorLabel,
+            timestamp,
+          }}
+        />,
+      );
+
+      const time = container.querySelector(".message__timestamp");
+      expect(time?.tagName).toBe("TIME");
+      expect(time).toHaveTextContent("21:06");
+      expect(time).toHaveAttribute("dateTime", timestamp);
+    },
+  );
+
+  test.each([
+    "sample",
+    "not-sent",
+    "sending",
+    "queued",
+    "uncertain",
+    "failed",
+  ] as const)("does not show a sent time for %s messages", (deliveryStatus) => {
+    const { container } = render(
+      <MessageCard
+        message={{
+          ...sentUserMessage(),
+          timestamp,
+          deliveryStatus,
+        }}
+      />,
+    );
+
+    expect(container.querySelector(".message__timestamp")).toBeNull();
+  });
+
+  test.each([
+    {
+      label: "system messages",
+      message: { ...sentUserMessage(), authorKind: "system" as const },
+      presentation: "timeline" as const,
+    },
+    {
+      label: "lifecycle events",
+      message: {
+        ...sentUserMessage(),
+        kind: "event" as const,
+        authorKind: "owner" as const,
+      },
+      presentation: "timeline" as const,
+    },
+    {
+      label: "queued presentation",
+      message: sentUserMessage(),
+      presentation: "queue" as const,
+    },
+    {
+      label: "messages without trusted timestamps",
+      message: sentUserMessage(),
+      presentation: "timeline" as const,
+    },
+  ])("omits times for $label", ({ message, presentation }) => {
+    const { container } = render(
+      <MessageCard
+        message={{ ...message, timestamp: undefined }}
+        presentation={presentation}
+      />,
+    );
+
+    expect(container.querySelector(".message__timestamp")).toBeNull();
+  });
+});
+
 describe("MessageCard Markdown source", () => {
   test.each(["owner", "worker"] as const)(
     "opens the exact read-only Markdown source for a %s message",

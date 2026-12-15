@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   CoordinatorApiError,
+  compactWorker,
   conversationMessageImageUrl,
   createOwner,
   fetchConversationTimeline,
@@ -21,6 +22,30 @@ afterEach(() => {
 });
 
 describe("Coordinator HTTP client", () => {
+  test("posts Worker compaction through the Worker route", async () => {
+    const response = {
+      accepted: true,
+      ownerId: "worker/1",
+      threadId: "thread-worker-1",
+      clientCompactionId: "compact-worker-1",
+    };
+    const request = { clientCompactionId: "compact-worker-1" };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => response });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(compactWorker("worker/1", request)).resolves.toEqual(response);
+    expect(fetchMock).toHaveBeenCalledWith("/api/workers/worker%2F1/compact", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-ownerflow-activity-details": "lazy",
+      },
+      body: JSON.stringify(request),
+    });
+  });
+
   test("uploads a conversation image as raw Blob data to its scoped route", async () => {
     const response = {
       id: "image-1",

@@ -90,6 +90,12 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | Keep Add Image and submit controls in one shared responsive footer | Verify shared row structure at 320px in DOM tests and preserve a shrinkable attachment status area | Actual browser wrapping and hit-target spacing with attached-image/error text remain unmeasured | Check Add Image, count/error text and Send/Queue/Steer widths in Chromium at 320px and desktop |
 
+## Message timestamps
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Provider history may not include message timestamps | Leave unknown historical times absent and use existing provider timestamps or live receipt time | Incoming history without provider timestamps can lose its display time after a Coordinator restart | Revisit if App Server history supplies durable timestamps |
+
 ## Project Memory reads
 
 | Cause | Compromise | Risk | Optimization guide |

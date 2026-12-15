@@ -75,6 +75,7 @@ export function acceptedOutcomeFromQueuedMessage(
     outcome: "accepted",
     turnId: record.acceptedTurnId,
     createdAt: evidence.createdAt,
+    ...(record.acceptedAt ? { acceptedAt: record.acceptedAt } : {}),
     ...(record.latestAttemptId
       ? { latestAttemptId: record.latestAttemptId }
       : {}),

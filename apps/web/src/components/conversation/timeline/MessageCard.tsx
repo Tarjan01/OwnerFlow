@@ -16,6 +16,7 @@ import { Badge, type BadgeTone } from "../../Badge";
 import { IconTextButton } from "../../IconTextButton";
 import { MarkdownContent } from "../../MarkdownContent";
 import { DialogFrame } from "../../dialogs/DialogFrame";
+import "./MessageCard.css";
 
 export type MessageAction = (
   clientUserMessageId: string,
@@ -44,6 +45,13 @@ type MessageActionKind = "retry" | Confirmation;
 
 function inlineImageAlt(placeholder: string): string {
   return placeholder.replace(/^\[|\]$/g, "") || "Image";
+}
+
+function localMessageTime(timestamp: string | undefined): string | undefined {
+  if (!timestamp) return undefined;
+  const date = new Date(timestamp);
+  if (!Number.isFinite(date.getTime())) return undefined;
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
 function inlineImageUrl(conversationId: string, imageId: string): string {
@@ -149,6 +157,14 @@ export function MessageCard({
   presentation?: "timeline" | "queue";
 }) {
   const delivery = deliveryStatusMeta(message);
+  const timestamp = localMessageTime(
+    presentation === "timeline" &&
+      message.kind === "message" &&
+      message.authorKind !== "system" &&
+      message.deliveryStatus === "sent"
+      ? message.timestamp
+      : undefined,
+  );
   const [pendingAction, setPendingAction] = useState<MessageActionKind | null>(
     null,
   );
@@ -345,7 +361,14 @@ export function MessageCard({
         aria-label={messageLabel}
       >
         <div className="message__top">
-          <div className="message__author">{message.authorLabel}</div>
+          <div className="message__author">
+            {message.authorLabel}
+            {timestamp ? (
+              <time className="message__timestamp" dateTime={message.timestamp}>
+                {timestamp}
+              </time>
+            ) : null}
+          </div>
           <Badge label={delivery.label} tone={delivery.tone} />
         </div>
         {showMarkdownSource ? (

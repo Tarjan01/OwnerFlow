@@ -1174,6 +1174,7 @@ export class AppServerRouter {
         params.item,
         temporaryContext?.session.title ?? "Temporary session",
         this.host.now,
+        nowIso(this.host.now),
       );
       if (temporaryContext) {
         const rawItem = getRecord(params.item);
@@ -1258,6 +1259,7 @@ export class AppServerRouter {
         params.item,
         context?.ownerName ?? "Owner",
         this.host.now,
+        nowIso(this.host.now),
       );
       if (item && context) {
         const isCompactionItem =

@@ -214,6 +214,7 @@ import {
   createMessageDraft,
   mergeCommandActivityItems,
   mergeMcpActivityItems,
+  preserveTrustedMessageTimestamp,
   rebuildConversationMessages,
   sameSnapshotTimelineItem,
   updateTimelineItem,
@@ -1377,6 +1378,7 @@ export class Coordinator {
                     status: "Recovery failed",
                     runtimeError: message,
                     activeTurnId: undefined,
+                    activeTurnStartedAt: undefined,
                   }
                 : agent,
             ),
@@ -2987,6 +2989,7 @@ export class Coordinator {
               ? {
                   ...entry,
                   acceptedTurnId: outcome.turnId,
+                  acceptedAt: outcome.acceptedAt,
                   requiresRetry: undefined,
                   error: undefined,
                   outcomeUnknown: undefined,
@@ -3080,6 +3083,7 @@ export class Coordinator {
             record.sender,
             record.inputKind,
             record.inlineImages,
+            record.acceptedAt,
           ),
         );
         if (error && !record.acceptedTurnId) {
@@ -3130,6 +3134,7 @@ export class Coordinator {
             record.sender,
             record.inputKind,
             record.inlineImages,
+            record.acceptedAt,
           ),
         );
         if (error && !record.acceptedTurnId) {
@@ -3256,6 +3261,7 @@ export class Coordinator {
             item.kind === "message"
               ? {
                   ...item,
+                  timestamp: record.acceptedAt ?? item.timestamp,
                   deliveryStatus: "sent",
                   deliveryError: undefined,
                   requiresRetry: undefined,
@@ -3310,6 +3316,7 @@ export class Coordinator {
             record.sender,
             record.inputKind,
             record.inlineImages,
+            record.acceptedAt,
           ),
         );
       },
@@ -3329,6 +3336,7 @@ export class Coordinator {
             record.sender,
             record.inputKind,
             record.inlineImages,
+            record.acceptedAt,
           ),
         );
       },
@@ -4702,6 +4710,20 @@ export class Coordinator {
               ...(patch.activeTurnId === undefined
                 ? {}
                 : { activeTurnId: patch.activeTurnId ?? undefined }),
+              ...(patch.activeTurnStartedAt === undefined
+                ? patch.activeTurnId === undefined
+                  ? {}
+                  : {
+                      activeTurnStartedAt:
+                        patch.activeTurnId === null
+                          ? undefined
+                          : patch.activeTurnId === current.activeTurnId
+                            ? current.activeTurnStartedAt
+                            : undefined,
+                    }
+                : {
+                    activeTurnStartedAt: patch.activeTurnStartedAt ?? undefined,
+                  }),
               ...(patch.runtimeError === undefined
                 ? {}
                 : { runtimeError: patch.runtimeError ?? undefined }),
@@ -4992,6 +5014,7 @@ export class Coordinator {
       open: session.open,
       status: session.status,
       activeTurnId: session.activeTurnId ?? null,
+      activeTurnStartedAt: session.activeTurnStartedAt ?? null,
       runtimeError: session.runtimeError ?? null,
       updatedAt: session.updatedAt,
     };
@@ -6230,6 +6253,9 @@ export class Coordinator {
                 activeTurnId: options.clearActiveTurnId
                   ? undefined
                   : agent.activeTurnId,
+                activeTurnStartedAt: options.clearActiveTurnId
+                  ? undefined
+                  : agent.activeTurnStartedAt,
               }
             : agent,
         ),
@@ -6277,6 +6303,7 @@ export class Coordinator {
                 ...agent,
                 status: previousStatus,
                 activeTurnId: undefined,
+                activeTurnStartedAt: undefined,
                 runtimeError: undefined,
               }
             : agent,
@@ -9781,7 +9808,8 @@ export class Coordinator {
           throw new Error("turn/steer did not return a turn id");
         }
         acceptedTurnId = turnId;
-        this.markMessageAccepted(request.clientUserMessageId);
+        const acceptedAt = nowIso(this.now);
+        this.markMessageAccepted(request.clientUserMessageId, acceptedAt);
         this.updateOwnerStatus(ownerId, "Running", turnId);
         await this.messageDispatchController.persistAcceptedUserMessage({
           version: 1,
@@ -9814,6 +9842,7 @@ export class Coordinator {
           outcome: "accepted",
           turnId,
           createdAt: nowIso(this.now),
+          acceptedAt,
         });
         await this.removeConversationMessageImageDrafts(
           conversation.id,
@@ -9908,7 +9937,8 @@ export class Coordinator {
         throw new Error("turn/start did not return a turn id");
       }
       acceptedTurnId = turnId;
-      this.markMessageAccepted(request.clientUserMessageId);
+      const acceptedAt = nowIso(this.now);
+      this.markMessageAccepted(request.clientUserMessageId, acceptedAt);
       this.updateOwnerStatus(ownerId, "Running", turnId);
       if (turnRecord) {
         this.applyTurnSnapshot(currentProject.id, ownerId, turnRecord, false);
@@ -9941,6 +9971,7 @@ export class Coordinator {
         outcome: "accepted",
         turnId,
         createdAt: nowIso(this.now),
+        acceptedAt,
       });
       await this.removeConversationMessageImageDrafts(
         conversation.id,
@@ -10914,6 +10945,12 @@ export class Coordinator {
     }
 
     const nextActiveTurnId = activeTurnId ?? currentOwner.activeTurnId;
+    const nextActiveTurnStartedAt =
+      nextActiveTurnId === undefined
+        ? undefined
+        : nextActiveTurnId === currentOwner.activeTurnId
+          ? currentOwner.activeTurnStartedAt
+          : nowIso(this.now);
     const nextRuntimeError = preserveTerminalPersistenceFailure
       ? terminalPersistenceFailure?.message
       : currentOwner.kind === "worker" && currentOwner.runtimeError
@@ -10927,6 +10964,7 @@ export class Coordinator {
     if (
       currentOwner.status === status &&
       currentOwner.activeTurnId === nextActiveTurnId &&
+      currentOwner.activeTurnStartedAt === nextActiveTurnStartedAt &&
       currentOwner.runtimeError === nextRuntimeError &&
       (currentOwner.kind !== "worker" ||
         !currentWorker ||
@@ -10949,6 +10987,7 @@ export class Coordinator {
                 ...agent,
                 status,
                 activeTurnId: nextActiveTurnId,
+                activeTurnStartedAt: nextActiveTurnStartedAt,
                 runtimeError: nextRuntimeError,
               }
             : agent,
@@ -11343,9 +11382,12 @@ export class Coordinator {
     const conversation = project
       ? findConversation(project, conversationId)
       : undefined;
+    const existingItem = (
+      conversation?.timelineItems ?? conversation?.messages
+    )?.find((entry) => entry.id === item.id);
     const mergedItem = this.mergeTimelineActivityItem(
       conversation?.timelineItems ?? conversation?.messages ?? [],
-      item,
+      preserveTrustedMessageTimestamp(existingItem, item),
     );
     const items = this.projectAgentMessageEcho(
       projectId,
@@ -11583,7 +11625,10 @@ export class Coordinator {
     }
   }
 
-  private markMessageAccepted(clientUserMessageId: string): void {
+  private markMessageAccepted(
+    clientUserMessageId: string,
+    acceptedAt: string,
+  ): void {
     const record = this.pendingMessagesByClientId.get(clientUserMessageId);
     if (!record) {
       return;
@@ -11597,6 +11642,7 @@ export class Coordinator {
         item.kind === "message"
           ? {
               ...item,
+              timestamp: acceptedAt,
               deliveryStatus: "sent",
             }
           : item,

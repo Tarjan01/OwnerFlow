@@ -60,6 +60,7 @@ export function projectTransportFailure(input: {
             ...agent,
             status: "Error" as const,
             activeTurnId: undefined,
+            activeTurnStartedAt: undefined,
             runtimeError: input.message,
           }
         : agent,

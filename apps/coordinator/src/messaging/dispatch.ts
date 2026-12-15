@@ -786,6 +786,16 @@ export class MessageDispatchController {
     if (!attempt) {
       throw new Error("Queued message attempt evidence is unavailable");
     }
+    const acceptedAt =
+      records.find((record) => record.acceptedAt)?.acceptedAt ??
+      nowIso(this.host.now);
+    const acceptedRecords = records.map((record) => ({
+      ...record,
+      acceptedAt: record.acceptedAt ?? acceptedAt,
+    }));
+    const acceptedRecordsById = new Map(
+      acceptedRecords.map((record) => [record.clientUserMessageId, record]),
+    );
     const outcomes = attempt.members.map((member) => ({
       version: 1 as const,
       clientUserMessageId: member.clientUserMessageId,
@@ -808,9 +818,11 @@ export class MessageDispatchController {
       outcome: "accepted" as const,
       turnId,
       createdAt: member.createdAt,
+      acceptedAt: acceptedRecordsById.get(member.clientUserMessageId)!
+        .acceptedAt,
       latestAttemptId: attempt.wireRequestId,
     }));
-    this.host.markQueuedMessagesAccepted(records);
+    this.host.markQueuedMessagesAccepted(acceptedRecords);
     await this.persistAcceptedUserMessages(outcomes);
   }
 
@@ -1405,7 +1417,6 @@ export class MessageDispatchController {
         (record) =>
           this.findPersistedQueuedMessage(record.clientUserMessageId) ?? record,
       );
-      this.host.markQueuedMessagesAccepted(attemptedMembers);
       await this.persistAcceptedAttempt(attemptedMembers, turnId);
     } catch (error) {
       const message = formatAppServerError(error);

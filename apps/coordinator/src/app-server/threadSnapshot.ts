@@ -24,7 +24,7 @@ import {
   type JsonRecord,
 } from "../support/json";
 import { formatAppServerErrorInfo, getAppServerErrorInfo } from "./client";
-import { normalizeThreadStatus } from "./protocol";
+import { normalizeThreadStatus, providerTurnStartedAt } from "./protocol";
 import { normalizeSnapshotItems } from "./snapshotItems";
 import { getActiveTurnId } from "./threadContext";
 
@@ -77,18 +77,25 @@ function projectThreadConversation(
       (entry) => entry.id === rawItem.id,
     );
     const item =
-      existingItem?.kind === "activity" &&
-      existingItem.activityType === "mcpTool" &&
-      rawItem.kind === "activity" &&
-      rawItem.activityType === "mcpTool"
-        ? (upsertTimelineItem(
-            {
-              ...conversation!,
-              timelineItems: [existingItem],
-            },
-            rawItem,
-          ).timelineItems?.[0] ?? rawItem)
-        : rawItem;
+      rawItem.kind === "message" && existingItem?.kind === "message"
+        ? {
+            ...rawItem,
+            ...((rawItem.timestamp ?? existingItem.timestamp) !== undefined
+              ? { timestamp: rawItem.timestamp ?? existingItem.timestamp }
+              : {}),
+          }
+        : existingItem?.kind === "activity" &&
+            existingItem.activityType === "mcpTool" &&
+            rawItem.kind === "activity" &&
+            rawItem.activityType === "mcpTool"
+          ? (upsertTimelineItem(
+              {
+                ...conversation!,
+                timelineItems: [existingItem],
+              },
+              rawItem,
+            ).timelineItems?.[0] ?? rawItem)
+          : rawItem;
     if (item.kind === "activity" && item.activityType === "compaction") {
       const marker =
         input.compactionMarkers.find(
@@ -192,6 +199,15 @@ export function projectThreadSnapshot(input: ThreadSnapshotInput): {
     : getActiveTurnId(thread);
   const turns = getArray(thread.turns) ?? [];
   const latestTurn = getRecord(turns.at(-1));
+  const activeTurn = turns
+    .map(getRecord)
+    .find((turn) => getString(turn?.id) === activeTurnId);
+  const activeTurnStartedAt = activeTurnId
+    ? (providerTurnStartedAt(activeTurn) ??
+      (agent.activeTurnId === activeTurnId
+        ? agent.activeTurnStartedAt
+        : undefined))
+    : undefined;
   const latestTurnId = getString(latestTurn?.id);
   const latestTurnStatus = getString(latestTurn?.status);
   const recoveredWorkerError =
@@ -276,6 +292,7 @@ export function projectThreadSnapshot(input: ThreadSnapshotInput): {
               ...entry,
               status: agentStatus,
               activeTurnId,
+              activeTurnStartedAt,
               runtimeError:
                 preservedRejectedState?.runtimeError ??
                 terminalError?.message ??

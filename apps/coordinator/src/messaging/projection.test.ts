@@ -93,6 +93,85 @@ test("filters stale and removed batch members and preserves local delivery state
   ]);
 });
 
+test("projects and replays the persisted App Server acceptance time", () => {
+  const createdAt = "2026-11-08T00:00:00.000Z";
+  const acceptedAt = "2026-11-08T00:00:04.000Z";
+  const outcome = {
+    version: 1 as const,
+    clientUserMessageId: "accepted-message",
+    targetKind: "agent" as const,
+    targetId: "owner-a",
+    projectId: "project-a",
+    body: "accepted body",
+    dispatchMode: "queue" as const,
+    outcome: "accepted" as const,
+    turnId: "accepted-turn",
+    createdAt,
+    acceptedAt,
+  };
+  const acceptedEcho: TimelineItem = {
+    ...echo,
+    body: "accepted body",
+    clientUserMessageId: outcome.clientUserMessageId,
+  };
+  const projected = projectUserMessageEcho({
+    item: acceptedEcho,
+    attempts: [],
+    queuedMessages: [],
+    outcomes: [outcome],
+    timelineItems: [],
+  });
+
+  expect(projected).toMatchObject([
+    {
+      createdAt,
+      timestamp: acceptedAt,
+      deliveryStatus: "sent",
+    },
+  ]);
+  expect(
+    projectUserMessageEcho({
+      item: acceptedEcho,
+      attempts: [],
+      queuedMessages: [],
+      outcomes: [outcome],
+      timelineItems: projected,
+    }),
+  ).toMatchObject([{ createdAt, timestamp: acceptedAt }]);
+});
+
+test("does not display enqueue time as a sent message timestamp", () => {
+  const outcome = {
+    version: 1 as const,
+    clientUserMessageId: "legacy-accepted-message",
+    targetKind: "agent" as const,
+    targetId: "owner-a",
+    projectId: "project-a",
+    body: "accepted body",
+    dispatchMode: "queue" as const,
+    outcome: "accepted" as const,
+    turnId: "accepted-turn",
+    createdAt: "2026-11-08T00:00:00.000Z",
+  };
+  const projected = projectUserMessageEcho({
+    item: {
+      ...echo,
+      body: outcome.body,
+      clientUserMessageId: outcome.clientUserMessageId,
+    },
+    attempts: [],
+    queuedMessages: [],
+    outcomes: [outcome],
+    timelineItems: [],
+  });
+
+  expect(projected[0]).toMatchObject({
+    createdAt: outcome.createdAt,
+    deliveryStatus: "sent",
+  });
+  expect(projected[0]).not.toHaveProperty("timestamp");
+});
+
 test("restores image marker references from persisted message records after restart", () => {
   const reference = {
     id: "image-after-restart",

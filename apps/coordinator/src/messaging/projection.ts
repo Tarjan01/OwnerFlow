@@ -188,6 +188,13 @@ function projectMemberMessage(
       : (existing?.authorLabel ?? "User"),
     ...(sender ? { source: sender } : {}),
     createdAt: existing?.createdAt ?? member.createdAt,
+    ...((current?.acceptedAt ?? existing?.timestamp ?? echo.timestamp) !==
+    undefined
+      ? {
+          timestamp:
+            current?.acceptedAt ?? existing?.timestamp ?? echo.timestamp,
+        }
+      : {}),
     deliveryStatus,
     ...(existing?.deliveryError || currentError
       ? { deliveryError: existing?.deliveryError ?? currentError }
