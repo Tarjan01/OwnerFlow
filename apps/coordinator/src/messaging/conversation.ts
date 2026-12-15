@@ -98,6 +98,16 @@ export function appendMcpActivityProgress(
   };
 }
 
+function mergeCommandActivityItems(
+  existing: ActivityItem,
+  incoming: ActivityItem,
+): ActivityItem {
+  return {
+    ...incoming,
+    body: incoming.body?.trim() ? incoming.body : existing.body,
+  };
+}
+
 export function rebuildConversationMessages(
   conversation: Conversation,
 ): Conversation {
@@ -115,13 +125,22 @@ export function upsertTimelineItem(
   const existing = (conversation.timelineItems ?? conversation.messages).find(
     (entry) => entry.id === item.id,
   );
-  const nextItem =
+  let nextItem = item;
+  if (
     item.kind === "activity" &&
     item.activityType === "mcpTool" &&
     existing?.kind === "activity" &&
     existing.activityType === "mcpTool"
-      ? mergeMcpActivityItems(existing, item)
-      : item;
+  ) {
+    nextItem = mergeMcpActivityItems(existing, item);
+  } else if (
+    item.kind === "activity" &&
+    item.activityType === "command" &&
+    existing?.kind === "activity" &&
+    existing.activityType === "command"
+  ) {
+    nextItem = mergeCommandActivityItems(existing, item);
+  }
   return upsertSharedTimelineItem(conversation, nextItem);
 }
 
