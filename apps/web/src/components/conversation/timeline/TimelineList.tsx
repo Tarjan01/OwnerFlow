@@ -167,10 +167,14 @@ function TimelineCommandGroup({
     .map(({ name, count }) => name + "*" + count)
     .join(", ");
   const readableFallbacks = activities.flatMap((activity) => {
-    const command = displayCommand(activity.body).trim();
+    const rawCommand = activity.body ?? "";
+    const command = displayCommand(rawCommand).trim();
+    const summaries = summarizeCommands([rawCommand]);
+    const isPythonScript = summaries.some(({ name }) =>
+      /^python(?:\d+(?:\.\d+)*)?$/.test(name),
+    );
     return command &&
-      (summarizeCommands([activity.body ?? ""]).length === 0 ||
-        command.includes("\n"))
+      (summaries.length === 0 || (command.includes("\n") && !isPythonScript))
       ? [command]
       : [];
   });
@@ -179,37 +183,39 @@ function TimelineCommandGroup({
     .join(", ");
 
   return (
-    <article className="timeline-card timeline-card--activity timeline-command-group">
+    <article className="timeline-card timeline-card--activity timeline-card--expandable timeline-command-group">
       <button
         type="button"
-        className="timeline-command-group__toggle"
+        className="timeline-activity-bubble timeline-command-group__toggle"
         aria-label={title + (accessibleSummary ? ": " + accessibleSummary : "")}
         aria-expanded={expanded}
         aria-controls={detailsId}
         onClick={() => setExpanded((current) => !current)}
       >
-        <span className="timeline-command-group__title">{title}</span>
-        {commandCounts.length > 0 || readableFallbacks.length > 0 ? (
-          <code className="timeline-command-group__counts">
-            {commandCounts.map(({ name, count }) => (
-              <span key={name} className="timeline-command-group__count">
-                {name}*{count}
-              </span>
-            ))}
-            {readableFallbacks.map((command, index) => (
-              <span
-                key={command + "-" + index}
-                className="timeline-command-group__count timeline-command-group__count--command"
-              >
-                {command}
-              </span>
-            ))}
-          </code>
-        ) : null}
+        <span className="timeline-command-group__summary">
+          <span className="timeline-activity-bubble__title">{title}</span>
+          {commandCounts.length > 0 || readableFallbacks.length > 0 ? (
+            <code className="timeline-command-group__counts">
+              {commandCounts.map(({ name, count }) => (
+                <span key={name} className="timeline-command-group__count">
+                  {name}*{count}
+                </span>
+              ))}
+              {readableFallbacks.map((command, index) => (
+                <span
+                  key={command + "-" + index}
+                  className="timeline-command-group__count timeline-command-group__count--command"
+                >
+                  {command}
+                </span>
+              ))}
+            </code>
+          ) : null}
+        </span>
         {expanded ? (
-          <ChevronDown size={16} aria-hidden="true" />
+          <ChevronUp size={16} aria-hidden="true" />
         ) : (
-          <ChevronRight size={16} aria-hidden="true" />
+          <ChevronDown size={16} aria-hidden="true" />
         )}
       </button>
       <div
@@ -235,6 +241,7 @@ function TimelineItemView({
   item,
   timelineItems,
   conversationId,
+  currentAgentKind,
   onRespondAction,
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
@@ -253,6 +260,7 @@ function TimelineItemView({
   item: TimelineItem;
   timelineItems: TimelineItem[];
   conversationId?: string;
+  currentAgentKind: "owner" | "worker";
   onRespondAction: RespondAction;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
@@ -279,6 +287,7 @@ function TimelineItemView({
         <MessageCard
           message={item}
           conversationId={conversationId}
+          currentAgentKind={currentAgentKind}
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
           sendActionsDisabled={sendActionsDisabled}
@@ -339,6 +348,7 @@ function TimelineItemView({
 
 export function TimelineList({
   conversationId,
+  currentAgentKind = "owner",
   items,
   onRespondAction,
   showWorkingIndicator,
@@ -364,6 +374,7 @@ export function TimelineList({
   formatPath,
 }: {
   conversationId?: string;
+  currentAgentKind?: "owner" | "worker";
   items: TimelineItem[];
   onRespondAction: RespondAction;
   showWorkingIndicator?: boolean;
@@ -721,6 +732,7 @@ export function TimelineList({
       item={item}
       timelineItems={items}
       conversationId={conversationId}
+      currentAgentKind={currentAgentKind}
       onRespondAction={onRespondAction}
       onRetryQueuedMessage={onRetryQueuedMessage}
       onRemoveQueuedMessage={onRemoveQueuedMessage}
@@ -821,6 +833,7 @@ export function TimelineList({
             item={item}
             timelineItems={items}
             conversationId={conversationId}
+            currentAgentKind={currentAgentKind}
             onRespondAction={onRespondAction}
             onRetryQueuedMessage={onRetryQueuedMessage}
             onRemoveQueuedMessage={onRemoveQueuedMessage}

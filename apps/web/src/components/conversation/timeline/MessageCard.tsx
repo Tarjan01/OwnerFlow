@@ -134,6 +134,7 @@ function deliveryStatusMeta(message: Message): {
 export function MessageCard({
   message,
   conversationId,
+  currentAgentKind = "owner",
   onRetryQueuedMessage,
   onRemoveQueuedMessage,
   onRevertMessage,
@@ -146,6 +147,7 @@ export function MessageCard({
 }: {
   message: Message;
   conversationId?: string;
+  currentAgentKind?: "owner" | "worker";
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
   onRevertMessage?: RevertMessageAction;
@@ -165,6 +167,14 @@ export function MessageCard({
       ? message.timestamp
       : undefined,
   );
+  const messageRole =
+    message.kind === "event" || message.authorKind === "system"
+      ? undefined
+      : message.authorKind === "user"
+        ? "user"
+        : message.authorKind === currentAgentKind
+          ? "current-agent"
+          : "non-current-agent";
   const [pendingAction, setPendingAction] = useState<MessageActionKind | null>(
     null,
   );
@@ -358,6 +368,7 @@ export function MessageCard({
       <article
         className={messageClassName}
         data-author={message.kind === "event" ? undefined : message.authorKind}
+        data-message-role={messageRole}
         aria-label={messageLabel}
       >
         <div className="message__top">

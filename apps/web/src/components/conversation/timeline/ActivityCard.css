@@ -80,8 +80,17 @@
 }
 
 .timeline-command-group__toggle {
-  min-height: 44px;
-  padding: 10px 12px;
+  width: 100%;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
 }
 
 .timeline-command-group__toggle:focus-visible,
@@ -90,10 +99,13 @@
   outline-offset: -2px;
 }
 
-.timeline-command-group__title {
-  flex: none;
-  font-size: 0.88rem;
-  font-weight: 600;
+.timeline-command-group__summary {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
 }
 
 .timeline-command-group__command code {
@@ -106,7 +118,6 @@
 }
 
 .timeline-command-group__counts {
-  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;

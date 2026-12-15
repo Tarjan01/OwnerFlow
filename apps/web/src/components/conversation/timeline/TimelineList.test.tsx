@@ -1151,6 +1151,82 @@ describe("TimelineList command groups", () => {
     expect(command).toHaveAttribute("aria-expanded", "false");
     expect(group).toHaveAttribute("aria-expanded", "true");
   });
+
+  test("keeps Python heredoc previews to the command summary", () => {
+    const heredoc = "python3 - <<'PY'\nprint('large script body')\nPY";
+    render(
+      <TimelineList
+        items={[commandActivity("python-heredoc", heredoc)]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    const summary = screen.getByRole("button", {
+      name: "Running commands: python3*1",
+    });
+    expect(summary).toHaveTextContent("Running commands");
+    expect(summary).toHaveTextContent("python3*1");
+    expect(summary).not.toHaveTextContent("large script body");
+    expect(
+      summary.querySelector(".timeline-activity-bubble__title"),
+    ).toHaveTextContent("Running commands");
+    expect(
+      summary.querySelector(".timeline-command-group__counts"),
+    ).toHaveTextContent("python3*1");
+    expect(
+      summary.querySelector(".timeline-command-group__summary")?.children[0],
+    ).toBe(summary.querySelector(".timeline-activity-bubble__title"));
+    expect(summary.querySelector("svg")).toHaveClass("lucide-chevron-down");
+  });
+});
+
+describe("TimelineList message roles", () => {
+  test.each(["owner", "worker"] as const)(
+    "uses the current %s agent role to distinguish other agent messages",
+    (currentAgentKind) => {
+      const ownerMessage = {
+        ...messages(1)[0]!,
+        id: "owner-message",
+        authorKind: "owner" as const,
+        authorLabel: "Owner",
+      };
+      const workerMessage = {
+        ...messages(1)[0]!,
+        id: "worker-message",
+        authorKind: "worker" as const,
+        authorLabel: "Worker Alice",
+      };
+      const userMessage = {
+        ...messages(1)[0]!,
+        id: "user-message",
+        authorKind: "user" as const,
+        authorLabel: "User",
+      };
+      const { container } = render(
+        <TimelineList
+          items={[ownerMessage, workerMessage, userMessage]}
+          currentAgentKind={currentAgentKind}
+          onRespondAction={async () => {}}
+        />,
+      );
+
+      expect(
+        container.querySelector('[aria-label="Owner message"]'),
+      ).toHaveAttribute(
+        "data-message-role",
+        currentAgentKind === "owner" ? "current-agent" : "non-current-agent",
+      );
+      expect(
+        container.querySelector('[aria-label="Worker Alice message"]'),
+      ).toHaveAttribute(
+        "data-message-role",
+        currentAgentKind === "worker" ? "current-agent" : "non-current-agent",
+      );
+      expect(
+        container.querySelector('[aria-label="User message"]'),
+      ).toHaveAttribute("data-message-role", "user");
+    },
+  );
 });
 
 describe("TimelineList file change approvals", () => {

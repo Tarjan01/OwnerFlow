@@ -1636,17 +1636,17 @@ p {
   background: var(--surface);
 }
 
-.message[data-author="user"] {
+.message[data-message-role="user"] {
   margin-left: auto;
   background: #edf3ff;
   border-color: #bfd2fb;
 }
 
-.message[data-author="owner"] {
+.message[data-message-role="current-agent"] {
   background: #f7faf8;
 }
 
-.message[data-author="worker"] {
+.message[data-message-role="non-current-agent"] {
   background: #fff8ec;
 }
 

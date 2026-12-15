@@ -1047,6 +1047,7 @@ export function ConversationPane({
         <TimelineList
           key={conversation.id}
           conversationId={conversation.id}
+          currentAgentKind={agent?.kind ?? "owner"}
           items={timelineItems}
           serverPagingEnabled={serverPagingEnabled}
           serverPage={serverPagingEnabled ? timelinePage : undefined}
