@@ -1,0 +1,19 @@
+.sidebar-agent-row__disclosure {
+  margin-inline-start: auto;
+}
+
+.sidebar-archived-workers {
+  box-sizing: border-box;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline-end: 6px;
+}
+
+.sidebar-archived-workers > .tree-row__content {
+  flex: 1;
+}
+
+.sidebar-archived-workers > svg {
+  flex: none;
+}

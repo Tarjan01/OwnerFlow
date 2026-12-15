@@ -1,6 +1,12 @@
 import { render, screen, within } from "@testing-library/react";
-import { describe, expect, test } from "vitest";
-import type { Agent, Project } from "../domain";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, test, vi } from "vitest";
+import type {
+  Agent,
+  ArtifactArchiveMetadata,
+  ArtifactDocumentMetadata,
+  Project,
+} from "../domain";
 import { Sidebar } from "./Sidebar";
 
 function makeAgent(
@@ -200,5 +206,125 @@ describe("Sidebar agent working status", () => {
       "data-status",
       "Error",
     );
+  });
+});
+
+describe("Sidebar artifact disclosures", () => {
+  test("keeps Worker selection separate from its trailing artifact disclosure", async () => {
+    const user = userEvent.setup();
+    const owner = makeAgent("owner", "owner-1", "Owner One", "Idle");
+    const worker = makeAgent(
+      "worker",
+      "worker-1",
+      "Worker One",
+      "Idle",
+      owner.id,
+    );
+    const plainWorker = makeAgent(
+      "worker",
+      "worker-2",
+      "Worker Two",
+      "Idle",
+      owner.id,
+    );
+    const artifact: ArtifactDocumentMetadata = {
+      ownerId: owner.id,
+      workerId: worker.id,
+      workerName: worker.name,
+      documentName: "guide.md",
+      sourceFileName: "guide.md",
+      byteSize: 12,
+      submittedAt: "2026-12-15T10:00:00.000Z",
+    };
+    const onSelectConversation = vi.fn();
+
+    render(
+      <Sidebar
+        project={projectWithAgents([owner, worker, plainWorker])}
+        artifacts={[artifact]}
+        onToggleFolder={() => undefined}
+        onSelectDocument={() => undefined}
+        onSelectConversation={onSelectConversation}
+        onOpenAddOwner={() => undefined}
+        onSelectArtifact={() => undefined}
+      />,
+    );
+
+    const agents = screen.getByLabelText("Agents");
+    const disclosure = within(agents).getByRole("button", {
+      name: "Expand artifacts for Worker One",
+    });
+    const workerSelection = within(agents).getByRole("button", {
+      name: "Worker One · Implementation Worker · Idle",
+    });
+    const plainWorkerSelection = within(agents).getByRole("button", {
+      name: "Worker Two · Implementation Worker · Idle",
+    });
+    expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    expect(disclosure.parentElement?.lastElementChild).toBe(disclosure);
+    expect(workerSelection.parentElement).toHaveStyle({
+      paddingInlineStart: "28px",
+    });
+    expect(plainWorkerSelection.parentElement).toHaveStyle({
+      paddingInlineStart: "28px",
+    });
+    expect(workerSelection.parentElement?.firstElementChild).toBe(
+      workerSelection,
+    );
+
+    await user.click(workerSelection);
+    expect(onSelectConversation).toHaveBeenCalledWith(worker.conversationId);
+    expect(disclosure).toHaveAttribute("aria-expanded", "false");
+
+    await user.click(disclosure);
+    expect(
+      within(agents).getByRole("button", {
+        name: "Collapse artifacts for Worker One",
+      }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(within(agents).getByText("guide.md")).toBeVisible();
+  });
+
+  test("puts the Archived Workers disclosure at the trailing edge", async () => {
+    const user = userEvent.setup();
+    const owner = makeAgent("owner", "owner-1", "Owner One", "Idle");
+    const archive: ArtifactArchiveMetadata = {
+      ownerId: owner.id,
+      workerName: "Closed Worker",
+      documentName: "archive.md",
+      archiveReference: "closed-worker/archive.md",
+      sourceFileName: "archive.md",
+      byteSize: 24,
+      submittedAt: "2026-12-14T10:00:00.000Z",
+      archivedAt: "2026-12-15T10:00:00.000Z",
+    };
+
+    render(
+      <Sidebar
+        project={projectWithAgents([owner])}
+        archivedArtifacts={[archive]}
+        onToggleFolder={() => undefined}
+        onSelectDocument={() => undefined}
+        onSelectConversation={() => undefined}
+        onOpenAddOwner={() => undefined}
+        onSelectArtifact={() => undefined}
+      />,
+    );
+
+    const agents = screen.getByLabelText("Agents");
+    const disclosure = within(agents).getByRole("button", {
+      name: /Archived Workers/,
+    });
+    expect(disclosure).toHaveAttribute("aria-expanded", "false");
+    expect(disclosure).toHaveClass("sidebar-archived-workers");
+    expect(disclosure.lastElementChild?.tagName.toLowerCase()).toBe("svg");
+
+    await user.click(disclosure);
+    expect(disclosure).toHaveAttribute("aria-expanded", "true");
+    const archivedWorker = within(agents).getByText("Closed Worker");
+    expect(archivedWorker.closest(".tree-row--folder")).toHaveStyle({
+      paddingInlineStart: "44px",
+    });
+    expect(within(agents).getByText("archive.md")).toBeVisible();
   });
 });

@@ -30,6 +30,7 @@ import {
   getWorkerAttention,
   getWorkerAgents,
 } from "../selectors";
+import "./Sidebar.css";
 
 interface SidebarProps {
   project: Project;
@@ -326,19 +327,9 @@ function AgentRow({
       : undefined;
   return (
     <div
-      className="tree-row"
+      className="tree-row sidebar-agent-row"
       style={{ paddingInlineStart: `${12 + depth * 16}px` }}
     >
-      {onToggleArtifacts ? (
-        <button
-          type="button"
-          className="tree-row__disclosure"
-          aria-label={`${expanded ? "Collapse" : "Expand"} artifacts for ${agent.name}`}
-          onClick={onToggleArtifacts}
-        >
-          {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
-        </button>
-      ) : null}
       <button
         type="button"
         className="tree-row__button tree-row__button--agent"
@@ -366,6 +357,17 @@ function AgentRow({
           </span>
         </span>
       </button>
+      {onToggleArtifacts ? (
+        <button
+          type="button"
+          className="tree-row__disclosure sidebar-agent-row__disclosure"
+          aria-label={`${expanded ? "Collapse" : "Expand"} artifacts for ${agent.name}`}
+          aria-expanded={expanded}
+          onClick={onToggleArtifacts}
+        >
+          {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -814,7 +816,8 @@ export function Sidebar({
                   <div>
                     <button
                       type="button"
-                      className="tree-row__button tree-row__button--agent"
+                      className="tree-row__button tree-row__button--agent sidebar-archived-workers"
+                      aria-expanded={expandedArchivedOwners.has(owner.id)}
                       style={{ paddingInlineStart: "28px" }}
                       onClick={() =>
                         setExpandedArchivedOwners((current) => {
@@ -825,11 +828,6 @@ export function Sidebar({
                         })
                       }
                     >
-                      {expandedArchivedOwners.has(owner.id) ? (
-                        <ChevronDown size={16} />
-                      ) : (
-                        <ChevronRight size={16} />
-                      )}
                       <span className="tree-row__content">
                         <span className="tree-row__label">
                           Archived Workers
@@ -838,6 +836,11 @@ export function Sidebar({
                           Submitted documents
                         </span>
                       </span>
+                      {expandedArchivedOwners.has(owner.id) ? (
+                        <ChevronDown size={16} />
+                      ) : (
+                        <ChevronRight size={16} />
+                      )}
                     </button>
                     {expandedArchivedOwners.has(owner.id)
                       ? Array.from(
