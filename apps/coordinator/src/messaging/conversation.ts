@@ -98,7 +98,7 @@ export function appendMcpActivityProgress(
   };
 }
 
-function mergeCommandActivityItems(
+export function mergeCommandActivityItems(
   existing: ActivityItem,
   incoming: ActivityItem,
 ): ActivityItem {

@@ -7311,6 +7311,169 @@ test("real router only merges MCP notices for known MCP items in temporary sessi
   expect(readItem("temporary-unknown")).toBeUndefined();
 });
 
+test.each([
+  {
+    label: "Owner",
+    threadId: "thread-owner-a",
+    conversationId: "owner-a-conversation",
+  },
+  {
+    label: "Worker",
+    threadId: "thread-worker-a",
+    conversationId: "worker-a-conversation",
+  },
+])(
+  "command timeline events retain the saved body for $label completion and replay",
+  async ({ threadId, conversationId }) => {
+    const setup = await harness();
+    const before = structuredClone(setup.internals.state);
+    const events: CoordinatorEvent[] = [];
+    setup.coordinator.subscribe((event) => events.push(event));
+    const itemId = "command-empty-completion";
+    const commandBody = "pnpm test --filter coordinator";
+    const turnId = "command-empty-completion-turn";
+    const notify = (
+      method: "item/started" | "item/completed",
+      command: string,
+    ) =>
+      setup.internals.appServerRouter.handleNotification({
+        method,
+        params: {
+          threadId,
+          turnId,
+          item: {
+            id: itemId,
+            type: "commandExecution",
+            command,
+            cwd: "/work/ownerflow",
+            status: method === "item/started" ? "inProgress" : "completed",
+            ...(method === "item/completed"
+              ? { aggregatedOutput: "30 tests passed" }
+              : {}),
+          },
+        },
+      });
+
+    await notify("item/started", commandBody);
+    await notify("item/completed", "");
+
+    const itemEvents = events.filter(
+      (event) =>
+        event.type === "timeline.upserted" && event.item?.id === itemId,
+    );
+    expect(itemEvents).toHaveLength(2);
+    expect(itemEvents[0]).toMatchObject({
+      type: "timeline.upserted",
+      conversationId,
+      item: { kind: "activity", activityType: "command", body: commandBody },
+    });
+    expect(itemEvents[1]).toMatchObject({
+      type: "timeline.upserted",
+      conversationId,
+      item: {
+        kind: "activity",
+        activityType: "command",
+        body: commandBody,
+        status: "completed",
+        detail: "30 tests passed",
+      },
+    });
+
+    const replayed = itemEvents.reduce(applyCoordinatorEvent, before);
+    const replayedConversation = replayed.projects[0]?.conversations.find(
+      (conversation) => conversation.id === conversationId,
+    );
+    expect(
+      replayedConversation?.timelineItems?.find((item) => item.id === itemId),
+    ).toMatchObject({
+      kind: "activity",
+      body: commandBody,
+      status: "completed",
+    });
+  },
+);
+
+test("temporary command completion retains its saved body in SSE and reducer replay", async () => {
+  const setup = await harness();
+  const sessionId = "temporary-command-merge";
+  const conversationId = sessionId + "-conversation";
+  const threadId = "thread-temporary-command-merge";
+  const session: TemporarySession = {
+    id: sessionId,
+    title: "Temporary command merge",
+    threadId,
+    scratchPath: "/tmp/ownerflow-temporary-command-merge",
+    presetKind: "owner",
+    presetId: "frontend-owner",
+    model: "gpt-5",
+    permissions: { network: false, localRead: true, localWrite: false },
+    createdAt: "2026-11-10T00:00:00.000Z",
+    updatedAt: "2026-11-10T00:00:00.000Z",
+    open: true,
+    status: "Running",
+    activeTurnId: "temporary-command-merge-turn",
+    conversation: {
+      id: conversationId,
+      kind: "temporary",
+      title: "Temporary command merge",
+      origin: "live",
+      messages: [],
+      timelineItems: [],
+    },
+  };
+  setup.internals.state.temporarySessions = [session];
+  const before = structuredClone(setup.internals.state);
+  const events: CoordinatorEvent[] = [];
+  setup.coordinator.subscribe((event) => events.push(event));
+  const itemId = "temporary-command-empty-completion";
+  const commandBody = "pnpm test --filter coordinator";
+  const notify = (method: "item/started" | "item/completed", command: string) =>
+    setup.internals.appServerRouter.handleNotification({
+      method,
+      params: {
+        threadId,
+        turnId: session.activeTurnId,
+        item: {
+          id: itemId,
+          type: "commandExecution",
+          command,
+          cwd: "/tmp/ownerflow-temporary-command-merge",
+          status: method === "item/started" ? "inProgress" : "completed",
+          ...(method === "item/completed"
+            ? { aggregatedOutput: "30 tests passed" }
+            : {}),
+        },
+      },
+    });
+
+  await notify("item/started", commandBody);
+  await notify("item/completed", "");
+
+  const itemEvents = events.filter(
+    (event) => event.type === "timeline.upserted" && event.item?.id === itemId,
+  );
+  expect(itemEvents).toHaveLength(2);
+  expect(itemEvents[1]).toMatchObject({
+    type: "timeline.upserted",
+    sessionId,
+    conversationId,
+    item: {
+      kind: "activity",
+      activityType: "command",
+      body: commandBody,
+      status: "completed",
+      detail: "30 tests passed",
+    },
+  });
+
+  const replayed = itemEvents.reduce(applyCoordinatorEvent, before);
+  expect(
+    replayed.temporarySessions?.[0]?.conversation.timelineItems?.find(
+      (item) => item.id === itemId,
+    ),
+  ).toMatchObject({ kind: "activity", body: commandBody, status: "completed" });
+});
+
 test("turn updates carry only changed Owner timeline rows and replay atomically", async () => {
   const setup = await harness();
   const project = setup.internals.state.projects[0]!;

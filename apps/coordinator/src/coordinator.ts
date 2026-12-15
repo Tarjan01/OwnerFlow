@@ -212,6 +212,7 @@ import {
   appendMcpActivityProgress,
   appendText,
   createMessageDraft,
+  mergeCommandActivityItems,
   mergeMcpActivityItems,
   rebuildConversationMessages,
   sameSnapshotTimelineItem,
@@ -5052,7 +5053,7 @@ export class Coordinator {
     if (!session) {
       return;
     }
-    const mergedItem = this.mergeMcpActivityItem(
+    const mergedItem = this.mergeTimelineActivityItem(
       session.conversation.timelineItems ?? session.conversation.messages,
       item,
     );
@@ -11342,7 +11343,7 @@ export class Coordinator {
     const conversation = project
       ? findConversation(project, conversationId)
       : undefined;
-    const mergedItem = this.mergeMcpActivityItem(
+    const mergedItem = this.mergeTimelineActivityItem(
       conversation?.timelineItems ?? conversation?.messages ?? [],
       item,
     );
@@ -11359,23 +11360,29 @@ export class Coordinator {
     }
   }
 
-  private mergeMcpActivityItem(
+  private mergeTimelineActivityItem(
     existingItems: readonly TimelineItem[],
     incoming: TimelineItem,
   ): TimelineItem {
-    if (incoming.kind !== "activity" || incoming.activityType !== "mcpTool") {
+    if (incoming.kind !== "activity") {
       return incoming;
     }
     const existing = existingItems.find(
       (item): item is ActivityItem =>
         item.kind === "activity" &&
-        item.activityType === "mcpTool" &&
+        item.activityType === incoming.activityType &&
         item.id === incoming.id,
     );
     if (!existing) {
       return incoming;
     }
-    return mergeMcpActivityItems(existing, incoming);
+    if (incoming.activityType === "command") {
+      return mergeCommandActivityItems(existing, incoming);
+    }
+    if (incoming.activityType === "mcpTool") {
+      return mergeMcpActivityItems(existing, incoming);
+    }
+    return incoming;
   }
 
   private projectAgentMessageEcho(

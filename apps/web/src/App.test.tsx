@@ -9451,9 +9451,12 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
 
-    const commandCard = await screen.findByRole("article", {
-      name: "Ran command",
+    const commandGroupToggle = await screen.findByRole("button", {
+      name: "Ran commands: pnpm*1",
     });
+    const commandCard = commandGroupToggle.closest("article");
+    expect(commandCard).not.toBeNull();
+    await user.click(commandGroupToggle);
     const webSearchCard = screen.getByRole("article", { name: "Web search" });
     expect(webSearchCard).not.toHaveClass("timeline-card--expandable");
     const webSearchDisclosure = within(webSearchCard).getByRole("button", {
@@ -9467,26 +9470,22 @@ describe("OwnerFlow live shell", () => {
     expect(webSearchDisclosure).toHaveAttribute("aria-expanded", "true");
     expect(screen.queryByText("PASS src/App.test.tsx")).not.toBeInTheDocument();
     expect(screen.getAllByText(longCommandBody)).toHaveLength(1);
-    const commandBubble = within(commandCard).getByRole("button", {
-      name: "Ran " + longCommandBody + ", Completed",
+    const commandBubble = within(commandCard!).getByRole("button", {
+      name: longCommandBody,
     });
     expect(commandBubble).toHaveAttribute("aria-expanded", "false");
     expect(
-      commandCard.querySelectorAll(".timeline-card__content"),
+      commandCard!.querySelectorAll(".timeline-card__content"),
     ).toHaveLength(0);
 
-    await user.click(
-      commandBubble.querySelector(
-        ".timeline-activity-bubble__title",
-      ) as HTMLElement,
-    );
+    await user.click(commandBubble);
 
     await waitFor(() =>
       expect(commandCard).toHaveTextContent("PASS src/App.test.tsx"),
     );
     expect(commandBubble).toHaveAttribute("aria-expanded", "true");
     expect(
-      commandCard.querySelectorAll(".timeline-card__content"),
+      commandCard!.querySelectorAll(".timeline-card__content"),
     ).toHaveLength(1);
     expect(screen.getAllByText(longCommandBody)).toHaveLength(2);
 
@@ -9502,11 +9501,7 @@ describe("OwnerFlow live shell", () => {
     expect(fileChangeCard).toHaveTextContent("@@ patch @@");
     expect(commandBubble).toHaveAttribute("aria-expanded", "true");
 
-    await user.click(
-      commandCard.querySelector(
-        ".timeline-activity-bubble__full-command",
-      ) as HTMLElement,
-    );
+    await user.click(commandBubble);
     await waitFor(() =>
       expect(commandBubble).toHaveAttribute("aria-expanded", "false"),
     );
@@ -9749,7 +9744,7 @@ describe("OwnerFlow live shell", () => {
     expect(await screen.findByText("Plan")).toBeInTheDocument();
     expect(screen.getByText("Verify the layout")).toBeInTheDocument();
     expect(
-      screen.getByRole("article", { name: "Ran command" }),
+      screen.getByRole("button", { name: "Ran commands: pnpm*1" }),
     ).toBeInTheDocument();
     expect(screen.getAllByText("pnpm test").length).toBeGreaterThan(0);
 
