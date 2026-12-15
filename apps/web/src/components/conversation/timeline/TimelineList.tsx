@@ -56,6 +56,35 @@ function isCommandActivity(item: TimelineItem): item is ActivityItem {
   return item.kind === "activity" && item.activityType === "command";
 }
 
+function filePathsForApproval(
+  item: TimelineItem,
+  timelineItems: TimelineItem[],
+): string[] | undefined {
+  if (
+    item.kind !== "action" ||
+    item.actionKind !== "item/fileChange/requestApproval"
+  ) {
+    return undefined;
+  }
+
+  const fileChange = timelineItems.find(
+    (candidate): candidate is ActivityItem =>
+      candidate.kind === "activity" &&
+      candidate.activityType === "fileChange" &&
+      candidate.id === item.itemId,
+  );
+  if (!fileChange) {
+    return undefined;
+  }
+
+  const paths = fileChange.paths?.filter(Boolean);
+  return paths?.length
+    ? paths
+    : fileChange.body?.trim()
+      ? [fileChange.body]
+      : undefined;
+}
+
 function timelineRenderEntries(
   visibleItems: TimelineItem[],
   sourceItems: TimelineItem[],
@@ -204,6 +233,7 @@ function TimelineCommandGroup({
 
 function TimelineItemView({
   item,
+  timelineItems,
   conversationId,
   onRespondAction,
   onRetryQueuedMessage,
@@ -221,6 +251,7 @@ function TimelineItemView({
   formatPath,
 }: {
   item: TimelineItem;
+  timelineItems: TimelineItem[];
   conversationId?: string;
   onRespondAction: RespondAction;
   onRetryQueuedMessage?: MessageAction;
@@ -299,6 +330,7 @@ function TimelineItemView({
   return (
     <TimelineActionCard
       action={item as TimelineActionItem}
+      relatedFilePaths={filePathsForApproval(item, timelineItems)}
       onRespondAction={onRespondAction}
       formatPath={formatPath}
     />
@@ -687,6 +719,7 @@ export function TimelineList({
     <TimelineItemView
       key={item.id}
       item={item}
+      timelineItems={items}
       conversationId={conversationId}
       onRespondAction={onRespondAction}
       onRetryQueuedMessage={onRetryQueuedMessage}
@@ -786,6 +819,7 @@ export function TimelineList({
           <TimelineItemView
             key={item.id}
             item={item}
+            timelineItems={items}
             conversationId={conversationId}
             onRespondAction={onRespondAction}
             onRetryQueuedMessage={onRetryQueuedMessage}
@@ -920,6 +954,7 @@ export function TimelineList({
             >
               <TimelineActionCard
                 action={action}
+                relatedFilePaths={filePathsForApproval(action, items)}
                 onRespondAction={onRespondAction}
                 formatPath={formatPath}
               />

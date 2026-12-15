@@ -1153,6 +1153,62 @@ describe("TimelineList command groups", () => {
   });
 });
 
+describe("TimelineList file change approvals", () => {
+  test("shows related paths in the approval dock when the file-change activity arrives", () => {
+    const path = "/workspace/project/src/app.ts";
+    const approvalAction = fileChangeApproval();
+    const fileChange: ActivityItem = {
+      kind: "activity",
+      id: "file-change-item",
+      activityType: "fileChange",
+      title: "Edited files",
+      body: path,
+      paths: [path],
+    };
+
+    const { rerender } = render(
+      <TimelineList
+        items={[approvalAction]}
+        onRespondAction={async () => {}}
+        actionDockEnabled
+        approvalOverlay
+        formatPath={(value) =>
+          value.startsWith("/workspace/project")
+            ? "@/" + value.slice("/workspace/project/".length)
+            : value
+        }
+      />,
+    );
+
+    const approvalDock = screen.getByRole("region", {
+      name: "Pending conversation actions",
+    });
+    expect(
+      within(approvalDock).queryByText("Files to change"),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <TimelineList
+        items={[fileChange, approvalAction]}
+        onRespondAction={async () => {}}
+        actionDockEnabled
+        approvalOverlay
+        formatPath={(value) =>
+          value.startsWith("/workspace/project")
+            ? "@/" + value.slice("/workspace/project/".length)
+            : value
+        }
+      />,
+    );
+
+    const approval = within(approvalDock).getByRole("article", {
+      name: "File change approval",
+    });
+    expect(within(approval).getByText("Files to change")).toBeVisible();
+    expect(within(approval).getByText("@/src/app.ts")).toBeVisible();
+  });
+});
+
 describe("TimelineList inline images", () => {
   test("passes the conversation ID to persisted message images", () => {
     const body = "Before [Image #1] after";

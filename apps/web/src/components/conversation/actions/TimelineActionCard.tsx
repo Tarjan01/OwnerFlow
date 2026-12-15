@@ -12,10 +12,12 @@ import type { FormatPath } from "../../../displayPath";
 
 export function TimelineActionCard({
   action,
+  relatedFilePaths,
   onRespondAction,
   formatPath,
 }: {
   action: TimelineActionItem;
+  relatedFilePaths?: string[];
   onRespondAction: RespondAction;
   formatPath?: FormatPath;
 }) {
@@ -50,6 +52,7 @@ export function TimelineActionCard({
     return (
       <FileChangeApprovalCard
         action={action}
+        filePaths={relatedFilePaths}
         onRespondAction={onRespondAction}
         formatPath={formatPath}
       />

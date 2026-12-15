@@ -8,10 +8,12 @@ import { FullPathDetails } from "./FullPathDetails";
 
 export function FileChangeApprovalCard({
   action,
+  filePaths,
   onRespondAction,
   formatPath,
 }: {
   action: FileChangeApprovalAction;
+  filePaths?: string[];
   onRespondAction: RespondAction;
   formatPath?: FormatPath;
 }) {
@@ -75,6 +77,24 @@ export function FileChangeApprovalCard({
             <div className="timeline-card__meta-row">
               <span className="timeline-card__meta-label">Reason</span>
               <span className="timeline-card__meta-value">{action.reason}</span>
+            </div>
+          ) : null}
+          {filePaths?.length ? (
+            <div className="timeline-card__meta-row">
+              <span className="timeline-card__meta-label">Files to change</span>
+              <ul className="timeline-card__path-list">
+                {filePaths.map((path) => (
+                  <li key={path} className="timeline-card__path">
+                    <code
+                      className="timeline-card__meta-value"
+                      title={path}
+                      aria-label={path}
+                    >
+                      {formatPath?.(path) ?? path}
+                    </code>
+                  </li>
+                ))}
+              </ul>
             </div>
           ) : null}
         </div>
