@@ -1,11 +1,4 @@
-import {
-  Ban,
-  Image as ImageIcon,
-  Minimize2,
-  ScanSearch,
-  Send,
-  Trash2,
-} from "lucide-react";
+import { Ban, Minimize2, Plus, ScanSearch, Send, Trash2 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createClientId } from "../../clientIds";
 import { getPresetLabel } from "../../agentCatalog";
@@ -28,6 +21,7 @@ import { MESSAGE_IMAGE_MAX_BYTES } from "../../domain";
 import { getOwnerRequestsForOwner, getWorkerAttention } from "../../selectors";
 import { Badge, type BadgeTone } from "../Badge";
 import { ContentHeader } from "../ContentHeader";
+import { IconTextButton } from "../IconTextButton";
 import type {
   ComposerImageAttachment,
   ContentPaneProps,
@@ -484,17 +478,17 @@ function ConversationComposer({
             event.currentTarget.value = "";
           }}
         />
-        <button
+        <IconTextButton
           type="button"
-          className="text-button"
+          aria-label="Add image"
+          title="Add image"
+          className="command-button command-button--primary"
+          icon={<Plus size={16} />}
           onClick={() => {
             imageInsertionRangeRef.current = textareaSelection();
             fileInputRef.current?.click();
           }}
-        >
-          <ImageIcon size={16} aria-hidden="true" />
-          <span>Add image</span>
-        </button>
+        />
         {inlineImageDrafts.length > 0 ? (
           <span className="composer__image-count">
             {inlineImageDrafts.length} image
@@ -526,16 +520,16 @@ function ConversationComposer({
             </button>
           </>
         ) : (
-          <button
+          <IconTextButton
             type="submit"
             name="dispatchMode"
             value="queue"
             className="command-button command-button--primary"
             disabled={sendBlocked || !draft.trim()}
+            icon={<Send size={16} />}
           >
-            <Send size={16} />
-            <span>Send</span>
-          </button>
+            Send
+          </IconTextButton>
         )}
       </div>
     </form>

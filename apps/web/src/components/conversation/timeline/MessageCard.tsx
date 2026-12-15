@@ -13,6 +13,7 @@ import type { Message } from "../../../domain";
 import type { ProjectDocumentReference } from "../../../projectDocumentReference";
 import type { FormatPath } from "../../../displayPath";
 import { Badge, type BadgeTone } from "../../Badge";
+import { IconTextButton } from "../../IconTextButton";
 import { MarkdownContent } from "../../MarkdownContent";
 import { DialogFrame } from "../../dialogs/DialogFrame";
 
@@ -243,77 +244,68 @@ export function MessageCard({
     (removable && onRemoveQueuedMessage) ? (
       <div className="message__queue-actions">
         {retryable && onRetryQueuedMessage ? (
-          <button
+          <IconTextButton
             type="button"
             className={
               presentation === "queue"
                 ? "icon-button message__queue-action"
                 : "text-button"
             }
+            labelClassName="message__queue-action-label"
             aria-label={presentation === "queue" ? retryButtonLabel : undefined}
             title={presentation === "queue" ? retryButtonLabel : undefined}
             disabled={pendingAction !== null || sendActionsDisabled}
             onClick={() => void runAction("retry")}
+            icon={<RefreshCw size={14} />}
           >
-            <RefreshCw size={14} aria-hidden="true" />
-            <span className="message__queue-action-label">
-              {retryButtonLabel}
-            </span>
-          </button>
+            {retryButtonLabel}
+          </IconTextButton>
         ) : null}
         {removable && onRemoveQueuedMessage ? (
-          <button
+          <IconTextButton
             type="button"
             className={
               presentation === "queue"
                 ? "icon-button message__queue-action"
                 : "text-button"
             }
+            labelClassName="message__queue-action-label"
             aria-label={presentation === "queue" ? "Remove" : undefined}
             title={presentation === "queue" ? "Remove" : undefined}
             disabled={pendingAction !== null}
             onClick={() => openConfirmation("remove")}
+            icon={<Trash2 size={14} />}
           >
-            <Trash2 size={14} aria-hidden="true" />
-            <span className="message__queue-action-label">Remove</span>
-          </button>
+            Remove
+          </IconTextButton>
         ) : null}
       </div>
     ) : null;
   const revertControl = revertable ? (
     <div className="message__queue-actions">
-      <button
+      <IconTextButton
         type="button"
         className="text-button"
         disabled={pendingAction !== null}
         onClick={() => openConfirmation("revert")}
+        icon={<Pencil size={14} />}
       >
-        <Pencil size={14} />
-        <span>Edit</span>
-      </button>
+        Edit
+      </IconTextButton>
     </div>
   ) : null;
   const markdownSourceControl = markdownSourceToggleAvailable ? (
     <div className="message__queue-actions">
-      <button
+      <IconTextButton
         type="button"
         className="text-button"
         aria-expanded={showMarkdownSource}
         aria-controls={markdownSourceId}
         onClick={() => setShowMarkdownSource((current) => !current)}
+        icon={showMarkdownSource ? <Eye size={14} /> : <Code size={14} />}
       >
-        {showMarkdownSource ? (
-          <>
-            <Eye size={14} aria-hidden="true" />
-            <span>Show rendered message</span>
-          </>
-        ) : (
-          <>
-            <Code size={14} aria-hidden="true" />
-            <span>View Markdown</span>
-          </>
-        )}
-      </button>
+        {showMarkdownSource ? "Show rendered message" : "View Markdown"}
+      </IconTextButton>
     </div>
   ) : null;
   const activeConfirmation = confirmation ? confirmations[confirmation] : null;

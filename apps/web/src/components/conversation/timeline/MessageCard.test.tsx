@@ -34,8 +34,14 @@ describe("MessageCard Markdown source", () => {
       const viewMarkdown = screen.getByRole("button", {
         name: "View Markdown",
       });
-      expect(viewMarkdown).toHaveClass("text-button");
+      expect(viewMarkdown).toHaveClass("text-button", "icon-text-button");
       expect(viewMarkdown.parentElement).toHaveClass("message__queue-actions");
+      expect(
+        viewMarkdown.querySelector(".icon-text-button__icon svg"),
+      ).toBeInTheDocument();
+      expect(
+        viewMarkdown.querySelector(".icon-text-button__label"),
+      ).toHaveTextContent("View Markdown");
       await user.click(viewMarkdown);
 
       const source = screen.getByRole("textbox", {
@@ -169,7 +175,7 @@ describe("MessageCard Markdown source", () => {
     const showRenderedMessage = screen.getByRole("button", {
       name: "Show rendered message",
     });
-    expect(showRenderedMessage).toHaveClass("text-button");
+    expect(showRenderedMessage).toHaveClass("text-button", "icon-text-button");
     expect(showRenderedMessage.parentElement).toHaveClass(
       "message__queue-actions",
     );
@@ -243,8 +249,14 @@ test("keeps the uncertain retry warning consistent in its label, title, and visi
 
   const retry = screen.getByRole("button", { name: retryLabel });
   expect(retry).toHaveAttribute("title", retryLabel);
-  expect(retry.querySelector("span")).toHaveTextContent(retryLabel);
-  expect(retry).toHaveClass("icon-button", "message__queue-action");
+  expect(retry.querySelector(".message__queue-action-label")).toHaveTextContent(
+    retryLabel,
+  );
+  expect(retry).toHaveClass(
+    "icon-button",
+    "icon-text-button",
+    "message__queue-action",
+  );
   expect(retry).not.toHaveClass("text-button");
 });
 
@@ -261,7 +273,7 @@ describe("MessageCard conversation revert", () => {
     );
 
     const editButton = screen.getByRole("button", { name: "Edit" });
-    expect(editButton).toHaveClass("text-button");
+    expect(editButton).toHaveClass("text-button", "icon-text-button");
     expect(editButton.parentElement).toHaveClass("message__queue-actions");
     await user.click(editButton);
     const dialog = screen.getByRole("dialog", {

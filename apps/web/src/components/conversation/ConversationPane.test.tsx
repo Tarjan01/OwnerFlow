@@ -231,7 +231,16 @@ describe("ConversationPane inline image composer", () => {
 
     const textarea = screen.getByRole("textbox", { name: "Message" });
     (textarea as HTMLTextAreaElement).setSelectionRange(6, 6);
-    await user.click(screen.getByRole("button", { name: "Add image" }));
+    const addImageButton = screen.getByRole("button", { name: "Add image" });
+    expect(addImageButton).toHaveClass(
+      "icon-text-button",
+      "command-button",
+      "command-button--primary",
+    );
+    expect(
+      addImageButton.querySelector(".icon-text-button__icon svg"),
+    ).toBeInTheDocument();
+    await user.click(addImageButton);
     fireEvent.change(container.querySelector('input[type="file"]')!, {
       target: { files: [file] },
     });

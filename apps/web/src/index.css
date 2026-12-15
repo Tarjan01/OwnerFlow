@@ -3497,10 +3497,29 @@ p {
   font-size: 0.75rem;
 }
 
-.message__queue-actions .text-button {
+.icon-text-button {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
+  line-height: 1.2;
+}
+
+.icon-text-button.command-button {
+  gap: 8px;
+}
+
+.icon-text-button__icon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+}
+
+.icon-text-button__label {
+  display: inline-block;
+  line-height: inherit;
 }
 
 .approval-rules-editor {
