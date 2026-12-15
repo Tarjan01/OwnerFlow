@@ -6,7 +6,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import type { Agent, Conversation, TemporarySession } from "../../domain";
 import type { CommandApprovalAction } from "./actions/types";
 import { ConversationPane } from "./ConversationPane";
@@ -213,6 +213,52 @@ describe("ConversationPane token usage meter", () => {
 });
 
 describe("ConversationPane inline image composer", () => {
+  test("keeps Add Image and Send in one footer at a 320px viewport", () => {
+    const previousWidth = window.innerWidth;
+    const previousHeight = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", {
+      configurable: true,
+      value: 320,
+    });
+    Object.defineProperty(window, "innerHeight", {
+      configurable: true,
+      value: 640,
+    });
+    onTestFinished(() => {
+      Object.defineProperty(window, "innerWidth", {
+        configurable: true,
+        value: previousWidth,
+      });
+      Object.defineProperty(window, "innerHeight", {
+        configurable: true,
+        value: previousHeight,
+      });
+    });
+
+    const { container } = renderPane(buildSession().conversation, {
+      draftState: {
+        draft: "Send this message",
+        clientUserMessageId: "image-footer-client",
+        dispatchMode: "queue",
+      },
+    });
+
+    const footer = container.querySelector(".composer__footer");
+    const attachmentActions = container.querySelector(
+      ".composer__attachment-actions",
+    );
+    const submitActions = container.querySelector(".composer__actions");
+    const addImage = screen.getByRole("button", { name: "Add image" });
+    const send = screen.getByRole("button", { name: "Send" });
+
+    expect(footer).not.toBeNull();
+    expect(footer?.children).toHaveLength(2);
+    expect(attachmentActions?.parentElement).toBe(footer);
+    expect(submitActions?.parentElement).toBe(footer);
+    expect(attachmentActions).toContainElement(addImage);
+    expect(submitActions).toContainElement(send);
+  });
+
   test("inserts a picked image at the caret and sends its literal marker offsets", async () => {
     const user = userEvent.setup();
     const onDraftChange = vi.fn();

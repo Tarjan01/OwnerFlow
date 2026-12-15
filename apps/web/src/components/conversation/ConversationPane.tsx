@@ -466,71 +466,80 @@ function ConversationComposer({
           });
         }}
       />
-      <div className="composer__attachment-actions">
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/png,image/jpeg,image/gif,image/webp"
-          multiple
-          hidden
-          onChange={(event) => {
-            insertImageFiles(Array.from(event.currentTarget.files ?? []));
-            event.currentTarget.value = "";
-          }}
-        />
-        <IconTextButton
-          type="button"
-          aria-label="Add image"
-          title="Add image"
-          className="command-button command-button--primary"
-          icon={<Plus size={16} />}
-          onClick={() => {
-            imageInsertionRangeRef.current = textareaSelection();
-            fileInputRef.current?.click();
-          }}
-        />
-        {inlineImageDrafts.length > 0 ? (
-          <span className="composer__image-count">
-            {inlineImageDrafts.length} image
-            {inlineImageDrafts.length === 1 ? "" : "s"} attached
-          </span>
-        ) : null}
-        {imageError ? <span role="status">{imageError}</span> : null}
-      </div>
-      <div className="composer__actions">
-        {showWorkingIndicator ? (
-          <>
-            <button
+      <div className="composer__footer">
+        <div className="composer__attachment-actions">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            multiple
+            hidden
+            onChange={(event) => {
+              insertImageFiles(Array.from(event.currentTarget.files ?? []));
+              event.currentTarget.value = "";
+            }}
+          />
+          <IconTextButton
+            type="button"
+            aria-label="Add image"
+            title="Add image"
+            className="command-button command-button--primary"
+            icon={<Plus size={16} />}
+            onClick={() => {
+              imageInsertionRangeRef.current = textareaSelection();
+              fileInputRef.current?.click();
+            }}
+          />
+          {inlineImageDrafts.length > 0 ? (
+            <span
+              className="composer__image-count"
+              title={`${inlineImageDrafts.length} image${inlineImageDrafts.length === 1 ? "" : "s"} attached`}
+            >
+              {inlineImageDrafts.length} image
+              {inlineImageDrafts.length === 1 ? "" : "s"} attached
+            </span>
+          ) : null}
+          {imageError ? (
+            <span role="status" title={imageError}>
+              {imageError}
+            </span>
+          ) : null}
+        </div>
+        <div className="composer__actions">
+          {showWorkingIndicator ? (
+            <>
+              <button
+                type="submit"
+                name="dispatchMode"
+                value="queue"
+                className="command-button command-button--primary"
+                disabled={sendBlocked || !draft.trim()}
+              >
+                Queue
+              </button>
+              <button
+                type="submit"
+                name="dispatchMode"
+                value="steer"
+                className="command-button"
+                disabled={sendBlocked || !draft.trim()}
+              >
+                Steer
+              </button>
+            </>
+          ) : (
+            <IconTextButton
               type="submit"
               name="dispatchMode"
               value="queue"
               className="command-button command-button--primary"
               disabled={sendBlocked || !draft.trim()}
+              icon={<Send size={16} />}
             >
-              Queue
-            </button>
-            <button
-              type="submit"
-              name="dispatchMode"
-              value="steer"
-              className="command-button"
-              disabled={sendBlocked || !draft.trim()}
-            >
-              Steer
-            </button>
-          </>
-        ) : (
-          <IconTextButton
-            type="submit"
-            name="dispatchMode"
-            value="queue"
-            className="command-button command-button--primary"
-            disabled={sendBlocked || !draft.trim()}
-            icon={<Send size={16} />}
-          >
-            Send
-          </IconTextButton>
-        )}
+              Send
+            </IconTextButton>
+          )}
+        </div>
       </div>
     </form>
   );

@@ -2850,17 +2850,41 @@ p {
 }
 
 .composer__attachment-actions {
+  flex: 1 1 auto;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 10px;
   min-width: 0;
+  overflow: hidden;
   color: var(--text-muted);
   font-size: 0.82rem;
 }
 
+.composer__attachment-actions > input + .icon-text-button {
+  flex: none;
+}
+
+.composer__attachment-actions > [role="status"] {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
 .composer__image-count {
-  overflow-wrap: anywhere;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .text-field {
@@ -2882,8 +2906,9 @@ p {
 }
 
 .composer__actions {
+  flex: 0 0 auto;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .empty-state {

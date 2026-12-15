@@ -84,6 +84,12 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Keep the first Mermaid release focused on conversation flowcharts | Validate a basic flowchart and a syntax error in Chromium                                   | Large graphs, other diagram types, and mobile layout have limited coverage | Add representative browser cases as these workflows are used                       |
 | Reuse the workspace file access boundary for cited documents      | Read from the project checkout, live Owner worktrees, and their managed temporary documents | Citations to files outside these roots show a preview error                | Define explicit access for additional locations when a supported workflow needs it |
 
+## Image composer layout
+
+| Cause                                                              | Compromise                                                                                         | Risk                                                                                            | Optimization guide                                                                             |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| Keep Add Image and submit controls in one shared responsive footer | Verify shared row structure at 320px in DOM tests and preserve a shrinkable attachment status area | Actual browser wrapping and hit-target spacing with attached-image/error text remain unmeasured | Check Add Image, count/error text and Send/Queue/Steer widths in Chromium at 320px and desktop |
+
 ## Project Memory reads
 
 | Cause | Compromise | Risk | Optimization guide |
