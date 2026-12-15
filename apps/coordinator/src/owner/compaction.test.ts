@@ -47,6 +47,7 @@ describe("CompactionController finalization", () => {
         getOwnerSnapshot: () => ({
           projectId: "project-a",
           ownerId: "owner-a",
+          kind: "owner",
           threadId: "thread-a",
           status: "Idle",
         }),
@@ -55,6 +56,7 @@ describe("CompactionController finalization", () => {
           conversationId: "conversation-a",
         }),
         hasPendingActionForOwner: () => false,
+        setCompactionPending: () => {},
         dispatchOwnerMessages() {},
         assertProjectLifecycleAllowsMutation() {},
         assertOwnerMutationAvailable() {},
@@ -157,6 +159,7 @@ describe("CompactionController finalization", () => {
         getOwnerSnapshot: () => ({
           projectId: "project-a",
           ownerId: "owner-a",
+          kind: "owner",
           threadId: "thread-a",
           status: "Idle",
         }),
@@ -165,6 +168,7 @@ describe("CompactionController finalization", () => {
           conversationId: "conversation-a",
         }),
         hasPendingActionForOwner: () => false,
+        setCompactionPending: () => {},
         dispatchOwnerMessages() {},
         assertProjectLifecycleAllowsMutation() {},
         assertOwnerMutationAvailable() {},
@@ -255,6 +259,7 @@ function completionFixture(seed: PersistedCompactionMarkerV1[] = []) {
     getOwnerSnapshot: () => ({
       projectId: "project-a",
       ownerId: "owner-a",
+      kind: "owner",
       threadId: "thread-a",
       status: "Idle",
     }),
@@ -263,6 +268,7 @@ function completionFixture(seed: PersistedCompactionMarkerV1[] = []) {
       conversationId: "conversation-a",
     }),
     hasPendingActionForOwner: () => false,
+    setCompactionPending: () => {},
     dispatchOwnerMessages() {},
     assertProjectLifecycleAllowsMutation() {},
     assertOwnerMutationAvailable() {},

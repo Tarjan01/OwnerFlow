@@ -65,6 +65,7 @@ afterEach(() => {
 
 vi.mock("./coordinator", () => ({
   compactOwner: vi.fn(),
+  compactWorker: vi.fn(),
   conversationMessageImageUrl: vi.fn(
     (conversationId: string, imageId: string) =>
       "/api/conversations/" +
@@ -217,6 +218,7 @@ const closeProjectMock = vi.mocked(coordinator.closeProject);
 const closeTemporarySessionMock = vi.mocked(coordinator.closeTemporarySession);
 const deleteOwnerMock = vi.mocked(coordinator.deleteOwner);
 const compactOwnerMock = vi.mocked(coordinator.compactOwner);
+const compactWorkerMock = vi.mocked(coordinator.compactWorker);
 const uploadConversationMessageImageMock = vi.mocked(
   coordinator.uploadConversationMessageImage,
 );
@@ -1174,6 +1176,12 @@ beforeEach(() => {
     ownerId: "owner-1",
     threadId: "thread-1",
     clientCompactionId: "compact-1",
+  });
+  compactWorkerMock.mockResolvedValue({
+    accepted: true,
+    ownerId: "worker-1",
+    threadId: "thread-worker-1",
+    clientCompactionId: "compact-worker-1",
   });
   sendMessageMock.mockResolvedValue({
     accepted: true,
@@ -10810,6 +10818,112 @@ describe("OwnerFlow live shell", () => {
       expect(
         screen.queryByRole("dialog", { name: "Compact context" }),
       ).not.toBeInTheDocument();
+    },
+  );
+
+  test.each(["Idle", "Interrupted"] as const)(
+    "offers Worker compaction from %s with the selected Worker confirmation and lock",
+    async (status) => {
+      const user = userEvent.setup();
+      const owner = createOwnerAgent();
+      const workerConversation = createOwnerConversation({
+        id: "worker-compact-conversation",
+        kind: "worker",
+        title: "Review Worker",
+        agentId: "worker-compact",
+      });
+      const worker = createWorkerAgent({
+        id: "worker-compact",
+        name: "Review Worker",
+        conversationId: workerConversation.id,
+        parentOwnerId: owner.id,
+        status,
+        threadId: "thread-worker-compact",
+      });
+      const workerRecord: Worker = {
+        id: worker.id,
+        ownerId: owner.id,
+        clientCreateWorkerId: "create-worker-compact",
+        name: worker.name,
+        task: worker.task ?? "Review the implementation",
+        prompt: worker.prompt,
+        presetId: worker.presetId ?? "implementation-worker",
+        model: worker.model ?? "gpt-5",
+        threadId: worker.threadId ?? "thread-worker-compact",
+        workspaceAccess: "workspace-write",
+        status,
+        createdAt: "2026-12-15T00:00:00.000Z",
+      };
+      const project = createLiveProjectWithOwner({
+        owner,
+        agents: [owner, worker],
+        conversations: [
+          createOwnerConversation({ agentId: owner.id }),
+          workerConversation,
+        ],
+        workers: [workerRecord],
+        selection: {
+          kind: "conversation",
+          conversationId: workerConversation.id,
+        },
+      });
+      const compactDeferred = createDeferred<{
+        accepted: boolean;
+        ownerId: string;
+        threadId: string;
+        clientCompactionId: string;
+      }>();
+      currentEnvelope = createEnvelope([project], project.id);
+      compactWorkerMock.mockReturnValueOnce(compactDeferred.promise);
+
+      render(<App />);
+      await waitForCoordinatorReady();
+      await user.type(
+        screen.getByRole("textbox", { name: "Message" }),
+        "Continue after compaction",
+      );
+
+      const compactButton = screen.getByRole("button", {
+        name: "Compact context",
+      });
+      expect(compactButton).toBeEnabled();
+      await user.click(compactButton);
+      const compactDialog = screen.getByRole("dialog", {
+        name: "Compact context",
+      });
+      expect(compactDialog).toHaveTextContent("Worker “Review Worker”");
+      expect(
+        within(compactDialog).getByText(
+          /visible conversation history remains available/i,
+        ),
+      ).toBeInTheDocument();
+      await user.click(
+        within(compactDialog).getByRole("button", { name: "Compact context" }),
+      );
+
+      expect(compactOwnerMock).not.toHaveBeenCalled();
+      await waitFor(() =>
+        expect(compactWorkerMock).toHaveBeenCalledWith(
+          worker.id,
+          expect.objectContaining({
+            clientCompactionId: expect.stringMatching(/^worker-compact-/),
+          }),
+        ),
+      );
+      expect(compactButton).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+      expect(
+        screen.queryByRole("dialog", { name: "Compact context" }),
+      ).not.toBeInTheDocument();
+
+      compactDeferred.resolve({
+        accepted: true,
+        ownerId: worker.id,
+        threadId: worker.threadId!,
+        clientCompactionId: "compact-worker-1",
+      });
+      await waitFor(() => expect(compactButton).toBeEnabled());
+      expect(screen.getByRole("button", { name: "Send" })).toBeEnabled();
     },
   );
 

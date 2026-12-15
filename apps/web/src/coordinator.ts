@@ -825,6 +825,16 @@ export async function compactOwner(
   );
 }
 
+export async function compactWorker(
+  workerId: string,
+  request: CompactOwnerRequest,
+): ApiResult<CompactOwnerResponse> {
+  return requestJson<CompactOwnerResponse>(
+    "/api/workers/" + encodeURIComponent(workerId) + "/compact",
+    request,
+  );
+}
+
 export async function createTemporarySession(
   request: CreateTemporarySessionRequest,
 ): ApiResult<CreateTemporarySessionResponse> {

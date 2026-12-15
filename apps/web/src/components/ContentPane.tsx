@@ -119,7 +119,7 @@ export function ContentPane({
   onOpenDeleteOwner,
   deleteOwnerPending,
   projectClosePending,
-  onCompactOwner,
+  onCompactAgent,
   compactPending,
   ownerModelPending,
   onChangeOwnerModel,
@@ -164,7 +164,7 @@ export function ContentPane({
           onOpenDeleteOwner={onOpenDeleteOwner}
           deleteOwnerPending={deleteOwnerPending}
           projectClosePending={projectClosePending}
-          onCompactOwner={onCompactOwner}
+          onCompactAgent={onCompactAgent}
           compactPending={compactPending}
           ownerModelPending={ownerModelPending}
           onChangeOwnerModel={onChangeOwnerModel}
@@ -217,7 +217,7 @@ export function ContentPane({
           onOpenDeleteOwner={onOpenDeleteOwner}
           deleteOwnerPending={deleteOwnerPending}
           projectClosePending={projectClosePending}
-          onCompactOwner={onCompactOwner}
+          onCompactAgent={onCompactAgent}
           compactPending={compactPending}
           ownerModelPending={ownerModelPending}
           onChangeOwnerModel={onChangeOwnerModel}

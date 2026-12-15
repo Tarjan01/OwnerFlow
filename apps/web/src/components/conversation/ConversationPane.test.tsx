@@ -73,7 +73,7 @@ function renderPane(
       onBack={() => undefined}
       onSendMessage={() => undefined}
       onOpenDeleteOwner={() => undefined}
-      onCompactOwner={() => undefined}
+      onCompactAgent={() => undefined}
       onChangeOwnerModel={() => undefined}
       onInterruptAgent={() => undefined}
       onRespondAction={async () => undefined}
@@ -190,7 +190,7 @@ describe("ConversationPane token usage meter", () => {
         onBack={() => undefined}
         onSendMessage={() => undefined}
         onOpenDeleteOwner={() => undefined}
-        onCompactOwner={() => undefined}
+        onCompactAgent={() => undefined}
         onChangeOwnerModel={() => undefined}
         onInterruptAgent={() => undefined}
         onRespondAction={async () => undefined}

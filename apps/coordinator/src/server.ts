@@ -2427,6 +2427,20 @@ export async function createCoordinatorServer(
         return;
       }
 
+      const workerCompactMatch = url.pathname.match(
+        /^\/api\/workers\/([^/]+)\/compact$/,
+      );
+      if (request.method === "POST" && workerCompactMatch) {
+        const body = parseCompactOwnerRequest(await readJsonBody(request));
+        const result = await runtime.compactWorker(
+          decodeURIComponent(workerCompactMatch[1] ?? ""),
+          body,
+          { requestId },
+        );
+        jsonResponse(response, 200, result as CompactOwnerResponse);
+        return;
+      }
+
       const workerCloseMatch = url.pathname.match(
         /^\/api\/workers\/([^/]+)\/close$/,
       );

@@ -4,14 +4,14 @@ import { DialogFrame } from "./DialogFrame";
 
 interface CompactContextDialogProps {
   open: boolean;
-  owner: Agent;
+  agent: Agent;
   onClose: () => void;
   onConfirm: () => Promise<void>;
 }
 
 export function CompactContextDialog({
   open,
-  owner,
+  agent,
   onClose,
   onConfirm,
 }: CompactContextDialogProps) {
@@ -59,8 +59,10 @@ export function CompactContextDialog({
     >
       <div className="dialog__body">
         <p>
-          Compact the model context for {owner.name}. The visible conversation
-          history remains available; only the model context is compacted.
+          Compact the model context for{" "}
+          {agent.kind === "worker" ? `Worker “${agent.name}”` : agent.name}. The
+          visible conversation history remains available; only the model context
+          is compacted.
         </p>
         {error ? <small className="dialog__error">{error}</small> : null}
       </div>

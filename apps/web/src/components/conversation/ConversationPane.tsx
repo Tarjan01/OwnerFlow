@@ -559,7 +559,7 @@ export function ConversationPane({
   onOpenDeleteOwner,
   deleteOwnerPending,
   projectClosePending,
-  onCompactOwner,
+  onCompactAgent,
   compactPending,
   ownerModelPending,
   onChangeOwnerModel,
@@ -597,7 +597,7 @@ export function ConversationPane({
   onOpenDeleteOwner: () => void;
   deleteOwnerPending?: boolean;
   projectClosePending?: boolean;
-  onCompactOwner: () => void;
+  onCompactAgent: () => void;
   compactPending?: boolean;
   ownerModelPending?: boolean;
   onChangeOwnerModel: ContentPaneProps["onChangeOwnerModel"];
@@ -676,6 +676,10 @@ export function ConversationPane({
     isLiveOwner &&
     (agent.status === "Idle" || agent.status === "Interrupted") &&
     !agent.activeTurnId;
+  const agentCanCompact =
+    isLiveAgent &&
+    (agent?.status === "Idle" || agent?.status === "Interrupted") &&
+    !agent?.activeTurnId;
   const canChangeModel =
     ownerHasNoActiveTurn &&
     !blockingAction &&
@@ -696,7 +700,7 @@ export function ConversationPane({
         agent.status !== "Action required" &&
         agent.status !== "Interrupting"));
   const canCompact =
-    ownerHasNoActiveTurn &&
+    agentCanCompact &&
     !blockingAction &&
     !compactPending &&
     !projectClosePending;
@@ -926,14 +930,14 @@ export function ConversationPane({
                 ) : null}
               </div>
             ) : null}
-            {isLiveOwner ? (
+            {isLiveAgent ? (
               <button
                 type="button"
                 className="icon-button"
                 aria-label="Compact context"
                 title="Compact context"
                 disabled={!canCompact}
-                onClick={onCompactOwner}
+                onClick={onCompactAgent}
               >
                 <Minimize2 size={18} />
               </button>

@@ -880,14 +880,16 @@ export class AppServerRouter {
           const turnStatus = getString(thread.status);
           const isPendingCompactionTurn =
             method === "turn/completed" &&
-            context.ownerKind === "owner" &&
             this.host.compaction.isPendingOperationTurn(
               context.ownerId,
               context.threadId ?? "",
               turnId,
             );
           let terminalMessage: string | undefined;
-          if (method === "turn/completed" && context.ownerKind === "owner") {
+          if (
+            method === "turn/completed" &&
+            (context.ownerKind === "owner" || isPendingCompactionTurn)
+          ) {
             if (turnStatus === "failed") {
               const turnError = getRecord(thread.error);
               const pendingTerminalError = this.host.owner.getTerminalError(
@@ -900,6 +902,8 @@ export class AppServerRouter {
                   : { message: "Turn failed" };
               terminalMessage = formatAppServerErrorInfo(safeError);
             }
+          }
+          if (method === "turn/completed" && context.ownerKind === "owner") {
             await this.host.compaction.observeTurn(
               context.ownerId,
               context.threadId ?? "",
@@ -949,12 +953,10 @@ export class AppServerRouter {
             this.host.automaticCompaction
           ) {
             const manualPending =
-              context.ownerKind === "owner" &&
-              (this.host.compaction.hasPendingForOwnerThread?.(
+              this.host.compaction.hasPendingForOwnerThread?.(
                 context.ownerId,
                 context.threadId,
-              ) ??
-                false);
+              ) ?? false;
             const item = activeCompactionItem(thread);
             const itemId = item ? getString(item.id) : undefined;
             if (!manualPending && itemId) {
@@ -976,6 +978,21 @@ export class AppServerRouter {
               context.threadId ?? "",
               turnId,
             );
+          }
+          if (
+            method === "turn/completed" &&
+            context.ownerKind === "worker" &&
+            isPendingCompactionTurn
+          ) {
+            this.applyAgentTurnSnapshot(context, thread);
+            await this.host.compaction.observeTurn(
+              context.ownerId,
+              context.threadId ?? "",
+              turnId,
+              turnStatus,
+              terminalMessage,
+            );
+            return;
           }
           if (method === "turn/completed" && context.ownerKind === "worker") {
             if (!this.host.isAcceptingAppServerEvents()) {
@@ -1287,14 +1304,13 @@ export class AppServerRouter {
           this.host.automaticCompaction
         ) {
           const manualPending =
-            context.ownerKind === "owner" &&
-            ((this.host.compaction.hasPendingForOwnerThread?.(
+            (this.host.compaction.hasPendingForOwnerThread?.(
               context.ownerId,
               context.threadId,
             ) ??
               false) ||
-              pendingCompactionTurn ||
-              pendingCompactionItem);
+            pendingCompactionTurn ||
+            pendingCompactionItem;
           const target = {
             kind: "agent" as const,
             projectId: context.projectId,
@@ -1331,9 +1347,11 @@ export class AppServerRouter {
               context.threadId ?? "",
               compactionTurnId,
               item.id,
-              context.ownerKind === "owner" &&
-                method === "item/completed" &&
-                rawItem?.type === "contextCompaction",
+              method === "item/completed" &&
+                rawItem?.type === "contextCompaction" &&
+                (context.ownerKind === "owner" ||
+                  pendingCompactionTurn ||
+                  pendingCompactionItem),
             )
           : false;
         if (consumedByPendingCompaction) {
@@ -1606,7 +1624,21 @@ export class AppServerRouter {
     }
 
     const context = this.findOwnerContextFromParams(params);
-    return context?.ownerKind === "owner" ? context.threadId : undefined;
+    if (context?.ownerKind === "owner") {
+      return context.threadId;
+    }
+    if (
+      context?.ownerKind === "worker" &&
+      context.threadId &&
+      (this.host.compaction.hasPendingForOwnerThread?.(
+        context.ownerId,
+        context.threadId,
+      ) ??
+        false)
+    ) {
+      return context.threadId;
+    }
+    return undefined;
   }
 
   private notificationTurnId(

@@ -351,6 +351,13 @@ async function harness(
         workerId: string,
         operation: () => Promise<T> | T,
       ): Promise<T>;
+      handleWorkerTurnCompleted(
+        projectId: string,
+        workerId: string,
+        thread: Record<string, unknown>,
+        turnId: string | undefined,
+      ): Promise<void>;
+      hasPendingClose(workerId: string): boolean;
     };
     applyThreadSnapshot(
       projectId: string,
@@ -408,6 +415,8 @@ async function harness(
   const owner = (): PersistedOwnerV1 =>
     internals.persistedState.projects[0].owners[0];
   const liveOwner = (): Agent => internals.state.projects[0].agents[0];
+  const liveWorker = (workerId = "worker-a"): Agent =>
+    internals.state.projects[0].agents.find((agent) => agent.id === workerId)!;
   const handlers = internals.appServerRouter.createHandlers();
   const emitNotification = (
     method: string,
@@ -470,6 +479,7 @@ async function harness(
     internals,
     owner,
     liveOwner,
+    liveWorker,
     idle,
     send,
     compactItem,
@@ -5698,6 +5708,308 @@ test.each(["Idle", "Interrupted"] as const)(
     expect(setup.owner().contextLifecycle).toEqual({ cycle: 1 });
   },
 );
+
+test("manual Worker compaction targets only its thread, stores one marker, and resumes sends", async () => {
+  const setup = await harness();
+  const worker = setup.liveWorker();
+  const project = setup.internals.state.projects[0]!;
+  const workerConversation = project.conversations.find(
+    (conversation) => conversation.id === worker.conversationId,
+  )!;
+  const history: Message = {
+    id: "worker-history-before-compaction",
+    kind: "message",
+    authorKind: "user",
+    authorLabel: "User",
+    body: "Keep this visible Worker history",
+    createdAt: "2026-12-15T00:00:00.000Z",
+    deliveryStatus: "sent",
+  };
+  workerConversation.messages = [history];
+  workerConversation.timelineItems = [history];
+
+  const compact = setup.coordinator.compactWorker("worker-a", {
+    clientCompactionId: "manual-worker-compaction",
+  });
+  const compactOutcome = compact.then(
+    (result) => ({ status: "fulfilled" as const, result }),
+    (error: unknown) => ({ status: "rejected" as const, error }),
+  );
+  const workerTerminal = vi.spyOn(
+    setup.internals.workerController,
+    "handleWorkerTurnCompleted",
+  );
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.some(
+        (call) =>
+          call.method === "thread/compact/start" &&
+          (call.params as { threadId: string }).threadId === "thread-worker-a",
+      ),
+    ).toBe(true),
+  );
+  expect(
+    setup.transport.requestCalls.filter(
+      (call) => call.method === "thread/compact/start",
+    ),
+  ).toMatchObject([{ params: { threadId: "thread-worker-a" } }]);
+  expect(
+    setup.coordinator
+      .snapshot()
+      .projects[0]!.agents.find((agent) => agent.id === worker.id)
+      ?.pendingCompaction,
+  ).toBe(true);
+  expect(
+    setup.coordinator.snapshot().projects[0]!.agents[0]?.pendingCompaction,
+  ).toBeUndefined();
+  await expect(
+    setup.coordinator.sendWorkerMessage("worker-a", {
+      clientUserMessageId: "blocked-during-worker-compaction",
+      body: "Blocked until compaction ends",
+    }),
+  ).rejects.toThrow(
+    "Wait for context compaction to finish before sending a message",
+  );
+  await expect(
+    setup.coordinator.compactWorker("worker-a", {
+      clientCompactionId: "concurrent-worker-compaction",
+    }),
+  ).rejects.toThrow("Context compaction is already in progress");
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "turn/started",
+    params: {
+      threadId: "thread-worker-a",
+      turn: {
+        id: "manual-worker-compaction-turn",
+        status: "inProgress",
+        items: [],
+      },
+    },
+  });
+  await setup.internals.appServerRouter.handleNotification({
+    method: "item/started",
+    params: {
+      threadId: "thread-worker-a",
+      turnId: "manual-worker-compaction-turn",
+      item: {
+        id: "manual-worker-provider-compaction",
+        type: "contextCompaction",
+      },
+    },
+  });
+  await setup.internals.appServerRouter.handleNotification({
+    method: "item/completed",
+    params: {
+      threadId: "thread-worker-a",
+      turnId: "manual-worker-compaction-turn",
+      item: {
+        id: "manual-worker-provider-compaction",
+        type: "contextCompaction",
+      },
+    },
+  });
+  await setup.internals.appServerRouter.handleNotification({
+    method: "turn/completed",
+    params: {
+      threadId: "thread-worker-a",
+      turn: {
+        id: "manual-worker-compaction-turn",
+        status: "completed",
+        items: [],
+      },
+    },
+  });
+
+  await expect(compactOutcome).resolves.toMatchObject({
+    status: "fulfilled",
+    result: {
+      accepted: true,
+      ownerId: "worker-a",
+      threadId: "thread-worker-a",
+    },
+  });
+  const currentProject = setup.internals.state.projects[0]!;
+  const currentWorkerConversation = currentProject.conversations.find(
+    (conversation) => conversation.id === worker.conversationId,
+  )!;
+  const currentOwnerConversation = currentProject.conversations.find(
+    (conversation) => conversation.id === setup.liveOwner().conversationId,
+  )!;
+  expect(workerTerminal).not.toHaveBeenCalled();
+  expect(
+    setup.coordinator
+      .snapshot()
+      .projects[0]!.agents.find((agent) => agent.id === worker.id)
+      ?.pendingCompaction,
+  ).toBeUndefined();
+  expect(currentWorkerConversation.timelineItems).toContainEqual(history);
+  expect(
+    currentWorkerConversation.timelineItems?.filter(
+      (item) => item.kind === "activity" && item.activityType === "compaction",
+    ),
+  ).toHaveLength(1);
+  expect(currentOwnerConversation.timelineItems).not.toContainEqual(
+    expect.objectContaining({
+      source: expect.objectContaining({ workerError: true }),
+    }),
+  );
+  expect(setup.durableState.projects[0]!.compactionMarkers).toHaveLength(1);
+  expect(setup.durableState.projects[0]!.compactionMarkers).toMatchObject([
+    {
+      clientCompactionId: "manual-worker-compaction",
+      ownerId: "worker-a",
+      threadId: "thread-worker-a",
+      providerItemId: "manual-worker-provider-compaction",
+      completed: true,
+    },
+  ]);
+  await expect(
+    setup.coordinator.sendWorkerMessage("worker-a", {
+      clientUserMessageId: "worker-send-after-compaction",
+      body: "Continue working",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  expect(
+    setup.transport.requestCalls.some((call) => call.method === "turn/start"),
+  ).toBe(true);
+});
+
+test("failed manual Worker compaction restores an idle Worker without a terminal report", async () => {
+  const setup = await harness();
+  const worker = setup.liveWorker();
+  const ownerConversation =
+    setup.internals.state.projects[0]!.conversations.find(
+      (conversation) => conversation.id === setup.liveOwner().conversationId,
+    )!;
+  const initialOwnerTimeline = [...(ownerConversation.timelineItems ?? [])];
+  const workerTerminal = vi.spyOn(
+    setup.internals.workerController,
+    "handleWorkerTurnCompleted",
+  );
+  const compact = setup.coordinator
+    .compactWorker("worker-a", {
+      clientCompactionId: "failed-worker-compaction",
+    })
+    .then(
+      () => undefined,
+      (error: Error) => error.message,
+    );
+
+  await vi.waitFor(() =>
+    expect(
+      setup.transport.requestCalls.some(
+        (call) => call.method === "thread/compact/start",
+      ),
+    ).toBe(true),
+  );
+  await setup.internals.appServerRouter.handleNotification({
+    method: "turn/started",
+    params: {
+      threadId: "thread-worker-a",
+      turn: {
+        id: "failed-worker-compaction-turn",
+        status: "inProgress",
+        items: [],
+      },
+    },
+  });
+  await setup.internals.appServerRouter.handleNotification({
+    method: "turn/completed",
+    params: {
+      threadId: "thread-worker-a",
+      turn: {
+        id: "failed-worker-compaction-turn",
+        status: "failed",
+        items: [],
+        error: { message: "Compaction failed" },
+      },
+    },
+  });
+
+  expect(await compact).toMatch(/Compaction failed/);
+  expect(workerTerminal).not.toHaveBeenCalled();
+  expect(setup.liveWorker().status).toBe("Idle");
+  expect(setup.liveWorker().activeTurnId).toBeUndefined();
+  expect(setup.liveWorker().runtimeError).toBeUndefined();
+  expect(
+    setup.coordinator
+      .snapshot()
+      .projects[0]!.agents.find((agent) => agent.id === worker.id)
+      ?.pendingCompaction,
+  ).toBeUndefined();
+  expect(setup.durableState.projects[0]!.compactionMarkers ?? []).toHaveLength(
+    0,
+  );
+  expect(
+    setup.internals.state.projects[0]!.conversations.find(
+      (conversation) => conversation.id === ownerConversation.id,
+    )?.timelineItems,
+  ).toEqual(initialOwnerTimeline);
+  await expect(
+    setup.coordinator.sendWorkerMessage("worker-a", {
+      clientUserMessageId: "worker-send-after-failed-compaction",
+      body: "Continue after failure",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+});
+
+test("manual Worker compaction enforces active-turn, pending-action, and close guards", async () => {
+  const setup = await harness();
+  Object.assign(setup.liveWorker(), {
+    status: "Running",
+    activeTurnId: "active-worker-turn",
+  });
+  await expect(
+    setup.coordinator.compactWorker("worker-a", {
+      clientCompactionId: "worker-compaction-active-turn",
+    }),
+  ).rejects.toThrow(
+    "Context compaction is available only while the Owner is idle or interrupted with no active turn",
+  );
+
+  Object.assign(setup.liveWorker(), {
+    status: "Idle",
+    activeTurnId: undefined,
+  });
+  await setup.internals.appServerRouter.handleRequest({
+    id: "worker-compaction-pending-action",
+    method: "item/commandExecution/requestApproval",
+    params: {
+      threadId: "thread-worker-a",
+      turnId: "worker-action-turn",
+      itemId: "worker-action-item",
+      command: "pnpm test",
+      cwd: "/work/worker-a",
+      availableDecisions: ["accept", "decline"],
+    },
+  });
+  Object.assign(setup.liveWorker(), {
+    status: "Idle",
+    activeTurnId: undefined,
+  });
+  await expect(
+    setup.coordinator.compactWorker("worker-a", {
+      clientCompactionId: "worker-compaction-pending-action",
+    }),
+  ).rejects.toThrow(
+    "Resolve the pending Action Required before compacting context",
+  );
+
+  vi.spyOn(setup.internals.workerController, "hasPendingClose").mockReturnValue(
+    true,
+  );
+  await expect(
+    setup.coordinator.compactWorker("worker-a", {
+      clientCompactionId: "worker-compaction-closing",
+    }),
+  ).rejects.toThrow("Worker is closing");
+  expect(
+    setup.transport.requestCalls.some(
+      (call) => call.method === "thread/compact/start",
+    ),
+  ).toBe(false);
+});
 
 test.each([
   { ackBeforeTerminal: true, status: "interrupted" },

@@ -15,6 +15,7 @@ export type CompactionOwnerFailureMode = "restore" | "error";
 interface CompactionOwnerSnapshot {
   projectId: string;
   ownerId: string;
+  kind: Agent["kind"];
   threadId?: string;
   status: Agent["status"];
   activeTurnId?: string;
@@ -36,6 +37,7 @@ export interface CompactionControllerHost {
   getOwnerSnapshot(ownerId: string): CompactionOwnerSnapshot | undefined;
   getTimelineTarget(threadId: string): CompactionTimelineTarget | undefined;
   hasPendingActionForOwner(ownerId: string): boolean;
+  setCompactionPending(ownerId: string, pending: boolean): void;
   dispatchOwnerMessages(ownerId: string): void;
   assertProjectLifecycleAllowsMutation(projectId: string): void;
   assertOwnerMutationAvailable(ownerId: string): void;
@@ -209,6 +211,7 @@ export class CompactionController {
       projectOperation,
     };
     this.pendingCompactionsById.set(request.clientCompactionId, pendingRecord);
+    this.host.setCompactionPending(ownerId, true);
 
     void this.startPendingCompaction(pendingRecord, context);
 
@@ -636,6 +639,7 @@ export class CompactionController {
       });
       pending.settled = true;
       this.pendingCompactionsById.delete(pending.request.clientCompactionId);
+      this.host.setCompactionPending(pending.ownerId, false);
       this.host.finishProjectOperation(pending.projectOperation);
       this.host.dispatchOwnerMessages(pending.ownerId);
       pending.deferred.resolve({
@@ -743,6 +747,7 @@ export class CompactionController {
     );
     pending.settled = true;
     this.pendingCompactionsById.delete(pending.request.clientCompactionId);
+    this.host.setCompactionPending(pending.ownerId, false);
     this.host.finishProjectOperation(pending.projectOperation);
     this.host.dispatchOwnerMessages(pending.ownerId);
     pending.deferred.reject(new Error(message));
@@ -780,7 +785,11 @@ export class CompactionController {
       return undefined;
     }
     const owner = this.host.getOwnerSnapshot(pending.ownerId);
-    if (!owner || owner.threadId !== pending.threadId) {
+    if (
+      !owner ||
+      owner.kind === "worker" ||
+      owner.threadId !== pending.threadId
+    ) {
       return undefined;
     }
     if (

@@ -2185,6 +2185,7 @@ export class Coordinator {
         return {
           projectId: project.id,
           ownerId,
+          kind: owner.kind,
           threadId: owner.threadId,
           status: owner.status,
           activeTurnId: owner.activeTurnId,
@@ -2205,6 +2206,16 @@ export class Coordinator {
       },
       hasPendingActionForOwner: (ownerId) =>
         Boolean(this.findPendingActionForOwner(ownerId)),
+      setCompactionPending: (ownerId, pending) => {
+        const project = findProjectByOwnerId(this.state.projects, ownerId);
+        if (!project) {
+          return;
+        }
+        this.setCompactionPendingFlag(
+          { kind: "agent", projectId: project.id, agentId: ownerId },
+          pending,
+        );
+      },
       dispatchOwnerMessages: (ownerId) => {
         const project = findProjectByOwnerId(this.state.projects, ownerId);
         const owner = project?.agents.find((entry) => entry.id === ownerId);
@@ -2220,8 +2231,29 @@ export class Coordinator {
       },
       assertProjectLifecycleAllowsMutation: (projectId) =>
         this.assertProjectLifecycleAllowsMutation(projectId),
-      assertOwnerMutationAvailable: (ownerId) =>
-        this.assertOwnerThreadMutationAvailable(ownerId),
+      assertOwnerMutationAvailable: (ownerId) => {
+        const project = findProjectByOwnerId(this.state.projects, ownerId);
+        const agent = project?.agents.find((entry) => entry.id === ownerId);
+        if (
+          agent?.kind === "worker" &&
+          this.workerController.hasPendingClose(ownerId)
+        ) {
+          throw new Error("Worker is closing");
+        }
+        if (
+          project &&
+          this.automaticCompactionsByTarget.has(
+            this.automaticCompactionTargetKey({
+              kind: "agent",
+              projectId: project.id,
+              agentId: ownerId,
+            }),
+          )
+        ) {
+          throw new Error("Context compaction is already in progress");
+        }
+        this.assertOwnerThreadMutationAvailable(ownerId);
+      },
       beginProjectOperation: (projectId) =>
         this.beginProjectOperation(projectId),
       finishProjectOperation: (handle) => this.finishProjectOperation(handle),
@@ -3457,7 +3489,7 @@ export class Coordinator {
     ].join("\u0000");
   }
 
-  private setAutomaticCompactionFlag(
+  private setCompactionPendingFlag(
     target: AutomaticCompactionTarget,
     pending: boolean,
   ): void {
@@ -3466,7 +3498,17 @@ export class Coordinator {
       const agent = project?.agents.find(
         (entry) => entry.id === target.agentId,
       );
-      if (!project || !agent || Boolean(agent.pendingCompaction) === pending) {
+      const isPending =
+        pending ||
+        this.compactionController.hasPendingForOwner(target.agentId) ||
+        this.automaticCompactionsByTarget.has(
+          this.automaticCompactionTargetKey(target),
+        );
+      if (
+        !project ||
+        !agent ||
+        Boolean(agent.pendingCompaction) === isPending
+      ) {
         return;
       }
       const nextProjects = updateProject(
@@ -3478,7 +3520,7 @@ export class Coordinator {
             if (entry.id !== target.agentId) {
               return entry;
             }
-            if (pending) {
+            if (isPending) {
               return { ...entry, pendingCompaction: true };
             }
             const { pendingCompaction: _pendingCompaction, ...withoutPending } =
@@ -3575,7 +3617,7 @@ export class Coordinator {
       this.automaticCompactionTargetKey(identity.target),
       identity,
     );
-    this.setAutomaticCompactionFlag(identity.target, true);
+    this.setCompactionPendingFlag(identity.target, true);
     this.messageDispatchController.pauseTarget(identity.target, "compaction");
   }
 
@@ -3589,7 +3631,7 @@ export class Coordinator {
       return;
     }
     this.automaticCompactionsByTarget.delete(key);
-    this.setAutomaticCompactionFlag(target, false);
+    this.setCompactionPendingFlag(target, false);
     this.messageDispatchController.resumeTarget(target, "compaction");
     void this.messageDispatchController.maybeDispatchNextQueuedMessage(target);
   }
@@ -8800,6 +8842,28 @@ export class Coordinator {
     context: RequestContext = {},
   ): Promise<CompactOwnerResponse> {
     return this.compactionController.compactOwner(ownerId, request, {
+      requestId: context.requestId,
+    });
+  }
+
+  async compactWorker(
+    workerId: string,
+    request: CompactOwnerRequest,
+    context: RequestContext = {},
+  ): Promise<CompactOwnerResponse> {
+    const project = findProjectByOwnerId(this.state.projects, workerId);
+    if (
+      project?.origin !== "live" ||
+      !project?.agents.some(
+        (agent) =>
+          agent.id === workerId &&
+          agent.kind === "worker" &&
+          agent.origin === "live",
+      )
+    ) {
+      throw new Error("Worker not found");
+    }
+    return this.compactionController.compactOwner(workerId, request, {
       requestId: context.requestId,
     });
   }

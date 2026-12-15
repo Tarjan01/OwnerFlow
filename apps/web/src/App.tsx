@@ -46,6 +46,7 @@ import { Badge } from "./components/Badge";
 import {
   createOwner,
   compactOwner,
+  compactWorker,
   deleteOwner,
   closeWorker,
   closeProject,
@@ -1326,7 +1327,7 @@ function App({ demoMode = false }: AppProps) {
   ] = useState(false);
   const [deleteOwnerId, setDeleteOwnerId] = useState<string | null>(null);
   const [closeWorkerId, setCloseWorkerId] = useState<string | null>(null);
-  const [compactConfirmOwnerId, setCompactConfirmOwnerId] = useState<
+  const [compactConfirmAgentId, setCompactConfirmAgentId] = useState<
     string | null
   >(null);
   const [deleteOwnerPending, setDeleteOwnerPending] = useState(false);
@@ -1347,7 +1348,7 @@ function App({ demoMode = false }: AppProps) {
     useState<Record<string, boolean>>({});
   const [defaultBranchErrorByProjectId, setDefaultBranchErrorByProjectId] =
     useState<Record<string, string>>({});
-  const [compactPendingByOwnerId, setCompactPendingByOwnerId] = useState<
+  const [compactPendingByAgentId, setCompactPendingByAgentId] = useState<
     Record<string, boolean>
   >({});
   const [closeProjectTargetId, setCloseProjectTargetId] = useState<
@@ -4617,22 +4618,33 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
-  const handleCompactOwner = async (ownerId: string) => {
-    const targetOwner = projects
+  const handleCompactAgent = async (agentId: string) => {
+    const targetAgent = projects
       .flatMap((project) => project.agents)
-      .find((agent) => agent.id === ownerId);
-    if (!targetOwner || targetOwner.kind !== "owner") {
+      .find((agent) => agent.id === agentId);
+    if (
+      !targetAgent ||
+      targetAgent.origin !== "live" ||
+      (targetAgent.kind !== "owner" && targetAgent.kind !== "worker")
+    ) {
       return;
     }
 
-    if (compactPendingByOwnerId[ownerId]) {
+    if (compactPendingByAgentId[agentId]) {
       return;
     }
 
-    setCompactPendingByOwnerId((current) => ({ ...current, [ownerId]: true }));
-    void compactOwner(ownerId, {
-      clientCompactionId: createClientId("owner-compact"),
-    })
+    setCompactPendingByAgentId((current) => ({ ...current, [agentId]: true }));
+    const request = {
+      clientCompactionId: createClientId(
+        targetAgent.kind === "worker" ? "worker-compact" : "owner-compact",
+      ),
+    };
+    const compact =
+      targetAgent.kind === "worker"
+        ? compactWorker(agentId, request)
+        : compactOwner(agentId, request);
+    void compact
       .then(() => refreshCoordinatorState())
       .catch((error: unknown) => {
         setCoordinatorError(
@@ -4640,9 +4652,9 @@ function App({ demoMode = false }: AppProps) {
         );
       })
       .finally(() => {
-        setCompactPendingByOwnerId((current) => {
+        setCompactPendingByAgentId((current) => {
           const next = { ...current };
-          delete next[ownerId];
+          delete next[agentId];
           return next;
         });
       });
@@ -4664,13 +4676,13 @@ function App({ demoMode = false }: AppProps) {
   const closeWorkerTarget = closeWorkerTargetProject?.agents.find(
     (agent) => agent.id === closeWorkerId && agent.kind === "worker",
   );
-  const compactTargetProject = compactConfirmOwnerId
+  const compactTargetProject = compactConfirmAgentId
     ? projects.find((project) =>
-        project.agents.some((agent) => agent.id === compactConfirmOwnerId),
+        project.agents.some((agent) => agent.id === compactConfirmAgentId),
       )
     : undefined;
-  const compactTargetOwner = compactTargetProject?.agents.find(
-    (agent) => agent.id === compactConfirmOwnerId,
+  const compactTargetAgent = compactTargetProject?.agents.find(
+    (agent) => agent.id === compactConfirmAgentId,
   );
   const closeProjectTarget = closeProjectTargetId
     ? allProjects.find((project) => project.id === closeProjectTargetId)
@@ -5023,18 +5035,19 @@ function App({ demoMode = false }: AppProps) {
                 ? pendingProjectCloses[activeProject.id] === true
                 : false
             }
-            onCompactOwner={() => {
+            onCompactAgent={() => {
               if (
-                selectedAgent?.kind === "owner" &&
-                selectedAgent.origin === "live"
+                selectedAgent?.origin === "live" &&
+                (selectedAgent.kind === "owner" ||
+                  selectedAgent.kind === "worker")
               ) {
-                setCompactConfirmOwnerId(selectedAgent.id);
+                setCompactConfirmAgentId(selectedAgent.id);
               }
             }}
             compactPending={
               targetCompactionPending ||
               (selectedAgent
-                ? compactPendingByOwnerId[selectedAgent.id] === true
+                ? compactPendingByAgentId[selectedAgent.id] === true
                 : false)
             }
             ownerModelPending={
@@ -5283,14 +5296,14 @@ function App({ demoMode = false }: AppProps) {
         onResume={handleResumeTemporarySession}
       />
 
-      {compactTargetOwner && compactTargetOwner.kind === "owner" ? (
+      {compactTargetAgent ? (
         <CompactContextDialog
-          open={Boolean(compactConfirmOwnerId)}
-          owner={compactTargetOwner}
-          onClose={() => setCompactConfirmOwnerId(null)}
+          open={Boolean(compactConfirmAgentId)}
+          agent={compactTargetAgent}
+          onClose={() => setCompactConfirmAgentId(null)}
           onConfirm={() =>
-            compactConfirmOwnerId
-              ? handleCompactOwner(compactConfirmOwnerId)
+            compactConfirmAgentId
+              ? handleCompactAgent(compactConfirmAgentId)
               : Promise.resolve()
           }
         />

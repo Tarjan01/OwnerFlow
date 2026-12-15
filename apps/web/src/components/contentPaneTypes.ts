@@ -96,7 +96,7 @@ export interface ContentPaneProps {
   onOpenDeleteOwner: () => void;
   deleteOwnerPending?: boolean;
   projectClosePending?: boolean;
-  onCompactOwner: () => void;
+  onCompactAgent: () => void;
   compactPending?: boolean;
   ownerModelPending?: boolean;
   onChangeOwnerModel: (model: string, effort: string) => Promise<void> | void;
