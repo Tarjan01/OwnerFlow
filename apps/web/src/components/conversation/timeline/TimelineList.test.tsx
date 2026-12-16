@@ -1035,7 +1035,14 @@ describe("TimelineList command groups", () => {
         firstGroup.querySelectorAll(".timeline-command-group__counts > span"),
         (line) => line.textContent,
       ),
-    ).toEqual(["sed*2", "rg*1"]);
+    ).toEqual(["sed*2", "rg pattern"]);
+    const singletonCommand = firstGroup.querySelector(
+      ".timeline-command-group__count--single-command",
+    );
+    expect(singletonCommand).toHaveTextContent("rg pattern");
+    expect(singletonCommand).toHaveClass(
+      "timeline-command-group__count--single-command",
+    );
     for (const count of ["grep*1", "cat*1", "awk*1"]) {
       expect(
         screen.getByRole("button", { name: "Ran commands: " + count }),
@@ -1087,7 +1094,10 @@ describe("TimelineList command groups", () => {
         summary.querySelectorAll(".timeline-command-group__count--command"),
         (line) => line.textContent,
       ),
-    ).toEqual(["rg pattern src\nsed -n '1,20p' src/file.ts"]);
+    ).toEqual([]);
+    expect(
+      summary.querySelector(".timeline-command-group__count--single-command"),
+    ).toHaveTextContent("rg pattern src");
   });
 
   test("a trailing group stays Running until a later non-command closes it", () => {
@@ -1165,14 +1175,17 @@ describe("TimelineList command groups", () => {
       name: "Running commands: python3*1",
     });
     expect(summary).toHaveTextContent("Running commands");
-    expect(summary).toHaveTextContent("python3*1");
+    expect(summary).toHaveTextContent("python3 - <<'PY'");
     expect(summary).not.toHaveTextContent("large script body");
     expect(
       summary.querySelector(".timeline-activity-bubble__title"),
     ).toHaveTextContent("Running commands");
     expect(
       summary.querySelector(".timeline-command-group__counts"),
-    ).toHaveTextContent("python3*1");
+    ).toHaveTextContent("python3 - <<'PY'");
+    expect(
+      summary.querySelector(".timeline-command-group__count--single-command"),
+    ).toHaveClass("timeline-command-group__count--single-command");
     expect(
       summary.querySelector(".timeline-command-group__summary")?.children[0],
     ).toBe(summary.querySelector(".timeline-activity-bubble__title"));

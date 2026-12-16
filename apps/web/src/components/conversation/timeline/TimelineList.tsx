@@ -163,6 +163,15 @@ function TimelineCommandGroup({
   const commandCounts = summarizeCommands(
     activities.map((activity) => activity.body ?? ""),
   );
+  const commandLinesByName = new Map<string, string>();
+  for (const activity of activities) {
+    const rawCommand = activity.body ?? "";
+    const commandLine =
+      displayCommand(rawCommand).trim().split(/\r?\n/, 1)[0] ?? "";
+    for (const { name } of summarizeCommands([rawCommand])) {
+      commandLinesByName.set(name, commandLine);
+    }
+  }
   const countLabel = commandCounts
     .map(({ name, count }) => name + "*" + count)
     .join(", ");
@@ -170,13 +179,7 @@ function TimelineCommandGroup({
     const rawCommand = activity.body ?? "";
     const command = displayCommand(rawCommand).trim();
     const summaries = summarizeCommands([rawCommand]);
-    const isPythonScript = summaries.some(({ name }) =>
-      /^python(?:\d+(?:\.\d+)*)?$/.test(name),
-    );
-    return command &&
-      (summaries.length === 0 || (command.includes("\n") && !isPythonScript))
-      ? [command]
-      : [];
+    return command && summaries.length === 0 ? [command] : [];
   });
   const accessibleSummary = [countLabel, ...readableFallbacks]
     .filter(Boolean)
@@ -197,8 +200,18 @@ function TimelineCommandGroup({
           {commandCounts.length > 0 || readableFallbacks.length > 0 ? (
             <code className="timeline-command-group__counts">
               {commandCounts.map(({ name, count }) => (
-                <span key={name} className="timeline-command-group__count">
-                  {name}*{count}
+                <span
+                  key={name}
+                  className={
+                    "timeline-command-group__count" +
+                    (count === 1
+                      ? " timeline-command-group__count--single-command"
+                      : "")
+                  }
+                >
+                  {count === 1
+                    ? commandLinesByName.get(name)
+                    : name + "*" + count}
                 </span>
               ))}
               {readableFallbacks.map((command, index) => (
