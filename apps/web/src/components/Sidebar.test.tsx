@@ -1,13 +1,30 @@
+import { readFileSync } from "node:fs";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import type {
   Agent,
   ArtifactArchiveMetadata,
   ArtifactDocumentMetadata,
   Project,
 } from "../domain";
+import * as coordinator from "../coordinator";
 import { Sidebar } from "./Sidebar";
+
+let injectedLayoutStyles: HTMLStyleElement | undefined;
+
+afterEach(() => {
+  injectedLayoutStyles?.remove();
+  injectedLayoutStyles = undefined;
+  vi.restoreAllMocks();
+});
+
+function installLayoutStyles() {
+  const style = document.createElement("style");
+  style.textContent = readFileSync("src/index.css", "utf8");
+  document.head.append(style);
+  injectedLayoutStyles = style;
+}
 
 function makeAgent(
   kind: Agent["kind"],
@@ -326,5 +343,121 @@ describe("Sidebar artifact disclosures", () => {
       paddingInlineStart: "44px",
     });
     expect(within(agents).getByText("archive.md")).toBeVisible();
+  });
+});
+
+describe("Sidebar vertical space", () => {
+  test("shares expanded sections equally and reduces collapsed sections to one row", async () => {
+    installLayoutStyles();
+    vi.spyOn(coordinator, "fetchProjectGitBranches").mockResolvedValue({
+      branches: [],
+      defaultBranch: null,
+    });
+    vi.spyOn(coordinator, "fetchProjectResourceListing").mockResolvedValue({
+      path: "",
+      entries: [],
+    });
+
+    const project = {
+      ...projectWithAgents([]),
+      origin: "live" as const,
+    };
+    const user = userEvent.setup();
+    const renderSidebar = (viewportMode: "desktop" | "mobile") => (
+      <div className="workspace" data-viewport-mode={viewportMode}>
+        <Sidebar
+          project={project}
+          onToggleFolder={() => undefined}
+          onSelectDocument={() => undefined}
+          onSelectConversation={() => undefined}
+          onOpenAddOwner={() => undefined}
+          onSelectArtifact={() => undefined}
+        />
+      </div>
+    );
+    const { container, rerender } = render(renderSidebar("desktop"));
+    const sidebar = within(container).getByLabelText("Project navigation");
+    const [memorySection, agentsSection, settingsSection, storageSection] =
+      sidebar.querySelectorAll<HTMLElement>(".sidebar-section");
+    const expectExpandedFlex = (section: HTMLElement) => {
+      const style = getComputedStyle(section);
+      expect(style.flexGrow).toBe("1");
+      expect(style.flexShrink).toBe("1");
+      expect(style.flexBasis).toBe("0px");
+    };
+    const expectCollapsedRow = (section: HTMLElement) => {
+      const style = getComputedStyle(section);
+      expect(style.flexGrow).toBe("0");
+      expect(style.flexShrink).toBe("0");
+      expect(style.flexBasis).toBe("auto");
+    };
+
+    expectExpandedFlex(memorySection);
+    expectExpandedFlex(agentsSection);
+    expectCollapsedRow(settingsSection);
+    expectCollapsedRow(storageSection);
+
+    const resourceTabs = sidebar.querySelector<HTMLElement>(
+      ".sidebar-resource-tabs",
+    )!;
+    const filesTab = within(resourceTabs).getByRole("tab", { name: "Files" });
+    await user.click(filesTab);
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Collapse Project Files" }),
+    );
+    expect(memorySection).toHaveAttribute("data-collapsed", "true");
+    expectCollapsedRow(memorySection);
+    expect(
+      getComputedStyle(memorySection.querySelector(".section-body")!),
+    ).toHaveProperty("display", "none");
+    expect(resourceTabs).toHaveAttribute("hidden");
+    expect(filesTab).toHaveAttribute("aria-selected", "true");
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Expand Project Files" }),
+    );
+    expect(resourceTabs).not.toHaveAttribute("hidden");
+    expect(filesTab).toHaveAttribute("aria-selected", "true");
+    expectExpandedFlex(memorySection);
+
+    const settingsDetails = within(sidebar)
+      .getByText("Project settings")
+      .closest("details") as HTMLDetailsElement;
+    const settingsBody =
+      within(settingsDetails).getByLabelText("Project settings");
+    await user.click(within(settingsDetails).getByText("Project settings"));
+    expect(settingsDetails).toHaveAttribute("open");
+    expectExpandedFlex(settingsSection);
+    expect(getComputedStyle(settingsDetails).display).toBe("flex");
+    expect(getComputedStyle(settingsBody).flexGrow).toBe("1");
+    expect(getComputedStyle(settingsBody).overflow).toBe("auto");
+
+    const storageDetails = within(sidebar)
+      .getByText("Artifact storage")
+      .closest("details") as HTMLDetailsElement;
+    const storageBody = within(storageDetails).getByLabelText(
+      "Artifact storage settings",
+    );
+    await user.click(within(storageDetails).getByText("Artifact storage"));
+    expect(storageDetails).toHaveAttribute("open");
+    expectExpandedFlex(storageSection);
+    expect(getComputedStyle(storageBody).flexGrow).toBe("1");
+    expect(getComputedStyle(storageBody).overflow).toBe("auto");
+
+    rerender(renderSidebar("mobile"));
+    expectExpandedFlex(memorySection);
+    expectExpandedFlex(agentsSection);
+    expectExpandedFlex(settingsSection);
+    expectExpandedFlex(storageSection);
+
+    await user.click(
+      within(sidebar).getByRole("button", { name: "Collapse Agents" }),
+    );
+    expectCollapsedRow(agentsSection);
+    expect(
+      getComputedStyle(agentsSection.querySelector(".section-body")!).display,
+    ).toBe("none");
+
+    await user.click(within(settingsDetails).getByText("Project settings"));
+    expectCollapsedRow(settingsSection);
   });
 });

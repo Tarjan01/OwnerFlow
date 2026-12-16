@@ -620,6 +620,7 @@ export function Sidebar({
           className="sidebar-resource-tabs"
           role="tablist"
           aria-label="Project resources"
+          hidden={collapsedSections.memory}
         >
           <button
             type="button"
