@@ -103,7 +103,7 @@ function queueBodyWithInlineImages(
 function deliveryStatusMeta(message: Message): {
   label: string;
   tone: BadgeTone;
-} {
+} | null {
   switch (message.deliveryStatus) {
     case "sample":
       return { label: "Sample", tone: "sample" };
@@ -116,9 +116,7 @@ function deliveryStatusMeta(message: Message): {
     case "queued":
       return { label: "Queued", tone: "queued" };
     case "sent":
-      return message.authorKind === "owner" || message.authorKind === "worker"
-        ? { label: "Received", tone: "sent" }
-        : { label: "Sent", tone: "sent" };
+      return null;
     case "uncertain":
       return { label: "Delivery uncertain", tone: "failed" };
     case "failed":
@@ -380,7 +378,9 @@ export function MessageCard({
               </time>
             ) : null}
           </div>
-          <Badge label={delivery.label} tone={delivery.tone} />
+          {delivery ? (
+            <Badge label={delivery.label} tone={delivery.tone} />
+          ) : null}
         </div>
         {showMarkdownSource ? (
           <textarea

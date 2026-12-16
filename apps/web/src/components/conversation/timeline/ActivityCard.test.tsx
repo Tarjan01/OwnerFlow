@@ -338,7 +338,7 @@ describe("ActivityCard expandable activities", () => {
       />,
     );
     const commandBubble = screen.getByRole("button", {
-      name: "Ran pnpm test, Completed",
+      name: "Ran pnpm test",
     });
     await user.click(commandBubble);
     expect(screen.getByText("@/subproject")).toBeInTheDocument();
@@ -358,7 +358,7 @@ describe("ActivityCard expandable activities", () => {
       />,
     );
     const fileBubble = screen.getByRole("button", {
-      name: `Edited files ${filePath}, Completed`,
+      name: `Edited files ${filePath}`,
     });
     expect(within(fileBubble).getByText("@/src/App.tsx")).toBeInTheDocument();
     expect(
@@ -384,7 +384,7 @@ describe("ActivityCard expandable activities", () => {
     const { rerender } = render(<ActivityCard activity={activity} />);
     expect(fetchMock).not.toHaveBeenCalled();
     const bubble = screen.getByRole("button", {
-      name: "Ran pnpm test, Completed",
+      name: "Ran pnpm test",
     });
     await user.click(bubble);
     expect(await screen.findByText("完整输出 line 2")).toBeInTheDocument();
@@ -433,7 +433,7 @@ describe("ActivityCard expandable activities", () => {
       await screen.findByText("Complete final output"),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Ran pnpm test, Completed" }),
+      screen.getByRole("button", { name: "Ran pnpm test" }),
     ).toHaveAttribute("aria-expanded", "true");
   });
 
@@ -455,16 +455,14 @@ describe("ActivityCard expandable activities", () => {
         })}
       />,
     );
-    await user.click(
-      screen.getByRole("button", { name: "Ran pnpm test, Completed" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Ran pnpm test" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Output unavailable",
     );
     await user.click(screen.getByRole("button", { name: "Retry details" }));
     expect(await screen.findByText("Recovered output")).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: "Ran pnpm test, Completed" }),
+      screen.getByRole("button", { name: "Ran pnpm test" }),
     ).toHaveAttribute("aria-expanded", "true");
   });
 
@@ -481,7 +479,7 @@ describe("ActivityCard expandable activities", () => {
       />,
     );
     const bubble = screen.getByRole("button", {
-      name: "Ran pnpm test, Completed",
+      name: "Ran pnpm test",
     });
     await user.click(bubble);
     expect(screen.getByRole("status")).toHaveTextContent("Loading details");
@@ -508,7 +506,7 @@ describe("ActivityCard expandable activities", () => {
     ).toHaveTextContent("Running");
 
     rerender(<ActivityCard activity={commandActivity()} />);
-    control = screen.getByRole("button", { name: "Ran pnpm test, Completed" });
+    control = screen.getByRole("button", { name: "Ran pnpm test" });
     expect(
       screen.getByRole("article", { name: "Ran command" }),
     ).toBeInTheDocument();
@@ -525,7 +523,7 @@ describe("ActivityCard expandable activities", () => {
     );
 
     const wrappedControl = screen.getByRole("button", {
-      name: "Ran 'printf \"hello world\"', Completed",
+      name: "Ran 'printf \"hello world\"'",
     });
     expect(
       wrappedControl.querySelector(".timeline-activity-bubble__preview"),
@@ -547,7 +545,7 @@ describe("ActivityCard expandable activities", () => {
     );
     expect(
       screen.getByRole("button", {
-        name: "Ran /bin/zsh -lc 'printf hello', Completed",
+        name: "Ran /bin/zsh -lc 'printf hello'",
       }),
     ).toBeInTheDocument();
 
@@ -579,7 +577,7 @@ describe("ActivityCard expandable activities", () => {
         <ActivityCard activity={commandActivity({ body: fullCommand })} />,
       );
       const control = screen.getByRole("button", {
-        name: "Ran " + fullCommand + ", Completed",
+        name: "Ran " + fullCommand,
       });
 
       fireEvent.click(
@@ -632,7 +630,7 @@ describe("ActivityCard expandable activities", () => {
         <ActivityCard activity={commandActivity()} />,
       );
       const control = screen.getByRole("button", {
-        name: "Ran pnpm test, Completed",
+        name: "Ran pnpm test",
       });
       fireEvent.click(
         control.querySelector(
@@ -690,7 +688,7 @@ describe("ActivityCard expandable activities", () => {
     try {
       render(<ActivityCard activity={commandActivity()} />);
       const control = screen.getByRole("button", {
-        name: "Ran pnpm test, Completed",
+        name: "Ran pnpm test",
       });
       fireEvent.click(
         control.querySelector(
@@ -740,7 +738,7 @@ describe("ActivityCard expandable activities", () => {
   test("does not handle Space or Enter bubbled from the focused output", () => {
     render(<ActivityCard activity={commandActivity()} />);
     const control = screen.getByRole("button", {
-      name: "Ran pnpm test, Completed",
+      name: "Ran pnpm test",
     });
     fireEvent.click(
       control.querySelector(".timeline-activity-bubble__title") as HTMLElement,
@@ -765,7 +763,7 @@ describe("ActivityCard expandable activities", () => {
     try {
       render(<ActivityCard activity={commandActivity()} />);
       const control = screen.getByRole("button", {
-        name: "Ran pnpm test, Completed",
+        name: "Ran pnpm test",
       });
       fireEvent.click(
         control.querySelector(
@@ -796,7 +794,7 @@ describe("ActivityCard expandable activities", () => {
     try {
       render(<ActivityCard activity={commandActivity()} />);
       const control = screen.getByRole("button", {
-        name: "Ran pnpm test, Completed",
+        name: "Ran pnpm test",
       });
       fireEvent.click(
         control.querySelector(
@@ -826,7 +824,7 @@ describe("ActivityCard expandable activities", () => {
         <ActivityCard activity={commandActivity()} />,
       );
       let control = screen.getByRole("button", {
-        name: "Ran pnpm test, Completed",
+        name: "Ran pnpm test",
       });
       fireEvent.click(
         control.querySelector(
@@ -842,7 +840,7 @@ describe("ActivityCard expandable activities", () => {
         />,
       );
       control = screen.getByRole("button", {
-        name: "Ran pnpm check, Completed",
+        name: "Ran pnpm check",
       });
       expect(control).toHaveAttribute("aria-expanded", "false");
       act(() => vi.advanceTimersByTime(500));
@@ -859,7 +857,7 @@ describe("ActivityCard expandable activities", () => {
     const user = userEvent.setup();
     const { container } = render(<ActivityCard activity={commandActivity()} />);
     const control = screen.getByRole("button", {
-      name: "Ran pnpm test, Completed",
+      name: "Ran pnpm test",
     });
 
     await user.click(
@@ -888,7 +886,7 @@ describe("ActivityCard expandable activities", () => {
           <ActivityCard activity={commandActivity()} />,
         );
         const control = screen.getByRole("button", {
-          name: "Ran pnpm test, Completed",
+          name: "Ran pnpm test",
         });
         fireEvent.click(
           control.querySelector(
@@ -958,7 +956,7 @@ describe("ActivityCard expandable activities", () => {
         <ActivityCard activity={commandActivity()} />,
       );
       const control = screen.getByRole("button", {
-        name: "Ran pnpm test, Completed",
+        name: "Ran pnpm test",
       });
       fireEvent.click(
         control.querySelector(
@@ -994,7 +992,7 @@ describe("ActivityCard expandable activities", () => {
     const user = userEvent.setup();
     const { container } = render(<ActivityCard activity={commandActivity()} />);
     const control = screen.getByRole("button", {
-      name: "Ran pnpm test, Completed",
+      name: "Ran pnpm test",
     });
 
     await user.click(control);
@@ -1030,7 +1028,7 @@ describe("ActivityCard expandable activities", () => {
     );
 
     const control = screen.getByRole("button", {
-      name: "Edited files src/App.tsx, src/index.css, Completed",
+      name: "Edited files src/App.tsx, src/index.css",
     });
     expect(control).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("@@ patch @@")).not.toBeInTheDocument();

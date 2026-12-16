@@ -14,8 +14,13 @@
   --surface-muted: #f7f8fa;
   --surface-strong: #eef1f4;
   --surface-warning: #fff8db;
+  --surface-alert-warning: #fdf1f0;
+  --surface-alert-error: #fbe9e8;
+  --conversation-bubble-max-width: 760px;
   --border: #d7dce2;
   --border-strong: #c3cad2;
+  --border-alert-warning: #e9b6b2;
+  --border-alert-error: #efb8b4;
   --text: #15202b;
   --text-muted: #5a6674;
   --accent: #1d5fd0;
@@ -1640,7 +1645,7 @@ p {
 }
 
 .message {
-  max-width: min(720px, 85%);
+  max-width: min(var(--conversation-bubble-max-width), 100%);
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -1662,7 +1667,7 @@ p {
 }
 
 .message--event {
-  max-width: min(760px, 100%);
+  max-width: min(var(--conversation-bubble-max-width), 100%);
   align-self: center;
   background: var(--surface-strong);
   color: var(--text-muted);
@@ -1946,11 +1951,21 @@ p {
 }
 
 .timeline-card {
-  width: min(760px, 100%);
+  width: min(var(--conversation-bubble-max-width), 100%);
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface);
+}
+
+.timeline-card--warning {
+  background: var(--surface-alert-warning);
+  border-color: var(--border-alert-warning);
+}
+
+.timeline-card--error {
+  background: var(--surface-alert-error);
+  border-color: var(--border-alert-error);
 }
 
 .timeline-card__header {

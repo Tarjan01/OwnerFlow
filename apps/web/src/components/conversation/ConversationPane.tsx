@@ -109,8 +109,6 @@ function conversationLiveStatus(
   }
 
   switch (agent?.status) {
-    case "Completed":
-      return { label: "Completed", tone: "sent" };
     case "Needs Owner":
       return { label: "Needs Owner", tone: "queued" };
     case "Blocked":

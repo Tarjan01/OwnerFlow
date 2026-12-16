@@ -50,9 +50,8 @@ function activityStatusMeta(status?: string): ActivityStatusMeta | null {
     case "completed":
     case "done":
     case "success":
-      return meta("Completed", "sent");
     case "succeeded":
-      return meta("Succeeded", "sent");
+      return null;
     case "blocked":
       return meta("Blocked", "queued");
     case "awaiting_approval":
