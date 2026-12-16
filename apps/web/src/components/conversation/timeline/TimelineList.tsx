@@ -382,7 +382,7 @@ export function TimelineList({
   followLatestSendId?: string;
   onRetryQueuedMessage?: MessageAction;
   onRemoveQueuedMessage?: MessageAction;
-  onSteerQueuedMessages?: () => Promise<void> | void;
+  onSteerQueuedMessages?: () => Promise<boolean | void> | boolean | void;
   sendActionsDisabled?: boolean;
   asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
   onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;

@@ -2952,7 +2952,7 @@ function App({ demoMode = false }: AppProps) {
     });
   }, [coordinatorState]);
 
-  const refreshCoordinatorState = async () => {
+  const refreshCoordinatorState = async (): Promise<string | undefined> => {
     const requestId = ++stateRefreshRequestId.current;
     const generation = streamGenerationRef.current;
     try {
@@ -2979,18 +2979,20 @@ function App({ demoMode = false }: AppProps) {
         return next;
       });
       setCoordinatorError(null);
+      return undefined;
     } catch (error) {
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Coordinator state load failed";
       if (
         requestId !== stateRefreshRequestId.current ||
         generation !== streamGenerationRef.current
       ) {
-        return;
+        return message;
       }
-      setCoordinatorError(
-        error instanceof Error
-          ? error.message
-          : "Coordinator state load failed",
-      );
+      setCoordinatorError(message);
+      return message;
     }
   };
 
@@ -4329,26 +4331,33 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
-  const handleSteerQueuedMessages = async () => {
+  const handleSteerQueuedMessages = async (): Promise<boolean> => {
     const target = selectedQueueTarget();
     if (!target) {
       setCoordinatorError("Queue steer failed: No active queue target");
-      return;
+      return false;
     }
     try {
       const results = await steerQueuedMessages(target);
       const failure = results.find((result) => !result.accepted);
-      await refreshCoordinatorState();
+      const refreshError = await refreshCoordinatorState();
+      if (refreshError) {
+        setCoordinatorError(refreshError);
+        return false;
+      }
       if (failure) {
         setCoordinatorError(
           "Queue steer failed: " + (failure.error ?? "queued steer rejected"),
         );
+        return false;
       }
+      return true;
     } catch (error) {
       setCoordinatorError(
         "Queue steer failed: " +
           (error instanceof Error ? error.message : "request failed"),
       );
+      return false;
     }
   };
 
@@ -4910,7 +4919,9 @@ function App({ demoMode = false }: AppProps) {
               target={diffReviewTarget}
               project={diffReviewProject}
               agent={diffReviewOwner}
-              onProjectRefresh={refreshCoordinatorState}
+              onProjectRefresh={async () => {
+                await refreshCoordinatorState();
+              }}
             />
           </div>
         ) : null}

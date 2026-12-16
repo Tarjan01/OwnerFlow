@@ -17,7 +17,7 @@ import type {
   TemporarySession,
   Worker,
 } from "../../domain";
-import { MESSAGE_IMAGE_MAX_BYTES } from "../../domain";
+import { isQueuedTimelineMessage, MESSAGE_IMAGE_MAX_BYTES } from "../../domain";
 import { getOwnerRequestsForOwner, getWorkerAttention } from "../../selectors";
 import { Badge, type BadgeTone } from "../Badge";
 import { ContentHeader } from "../ContentHeader";
@@ -197,6 +197,8 @@ function ConversationComposer({
   onDraftChange,
   onClearDraftIfCurrent,
   onSendMessage,
+  onSteerQueuedMessages,
+  hasQueuedMessages,
   sendBlocked,
   submitBlocked,
   showWorkingIndicator,
@@ -207,6 +209,8 @@ function ConversationComposer({
   onDraftChange?: ContentPaneProps["onDraftChange"];
   onClearDraftIfCurrent?: ContentPaneProps["onClearDraftIfCurrent"];
   onSendMessage: ContentPaneProps["onSendMessage"];
+  onSteerQueuedMessages: ContentPaneProps["onSteerQueuedMessages"];
+  hasQueuedMessages: boolean;
   sendBlocked: boolean;
   submitBlocked: boolean;
   showWorkingIndicator: boolean;
@@ -224,6 +228,8 @@ function ConversationComposer({
     null,
   );
   const [imageError, setImageError] = useState<string | null>(null);
+  const [steerAllPending, setSteerAllPending] = useState(false);
+  const steerAllPendingRef = useRef(false);
   const clientUserMessageIdRef = useRef(
     draftState?.clientUserMessageId ?? createClientId("user-message"),
   );
@@ -354,56 +360,108 @@ function ConversationComposer({
     );
   };
 
+  const createDraftSubmission = (dispatchMode: "queue" | "steer") => {
+    const submittedDraft = draftRef.current;
+    const submittedClientUserMessageId = clientUserMessageIdRef.current;
+    const body = submittedDraft.trim();
+    const inlineImages = body ? composerImagesForBody(body) : [];
+    return {
+      submittedDraft,
+      submittedClientUserMessageId,
+      request: body
+        ? {
+            body,
+            clientUserMessageId: submittedClientUserMessageId,
+            dispatchMode,
+            ...(inlineImages.length ? { inlineImages } : {}),
+          }
+        : undefined,
+    };
+  };
+
+  const sendDraftSubmission = async (
+    submission: ReturnType<typeof createDraftSubmission>,
+  ) => {
+    if (!submission.request) {
+      return;
+    }
+    try {
+      const sendOutcome = await Promise.resolve(
+        onSendMessage(submission.request),
+      );
+      if (sendOutcome === "accepted" && !showWorkingIndicator) {
+        onAcceptedSend(
+          conversation.id,
+          submission.submittedClientUserMessageId,
+        );
+      }
+      if (sendOutcome === "accepted" || sendOutcome === "queued") {
+        onClearDraftIfCurrent?.({
+          clientUserMessageId: submission.submittedClientUserMessageId,
+          body: submission.submittedDraft,
+        });
+        if (
+          onClearDraftIfCurrent &&
+          draftRef.current === submission.submittedDraft &&
+          clientUserMessageIdRef.current ===
+            submission.submittedClientUserMessageId
+        ) {
+          draftRef.current = "";
+          inlineImageDraftsRef.current = [];
+          setDraft("");
+          setInlineImageDrafts([]);
+        }
+      }
+    } catch {
+      // Keep the draft and client id so the same delivery can be retried.
+    }
+  };
+
+  const steerAllQueuedMessages = async () => {
+    if (
+      !hasQueuedMessages ||
+      !onSteerQueuedMessages ||
+      sendBlocked ||
+      steerAllPendingRef.current
+    ) {
+      return;
+    }
+    const submission = createDraftSubmission("steer");
+    steerAllPendingRef.current = true;
+    setSteerAllPending(true);
+    try {
+      const queueOutcome = await Promise.resolve(onSteerQueuedMessages());
+      if (queueOutcome === false) {
+        return;
+      }
+      await sendDraftSubmission(submission);
+    } catch {
+      // The App handler reports queue failures and the Composer retains the draft.
+    } finally {
+      steerAllPendingRef.current = false;
+      setSteerAllPending(false);
+    }
+  };
+
   return (
     <form
       className="composer conversation-dock"
       onSubmit={async (event) => {
         event.preventDefault();
-        const submittedDraft = draftRef.current;
-        const submittedClientUserMessageId = clientUserMessageIdRef.current;
-        const nextMessage = submittedDraft.trim();
         const submitter = (event.nativeEvent as SubmitEvent).submitter;
         const submitMode =
           showWorkingIndicator && submitter?.getAttribute("value") === "steer"
             ? "steer"
             : "queue";
-
-        if (!nextMessage || submitBlocked) {
+        const submission = createDraftSubmission(submitMode);
+        if (
+          !submission.request ||
+          submitBlocked ||
+          steerAllPendingRef.current
+        ) {
           return;
         }
-        const inlineImages = composerImagesForBody(nextMessage);
-
-        try {
-          const sendOutcome = await Promise.resolve(
-            onSendMessage({
-              body: nextMessage,
-              clientUserMessageId: submittedClientUserMessageId,
-              dispatchMode: submitMode,
-              ...(inlineImages.length ? { inlineImages } : {}),
-            }),
-          );
-          if (sendOutcome === "accepted" && !showWorkingIndicator) {
-            onAcceptedSend(conversation.id, submittedClientUserMessageId);
-          }
-          if (sendOutcome === "accepted" || sendOutcome === "queued") {
-            onClearDraftIfCurrent?.({
-              clientUserMessageId: submittedClientUserMessageId,
-              body: submittedDraft,
-            });
-            if (
-              onClearDraftIfCurrent &&
-              draftRef.current === submittedDraft &&
-              clientUserMessageIdRef.current === submittedClientUserMessageId
-            ) {
-              draftRef.current = "";
-              inlineImageDraftsRef.current = [];
-              setDraft("");
-              setInlineImageDrafts([]);
-            }
-          }
-        } catch {
-          // Keep the draft and client id so the same delivery can be retried.
-        }
+        await sendDraftSubmission(submission);
       }}
     >
       <TokenUsageMeter sample={conversation.latestTokenUsage} />
@@ -513,7 +571,7 @@ function ConversationComposer({
                 name="dispatchMode"
                 value="queue"
                 className="command-button command-button--primary"
-                disabled={sendBlocked || !draft.trim()}
+                disabled={sendBlocked || steerAllPending || !draft.trim()}
               >
                 Queue
               </button>
@@ -522,9 +580,25 @@ function ConversationComposer({
                 name="dispatchMode"
                 value="steer"
                 className="command-button"
-                disabled={sendBlocked || !draft.trim()}
+                disabled={sendBlocked || steerAllPending || !draft.trim()}
               >
                 Steer
+              </button>
+              <button
+                type="button"
+                className="command-button"
+                disabled={
+                  sendBlocked ||
+                  steerAllPending ||
+                  !hasQueuedMessages ||
+                  !onSteerQueuedMessages
+                }
+                aria-busy={steerAllPending}
+                onClick={() => {
+                  void steerAllQueuedMessages();
+                }}
+              >
+                Steer All
               </button>
             </>
           ) : (
@@ -533,7 +607,7 @@ function ConversationComposer({
               name="dispatchMode"
               value="queue"
               className="command-button command-button--primary"
-              disabled={sendBlocked || !draft.trim()}
+              disabled={sendBlocked || steerAllPending || !draft.trim()}
               icon={<Send size={16} />}
             >
               Send
@@ -792,12 +866,7 @@ export function ConversationPane({
       temporarySession.activeTurnId !== undefined) ||
     temporarySession?.status === "Recovery failed";
   const sendBlocked = submitBlocked || temporarySession?.open === false;
-  const hasQueuedMessages = timelineItems.some(
-    (item) =>
-      item.kind === "message" &&
-      item.dispatchMode === "queue" &&
-      item.deliveryStatus !== "sent",
-  );
+  const hasQueuedMessages = timelineItems.some(isQueuedTimelineMessage);
   const canRevertConversation = Boolean(
     isLiveOwner &&
     agent?.status === "Idle" &&
@@ -1100,6 +1169,8 @@ export function ConversationPane({
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}
           onSendMessage={onSendMessage}
+          onSteerQueuedMessages={onSteerQueuedMessages}
+          hasQueuedMessages={hasQueuedMessages}
           sendBlocked={sendBlocked}
           submitBlocked={submitBlocked}
           showWorkingIndicator={showWorkingIndicator}

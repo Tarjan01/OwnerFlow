@@ -11,6 +11,7 @@ import { describe, expect, onTestFinished, test, vi } from "vitest";
 import type {
   Agent,
   Conversation,
+  Message,
   Project,
   TemporarySession,
 } from "../../domain";
@@ -60,6 +61,20 @@ function commandApproval(
     cwd: "/workspace/project",
     reason: "The command matches a restricted operation",
     availableDecisions: ["accept", "decline"],
+  };
+}
+
+function queuedUserMessage(id: string, body: string): Message {
+  return {
+    id,
+    authorKind: "user",
+    authorLabel: "User",
+    body,
+    kind: "message",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    deliveryStatus: "queued",
+    dispatchMode: "queue",
+    clientUserMessageId: id,
   };
 }
 
@@ -605,6 +620,7 @@ describe("ConversationPane dispatch controls", () => {
     expect(
       screen.queryByRole("button", { name: "Send" }),
     ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Steer All" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Steer" }));
     expect(onSendMessage).toHaveBeenLastCalledWith({
       body: "Active message",
@@ -672,5 +688,161 @@ describe("ConversationPane dispatch controls", () => {
 
     expect(screen.getByRole("button", { name: "Queue" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Steer" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Steer All" })).toBeDisabled();
+  });
+
+  test("Steer All steers the queue before sending the draft with its image references", async () => {
+    const user = userEvent.setup();
+    const session = { ...buildSession(), status: "Running" as const };
+    const conversation: Conversation = {
+      ...session.conversation,
+      timelineItems: [
+        queuedUserMessage("queued-before-draft", "Earlier message"),
+      ],
+    };
+    const image = new File(["png bytes"], "sample.png", { type: "image/png" });
+    const onSteerQueuedMessages = vi.fn(async () => true);
+    const onSendMessage = vi.fn(async () => "accepted" as const);
+    const onClearDraftIfCurrent = vi.fn();
+
+    renderPane(conversation, {
+      temporarySession: session,
+      draftState: {
+        draft: "Draft [Image #1]",
+        clientUserMessageId: "steer-all-draft",
+        dispatchMode: "queue",
+        inlineImageDrafts: [
+          { id: "draft-image", placeholder: "[Image #1]", blob: image },
+        ],
+      },
+      onSteerQueuedMessages,
+      onSendMessage,
+      onClearDraftIfCurrent,
+    });
+
+    await user.click(screen.getByRole("button", { name: "Steer All" }));
+
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith();
+    expect(onSteerQueuedMessages.mock.invocationCallOrder[0]).toBeLessThan(
+      onSendMessage.mock.invocationCallOrder[0]!,
+    );
+    expect(onSendMessage).toHaveBeenCalledWith({
+      body: "Draft [Image #1]",
+      clientUserMessageId: "steer-all-draft",
+      dispatchMode: "steer",
+      inlineImages: [
+        {
+          reference: {
+            id: "draft-image",
+            placeholder: "[Image #1]",
+            start: 6,
+            end: 16,
+          },
+          blob: image,
+        },
+      ],
+    });
+    expect(onClearDraftIfCurrent).toHaveBeenCalledWith({
+      clientUserMessageId: "steer-all-draft",
+      body: "Draft [Image #1]",
+    });
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
+  });
+
+  test("Steer All sends only the queue when the draft is empty", async () => {
+    const user = userEvent.setup();
+    const session = { ...buildSession(), status: "Running" as const };
+    const conversation: Conversation = {
+      ...session.conversation,
+      timelineItems: [queuedUserMessage("queue-only", "Queue only")],
+    };
+    const onSteerQueuedMessages = vi.fn(async () => undefined);
+    const onSendMessage = vi.fn(async () => "accepted" as const);
+
+    renderPane(conversation, {
+      temporarySession: session,
+      draftState: {
+        draft: "  ",
+        clientUserMessageId: "empty-draft",
+        dispatchMode: "queue",
+      },
+      onSteerQueuedMessages,
+      onSendMessage,
+    });
+
+    expect(screen.getByRole("button", { name: "Steer All" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Steer All" }));
+
+    await waitFor(() =>
+      expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith(),
+    );
+    expect(onSendMessage).not.toHaveBeenCalled();
+  });
+
+  test("Steer All retains the draft when queue steering fails", async () => {
+    const user = userEvent.setup();
+    const session = { ...buildSession(), status: "Running" as const };
+    const conversation: Conversation = {
+      ...session.conversation,
+      timelineItems: [queuedUserMessage("queue-failure", "Queue failure")],
+    };
+    const onSteerQueuedMessages = vi.fn(async () => false);
+    const onSendMessage = vi.fn(async () => "accepted" as const);
+    const onClearDraftIfCurrent = vi.fn();
+
+    renderPane(conversation, {
+      temporarySession: session,
+      draftState: {
+        draft: "Keep this draft",
+        clientUserMessageId: "retained-steer-all-draft",
+        dispatchMode: "queue",
+      },
+      onSteerQueuedMessages,
+      onSendMessage,
+      onClearDraftIfCurrent,
+    });
+
+    await user.click(screen.getByRole("button", { name: "Steer All" }));
+
+    await waitFor(() =>
+      expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith(),
+    );
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(onClearDraftIfCurrent).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "Keep this draft",
+    );
+  });
+
+  test("Steer All retains the draft when its normal send fails", async () => {
+    const user = userEvent.setup();
+    const session = { ...buildSession(), status: "Running" as const };
+    const conversation: Conversation = {
+      ...session.conversation,
+      timelineItems: [queuedUserMessage("queue-before-send-failure", "Queued")],
+    };
+    const onSteerQueuedMessages = vi.fn(async () => true);
+    const onSendMessage = vi
+      .fn()
+      .mockRejectedValue(new Error("Draft send rejected"));
+
+    renderPane(conversation, {
+      temporarySession: session,
+      draftState: {
+        draft: "Retain after send failure",
+        clientUserMessageId: "send-failure-draft",
+        dispatchMode: "queue",
+      },
+      onSteerQueuedMessages,
+      onSendMessage,
+    });
+
+    await user.click(screen.getByRole("button", { name: "Steer All" }));
+
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "Retain after send failure",
+    );
   });
 });

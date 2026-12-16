@@ -116,7 +116,7 @@ export interface ContentPaneProps {
   onSelectConversation?: (conversationId: string) => void;
   onRetryQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
   onRemoveQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
-  onSteerQueuedMessages?: () => Promise<void> | void;
+  onSteerQueuedMessages?: () => Promise<boolean | void> | boolean | void;
   onOpenImageReference?: (source: string) => boolean;
   onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
   onOpenMermaidDiagram?: (source: string) => boolean;

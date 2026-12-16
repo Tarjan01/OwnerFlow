@@ -8357,6 +8357,77 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
+  test("Steer All waits for the queue batch before sending the Composer draft", async () => {
+    const user = userEvent.setup();
+    const firstQueued = {
+      ...createUserMessage("First queued message", "queued"),
+      id: "steer-all-first",
+      clientUserMessageId: "steer-all-first",
+      dispatchMode: "queue" as const,
+    };
+    const secondQueued = {
+      ...createUserMessage("Second queued message", "queued"),
+      id: "steer-all-second",
+      clientUserMessageId: "steer-all-second",
+      dispatchMode: "queue" as const,
+    };
+    const project = createLiveProjectWithOwner({
+      owner: createOwnerAgent({
+        status: "Running",
+        activeTurnId: "turn-steer-all",
+      }),
+      conversation: createOwnerConversation({
+        timelineItems: [firstQueued, secondQueued],
+      }),
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    steerQueuedMessagesMock.mockResolvedValueOnce([
+      {
+        accepted: true,
+        clientUserMessageId: firstQueued.clientUserMessageId,
+        outcome: "accepted",
+        turnId: "steer-all-first-turn",
+      },
+      {
+        accepted: true,
+        clientUserMessageId: secondQueued.clientUserMessageId,
+        outcome: "accepted",
+        turnId: "steer-all-second-turn",
+      },
+    ]);
+    sendMessageMock.mockResolvedValueOnce({
+      accepted: true,
+      turnId: "steer-all-draft-turn",
+      clientUserMessageId: "steer-all-draft-accepted",
+      dispatchMode: "steer",
+      outcome: "accepted",
+    });
+
+    render(<App />);
+    await screen.findByText("First queued message");
+    await user.type(
+      screen.getByRole("textbox", { name: "Message" }),
+      "Composer draft",
+    );
+    await user.click(screen.getByRole("button", { name: "Steer All" }));
+
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+    expect(steerQueuedMessagesMock).toHaveBeenCalledExactlyOnceWith({
+      kind: "owner",
+      id: project.agents[0].id,
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      project.agents[0].id,
+      expect.objectContaining({
+        body: "Composer draft",
+        dispatchMode: "steer",
+      }),
+    );
+    expect(steerQueuedMessagesMock.mock.invocationCallOrder[0]).toBeLessThan(
+      sendMessageMock.mock.invocationCallOrder[0]!,
+    );
+  });
+
   test("offers Retry and Remove for a failed queued message", async () => {
     const user = userEvent.setup();
     const project = createLiveProjectWithOwner({
@@ -8606,6 +8677,117 @@ describe("OwnerFlow live shell", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText("Queue action failed")).not.toBeInTheDocument();
     expect(fetchCoordinatorStateMock).toHaveBeenCalledTimes(2);
+  });
+
+  test("Steer All preserves its draft and reports a partial queue failure", async () => {
+    const user = userEvent.setup();
+    const firstQueued = {
+      ...createUserMessage("First queue item", "queued"),
+      id: "steer-all-accepted",
+      clientUserMessageId: "steer-all-accepted",
+      dispatchMode: "queue" as const,
+    };
+    const failedQueued = {
+      ...createUserMessage("Failed queue item", "queued"),
+      id: "steer-all-failed",
+      clientUserMessageId: "steer-all-failed",
+      dispatchMode: "queue" as const,
+    };
+    const project = createLiveProjectWithOwner({
+      owner: createOwnerAgent({
+        status: "Running",
+        activeTurnId: "turn-steer-all-failure",
+      }),
+      conversation: createOwnerConversation({
+        timelineItems: [firstQueued, failedQueued],
+      }),
+    });
+    const initialEnvelope = createEnvelope([project], project.id);
+    const refreshedProject = withConversation(
+      project,
+      createOwnerConversation({
+        ...project.conversations[0],
+        timelineItems: [
+          {
+            ...failedQueued,
+            deliveryStatus: "failed" as const,
+            requiresRetry: true,
+            deliveryError: "Queue item rejected",
+          },
+        ],
+      }),
+      { status: "Idle" },
+    );
+    const refreshedEnvelope = createEnvelope([refreshedProject], project.id, 2);
+    currentEnvelope = initialEnvelope;
+    fetchCoordinatorStateMock
+      .mockImplementationOnce(async () => initialEnvelope)
+      .mockImplementation(async () => refreshedEnvelope);
+    steerQueuedMessagesMock.mockResolvedValueOnce([
+      {
+        accepted: true,
+        clientUserMessageId: firstQueued.clientUserMessageId,
+        outcome: "accepted",
+        turnId: "steer-all-first-turn",
+      },
+      {
+        accepted: false,
+        clientUserMessageId: failedQueued.clientUserMessageId,
+        error: "Queue item rejected",
+      },
+    ]);
+
+    render(<App />);
+    await screen.findByText("First queue item");
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "Retain this draft");
+    await user.click(screen.getByRole("button", { name: "Steer All" }));
+
+    await screen.findByText("Queue steer failed: Queue item rejected");
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(composer).toHaveValue("Retain this draft");
+    expect(screen.getByText("Failed: Queue item rejected")).toBeInTheDocument();
+  });
+
+  test("Steer All preserves its draft when refreshing the queue fails", async () => {
+    const user = userEvent.setup();
+    const queuedMessage = {
+      ...createUserMessage("Refresh failure queue", "queued"),
+      id: "steer-all-refresh-failure",
+      clientUserMessageId: "steer-all-refresh-failure",
+      dispatchMode: "queue" as const,
+    };
+    const project = createLiveProjectWithOwner({
+      owner: createOwnerAgent({
+        status: "Running",
+        activeTurnId: "turn-steer-all-refresh-failure",
+      }),
+      conversation: createOwnerConversation({
+        timelineItems: [queuedMessage],
+      }),
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    steerQueuedMessagesMock.mockResolvedValueOnce([
+      {
+        accepted: true,
+        clientUserMessageId: queuedMessage.clientUserMessageId,
+        outcome: "accepted",
+        turnId: "steer-all-refresh-turn",
+      },
+    ]);
+
+    render(<App />);
+    await screen.findByText("Refresh failure queue");
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "Draft survives refresh failure");
+    fetchCoordinatorStateMock.mockRejectedValueOnce(
+      new Error("Queue refresh failed"),
+    );
+    await user.click(screen.getByRole("button", { name: "Steer All" }));
+
+    await screen.findByText("Queue refresh failed");
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(composer).toHaveValue("Draft survives refresh failure");
   });
 
   test("warns before retrying a Worker message with an uncertain outcome", async () => {
