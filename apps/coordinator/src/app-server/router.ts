@@ -1349,7 +1349,8 @@ export class AppServerRouter {
               context.threadId ?? "",
               compactionTurnId,
               item.id,
-              method === "item/completed" &&
+              (method === "item/completed" ||
+                method === "rawResponseItem/completed") &&
                 rawItem?.type === "contextCompaction" &&
                 (context.ownerKind === "owner" ||
                   pendingCompactionTurn ||

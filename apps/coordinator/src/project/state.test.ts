@@ -126,3 +126,43 @@ test("hydrates a persisted project default branch", () => {
       .defaultBranch,
   ).toBeUndefined();
 });
+
+test("hydrates only completed persisted compaction markers into Owner history", () => {
+  const completedMarker = {
+    clientCompactionId: "completed",
+    itemId: "completed-marker",
+    providerItemId: "provider-completed",
+    ownerId: "owner-a",
+    threadId: "thread-owner-a",
+    createdAt: "2026-11-21T00:00:00.000Z",
+    completed: true as const,
+  };
+  const incompleteMarker = {
+    clientCompactionId: "incomplete",
+    itemId: "incomplete-marker",
+    providerItemId: "provider-incomplete",
+    ownerId: "owner-a",
+    threadId: "thread-owner-a",
+    createdAt: "2026-11-21T00:00:00.000Z",
+  };
+  const persisted: PersistedProjectV1 = {
+    id: "project-a",
+    name: "Project",
+    repoRoot: "/work/project",
+    gitCommonDir: "/work/project/.git",
+    importedAt: "2026-11-21T00:00:00.000Z",
+    trust: "trusted",
+    owners: [owner("owner-a", "owner/owner-a")],
+    compactionMarkers: [incompleteMarker, completedMarker],
+  };
+
+  const project = createLiveProjectSkeleton(persisted);
+
+  expect(
+    project.conversations[0]?.timelineItems?.map((item) => item.id),
+  ).toEqual(["completed-marker"]);
+  expect(persisted.compactionMarkers).toEqual([
+    incompleteMarker,
+    completedMarker,
+  ]);
+});

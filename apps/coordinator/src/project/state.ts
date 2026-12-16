@@ -129,7 +129,9 @@ export function createOwnerConversation(
   ownerId: string,
   compactionMarkers: Array<PersistedCompactionMarkerV1> = [],
 ): Conversation {
-  const timelineItems = compactionMarkers.map(createCompactionActivity);
+  const timelineItems = compactionMarkers
+    .filter((marker) => marker.completed)
+    .map(createCompactionActivity);
   return {
     id: conversationId,
     kind: "owner",

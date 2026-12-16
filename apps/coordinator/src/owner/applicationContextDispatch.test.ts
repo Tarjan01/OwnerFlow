@@ -7027,7 +7027,7 @@ test("simultaneous copies of the first request share one dispatch and reservatio
   );
 });
 
-test("old-thread and raw response projections do not advance a cycle", async () => {
+test("old-thread compaction markers do not advance a cycle", async () => {
   const setup = await harness();
   await setup.send("first");
   await setup.internals.persistCompactionMarker("project-a", {
@@ -7038,14 +7038,37 @@ test("old-thread and raw response projections do not advance a cycle", async () 
     createdAt: "2026-11-08T00:00:00.000Z",
     completed: true,
   });
+  expect(setup.owner().contextLifecycle!.cycle).toBe(0);
+});
+
+test("rawResponseItem/completed persists automatic completion before interruption", async () => {
+  const setup = await harness();
+  await setup.send("first");
+  const turnId = setup.liveOwner().activeTurnId!;
   await setup.internals.appServerRouter.handleNotification({
     method: "rawResponseItem/completed",
     params: {
       threadId: "thread-owner-a",
-      item: { type: "contextCompaction", id: "raw-projection" },
+      turnId,
+      item: { type: "contextCompaction", id: "raw-completed" },
     },
   });
-  expect(setup.owner().contextLifecycle!.cycle).toBe(0);
+  expect(setup.owner().contextLifecycle).toEqual({ cycle: 1 });
+  expect(setup.durableState.projects[0].compactionMarkers).toMatchObject([
+    { providerItemId: "raw-completed", completed: true },
+  ]);
+
+  await setup.internals.appServerRouter.handleNotification({
+    method: "turn/completed",
+    params: {
+      threadId: "thread-owner-a",
+      turn: { id: turnId, status: "interrupted", items: [] },
+    },
+  });
+  expect(setup.owner().contextLifecycle).toEqual({ cycle: 1 });
+  expect(setup.durableState.projects[0].compactionMarkers).toMatchObject([
+    { providerItemId: "raw-completed", completed: true },
+  ]);
 });
 
 test("a legacy Owner establishes its baseline at dispatch without replaying historical compactions", async () => {

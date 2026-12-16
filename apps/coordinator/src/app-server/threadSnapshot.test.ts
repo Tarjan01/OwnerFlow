@@ -253,6 +253,10 @@ describe("projectThreadSnapshot", () => {
             },
             { id: "image", type: "imageView", path: "/tmp/image.png" },
             { id: "provider-compaction", type: "contextCompaction" },
+            {
+              id: "provider-incomplete-compaction",
+              type: "contextCompaction",
+            },
           ],
         },
       ],
@@ -262,6 +266,15 @@ describe("projectThreadSnapshot", () => {
         clientCompactionId: "compact",
         itemId: "marker",
         providerItemId: "provider-compaction",
+        ownerId: "owner",
+        threadId: "thread",
+        createdAt: "2026-01-01T00:00:00Z",
+        completed: true,
+      },
+      {
+        clientCompactionId: "incomplete-compact",
+        itemId: "incomplete-marker",
+        providerItemId: "provider-incomplete-compaction",
         ownerId: "owner",
         threadId: "thread",
         createdAt: "2026-01-01T00:00:00Z",
@@ -442,4 +455,75 @@ test("a Worker failure is retained for its old turn and cleared by new output", 
     runtimeError: undefined,
   });
   expect(newTurn.clearSupersededWorkerFailure).toBe(true);
+});
+
+test("turn snapshots omit incomplete compaction markers and retain completed history", () => {
+  const input = snapshotInput();
+  const conversation: Conversation = {
+    id: input.agent.conversationId,
+    kind: "owner" as const,
+    title: input.agent.name,
+    origin: "live" as const,
+    agentId: input.agent.id,
+    messages: [],
+    timelineItems: [
+      {
+        kind: "activity",
+        id: "incomplete-marker",
+        activityType: "compaction",
+        title: "Context Compacted",
+        status: "completed",
+      },
+    ],
+  };
+  const project = { ...input.project, conversations: [conversation] };
+
+  const result = projectTurnSnapshot({
+    project,
+    agent: input.agent,
+    conversation,
+    turn: {
+      id: "turn",
+      status: "completed",
+      items: [
+        { id: "provider-incomplete", type: "contextCompaction" },
+        { id: "provider-completed", type: "contextCompaction" },
+      ],
+    },
+    recoveryFailed: false,
+    now: input.now,
+    canClearWorkerRuntimeError: true,
+    compactionMarkers: [
+      {
+        clientCompactionId: "incomplete",
+        itemId: "incomplete-marker",
+        providerItemId: "provider-incomplete",
+        ownerId: "owner",
+        threadId: "thread",
+        createdAt: "2026-01-01T00:00:00Z",
+      },
+      {
+        clientCompactionId: "completed",
+        itemId: "completed-marker",
+        providerItemId: "provider-completed",
+        ownerId: "owner",
+        threadId: "thread",
+        createdAt: "2026-01-01T00:00:00Z",
+        completed: true,
+      },
+    ],
+    pendingCompaction: false,
+    queuedClientUserMessageIds: new Set<string>(),
+    isRejectedCompactionItem: () => false,
+    attributeMessage: input.attributeMessage,
+  });
+
+  expect(
+    result.project.conversations[0]?.timelineItems
+      ?.filter(
+        (item) =>
+          item.kind === "activity" && item.activityType === "compaction",
+      )
+      .map((item) => item.id),
+  ).toEqual(["completed-marker"]);
 });

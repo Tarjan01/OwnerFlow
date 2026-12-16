@@ -124,17 +124,40 @@ export function projectTurnSnapshot(input: TurnSnapshotInput): {
       input.isRejectedCompactionItem(itemId, turnId),
     attributeMessage: input.attributeMessage,
     expandMessage: input.expandMessage,
-  }).map((item) => {
+  }).flatMap((item) => {
     if (item.kind !== "activity" || item.activityType !== "compaction") {
-      return item;
+      return [item];
     }
     const marker = input.compactionMarkers.find(
       (entry) => entry.itemId === item.id || entry.providerItemId === item.id,
     );
-    return marker ? createCompactionActivity(marker) : item;
+    if (marker && !marker.completed) {
+      return [];
+    }
+    return [marker ? createCompactionActivity(marker) : item];
   });
+  const incompleteCompactionItemIds = new Set(
+    input.compactionMarkers
+      .filter((marker) => !marker.completed)
+      .flatMap((marker) =>
+        marker.providerItemId
+          ? [marker.itemId, marker.providerItemId]
+          : [marker.itemId],
+      ),
+  );
+  const conversationWithoutIncompleteCompactions = {
+    ...input.conversation,
+    timelineItems: (
+      input.conversation.timelineItems ?? input.conversation.messages
+    ).filter(
+      (item) =>
+        item.kind !== "activity" ||
+        item.activityType !== "compaction" ||
+        !incompleteCompactionItemIds.has(item.id),
+    ),
+  };
   let nextConversation = reconcileQueuedTimeline(
-    input.conversation,
+    conversationWithoutIncompleteCompactions,
     input.queuedClientUserMessageIds,
   );
   for (const item of items) {

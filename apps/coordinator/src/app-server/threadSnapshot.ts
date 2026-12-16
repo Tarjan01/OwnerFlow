@@ -108,6 +108,9 @@ function projectThreadConversation(
             !representedCompactionMarkerIds.has(entry.itemId),
         );
       if (marker) {
+        if (!marker.completed) {
+          continue;
+        }
         timelineItems.push(createCompactionActivity(marker));
         representedCompactionMarkerIds.add(marker.itemId);
         continue;
@@ -117,7 +120,11 @@ function projectThreadConversation(
   }
   timelineItems.push(
     ...input.compactionMarkers
-      .filter((marker) => !representedCompactionMarkerIds.has(marker.itemId))
+      .filter(
+        (marker) =>
+          marker.completed &&
+          !representedCompactionMarkerIds.has(marker.itemId),
+      )
       .map(createCompactionActivity),
   );
   if (conversation) {
