@@ -127,6 +127,12 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Keep long-conversation input responsiveness focused on isolating Composer updates | Verify render isolation and live paging behavior in Web tests; defer browser performance recording | Keystroke-to-paint latency with long live timelines remains unmeasured | Profile Chromium typing with long live conversations and record keystroke-to-paint latency and MessageCard commits |
 | Keep command grouping within existing page-sized timeline rendering | Group the visible page slice while using full timeline positions for separators and trailing status | A consecutive command run spanning pages appears as page-local groups with page-local counts | Add a page-boundary behavior test and revisit grouping if long runs make the split confusing |
 
+## Worker sidebar ordering
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Group Workers by their current attention and runtime status in the sidebar | Recompute stable status order from each project snapshot and collapse Idle Workers under their Owner | The updated Sidebar interaction coverage has not been run, so status regrouping and Idle disclosure behavior remain unverified | Run the focused Sidebar UI tests during the next test-validation pass |
+
 ## Workspace tabs
 
 | Cause | Compromise | Risk | Optimization guide |

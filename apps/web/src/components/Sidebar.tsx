@@ -383,6 +383,14 @@ function agentIndicatorStatus(project: Project, agent: Agent): string {
   return agent.status;
 }
 
+function workerDisplayPriority(project: Project, worker: Agent): number {
+  const status = agentIndicatorStatus(project, worker);
+  if (status === "Error" || status === "Needs Owner") return 0;
+  if (status === "Active" || status === "Running") return 1;
+  if (status === "Idle") return 3;
+  return 2;
+}
+
 function ArtifactRow({
   artifact,
   depth,
@@ -451,6 +459,9 @@ export function Sidebar({
   const [expandedWorkerIds, setExpandedWorkerIds] = useState<Set<string>>(
     () => new Set(),
   );
+  const [expandedIdleOwnerIds, setExpandedIdleOwnerIds] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [expandedArchivedOwners, setExpandedArchivedOwners] = useState<
     Set<string>
   >(() => new Set());
@@ -490,6 +501,27 @@ export function Sidebar({
       ? project.selection.conversationId
       : undefined;
   const ownerAgents = getOwnerAgents(project);
+  const ownerWorkerGroups = ownerAgents.map((owner) => {
+    const workers = getWorkerAgents(project, owner.id)
+      .map((worker, index) => ({
+        worker,
+        index,
+        priority: workerDisplayPriority(project, worker),
+      }))
+      .sort(
+        (left, right) =>
+          left.priority - right.priority || left.index - right.index,
+      );
+    return {
+      owner,
+      visibleWorkers: workers
+        .filter((entry) => entry.priority !== 3)
+        .map((entry) => entry.worker),
+      idleWorkers: workers
+        .filter((entry) => entry.priority === 3)
+        .map((entry) => entry.worker),
+    };
+  });
   const canAddOwner = !projectClosePending;
   const groupConversation = project.conversations.find(
     (conversation) => conversation.kind === "group",
@@ -588,6 +620,57 @@ export function Sidebar({
       void loadResourceDirectory(path);
     }
   };
+  const renderWorkerRows = (workers: Agent[]) =>
+    workers.map((worker) => (
+      <div key={worker.id}>
+        <AgentRow
+          project={project}
+          agent={worker}
+          promptCatalog={promptCatalog}
+          depth={1}
+          isSelected={selectedConversationId === worker.conversationId}
+          onSelectConversation={onSelectConversation}
+          expanded={expandedWorkerIds.has(worker.id)}
+          onToggleArtifacts={
+            artifacts.some(
+              (artifact) =>
+                "workerId" in artifact && artifact.workerId === worker.id,
+            )
+              ? () =>
+                  setExpandedWorkerIds((current) => {
+                    const next = new Set(current);
+                    if (next.has(worker.id)) next.delete(worker.id);
+                    else next.add(worker.id);
+                    return next;
+                  })
+              : undefined
+          }
+        />
+        {expandedWorkerIds.has(worker.id)
+          ? artifacts
+              .filter(
+                (artifact) =>
+                  "workerId" in artifact && artifact.workerId === worker.id,
+              )
+              .map((artifact) => (
+                <ArtifactRow
+                  key={artifact.documentName}
+                  artifact={artifact}
+                  depth={2}
+                  selected={
+                    selectedArtifactKey ===
+                    artifact.ownerId +
+                      "\u0000" +
+                      ("archiveReference" in artifact
+                        ? artifact.archiveReference
+                        : worker.name + "/" + artifact.documentName)
+                  }
+                  onSelect={() => onSelectArtifact(artifact)}
+                />
+              ))
+          : null}
+      </div>
+    ));
 
   return (
     <aside className="sidebar" aria-label="Project navigation">
@@ -747,7 +830,7 @@ export function Sidebar({
           ) : null}
 
           {ownerAgents.length > 0 ? (
-            ownerAgents.map((owner) => (
+            ownerWorkerGroups.map(({ owner, visibleWorkers, idleWorkers }) => (
               <div key={owner.id}>
                 <AgentRow
                   project={project}
@@ -757,60 +840,40 @@ export function Sidebar({
                   isSelected={selectedConversationId === owner.conversationId}
                   onSelectConversation={onSelectConversation}
                 />
-                {getWorkerAgents(project, owner.id).map((worker) => (
-                  <div key={worker.id}>
-                    <AgentRow
-                      project={project}
-                      agent={worker}
-                      promptCatalog={promptCatalog}
-                      depth={1}
-                      isSelected={
-                        selectedConversationId === worker.conversationId
+                {renderWorkerRows(visibleWorkers)}
+                {idleWorkers.length > 0 ? (
+                  <div>
+                    <button
+                      type="button"
+                      className="tree-row__button tree-row__button--agent sidebar-idle-workers"
+                      aria-expanded={expandedIdleOwnerIds.has(owner.id)}
+                      style={{ paddingInlineStart: "28px" }}
+                      onClick={() =>
+                        setExpandedIdleOwnerIds((current) => {
+                          const next = new Set(current);
+                          if (next.has(owner.id)) next.delete(owner.id);
+                          else next.add(owner.id);
+                          return next;
+                        })
                       }
-                      onSelectConversation={onSelectConversation}
-                      expanded={expandedWorkerIds.has(worker.id)}
-                      onToggleArtifacts={
-                        artifacts.some(
-                          (artifact) =>
-                            "workerId" in artifact &&
-                            artifact.workerId === worker.id,
-                        )
-                          ? () =>
-                              setExpandedWorkerIds((current) => {
-                                const next = new Set(current);
-                                if (next.has(worker.id)) next.delete(worker.id);
-                                else next.add(worker.id);
-                                return next;
-                              })
-                          : undefined
-                      }
-                    />
-                    {expandedWorkerIds.has(worker.id)
-                      ? artifacts
-                          .filter(
-                            (artifact) =>
-                              "workerId" in artifact &&
-                              artifact.workerId === worker.id,
-                          )
-                          .map((artifact) => (
-                            <ArtifactRow
-                              key={artifact.documentName}
-                              artifact={artifact}
-                              depth={2}
-                              selected={
-                                selectedArtifactKey ===
-                                artifact.ownerId +
-                                  "\u0000" +
-                                  ("archiveReference" in artifact
-                                    ? artifact.archiveReference
-                                    : worker.name + "/" + artifact.documentName)
-                              }
-                              onSelect={() => onSelectArtifact(artifact)}
-                            />
-                          ))
+                    >
+                      <span className="tree-row__content">
+                        <span className="tree-row__label">
+                          Idle Worker{idleWorkers.length === 1 ? "" : "s"} (
+                          {idleWorkers.length})
+                        </span>
+                      </span>
+                      {expandedIdleOwnerIds.has(owner.id) ? (
+                        <ChevronDown size={16} />
+                      ) : (
+                        <ChevronRight size={16} />
+                      )}
+                    </button>
+                    {expandedIdleOwnerIds.has(owner.id)
+                      ? renderWorkerRows(idleWorkers)
                       : null}
                   </div>
-                ))}
+                ) : null}
                 {archivedArtifacts.some(
                   (artifact) => artifact.ownerId === owner.id,
                 ) ? (

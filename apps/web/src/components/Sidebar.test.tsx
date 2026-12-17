@@ -143,7 +143,7 @@ describe("Sidebar agent working status", () => {
     },
   );
 
-  test("preserves Worker idle and attention states without working styling", () => {
+  test("preserves Worker idle and attention states without working styling", async () => {
     const owner = makeAgent("owner", "owner-1", "Status Owner", "Idle");
     const needsOwner = makeAgent(
       "owner",
@@ -179,6 +179,10 @@ describe("Sidebar agent working status", () => {
       attentionWorker,
       errorWorker,
     ]);
+    const user = userEvent.setup();
+    await user.click(
+      within(agents).getByRole("button", { name: "Idle Worker (1)" }),
+    );
 
     const needsOwnerRow = within(agents).getByRole("button", {
       name: "Needs Owner Owner Owner · Needs Owner",

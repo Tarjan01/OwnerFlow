@@ -2,7 +2,8 @@
   margin-inline-start: auto;
 }
 
-.sidebar-archived-workers {
+.sidebar-archived-workers,
+.sidebar-idle-workers {
   box-sizing: border-box;
   width: 100%;
   align-items: center;
@@ -10,10 +11,12 @@
   padding-inline-end: 6px;
 }
 
-.sidebar-archived-workers > .tree-row__content {
+.sidebar-archived-workers > .tree-row__content,
+.sidebar-idle-workers > .tree-row__content {
   flex: 1;
 }
 
-.sidebar-archived-workers > svg {
+.sidebar-archived-workers > svg,
+.sidebar-idle-workers > svg {
   flex: none;
 }
