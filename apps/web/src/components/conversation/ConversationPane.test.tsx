@@ -636,7 +636,10 @@ describe("ConversationPane dispatch controls", () => {
     });
 
     await user.click(screen.getByRole("textbox", { name: "Message" }));
+    const previousSendCount = onSendMessage.mock.calls.length;
     await user.keyboard("{Enter}");
+    expect(onSendMessage).toHaveBeenCalledTimes(previousSendCount);
+    await user.keyboard("{Control>}{Enter}{/Control}");
     expect(onSendMessage).toHaveBeenLastCalledWith({
       body: "Active message",
       clientUserMessageId: "active-client",
@@ -644,7 +647,7 @@ describe("ConversationPane dispatch controls", () => {
     });
   });
 
-  test("shows idle Send and uses the queue contract for keyboard submit", async () => {
+  test("shows idle Send and uses Ctrl+Enter for keyboard submit", async () => {
     const user = userEvent.setup();
     const onSendMessage = vi.fn(() => undefined);
 
@@ -666,6 +669,8 @@ describe("ConversationPane dispatch controls", () => {
     ).not.toBeInTheDocument();
     await user.click(screen.getByRole("textbox", { name: "Message" }));
     await user.keyboard("{Enter}");
+    expect(onSendMessage).not.toHaveBeenCalled();
+    await user.keyboard("{Control>}{Enter}{/Control}");
     expect(onSendMessage).toHaveBeenCalledWith({
       body: "Idle message",
       clientUserMessageId: "idle-client",
