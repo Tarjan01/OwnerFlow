@@ -1,0 +1,62 @@
+.project-worktree-settings {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+
+.project-worktree-settings__header,
+.project-worktree-settings__entry-heading,
+.project-worktree-settings__actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.project-worktree-settings__entry {
+  display: grid;
+  min-width: 0;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+.project-worktree-settings__entry-heading {
+  flex-wrap: wrap;
+}
+
+.project-worktree-settings__path {
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  font-size: 0.75rem;
+}
+
+.project-worktree-settings__confirmation {
+  display: grid;
+  gap: 8px;
+  border-radius: 6px;
+  padding: 8px;
+  background: var(--surface-strong);
+}
+
+.project-worktree-settings__confirmation p {
+  margin: 0;
+}
+
+.project-worktree-settings__confirmation label {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 0.78rem;
+}
+
+.project-worktree-settings__confirmation input {
+  flex: none;
+  margin-top: 2px;
+}
+
+.project-worktree-settings__actions {
+  justify-content: flex-end;
+}

@@ -22,7 +22,11 @@ import { Badge } from "./Badge";
 import { GitStatusPanel } from "./conversation/panels/GitStatusPanel";
 import { ProjectActivityPanel } from "./conversation/panels/ProjectActivityPanel";
 import { PanelHost } from "./preview/PanelHost";
-import { formatDisplayPath, ownerWorktreePath } from "../displayPath";
+import {
+  formatDisplayPath,
+  ownerWorktreeDisplayId,
+  ownerWorktreePath,
+} from "../displayPath";
 
 type InspectorTarget = {
   kind: "owner" | "worker" | "temporary-session";
@@ -417,8 +421,10 @@ export function ContextInspector({
   const activeTab = tab === "git" && !hasGitStatus ? "context" : tab;
   const formatPath = (path: string) =>
     formatDisplayPath(path, {
+      repositoryPath: project?.repoPath,
       homeDirectory,
       worktreePath: ownerWorktreePath(project, agent),
+      worktreeId: ownerWorktreeDisplayId(project, agent),
     });
   const [context, setContext] = useState<LoadState<ContextSnapshotResponse>>({
     loading: true,

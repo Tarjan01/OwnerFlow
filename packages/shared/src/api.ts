@@ -254,6 +254,34 @@ export interface ProjectGitBranchesResponse {
   defaultBranch: string | null;
 }
 
+export interface ProjectWorktreeEntry {
+  worktreePath: string;
+  head: string | null;
+  branch: string | null;
+  source: boolean;
+  ownerId?: string;
+  ownerName?: string;
+  retained: boolean;
+  locked: boolean;
+  prunable: boolean;
+  status: GitCheckoutStatus;
+  canRemove: boolean;
+}
+
+export interface ProjectWorktreesResponse {
+  worktrees: ProjectWorktreeEntry[];
+}
+
+export interface RemoveProjectWorktreeRequest {
+  worktreePath: string;
+  confirmRemoval: boolean;
+  confirmDiscardChanges?: boolean;
+}
+
+export interface RemoveProjectWorktreeResponse {
+  removed: boolean;
+}
+
 export interface UpdateProjectDefaultBranchRequest {
   defaultBranch: string;
 }

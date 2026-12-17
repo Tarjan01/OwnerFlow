@@ -45,6 +45,9 @@ import type {
   UpdateProjectDevelopmentStageResponse,
   UpdateProjectDefaultBranchResponse,
   ProjectGitBranchesResponse,
+  ProjectWorktreesResponse,
+  RemoveProjectWorktreeRequest,
+  RemoveProjectWorktreeResponse,
   ProjectResourceContentRequest,
   ProjectResourceListingResponse,
   PromptCatalogEntry,
@@ -123,10 +126,12 @@ import {
   inspectRepository,
   ensureOwnerFlowLocalExclude,
   listLocalBranches,
+  listProjectGitWorktrees,
   mergeOwnerToSource,
   readOwnerCheckoutChanges,
   readOwnerDiffPreview,
   readGitCheckoutStatus,
+  readProjectSourceCheckoutStatus,
   removeManagedWorktree,
   switchProjectSourceBranch,
 } from "./git/repository";
@@ -7211,6 +7216,175 @@ export class Coordinator {
       branches: await listLocalBranches(project.repoPath, project.gitCommonDir),
       defaultBranch: project.defaultBranch ?? null,
     };
+  }
+
+  async getProjectWorktrees(
+    projectId: string,
+  ): Promise<ProjectWorktreesResponse> {
+    this.assertRuntimeAcceptingRequests();
+    const project = findProjectById(this.state.projects, projectId);
+    if (!project || !project.gitCommonDir) {
+      throw new ArtifactProjectNotFoundError();
+    }
+    const records = await listProjectGitWorktrees(
+      project.repoPath,
+      project.gitCommonDir,
+    );
+    const ownerByPath = new Map(
+      project.agents
+        .filter((agent) => agent.kind === "owner" && agent.worktreePath)
+        .map((agent) => [resolve(agent.worktreePath!), agent]),
+    );
+    const retainedPaths = new Set(
+      (project.retainedWorktrees ?? []).map((worktree) =>
+        resolve(worktree.worktreePath),
+      ),
+    );
+    const worktrees = await Promise.all(
+      records.map(async (record) => {
+        const worktreePath = resolve(record.worktreePath);
+        const source = worktreePath === resolve(project.repoPath);
+        const owner = ownerByPath.get(worktreePath);
+        const status = source
+          ? await readProjectSourceCheckoutStatus(
+              project.repoPath,
+              project.gitCommonDir!,
+              worktreePath,
+            )
+          : record.prunable
+            ? await readGitCheckoutStatus(worktreePath)
+            : await (async () => {
+                const inspection = await inspectManagedWorktree(
+                  project.repoPath,
+                  project.gitCommonDir!,
+                  worktreePath,
+                  true,
+                );
+                const gitStatus: GitCheckoutStatus = {
+                  path: worktreePath,
+                  availability: "available",
+                  branch: inspection.currentBranch,
+                  currentHead: inspection.currentHead,
+                  shortHead: inspection.shortHead,
+                  clean: inspection.clean,
+                  changedPaths: inspection.dirtyPaths,
+                };
+                return gitStatus;
+              })();
+        return {
+          worktreePath,
+          head: record.head,
+          branch: record.branch,
+          source,
+          ...(owner ? { ownerId: owner.id, ownerName: owner.name } : {}),
+          retained: retainedPaths.has(worktreePath),
+          locked: record.locked,
+          prunable: record.prunable,
+          status,
+          canRemove:
+            !source &&
+            !owner &&
+            !record.locked &&
+            !record.prunable &&
+            status.availability === "available",
+        };
+      }),
+    );
+    return { worktrees };
+  }
+
+  async removeProjectWorktree(
+    projectId: string,
+    request: RemoveProjectWorktreeRequest,
+  ): Promise<RemoveProjectWorktreeResponse> {
+    this.assertRuntimeAcceptingRequests();
+    if (!request.confirmRemoval) {
+      throw new Error("Worktree removal requires confirmation");
+    }
+    this.assertProjectLifecycleAllowsMutation(projectId);
+    const operation = this.beginProjectOperation(projectId);
+    let releaseSourceMutation: (() => void) | undefined;
+    try {
+      releaseSourceMutation =
+        await this.projectSourceMutationOrdering.acquire(projectId);
+      const project = findProjectById(this.state.projects, projectId);
+      if (!project || !project.gitCommonDir) {
+        throw new ArtifactProjectNotFoundError();
+      }
+      const worktreePath = resolve(request.worktreePath);
+      if (worktreePath === resolve(project.repoPath)) {
+        throw new Error("The project source checkout cannot be removed");
+      }
+      if (
+        project.agents.some(
+          (agent) =>
+            agent.kind === "owner" &&
+            agent.worktreePath &&
+            resolve(agent.worktreePath) === worktreePath,
+        )
+      ) {
+        throw new Error("An active Owner is using this worktree");
+      }
+      const records = await listProjectGitWorktrees(
+        project.repoPath,
+        project.gitCommonDir,
+      );
+      const record = records.find(
+        (candidate) => resolve(candidate.worktreePath) === worktreePath,
+      );
+      if (!record || record.locked || record.prunable) {
+        throw new Error("Worktree is unavailable for removal");
+      }
+      const inspection = await inspectManagedWorktree(
+        project.repoPath,
+        project.gitCommonDir,
+        worktreePath,
+        true,
+      );
+      if (!inspection.clean && !request.confirmDiscardChanges) {
+        throw new Error(
+          "Dirty worktree removal requires confirmation that uncommitted changes will be discarded",
+        );
+      }
+      await removeManagedWorktree(
+        project.repoPath,
+        project.gitCommonDir,
+        worktreePath,
+        !inspection.clean,
+        true,
+      );
+      const retainedWorktree = project.retainedWorktrees?.find(
+        (worktree) => resolve(worktree.worktreePath) === worktreePath,
+      );
+      if (retainedWorktree) {
+        await this.persistStateUpdate((state) => ({
+          ...state,
+          projects: state.projects.map((entry) =>
+            entry.id === projectId
+              ? {
+                  ...entry,
+                  retainedWorktrees: (entry.retainedWorktrees ?? []).map(
+                    (worktree) =>
+                      resolve(worktree.worktreePath) === worktreePath
+                        ? { ...worktree, removed: true }
+                        : worktree,
+                  ),
+                }
+              : entry,
+          ),
+        }));
+        this.updateRetainedWorktreeState(
+          projectId,
+          retainedWorktree.worktreePath,
+          true,
+        );
+      }
+      await this.projectGitMemoryController.refreshProjectGitStatus(projectId);
+      return { removed: true };
+    } finally {
+      releaseSourceMutation?.();
+      this.finishProjectOperation(operation);
+    }
   }
 
   private applyProjectDefaultBranch(

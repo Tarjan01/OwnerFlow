@@ -3,7 +3,7 @@ import { ContentHeader } from "./ContentHeader";
 import { MarkdownContent } from "./MarkdownContent";
 import type { ContentPaneProps } from "./contentPaneTypes";
 import { ConversationPane } from "./conversation/ConversationPane";
-import { formatDisplayPath } from "../displayPath";
+import { formatDisplayPath, ownerWorktreeDisplayId } from "../displayPath";
 
 function EmptyState({
   project,
@@ -138,7 +138,12 @@ export function ContentPane({
   worktreePath,
 }: ContentPaneProps) {
   const formatPath = (path: string) =>
-    formatDisplayPath(path, { homeDirectory, worktreePath });
+    formatDisplayPath(path, {
+      repositoryPath: project?.repoPath,
+      worktreePath,
+      worktreeId: ownerWorktreeDisplayId(project, agent),
+      homeDirectory,
+    });
   return (
     <main className="content-pane" role="main" aria-label="Content">
       {temporarySession && conversation ? (

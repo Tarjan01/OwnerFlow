@@ -29,6 +29,9 @@ import type {
   ProjectResourceListingResponse,
   ProjectDevelopmentStage,
   ProjectGitBranchesResponse,
+  ProjectWorktreesResponse,
+  RemoveProjectWorktreeRequest,
+  RemoveProjectWorktreeResponse,
   UpdateProjectDefaultBranchResponse,
   OwnerDiffPreviewResponse,
   MergeOwnerToDefaultBranchRequest,
@@ -699,6 +702,27 @@ export async function fetchProjectGitBranches(
   return getJson<ProjectGitBranchesResponse>(
     "/api/projects/" + encodeURIComponent(projectId) + "/git/branches",
     "Failed to load local branches",
+  );
+}
+
+export async function fetchProjectWorktrees(
+  projectId: string,
+): ApiResult<ProjectWorktreesResponse> {
+  return getJson<ProjectWorktreesResponse>(
+    "/api/projects/" + encodeURIComponent(projectId) + "/git/worktrees",
+    "Failed to inspect project worktrees",
+    undefined,
+    "no-store",
+  );
+}
+
+export async function removeProjectWorktree(
+  projectId: string,
+  request: RemoveProjectWorktreeRequest,
+): ApiResult<RemoveProjectWorktreeResponse> {
+  return requestJson<RemoveProjectWorktreeResponse>(
+    "/api/projects/" + encodeURIComponent(projectId) + "/git/worktrees/remove",
+    request,
   );
 }
 

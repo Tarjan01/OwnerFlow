@@ -24,6 +24,7 @@ import {
   fetchProjectGitBranches,
   fetchProjectResourceListing,
 } from "../coordinator";
+import { ProjectWorktreeSettings } from "./ProjectWorktreeSettings";
 import { getPresetLabel } from "../agentCatalog";
 import {
   getOwnerAgents,
@@ -1066,6 +1067,7 @@ export function Sidebar({
                   {branchSettings.error}
                 </p>
               ) : null}
+              <ProjectWorktreeSettings projectId={project.id} />
             </div>
           </details>
         </section>

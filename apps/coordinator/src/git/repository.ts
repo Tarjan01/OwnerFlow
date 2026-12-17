@@ -1862,6 +1862,63 @@ export async function listLocalBranches(
     .filter(Boolean);
 }
 
+export interface GitWorktreeRecord {
+  worktreePath: string;
+  head: string | null;
+  branch: string | null;
+  locked: boolean;
+  prunable: boolean;
+}
+
+export async function listProjectGitWorktrees(
+  repoRoot: string,
+  gitCommonDir: string,
+): Promise<GitWorktreeRecord[]> {
+  await assertRepositoryIdentity(repoRoot, gitCommonDir);
+  const { stdout } = await runGit(
+    ["-C", repoRoot, "worktree", "list", "--porcelain", "-z"],
+    repoRoot,
+  );
+  const worktrees: GitWorktreeRecord[] = [];
+  let current: GitWorktreeRecord | undefined;
+  const flush = () => {
+    if (current) worktrees.push(current);
+    current = undefined;
+  };
+
+  for (const field of stdout.split("\0")) {
+    if (!field) {
+      flush();
+      continue;
+    }
+    const separator = field.indexOf(" ");
+    const key = separator < 0 ? field : field.slice(0, separator);
+    const value = separator < 0 ? "" : field.slice(separator + 1);
+    if (key === "worktree") {
+      flush();
+      current = {
+        worktreePath: value,
+        head: null,
+        branch: null,
+        locked: false,
+        prunable: false,
+      };
+      continue;
+    }
+    if (!current) continue;
+    if (key === "HEAD") current.head = value || null;
+    if (key === "branch") {
+      current.branch = value.startsWith("refs/heads/")
+        ? value.slice("refs/heads/".length)
+        : value || null;
+    }
+    if (key === "locked") current.locked = true;
+    if (key === "prunable") current.prunable = true;
+  }
+  flush();
+  return worktrees;
+}
+
 export async function switchProjectSourceBranch(options: {
   repoRoot: string;
   gitCommonDir: string;

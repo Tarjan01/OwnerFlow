@@ -1,7 +1,9 @@
 import type { Agent, Project } from "./domain";
 
 interface DisplayPathContext {
+  repositoryPath?: string;
   worktreePath?: string;
+  worktreeId?: string;
   homeDirectory?: string;
 }
 
@@ -67,9 +69,20 @@ export function formatDisplayPath(
   context: DisplayPathContext,
 ): string {
   if (path === undefined || path === "") return path ?? "";
+  if (context.repositoryPath !== undefined) {
+    const relative = relativeWithinRoot(path, context.repositoryPath);
+    if (relative !== null) return relative || "./";
+  }
   if (context.worktreePath !== undefined) {
     const relative = relativeWithinRoot(path, context.worktreePath);
-    if (relative !== null) return "@/" + relative;
+    if (relative !== null) {
+      const pathId = context.worktreePath
+        .replace(/[\\/]+$/, "")
+        .split(/[\\/]/)
+        .at(-1)
+        ?.replace(/^owner-/, "");
+      return "@" + (context.worktreeId ?? pathId ?? "") + "/" + relative;
+    }
   }
   if (context.homeDirectory !== undefined) {
     const relative = relativeWithinRoot(path, context.homeDirectory);
@@ -100,6 +113,37 @@ export function ownerWorktreePath(
             candidate.id === agent.parentOwnerId,
         );
   return owner?.worktreePath;
+}
+
+export function ownerWorktreeDisplayId(
+  project: Project | undefined,
+  agent: Agent | undefined,
+): string | undefined {
+  if (
+    !project ||
+    !agent ||
+    project.origin !== "live" ||
+    agent.origin !== "live"
+  ) {
+    return undefined;
+  }
+  const owner =
+    agent.kind === "owner"
+      ? agent
+      : project.agents.find(
+          (candidate) =>
+            candidate.kind === "owner" &&
+            candidate.origin === "live" &&
+            candidate.id === agent.parentOwnerId,
+        );
+  if (
+    !owner?.worktreePath ||
+    owner.worktreeOrigin === "source" ||
+    relativeWithinRoot(owner.worktreePath, project.repoPath) === ""
+  ) {
+    return undefined;
+  }
+  return owner.id.startsWith("owner-") ? owner.id.slice(6) : owner.id;
 }
 
 export type FormatPath = (path: string) => string;

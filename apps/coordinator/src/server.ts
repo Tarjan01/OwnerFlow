@@ -40,6 +40,9 @@ import type {
   ProjectMemoryDocumentResponse,
   ProjectDevelopmentStage,
   ProjectGitBranchesResponse,
+  ProjectWorktreesResponse,
+  RemoveProjectWorktreeRequest,
+  RemoveProjectWorktreeResponse,
   UpdateProjectDefaultBranchRequest,
   UpdateProjectDefaultBranchResponse,
   OwnerDiffPreviewResponse,
@@ -386,6 +389,34 @@ function parseProjectDefaultBranchRequest(
     throw new RequestValidationError("Request body must contain defaultBranch");
   }
   return { defaultBranch: requireNonEmptyString(value, "defaultBranch") };
+}
+
+function parseRemoveProjectWorktreeRequest(
+  value: unknown,
+): RemoveProjectWorktreeRequest {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some(
+      (key) =>
+        key !== "worktreePath" &&
+        key !== "confirmRemoval" &&
+        key !== "confirmDiscardChanges",
+    ) ||
+    value.confirmRemoval !== true ||
+    (value.confirmDiscardChanges !== undefined &&
+      typeof value.confirmDiscardChanges !== "boolean")
+  ) {
+    throw new RequestValidationError(
+      "Worktree removal requires a path and explicit confirmation",
+    );
+  }
+  return {
+    worktreePath: requireNonEmptyString(value, "worktreePath"),
+    confirmRemoval: true,
+    ...(value.confirmDiscardChanges === true
+      ? { confirmDiscardChanges: true }
+      : {}),
+  };
 }
 
 function parseOwnerMergeRequest(
@@ -1552,6 +1583,36 @@ export async function createCoordinatorServer(
         const result: ProjectGitBranchesResponse =
           await runtime.getProjectGitBranches(
             decodeURIComponent(projectGitBranchesMatch[1] ?? ""),
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
+      const projectGitWorktreesMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/git\/worktrees$/,
+      );
+      if (request.method === "GET" && projectGitWorktreesMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const result: ProjectWorktreesResponse =
+          await runtime.getProjectWorktrees(
+            decodeURIComponent(projectGitWorktreesMatch[1] ?? ""),
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
+      const projectGitWorktreeRemovalMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/git\/worktrees\/remove$/,
+      );
+      if (request.method === "POST" && projectGitWorktreeRemovalMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        const body = parseRemoveProjectWorktreeRequest(
+          await readJsonBody(request),
+        );
+        const result: RemoveProjectWorktreeResponse =
+          await runtime.removeProjectWorktree(
+            decodeURIComponent(projectGitWorktreeRemovalMatch[1] ?? ""),
+            body,
           );
         jsonResponse(response, 200, result);
         return;

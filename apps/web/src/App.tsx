@@ -151,7 +151,11 @@ import { appReducer, createInitialState } from "./state";
 import type { TimelinePageViewState } from "./components/contentPaneTypes";
 import { imageReferencePath } from "./projectImageReference";
 import type { ProjectDocumentReference } from "./projectDocumentReference";
-import { formatDisplayPath, ownerWorktreePath } from "./displayPath";
+import {
+  formatDisplayPath,
+  ownerWorktreeDisplayId,
+  ownerWorktreePath,
+} from "./displayPath";
 
 type MobileScreen = "navigation" | "content";
 
@@ -5197,7 +5201,12 @@ function App({ demoMode = false }: AppProps) {
             mermaidSource={selectedResource.mermaidSource}
             formatPath={(path) =>
               formatDisplayPath(path, {
+                repositoryPath: activeProject?.repoPath,
                 worktreePath: selectedResource.worktreePath,
+                worktreeId: ownerWorktreeDisplayId(
+                  activeProject,
+                  selectedAgent,
+                ),
                 homeDirectory: coordinatorState?.homeDirectory,
               })
             }

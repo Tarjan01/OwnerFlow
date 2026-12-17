@@ -108,6 +108,12 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | ------------------------------------------------------ | ------------------------------------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------- |
 | Keep path shortening limited to known filesystem forms | Abbreviate POSIX and Windows drive paths with a matching root | UNC paths keep their full length in the browser | Exercise a Windows network share before adding UNC abbreviations |
 
+## Project worktree inspection
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Distinguish Owner worktrees and locate unassigned Git worktrees in the MVP | Match `git worktree list --porcelain` paths to active Owners; require confirmation for removal and separate discard confirmation for dirty worktrees | Sidebar inspection, path labels, and removal confirmation have only static checks, so browser layout and interaction remain unverified | Exercise source, active, retained, and unassigned worktrees at desktop and narrow widths, including dirty removal |
+
 ## Queued messages
 
 | Cause                                                   | Compromise                                                                                                                                                | Risk                                                                                                            | Optimization guide                                                                                            |
