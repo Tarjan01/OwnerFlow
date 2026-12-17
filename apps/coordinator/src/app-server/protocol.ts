@@ -282,6 +282,7 @@ export function normalizeThreadItem(
   ownerName: string,
   now: () => Date,
   receivedAt?: string,
+  agentKind: Agent["kind"] = "owner",
 ): TimelineItem | null {
   if (!isRecord(rawItem) || typeof rawItem.type !== "string") {
     return null;
@@ -346,7 +347,7 @@ export function normalizeThreadItem(
       return {
         id,
         kind: "message",
-        authorKind: "owner",
+        authorKind: agentKind,
         authorLabel: ownerName,
         body: getString(rawItem.text) ?? "",
         createdAt: nowIso(now),
@@ -523,10 +524,13 @@ export function normalizeTurnItems(
   ownerName: string,
   now: () => Date,
   receivedAt?: string,
+  agentKind: Agent["kind"] = "owner",
 ): Array<TimelineItem> {
   const items = getArray(rawTurnItems) ?? [];
   return items
-    .map((item) => normalizeThreadItem(item, ownerName, now, receivedAt))
+    .map((item) =>
+      normalizeThreadItem(item, ownerName, now, receivedAt, agentKind),
+    )
     .filter((item): item is TimelineItem => item !== null);
 }
 

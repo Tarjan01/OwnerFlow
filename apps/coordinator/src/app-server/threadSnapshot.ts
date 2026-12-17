@@ -63,6 +63,7 @@ function projectThreadConversation(
     normalizeSnapshotItems({
       turn: getRecord(turn),
       agentName: agent.name,
+      agentKind: agent.kind,
       now: input.now,
       pendingCompaction: input.pendingCompaction,
       isRejectedCompactionItem: input.isRejectedCompactionItem,

@@ -1,10 +1,11 @@
-import type { TimelineItem } from "@ownerflow/shared";
+import type { Agent, TimelineItem } from "@ownerflow/shared";
 import { getArray, getString, type JsonRecord } from "../support/json";
 import { normalizeTurnItems } from "./protocol";
 
 export function normalizeSnapshotItems(input: {
   turn: JsonRecord | undefined;
   agentName: string;
+  agentKind: Agent["kind"];
   now: () => Date;
   receivedAt?: string;
   pendingCompaction: boolean;
@@ -18,6 +19,7 @@ export function normalizeSnapshotItems(input: {
     input.agentName,
     input.now,
     input.receivedAt,
+    input.agentKind,
   )
     .flatMap((item) => {
       const attributed = input.attributeMessage(

@@ -1260,6 +1260,7 @@ export class AppServerRouter {
         context?.ownerName ?? "Owner",
         this.host.now,
         nowIso(this.host.now),
+        context?.ownerKind ?? "owner",
       );
       if (item && context) {
         const isCompactionItem =
@@ -1522,6 +1523,8 @@ export class AppServerRouter {
           },
           temporaryContext?.session.title ?? context?.ownerName ?? "Owner",
           this.host.now,
+          undefined,
+          context?.ownerKind ?? "owner",
         );
         if (mcpErrorItem && temporaryContext) {
           this.host.temporary.upsertItem(

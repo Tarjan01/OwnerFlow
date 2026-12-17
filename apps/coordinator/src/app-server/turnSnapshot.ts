@@ -117,6 +117,7 @@ export function projectTurnSnapshot(input: TurnSnapshotInput): {
   const items = normalizeSnapshotItems({
     turn,
     agentName: agent.name,
+    agentKind: agent.kind,
     now: input.now,
     receivedAt: nowIso(input.now),
     pendingCompaction: input.pendingCompaction,
