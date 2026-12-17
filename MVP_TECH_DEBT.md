@@ -145,3 +145,9 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | --- | --- | --- | --- |
 | Verify core image insertion paths without native desktop automation or live Coordinator wiring | Exercise file input selection, real clipboard write plus Control+V, browser DataTransfer drop, and Web upload/send ordering with mocked Coordinator calls | Native OS chooser, desktop drag, and browser-to-live Coordinator upload/send remain unverified | Run chooser and desktop drag plus a live Web-to-Coordinator image send in Chromium |
 | Promote staged images before durable message acceptance | Keep uploads in a separate draft root; retain drafts through failed persistence, clear them on Coordinator startup, and promote before durable references or App Server dispatch | A persistence failure after copy-only promotion can leave an unreferenced history copy while its draft remains retryable; a crash between promotion and persistence or uploads in the pre-split history root can also leave orphans | Remove history files after message removal or revert, and sweep orphaned pre-split uploads and failed-promotion copies |
+
+## Global Worker Attention
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Keep Worker attention available across app views in the MVP | Verify the global notice with Web typecheck and diff checks; do not add or run UI tests in this change | Project and Owner grouping plus cross-view click navigation remain unverified by UI interaction coverage | Run focused UI coverage for grouping and Worker conversation navigation before release |

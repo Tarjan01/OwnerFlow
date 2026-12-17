@@ -42,6 +42,7 @@ import {
 import { isUnavailableApproval, missingApprovals } from "./approvalTimeline";
 import { ProjectTabs } from "./components/ProjectTabs";
 import { Sidebar } from "./components/Sidebar";
+import { WorkerAttentionNotice } from "./components/WorkerAttentionNotice";
 import { Badge } from "./components/Badge";
 import {
   createOwner,
@@ -3494,6 +3495,16 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
+  const selectWorkerConversation = (
+    projectId: string,
+    conversationId: string,
+  ) => {
+    selectProject(projectId);
+    setSelectedArtifact(null);
+    setSelectedResource(null);
+    setLocalSelection(projectId, { kind: "conversation", conversationId });
+  };
+
   notificationNavigationRef.current = (notice) => {
     setContextInspectorTarget(null);
     setMobileScreen("content");
@@ -4807,6 +4818,11 @@ function App({ demoMode = false }: AppProps) {
         onOpenResumeTemporarySession={() =>
           setResumeTemporarySessionDialogOpen(true)
         }
+      />
+
+      <WorkerAttentionNotice
+        projects={projects}
+        onSelectWorker={selectWorkerConversation}
       />
 
       <div

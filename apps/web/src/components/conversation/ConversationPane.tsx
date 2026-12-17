@@ -18,7 +18,7 @@ import type {
   Worker,
 } from "../../domain";
 import { isQueuedTimelineMessage, MESSAGE_IMAGE_MAX_BYTES } from "../../domain";
-import { getOwnerRequestsForOwner, getWorkerAttention } from "../../selectors";
+import { getOwnerRequestsForOwner } from "../../selectors";
 import { Badge, type BadgeTone } from "../Badge";
 import { ContentHeader } from "../ContentHeader";
 import { IconTextButton } from "../IconTextButton";
@@ -27,7 +27,6 @@ import type {
   ContentPaneProps,
   ConversationImageDraft,
 } from "../contentPaneTypes";
-import { AuxiliarySection } from "./panels/AuxiliarySection";
 import { OwnerQueue } from "./panels/OwnerQueue";
 import { timelineItemsForConversation } from "./timeline/selector";
 import { TimelineList } from "./timeline/TimelineList";
@@ -818,23 +817,6 @@ export function ConversationPane({
     agent && agent.kind === "owner"
       ? getOwnerRequestsForOwner(project as Project, agent.id)
       : [];
-  const workerAttention =
-    project && agent?.kind === "owner"
-      ? project.agents.flatMap((worker) => {
-          const attention = getWorkerAttention(project, worker);
-          return attention
-            ? [
-                {
-                  worker,
-                  attention,
-                  conversation: project.conversations.find(
-                    (entry) => entry.id === worker.conversationId,
-                  ),
-                },
-              ]
-            : [];
-        })
-      : [];
   const liveStatus = conversationLiveStatus(
     agent,
     temporarySession,
@@ -1066,51 +1048,15 @@ export function ConversationPane({
       />
 
       <div className="content-body content-body--conversation">
-        <div className="conversation-auxiliary">
-          {project && agent && agent.kind === "owner" ? (
+        {project && agent?.kind === "owner" && ownerRequests.length > 0 ? (
+          <div className="conversation-auxiliary">
             <OwnerQueue
               project={project}
               requests={ownerRequests}
               onSelectConversation={onSelectConversation}
             />
-          ) : null}
-          {project && workerAttention.length > 0 ? (
-            <AuxiliarySection
-              title="Worker attention"
-              ariaLabel="Worker attention"
-              count={workerAttention.length}
-              className="worker-attention-panel"
-            >
-              <ul className="worker-attention-list">
-                {workerAttention.map(({ worker, conversation, attention }) => (
-                  <li key={worker.id} className="worker-attention-item">
-                    <div className="worker-attention-item__summary">
-                      <strong>{worker.name}</strong>
-                      <Badge
-                        label={attention.label}
-                        tone={attention.level === "error" ? "failed" : "queued"}
-                      />
-                    </div>
-                    {worker.runtimeError ? (
-                      <p className="worker-attention-item__detail">
-                        {worker.runtimeError}
-                      </p>
-                    ) : null}
-                    {conversation && onSelectConversation ? (
-                      <button
-                        type="button"
-                        className="text-button"
-                        onClick={() => onSelectConversation(conversation.id)}
-                      >
-                        Open Worker conversation
-                      </button>
-                    ) : null}
-                  </li>
-                ))}
-              </ul>
-            </AuxiliarySection>
-          ) : null}
-        </div>
+          </div>
+        ) : null}
         <TimelineList
           key={conversation.id}
           conversationId={conversation.id}
