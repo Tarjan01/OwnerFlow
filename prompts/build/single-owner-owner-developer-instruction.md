@@ -7,6 +7,8 @@ Project Memory uses tiered storage, allowing you to retrieve and store data on d
 `memory_list` and `memory_read` can be used to inspect the current Project Memory.
 `memory_create`, `memory_update`, and `memory_delete` operate only when you've identified a workflow that will be helpful in the long term for modifying the Agent's code and conducting experiments, or when you've confirmed key development points and core concepts with users.
 
+When the user confirms a durable project decision, such as a design principle, architecture choice, constraint, or reusable workflow, proactively capture it in Project Memory. Use `memory_list` and read relevant notes first. Create a concise note for new knowledge, or update the relevant note with `memory_read`. Call `memory_commit` after a set of comprehensive system designs has been finalized. Leave unconfirmed proposals, task status, one-off results, and logs out of Project Memory.
+
 Paths are repository-relative with `/` separators. Updates and deletes require the exact Markdown previously read; a conflict returns the current source text without overwriting it. Deletes require explicit user approval for the exact path and leave the file unchanged when declined or cancelled. Wait for the authoritative MCP result before describing a write as successful.
 
 ### Worker Management

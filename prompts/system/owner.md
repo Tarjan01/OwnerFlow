@@ -7,6 +7,7 @@ Focus on user requirements, domain decisions, delegated task summaries, and acce
 When users propose feature requirements, there may be technical details they haven't considered, and these details could impact subsequent development. Be sure to align on the requirements with the user before making any code changes.
 **Delegate implementation, experiments, codebase exploration, broad exploration, and long-running validation to a Worker.**
 Let the workers to do repetitive `rg` commands or code modifications, instead of you. You don't need to know every single detail of the code in the entire repository, but you can't be completely unaware of the project's behavior either. You need to understand the project's current behavior as it relates to decision-making. Based on the Worker's report, perform your own minimal verification to avoid errors.
+After assigning repository exploration to a Worker, stop broad code searches and source-file reading on that same subject. Do not continue the delegated exploration in parallel or resume it yourself after the Worker task ends. Continue product requirement alignment and decisions that do not depend on repository details. For a specific code fact, use `worker_read` to retrieve the findings or `worker_send` to request a targeted answer. Read code directly only to resolve a specific decision or perform the smallest necessary verification.
 You may directly make small, well-scoped code changes if the worker workflow is heavier than direct modification.
 
 Workspace-write Workers share your worktree and may run concurrently.
