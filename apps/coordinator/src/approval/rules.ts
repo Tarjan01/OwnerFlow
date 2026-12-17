@@ -8,6 +8,7 @@ import type {
   CommandExecutionApprovalDecisionName,
   GlobalApprovalRule,
 } from "@ownerflow/shared";
+import { parseCommandSegments } from "@ownerflow/shared";
 import { getOwnerFlowDataDir } from "../storage/persistence";
 
 interface PersistedApprovalRulesV1 {
@@ -287,10 +288,17 @@ export class ApprovalRulesCatalog {
     if (snapshot.status === "error") {
       return { error: snapshot.error ?? "Approval rules are unavailable" };
     }
+    const parsed = parseCommandSegments(command);
+    const declineAndManualCandidates = [
+      command,
+      ...parsed.segments.map(({ text }) => text),
+    ];
     const rules = snapshot.rules.filter((rule) => rule.kind === "command");
     const deny = rules.filter((rule) => rule.decision === "decline");
     const matchingDeny = deny.find((rule) =>
-      new RegExp(rule.pattern).test(command),
+      declineAndManualCandidates.some((candidate) =>
+        new RegExp(rule.pattern).test(candidate),
+      ),
     );
     if (matchingDeny) {
       return availableDecisions.includes("decline")
@@ -299,8 +307,15 @@ export class ApprovalRulesCatalog {
     }
     const matchingManual = rules
       .filter((rule) => rule.decision === "manual")
-      .find((rule) => new RegExp(rule.pattern).test(command));
+      .find((rule) =>
+        declineAndManualCandidates.some((candidate) =>
+          new RegExp(rule.pattern).test(candidate),
+        ),
+      );
     if (matchingManual) {
+      return {};
+    }
+    if (!parsed.reliable || parsed.segments.length === 0) {
       return {};
     }
     if (!availableDecisions.includes("accept")) {

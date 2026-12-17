@@ -1,6 +1,9 @@
 import { ChevronDown, ChevronRight, ChevronUp, Send } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { summarizeCommands } from "@ownerflow/shared";
+import {
+  parseCommandSegments,
+  summarizeParsedCommands,
+} from "@ownerflow/shared";
 import type {
   ActivityItem,
   AsyncChoiceQuestion,
@@ -160,26 +163,42 @@ function TimelineCommandGroup({
   const [expanded, setExpanded] = useState(false);
   const detailsId = useId();
   const title = trailing ? "Running commands" : "Ran commands";
-  const commandCounts = summarizeCommands(
-    activities.map((activity) => activity.body ?? ""),
+  const parsedActivities = activities.map((activity) =>
+    parseCommandSegments(activity.body ?? ""),
   );
+  const commandCounts = summarizeParsedCommands(parsedActivities);
   const commandLinesByName = new Map<string, string>();
-  for (const activity of activities) {
-    const rawCommand = activity.body ?? "";
+  for (const [index, parsed] of parsedActivities.entries()) {
+    const rawCommand = activities[index]?.body ?? "";
     const commandLine =
       displayCommand(rawCommand).trim().split(/\r?\n/, 1)[0] ?? "";
-    for (const { name } of summarizeCommands([rawCommand])) {
-      commandLinesByName.set(name, commandLine);
+    if (parsed.segmentationComplete) {
+      for (const { name, text } of parsed.segments) {
+        if (name) commandLinesByName.set(name, text);
+      }
+      if (parsed.fallbackName) {
+        commandLinesByName.set(parsed.fallbackName, commandLine);
+      }
     }
   }
   const countLabel = commandCounts
     .map(({ name, count }) => name + "*" + count)
     .join(", ");
-  const readableFallbacks = activities.flatMap((activity) => {
-    const rawCommand = activity.body ?? "";
-    const command = displayCommand(rawCommand).trim();
-    const summaries = summarizeCommands([rawCommand]);
-    return command && summaries.length === 0 ? [command] : [];
+  const readableFallbacks = activities.flatMap((activity, index) => {
+    const parsed = parsedActivities[index];
+    if (!parsed) return [];
+    if (!parsed.segmentationComplete) {
+      const command =
+        displayCommand(activity.body).trim().split(/\r?\n/, 1)[0] ?? "";
+      return command ? [command] : [];
+    }
+    if (parsed.segments.length > 0) {
+      return parsed.segments.flatMap((segment) =>
+        segment.name ? [] : [segment.text],
+      );
+    }
+    const command = displayCommand(activity.body).trim();
+    return command && !parsed.fallbackName ? [command] : [];
   });
   const accessibleSummary = [countLabel, ...readableFallbacks]
     .filter(Boolean)
@@ -210,7 +229,7 @@ function TimelineCommandGroup({
                   }
                 >
                   {count === 1
-                    ? commandLinesByName.get(name)
+                    ? (commandLinesByName.get(name) ?? name + "*1")
                     : name + "*" + count}
                 </span>
               ))}

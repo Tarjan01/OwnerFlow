@@ -1073,7 +1073,7 @@ describe("TimelineList command groups", () => {
     ).toHaveTextContent("MODE=test");
   });
 
-  test("shows each recovered command action in the collapsed summary", () => {
+  test("shows each recovered shell segment in the collapsed summary", () => {
     render(
       <TimelineList
         items={[
@@ -1087,17 +1087,132 @@ describe("TimelineList command groups", () => {
     );
 
     const summary = screen.getByRole("button", {
-      name: /Running commands: rg\*1/,
+      name: "Running commands: rg*1, sed*1",
     });
+    expect(
+      Array.from(
+        summary.querySelectorAll(
+          ".timeline-command-group__count--single-command",
+        ),
+        (line) => line.textContent,
+      ),
+    ).toEqual(["rg pattern src", "sed -n '1,20p' src/file.ts"]);
+  });
+
+  test("removes wrapper quotes and shows every singleton shell segment", () => {
+    const command = `/usr/bin/zsh -lc 'pwd
+ls /tmp/codex/v35_1218/
+cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat && git diff -- auction_house/server/avatars.py ... | head -340'`;
+    render(
+      <TimelineList
+        items={[commandActivity("wrapped-chain", command)]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    const summary = screen.getByRole("button", {
+      name: "Running commands: pwd*1, ls*1, cd*1, git*3, head*1",
+    });
+    expect(
+      Array.from(
+        summary.querySelectorAll(".timeline-command-group__counts > span"),
+        (line) => line.textContent,
+      ),
+    ).toEqual([
+      "pwd",
+      "ls /tmp/codex/v35_1218/",
+      "cd UniversalAuctionHouse_CLI",
+      "git*3",
+      "head -340",
+    ]);
+  });
+
+  test("keeps clearly segmented command summaries when a segment redirects output", () => {
+    render(
+      <TimelineList
+        items={[
+          commandActivity("redirected-command", "printf out > /tmp/out && pwd"),
+        ]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    const summary = screen.getByRole("button", {
+      name: "Running commands: printf*1, pwd*1",
+    });
+    expect(
+      Array.from(
+        summary.querySelectorAll(".timeline-command-group__counts > span"),
+        (line) => line.textContent,
+      ),
+    ).toEqual(["printf out > /tmp/out", "pwd"]);
+  });
+
+  test("uses shared classifications and shows one fallback per incomplete activity", () => {
+    const command = `/usr/bin/zsh -lc 'pwd && /bin/bash -lc "echo nested"'`;
+    const nextCommand = `/usr/bin/zsh -lc 'cd && env nice bash -lc "echo nested"'`;
+    render(
+      <TimelineList
+        items={[
+          commandActivity("nested-wrapper", command),
+          commandActivity("nested-env-wrapper", nextCommand),
+        ]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    const summary = screen.getByRole("button", {
+      name: /Running commands: pwd\*1, bash\*1, cd\*1, env\*1/,
+    });
+    expect(
+      Array.from(
+        summary.querySelectorAll(
+          ".timeline-command-group__count--single-command",
+        ),
+        (line) => line.textContent,
+      ),
+    ).toEqual(["pwd*1", "bash*1", "cd*1", "env*1"]);
     expect(
       Array.from(
         summary.querySelectorAll(".timeline-command-group__count--command"),
         (line) => line.textContent,
       ),
-    ).toEqual([]);
+    ).toEqual([
+      "'pwd && /bin/bash -lc \"echo nested\"'",
+      "'cd && env nice bash -lc \"echo nested\"'",
+    ]);
+    expect(summary).not.toHaveTextContent("undefined");
+  });
+
+  test("keeps expanded command detail text unchanged for shell wrappers", async () => {
+    const user = userEvent.setup();
+    render(
+      <TimelineList
+        items={[
+          commandActivity(
+            "wrapped-details",
+            "/usr/bin/zsh -lc 'pwd && danger'",
+          ),
+        ]}
+        onRespondAction={async () => {}}
+      />,
+    );
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Running commands: pwd*1, danger*1",
+      }),
+    );
+    const command = screen.getByRole("button", {
+      name: "'pwd && danger'",
+    });
+    await user.click(command);
+
     expect(
-      summary.querySelector(".timeline-command-group__count--single-command"),
-    ).toHaveTextContent("rg pattern src");
+      screen.getByText("'pwd && danger'", {
+        selector: ".timeline-activity-bubble__full-command",
+      }),
+    ).toBeInTheDocument();
   });
 
   test("a trailing group stays Running until a later non-command closes it", () => {
@@ -1172,7 +1287,7 @@ describe("TimelineList command groups", () => {
     );
 
     const summary = screen.getByRole("button", {
-      name: "Running commands: python3*1",
+      name: "Running commands: python3*1, python3 - <<'PY'",
     });
     expect(summary).toHaveTextContent("Running commands");
     expect(summary).toHaveTextContent("python3 - <<'PY'");

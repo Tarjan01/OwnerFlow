@@ -313,6 +313,205 @@ describe("ApprovalRulesCatalog", () => {
     ).resolves.toEqual({});
   });
 
+  test("matches decline and Always ask rules against quoted shell segments", async () => {
+    const catalog = new ApprovalRulesCatalog();
+    await catalog.replace([
+      {
+        id: "manual-danger",
+        kind: "command",
+        pattern: "^manual$",
+        decision: "manual",
+        reason: "Always ask for this command",
+      },
+      {
+        id: "decline-danger",
+        kind: "command",
+        pattern: "^danger$",
+        decision: "decline",
+        reason: "Decline this command",
+      },
+    ]);
+
+    await expect(
+      catalog.evaluateCommand(
+        "/usr/bin/zsh -lc 'pwd && danger'",
+        ["accept", "decline"],
+        true,
+      ),
+    ).resolves.toMatchObject({
+      match: { rule: { id: "decline-danger" } },
+    });
+    await expect(
+      catalog.evaluateCommand(
+        "/usr/bin/zsh -lc 'pwd && danger'",
+        ["accept"],
+        true,
+      ),
+    ).resolves.toEqual({});
+    await expect(
+      catalog.evaluateCommand("/bin/bash -lc 'pwd\nmanual'", ["accept"], true),
+    ).resolves.toEqual({});
+  });
+
+  test("checks raw rules on unreliable input and blocks automatic acceptance", async () => {
+    const catalog = new ApprovalRulesCatalog();
+    const command = String.raw`echo $HOME > /tmp/out && danger`;
+    await catalog.replace([
+      {
+        id: "decline-raw-shell",
+        kind: "command",
+        pattern: String.raw`^echo \$HOME > /tmp/out && danger$`,
+        decision: "decline",
+        reason: "Decline this raw shell request",
+      },
+    ]);
+
+    await expect(
+      catalog.evaluateCommand(command, ["accept", "decline"], true),
+    ).resolves.toMatchObject({
+      match: { rule: { id: "decline-raw-shell" } },
+    });
+    await catalog.replace([]);
+    await expect(
+      catalog.evaluateCommand(command, ["accept"], true),
+    ).resolves.toEqual({});
+    await expect(
+      catalog.evaluateCommand("bash -ec 'echo unsafe'", ["accept"], true),
+    ).resolves.toEqual({});
+  });
+
+  test("blocks broad and global auto-approval for opaque env shell launchers", async () => {
+    const catalog = new ApprovalRulesCatalog();
+    const commands = [
+      "env --split-string='bash -lc danger'",
+      "env -S 'bash -lc danger'",
+      "env -Sbash -lc danger",
+      "env -iS 'nice bash -lc echo safe'",
+      "env -iSnice bash -lc echo safe",
+      "env -iS'nice bash -lc echo safe'",
+      "env nice bash -lc 'danger'",
+    ];
+    await catalog.replace([
+      {
+        id: "broad-accept",
+        kind: "command",
+        pattern: ".*",
+        decision: "accept",
+        reason: "Accept every raw command request",
+      },
+    ]);
+
+    for (const command of commands) {
+      await expect(
+        catalog.evaluateCommand(command, ["accept"]),
+        command,
+      ).resolves.toEqual({});
+    }
+
+    await catalog.replace([]);
+    for (const command of commands) {
+      await expect(
+        catalog.evaluateCommand(command, ["accept"], true),
+        command,
+      ).resolves.toEqual({});
+    }
+  });
+
+  test("checks safe prefix segments before broad Accept or global approval", async () => {
+    const catalog = new ApprovalRulesCatalog();
+    const command = "pwd && danger && echo $(later)";
+    await catalog.replace([
+      {
+        id: "broad-accept",
+        kind: "command",
+        pattern: ".*",
+        decision: "accept",
+        reason: "Accept every raw command request",
+      },
+      {
+        id: "manual-danger",
+        kind: "command",
+        pattern: "^danger$",
+        decision: "manual",
+        reason: "Always ask for danger",
+      },
+      {
+        id: "decline-danger",
+        kind: "command",
+        pattern: "^danger$",
+        decision: "decline",
+        reason: "Decline danger",
+      },
+    ]);
+
+    await expect(
+      catalog.evaluateCommand(command, ["accept", "decline"], true),
+    ).resolves.toMatchObject({
+      match: { rule: { id: "decline-danger" } },
+    });
+
+    await catalog.replace([
+      {
+        id: "broad-accept",
+        kind: "command",
+        pattern: ".*",
+        decision: "accept",
+        reason: "Accept every raw command request",
+      },
+      {
+        id: "manual-danger",
+        kind: "command",
+        pattern: "^danger$",
+        decision: "manual",
+        reason: "Always ask for danger",
+      },
+    ]);
+    await expect(
+      catalog.evaluateCommand(command, ["accept"], true),
+    ).resolves.toEqual({});
+  });
+
+  test("keeps global and broad raw Accept behavior for reliable command chains", async () => {
+    const catalog = new ApprovalRulesCatalog();
+    await catalog.replace([
+      {
+        id: "broad-accept",
+        kind: "command",
+        pattern: ".*",
+        decision: "accept",
+        reason: "Accept every raw command request",
+      },
+    ]);
+
+    await expect(
+      catalog.evaluateCommand("echo first && pwd", ["accept"]),
+    ).resolves.toMatchObject({
+      decision: "accept",
+      match: { rule: { id: "broad-accept" } },
+    });
+    await catalog.replace([]);
+    await expect(
+      catalog.evaluateCommand("echo first && pwd", ["accept"], true),
+    ).resolves.toEqual({ decision: "accept" });
+  });
+
+  test("does not apply an accept rule to only one segment of a shell chain", async () => {
+    const catalog = new ApprovalRulesCatalog();
+    await catalog.replace([
+      {
+        id: "accept-status",
+        kind: "command",
+        pattern: "^git status$",
+        decision: "accept",
+        reason: "Accept git status",
+      },
+    ]);
+
+    await expect(
+      catalog.evaluateCommand("git status && rm -rf /tmp/output", ["accept"]),
+    ).resolves.toEqual({});
+  });
+
   test("accepts matching rules with global approval off and unmatched commands with it on", async () => {
     const catalog = new ApprovalRulesCatalog();
     await catalog.replace([

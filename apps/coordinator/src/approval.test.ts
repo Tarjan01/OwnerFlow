@@ -395,11 +395,20 @@ test("active runtime mode applies deny, Always ask, and broad accept precedence"
 
   await runtime.updateAutomaticCommandApproval({ mode: "until-disabled" });
 
-  handlers.onRequest(approvalRequest(30, "thread-1", "turn-1", "danger"));
+  handlers.onRequest(
+    approvalRequest(
+      30,
+      "thread-1",
+      "turn-1",
+      "/usr/bin/zsh -lc 'pwd && danger'",
+    ),
+  );
   handlers.onRequest(
     approvalRequest(31, "thread-1", "turn-1", "danger", ["accept"]),
   );
-  handlers.onRequest(approvalRequest(32, "thread-1", "turn-1", "manual"));
+  handlers.onRequest(
+    approvalRequest(32, "thread-1", "turn-1", "/bin/bash -lc 'pwd\nmanual'"),
+  );
   handlers.onRequest(approvalRequest(33, "thread-1", "turn-1", "curl test"));
   await flushAutoApproval();
   await runtime.updateAutomaticCommandApproval({ mode: "off" });

@@ -713,6 +713,12 @@ describe("McpBridgeController", () => {
                 command: "/bin/bash -lc 'MODE=test python3 script.py'",
               },
               { type: "commandExecution", command: "./tools/ls -1" },
+              {
+                type: "commandExecution",
+                command: `/usr/bin/zsh -lc 'pwd
+ls /tmp/codex/v35_1218/
+cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat && git diff -- auction_house/server/avatars.py ... | head -340'`,
+              },
               { type: "agentMessage", text: finalMessage },
             ],
           },
@@ -752,9 +758,13 @@ describe("McpBridgeController", () => {
         editedFiles: ["@/123.md", "src/new.ts", "src/old.ts"],
         commands: [
           { name: "sed", count: 1 },
-          { name: "ls", count: 2 },
+          { name: "ls", count: 3 },
           { name: "rm", count: 1 },
           { name: "python3", count: 1 },
+          { name: "pwd", count: 1 },
+          { name: "cd", count: 1 },
+          { name: "git", count: 3 },
+          { name: "head", count: 1 },
         ],
       },
       queuedMessages: [

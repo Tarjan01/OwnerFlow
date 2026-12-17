@@ -157,3 +157,9 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Cause | Compromise | Risk | Optimization guide |
 | --- | --- | --- | --- |
 | Keep Worker attention available across app views in the MVP | Verify the global notice with Web typecheck and diff checks; do not add or run UI tests in this change | Project and Owner grouping plus cross-view click navigation remain unverified by UI interaction coverage | Run focused UI coverage for grouping and Worker conversation navigation before release |
+
+## Shell command parsing
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Keep shell parsing conservative for the MVP | Unsupported syntax falls back to raw or partial command display and is ineligible for automatic acceptance | Some valid shell commands may not receive per-command labels or automatic approval | Extend the grammar with focused parsing and approval coverage before supporting additional syntax |
