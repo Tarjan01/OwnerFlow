@@ -111,7 +111,9 @@ function MemoryTree({
                   onClick={() => onToggleFolder(node.id)}
                 >
                   {isExpanded ? <FolderOpen size={16} /> : <Folder size={16} />}
-                  <span className="tree-row__label">{node.name}</span>
+                  <span className="tree-row__label typography-large">
+                    {node.name}
+                  </span>
                 </button>
               </div>
               {isExpanded ? (
@@ -140,7 +142,9 @@ function MemoryTree({
               onClick={() => onSelectDocument(node.id)}
             >
               <FileText size={16} />
-              <span className="tree-row__label">{node.name}</span>
+              <span className="tree-row__label typography-large">
+                {node.name}
+              </span>
             </button>
           </div>
         );
@@ -230,7 +234,9 @@ function ProjectResourceTree({
                   onClick={() => onToggleDirectory(entry.path)}
                 >
                   {expanded ? <FolderOpen size={16} /> : <Folder size={16} />}
-                  <span className="tree-row__label">{entry.name}</span>
+                  <span className="tree-row__label typography-large">
+                    {entry.name}
+                  </span>
                 </button>
               </div>
               {expanded ? (
@@ -252,6 +258,8 @@ function ProjectResourceTree({
           );
         }
 
+        const formattedSize = formatFileSize(entry.sizeBytes);
+
         return (
           <div key={entry.path} className="tree-row" style={padding}>
             <button
@@ -261,15 +269,17 @@ function ProjectResourceTree({
               aria-current={
                 selectedResourcePath === entry.path ? "true" : undefined
               }
-              aria-label={`${entry.name}, ${entry.sizeBytes} bytes`}
-              title={`${entry.name} · ${entry.sizeBytes} bytes`}
+              aria-label={`${entry.name}, ${formattedSize}`}
+              title={`${entry.name} · ${formattedSize}`}
               onClick={() => onSelectResource(entry)}
             >
               <FileText size={16} />
               <span className="tree-row__content">
-                <span className="tree-row__label">{entry.name}</span>
-                <span className="tree-row__meta tree-row__meta--secondary">
-                  {entry.sizeBytes} bytes
+                <span className="tree-row__label typography-large">
+                  {entry.name}
+                </span>
+                <span className="tree-row__meta typography-small">
+                  {formattedSize}
                 </span>
               </span>
             </button>
@@ -346,10 +356,10 @@ function AgentRow({
           aria-hidden="true"
         />
         <span className="tree-row__content">
-          <span className="tree-row__label">{agent.name}</span>
+          <span className="tree-row__label typography-large">{agent.name}</span>
           <span
             className={
-              "tree-row__meta" +
+              "tree-row__meta typography-small" +
               (agent.kind === "worker" ? " tree-row__meta--worker" : "") +
               (isWorking ? " tree-row__meta--working" : "")
             }
@@ -392,6 +402,36 @@ function workerDisplayPriority(project: Project, worker: Agent): number {
   return 2;
 }
 
+const FILE_SIZE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
+
+function formatFileSize(byteSize: number): string {
+  let value = byteSize;
+  let unitIndex = 0;
+
+  while (value >= 1024 && unitIndex < FILE_SIZE_UNITS.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+  }
+
+  let roundedValue = Math.round(value * 10) / 10;
+  if (roundedValue >= 1000 && unitIndex < FILE_SIZE_UNITS.length - 1) {
+    value /= 1024;
+    unitIndex += 1;
+    roundedValue = Math.round(value * 10) / 10;
+  }
+
+  const formattedValue = Number.isInteger(roundedValue)
+    ? String(roundedValue)
+    : roundedValue.toFixed(1);
+  return `${formattedValue} ${FILE_SIZE_UNITS[unitIndex]}`;
+}
+
+function formatArchivedAt(timestamp: string): string {
+  const date = new Date(timestamp);
+  const twoDigits = (value: number) => String(value).padStart(2, "0");
+  return `${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())} ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`;
+}
+
 function ArtifactRow({
   artifact,
   depth,
@@ -403,6 +443,11 @@ function ArtifactRow({
   selected: boolean;
   onSelect: () => void;
 }) {
+  const isArchive = "archiveReference" in artifact;
+  const timestamp = isArchive
+    ? formatArchivedAt(artifact.archivedAt)
+    : artifact.submittedAt;
+
   return (
     <div
       className="tree-row"
@@ -417,12 +462,13 @@ function ArtifactRow({
       >
         <FileText size={16} />
         <span className="tree-row__content">
-          <span className="tree-row__label">{artifact.documentName}</span>
-          <span className="tree-row__meta">
-            {artifact.byteSize} bytes ·{" "}
-            {"archiveReference" in artifact
-              ? artifact.archivedAt
-              : artifact.submittedAt}
+          <span
+            className={`tree-row__label ${isArchive ? "typography-medium" : "typography-large"}`}
+          >
+            {artifact.documentName}
+          </span>
+          <span className="tree-row__meta typography-small">
+            {formatFileSize(artifact.byteSize)} · {timestamp}
           </span>
         </span>
       </button>
@@ -823,8 +869,12 @@ export function Sidebar({
               >
                 <MessageSquare size={16} />
                 <span className="tree-row__content">
-                  <span className="tree-row__label">Owner + User</span>
-                  <span className="tree-row__meta">Group conversation</span>
+                  <span className="tree-row__label typography-large">
+                    Owner + User
+                  </span>
+                  <span className="tree-row__meta typography-small">
+                    Group conversation
+                  </span>
                 </span>
               </button>
             </div>
@@ -859,7 +909,7 @@ export function Sidebar({
                       }
                     >
                       <span className="tree-row__content">
-                        <span className="tree-row__label">
+                        <span className="tree-row__label typography-large">
                           Idle Worker{idleWorkers.length === 1 ? "" : "s"} (
                           {idleWorkers.length})
                         </span>
@@ -894,11 +944,8 @@ export function Sidebar({
                       }
                     >
                       <span className="tree-row__content">
-                        <span className="tree-row__label">
-                          Archived Workers
-                        </span>
-                        <span className="tree-row__meta">
-                          Submitted documents
+                        <span className="tree-row__label typography-large">
+                          {`Archived docs (${archivedArtifacts.filter((artifact) => artifact.ownerId === owner.id).length})`}
                         </span>
                       </span>
                       {expandedArchivedOwners.has(owner.id) ? (
@@ -924,7 +971,7 @@ export function Sidebar({
                             >
                               <span className="tree-row__button">
                                 <Folder size={16} />
-                                <span className="tree-row__label">
+                                <span className="tree-row__label typography-large">
                                   {workerName}
                                 </span>
                               </span>
@@ -974,7 +1021,9 @@ export function Sidebar({
             </summary>
             <div className="section-body" aria-label="Project settings">
               <label className="sidebar-setting">
-                <span className="tree-row__meta">Development stage</span>
+                <span className="tree-row__meta typography-small">
+                  Development stage
+                </span>
                 <select
                   className="text-field"
                   value={project.developmentStage ?? ""}
@@ -1006,7 +1055,9 @@ export function Sidebar({
                 </p>
               ) : null}
               <label className="sidebar-setting">
-                <span className="tree-row__meta">Default target branch</span>
+                <span className="tree-row__meta typography-small">
+                  Default target branch
+                </span>
                 <select
                   className="text-field"
                   aria-label="Default target branch"
@@ -1079,7 +1130,9 @@ export function Sidebar({
           </summary>
           <div className="section-body" aria-label="Artifact storage settings">
             <label className="sidebar-setting">
-              <span className="tree-row__meta">Storage location</span>
+              <span className="tree-row__meta typography-small">
+                Storage location
+              </span>
               <select
                 className="text-field"
                 value={project.artifactStorage?.mode ?? "app-data"}

@@ -66,6 +66,25 @@ function projectWithAgents(agents: Agent[]): Project {
   };
 }
 
+function makeArchive(
+  ownerId: string,
+  workerName: string,
+  documentName: string,
+  byteSize: number,
+  archivedAt: string,
+): ArtifactArchiveMetadata {
+  return {
+    ownerId,
+    workerName,
+    documentName,
+    archiveReference: `${workerName}/${documentName}`,
+    sourceFileName: documentName,
+    byteSize,
+    submittedAt: "2026-12-14T10:00:00.000Z",
+    archivedAt,
+  };
+}
+
 function renderAgentList(agents: Agent[]) {
   render(
     <Sidebar
@@ -272,6 +291,9 @@ describe("Sidebar artifact disclosures", () => {
     );
 
     const agents = screen.getByLabelText("Agents");
+    await user.click(
+      within(agents).getByRole("button", { name: "Idle Workers (2)" }),
+    );
     const disclosure = within(agents).getByRole("button", {
       name: "Expand artifacts for Worker One",
     });
@@ -306,24 +328,21 @@ describe("Sidebar artifact disclosures", () => {
     expect(within(agents).getByText("guide.md")).toBeVisible();
   });
 
-  test("puts the Archived Workers disclosure at the trailing edge", async () => {
+  test("counts archived documents and displays a one-line disclosure", async () => {
+    installLayoutStyles();
     const user = userEvent.setup();
-    const owner = makeAgent("owner", "owner-1", "Owner One", "Idle");
-    const archive: ArtifactArchiveMetadata = {
-      ownerId: owner.id,
-      workerName: "Closed Worker",
-      documentName: "archive.md",
-      archiveReference: "closed-worker/archive.md",
-      sourceFileName: "archive.md",
-      byteSize: 24,
-      submittedAt: "2026-12-14T10:00:00.000Z",
-      archivedAt: "2026-12-15T10:00:00.000Z",
-    };
+    const owner = makeAgent("owner", "owner-1", "Backend Owner", "Idle");
+    const archiveTime = "2026-12-15T10:00:00.000Z";
+    const archives = [
+      makeArchive(owner.id, "Closed Worker", "archive.md", 999, archiveTime),
+      makeArchive(owner.id, "Closed Worker", "notes.md", 1536, archiveTime),
+      makeArchive(owner.id, "Second Worker", "summary.md", 24, archiveTime),
+    ];
 
     render(
       <Sidebar
         project={projectWithAgents([owner])}
-        archivedArtifacts={[archive]}
+        archivedArtifacts={archives}
         onToggleFolder={() => undefined}
         onSelectDocument={() => undefined}
         onSelectConversation={() => undefined}
@@ -334,11 +353,18 @@ describe("Sidebar artifact disclosures", () => {
 
     const agents = screen.getByLabelText("Agents");
     const disclosure = within(agents).getByRole("button", {
-      name: /Archived Workers/,
+      name: "Archived docs (3)",
     });
     expect(disclosure).toHaveAttribute("aria-expanded", "false");
     expect(disclosure).toHaveClass("sidebar-archived-workers");
+    expect(
+      disclosure.querySelector(".tree-row__content")?.children,
+    ).toHaveLength(1);
+    expect(within(agents).queryByText("Submitted documents")).toBeNull();
     expect(disclosure.lastElementChild?.tagName.toLowerCase()).toBe("svg");
+    expect(within(agents).getByText("Backend Owner")).toHaveClass(
+      "typography-large",
+    );
 
     await user.click(disclosure);
     expect(disclosure).toHaveAttribute("aria-expanded", "true");
@@ -346,7 +372,130 @@ describe("Sidebar artifact disclosures", () => {
     expect(archivedWorker.closest(".tree-row--folder")).toHaveStyle({
       paddingInlineStart: "44px",
     });
-    expect(within(agents).getByText("archive.md")).toBeVisible();
+    const documentName = within(agents).getByText("archive.md");
+    expect(documentName).toBeVisible();
+    expect(documentName).toHaveClass("typography-medium");
+    expect(getComputedStyle(documentName).fontSize).toBe(
+      getComputedStyle(
+        documentName
+          .closest(".tree-row__content")!
+          .querySelector(".tree-row__meta")!,
+      ).fontSize,
+    );
+    expect(getComputedStyle(documentName).color).toBe("rgb(0, 0, 0)");
+    const date = new Date(archiveTime);
+    const twoDigits = (value: number) => String(value).padStart(2, "0");
+    const localTime = `${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())} ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`;
+    expect(
+      documentName
+        .closest(".tree-row__content")!
+        .querySelector(".tree-row__meta")?.textContent,
+    ).toBe(`999 B · ${localTime}`);
+    expect(within(agents).getByText("notes.md")).toHaveClass(
+      "typography-medium",
+    );
+    expect(within(agents).getByText("summary.md")).toHaveClass(
+      "typography-medium",
+    );
+  });
+
+  test("formats artifact sizes with binary units and rounded promotion", async () => {
+    const user = userEvent.setup();
+    const owner = makeAgent("owner", "owner-1", "Backend Owner", "Idle");
+    const worker = makeAgent(
+      "worker",
+      "worker-1",
+      "Worker One",
+      "Idle",
+      owner.id,
+    );
+    const artifacts: ArtifactDocumentMetadata[] = [
+      ["small.bin", 999],
+      ["boundary.bin", 1023],
+      ["kilobyte.bin", 1536],
+      ["promoted.bin", 1_048_575],
+      ["gigabyte.bin", 1_073_741_824],
+    ].map(([documentName, byteSize]) => ({
+      ownerId: owner.id,
+      workerId: worker.id,
+      workerName: worker.name,
+      documentName: String(documentName),
+      sourceFileName: String(documentName),
+      byteSize: Number(byteSize),
+      submittedAt: "2026-12-15T10:00:00.000Z",
+    }));
+
+    render(
+      <Sidebar
+        project={projectWithAgents([owner, worker])}
+        artifacts={artifacts}
+        onToggleFolder={() => undefined}
+        onSelectDocument={() => undefined}
+        onSelectConversation={() => undefined}
+        onOpenAddOwner={() => undefined}
+        onSelectArtifact={() => undefined}
+      />,
+    );
+
+    const agents = screen.getByLabelText("Agents");
+    await user.click(
+      within(agents).getByRole("button", { name: "Idle Worker (1)" }),
+    );
+    await user.click(
+      within(agents).getByRole("button", {
+        name: "Expand artifacts for Worker One",
+      }),
+    );
+
+    for (const [documentName, expectedSize] of [
+      ["small.bin", "999 B"],
+      ["boundary.bin", "1 KB"],
+      ["kilobyte.bin", "1.5 KB"],
+      ["promoted.bin", "1 MB"],
+      ["gigabyte.bin", "1 GB"],
+    ]) {
+      const label = within(agents).getByText(documentName);
+      expect(
+        label.closest(".tree-row__content")?.querySelector(".tree-row__meta"),
+      ).toHaveTextContent(expectedSize);
+    }
+  });
+
+  test("uses the formatted file size in resource labels and titles", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(coordinator, "fetchProjectGitBranches").mockResolvedValue({
+      branches: [],
+      defaultBranch: null,
+    });
+    vi.spyOn(coordinator, "fetchProjectResourceListing").mockResolvedValue({
+      path: "",
+      entries: [
+        {
+          kind: "file",
+          name: "resource.bin",
+          path: "resource.bin",
+          sizeBytes: 1536,
+        },
+      ],
+    });
+
+    render(
+      <Sidebar
+        project={{ ...projectWithAgents([]), origin: "live" }}
+        onToggleFolder={() => undefined}
+        onSelectDocument={() => undefined}
+        onSelectConversation={() => undefined}
+        onOpenAddOwner={() => undefined}
+        onSelectArtifact={() => undefined}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: "Files" }));
+    const resource = await screen.findByRole("button", {
+      name: "resource.bin, 1.5 KB",
+    });
+    expect(resource).toHaveAttribute("title", "resource.bin · 1.5 KB");
+    expect(resource).toHaveTextContent("1.5 KB");
   });
 });
 
@@ -463,5 +612,33 @@ describe("Sidebar vertical space", () => {
 
     await user.click(within(settingsDetails).getByText("Project settings"));
     expectCollapsedRow(settingsSection);
+  });
+});
+
+describe("Sidebar layout sizing", () => {
+  test("uses the 320px sidebar budget and keeps the mobile width rule", () => {
+    installLayoutStyles();
+    const workspace = document.createElement("div");
+    workspace.className = "workspace";
+    document.body.append(workspace);
+
+    expect(
+      getComputedStyle(workspace).getPropertyValue("--workspace-sidebar-width"),
+    ).toBe("320px");
+
+    const css = readFileSync("src/index.css", "utf8");
+    expect(css).toContain(
+      "--workspace-sidebar-width: max(231.578947px, 33.6842105263vw);",
+    );
+    const mobileRule = css.match(
+      /\.workspace\[data-viewport-mode="mobile"\]\s*\{([^}]+)\}/,
+    );
+    expect(mobileRule?.[1]).toContain("--workspace-sidebar-width: 0px;");
+
+    const appSource = readFileSync("src/App.tsx", "utf8");
+    expect(appSource).toMatch(
+      /viewportSize\.width - \(hasSidebar \? 320 : 0\) - 280/,
+    );
+    workspace.remove();
   });
 });

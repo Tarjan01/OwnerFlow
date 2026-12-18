@@ -29,6 +29,8 @@
   --warning: #9a6700;
   --danger: #b42318;
   --status-idle: #7c8796;
+  --typography-large-size: 1rem;
+  --typography-small-size: 0.78rem;
 }
 
 * {
@@ -382,7 +384,7 @@ p {
   min-height: 0;
   min-width: 0;
   position: relative;
-  --workspace-sidebar-width: 304px;
+  --workspace-sidebar-width: 320px;
   --workspace-panel-width: 0px;
   display: grid;
   grid-template-columns: var(--workspace-sidebar-width) minmax(0, 1fr);
@@ -419,7 +421,7 @@ p {
   .workspace[data-viewport-mode="desktop"][data-has-sidebar="true"][data-has-resource-preview="true"],
   .workspace[data-viewport-mode="desktop"][data-has-sidebar="true"][data-has-artifact-preview="true"],
   .workspace[data-viewport-mode="desktop"][data-has-sidebar="true"][data-has-context-inspector="true"] {
-    --workspace-sidebar-width: max(220px, 32vw);
+    --workspace-sidebar-width: max(231.578947px, 33.6842105263vw);
     --workspace-panel-width: var(--panel-width, 260px);
     grid-template-columns: var(--workspace-sidebar-width) minmax(0, 1fr) minmax(
         var(--panel-min-width, 180px),
@@ -486,7 +488,7 @@ p {
 }
 
 .section-header h2 {
-  font-size: 0.95rem;
+  font-size: var(--typography-large-size);
   font-weight: 600;
 }
 
@@ -589,6 +591,20 @@ p {
   font-size: 0.83rem;
 }
 
+.typography-large {
+  font-size: var(--typography-large-size);
+}
+
+.typography-medium {
+  color: #000000;
+  font-size: var(--typography-small-size);
+}
+
+.typography-small {
+  color: var(--text-muted);
+  font-size: var(--typography-small-size);
+}
+
 .tree-row__meta--worker {
   min-width: 0;
   overflow: hidden;
@@ -605,10 +621,6 @@ p {
   color: var(--danger);
   font-size: 0.83rem;
   overflow-wrap: anywhere;
-}
-
-.tree-row__meta--secondary {
-  font-size: 0.78rem;
 }
 
 .status-dot {

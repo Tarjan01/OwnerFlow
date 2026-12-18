@@ -4761,7 +4761,7 @@ function App({ demoMode = false }: AppProps) {
   const effectiveDesktopPanelMaxWidth = Math.min(
     640,
     Math.max(180, Math.min(640, viewportSize.width * 0.5)),
-    Math.max(180, viewportSize.width - (hasSidebar ? 304 : 0) - 280),
+    Math.max(180, viewportSize.width - (hasSidebar ? 320 : 0) - 280),
   );
   const effectiveDesktopPanelWidth = Math.min(
     desktopPanelWidth,
