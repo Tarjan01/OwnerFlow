@@ -32,3 +32,19 @@ test("renders inline and fenced code and GFM tables in the shared wrapper", () =
   ).toBeInTheDocument();
   expect(within(table).getByRole("cell", { name: "42" })).toBeInTheDocument();
 });
+
+test("renders bold ending in Chinese punctuation next to Chinese text", () => {
+  const emphasized =
+    "每个 AI viewer 实际收到的 token ID 顺序和 side records，必须与该输入对应的审计导出逐项一致。";
+  const following =
+    "中间件可以处理连接、协议和场景组装，模型或策略不处理通信。";
+
+  render(
+    <MarkdownContent>{`同意。 **${emphasized}**${following}`}</MarkdownContent>,
+  );
+
+  const bold = screen.getByText(emphasized, { selector: "strong" });
+  expect(bold.parentElement?.textContent).toBe(
+    `同意。 ${emphasized}${following}`,
+  );
+});

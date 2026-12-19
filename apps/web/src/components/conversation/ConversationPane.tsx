@@ -123,14 +123,30 @@ function formatTokenCount(value: number): string {
 
 function TokenUsageMeter({
   sample,
+  activeTurnId,
 }: {
   sample?: ConversationTokenUsageSample;
+  activeTurnId?: string;
 }) {
-  const lastInputTokens = sample?.tokenUsage.last.inputTokens;
-  const modelContextWindow = sample?.tokenUsage.modelContextWindow;
+  const lastCompletedSampleRef = useRef<
+    ConversationTokenUsageSample | undefined
+  >(undefined);
+  const sampleBelongsToActiveTurn = Boolean(
+    sample && activeTurnId && sample.turnId === activeTurnId,
+  );
+  useLayoutEffect(() => {
+    if (sample && !sampleBelongsToActiveTurn) {
+      lastCompletedSampleRef.current = sample;
+    }
+  }, [sample, sampleBelongsToActiveTurn]);
+  const displayedSample = sampleBelongsToActiveTurn
+    ? lastCompletedSampleRef.current
+    : sample;
+  const lastInputTokens = displayedSample?.tokenUsage.last.inputTokens;
+  const modelContextWindow = displayedSample?.tokenUsage.modelContextWindow;
   const available =
-    sample !== undefined &&
-    sample.freshness !== "stale" &&
+    displayedSample !== undefined &&
+    displayedSample.freshness !== "stale" &&
     typeof lastInputTokens === "number" &&
     Number.isFinite(lastInputTokens) &&
     lastInputTokens >= 0 &&
@@ -143,13 +159,13 @@ function TokenUsageMeter({
   const visualPercent =
     ratio === undefined ? 0 : Math.min(100, Math.max(0, ratio * 100));
   const historicalTitle =
-    sample?.freshness === "stale"
+    displayedSample?.freshness === "stale"
       ? "Last stale sample: " +
-        formatTokenCount(sample.tokenUsage.last.inputTokens) +
+        formatTokenCount(displayedSample.tokenUsage.last.inputTokens) +
         " / " +
-        (sample.tokenUsage.modelContextWindow === null
+        (displayedSample.tokenUsage.modelContextWindow === null
           ? "unknown"
-          : formatTokenCount(sample.tokenUsage.modelContextWindow)) +
+          : formatTokenCount(displayedSample.tokenUsage.modelContextWindow)) +
         " tokens"
       : undefined;
   return (
@@ -190,6 +206,7 @@ function TokenUsageMeter({
 
 function ConversationComposer({
   conversation,
+  activeTurnId,
   draftState,
   onDraftChange,
   onClearDraftIfCurrent,
@@ -202,6 +219,7 @@ function ConversationComposer({
   onAcceptedSend,
 }: {
   conversation: Conversation;
+  activeTurnId?: string;
   draftState?: ContentPaneProps["draftState"];
   onDraftChange?: ContentPaneProps["onDraftChange"];
   onClearDraftIfCurrent?: ContentPaneProps["onClearDraftIfCurrent"];
@@ -461,7 +479,10 @@ function ConversationComposer({
         await sendDraftSubmission(submission);
       }}
     >
-      <TokenUsageMeter sample={conversation.latestTokenUsage} />
+      <TokenUsageMeter
+        sample={conversation.latestTokenUsage}
+        activeTurnId={activeTurnId}
+      />
       <textarea
         ref={textareaRef}
         id="message-draft"
@@ -1116,6 +1137,7 @@ export function ConversationPane({
         <ConversationComposer
           key={"composer-" + conversation.id}
           conversation={conversation}
+          activeTurnId={activeTurnId}
           draftState={draftState}
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}

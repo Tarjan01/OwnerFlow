@@ -10,6 +10,7 @@ import ReactMarkdown, {
   type Components,
   type ExtraProps,
 } from "react-markdown";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkGfm from "remark-gfm";
 import { imageReferencePath } from "../projectImageReference";
 import {
@@ -225,7 +226,7 @@ export function MarkdownContent({
   return (
     <div className="markdown-content">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkCjkFriendly]}
         rehypePlugins={trackSourceLines ? [addSourceLines] : undefined}
         components={components}
         urlTransform={(url, key, node) => {

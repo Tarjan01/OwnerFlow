@@ -11,6 +11,7 @@ import { describe, expect, onTestFinished, test, vi } from "vitest";
 import type {
   Agent,
   Conversation,
+  ConversationTokenUsageSample,
   Message,
   Project,
   TemporarySession,
@@ -238,6 +239,149 @@ describe("ConversationPane Working duration", () => {
 });
 
 describe("ConversationPane token usage meter", () => {
+  test("hides an in-progress sample when no completed sample is available", () => {
+    const sample: ConversationTokenUsageSample = {
+      threadId: "thread",
+      turnId: "turn-1",
+      tokenUsage: {
+        total: {
+          totalTokens: 92,
+          inputTokens: 90,
+          cachedInputTokens: 1,
+          cacheWriteInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+        },
+        last: {
+          totalTokens: 92,
+          inputTokens: 90,
+          cachedInputTokens: 1,
+          cacheWriteInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+        },
+        modelContextWindow: 100,
+      },
+      receiptTime: "2026-01-01T00:00:00.000Z",
+      freshness: "fresh",
+    };
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-conversation",
+      kind: "owner",
+      origin: "live",
+      latestTokenUsage: sample,
+    };
+    const agent: Agent = {
+      id: "owner-1",
+      kind: "owner",
+      name: "Owner One",
+      prompt: "Owner prompt",
+      status: "Running",
+      origin: "live",
+      conversationId: conversation.id,
+      activeTurnId: sample.turnId,
+    };
+    const view = renderPane(
+      conversation,
+      liveOwnerPaneOverrides(conversation, agent),
+    );
+
+    expect(screen.getByText("Unknown")).toBeInTheDocument();
+
+    view.rerender(
+      paneElement(
+        conversation,
+        liveOwnerPaneOverrides(conversation, {
+          ...agent,
+          status: "Idle",
+          activeTurnId: undefined,
+        }),
+      ),
+    );
+    expect(screen.getByText("90 / 100 tokens (90%)")).toBeInTheDocument();
+  });
+
+  test("keeps the completed-turn estimate while an active turn reports samples", () => {
+    const sample = (
+      turnId: string,
+      inputTokens: number,
+    ): ConversationTokenUsageSample => ({
+      threadId: "thread",
+      turnId,
+      tokenUsage: {
+        total: {
+          totalTokens: inputTokens + 2,
+          inputTokens,
+          cachedInputTokens: 1,
+          cacheWriteInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+        },
+        last: {
+          totalTokens: inputTokens + 2,
+          inputTokens,
+          cachedInputTokens: 1,
+          cacheWriteInputTokens: 0,
+          outputTokens: 2,
+          reasoningOutputTokens: 0,
+        },
+        modelContextWindow: 100,
+      },
+      receiptTime: "2026-01-01T00:00:00.000Z",
+      freshness: "fresh",
+    });
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-conversation",
+      kind: "owner",
+      origin: "live",
+      latestTokenUsage: sample("turn-1", 90),
+    };
+    const idleAgent: Agent = {
+      id: "owner-1",
+      kind: "owner",
+      name: "Owner One",
+      prompt: "Owner prompt",
+      status: "Idle",
+      origin: "live",
+      conversationId: conversation.id,
+    };
+    const view = renderPane(
+      conversation,
+      liveOwnerPaneOverrides(conversation, idleAgent),
+    );
+
+    expect(screen.getByText("90 / 100 tokens (90%)")).toBeInTheDocument();
+
+    const activeConversation = {
+      ...conversation,
+      latestTokenUsage: sample("turn-2", 180),
+    };
+    view.rerender(
+      paneElement(
+        activeConversation,
+        liveOwnerPaneOverrides(activeConversation, {
+          ...idleAgent,
+          status: "Running",
+          activeTurnId: "turn-2",
+        }),
+      ),
+    );
+    expect(screen.getByText("90 / 100 tokens (90%)")).toBeInTheDocument();
+    expect(
+      screen.queryByText("180 / 100 tokens (180%)"),
+    ).not.toBeInTheDocument();
+
+    view.rerender(
+      paneElement(
+        activeConversation,
+        liveOwnerPaneOverrides(activeConversation, idleAgent),
+      ),
+    );
+    expect(screen.getByText("180 / 100 tokens (180%)")).toBeInTheDocument();
+  });
+
   test("shows the last reported input estimate and clamps only the bar", () => {
     const conversation: Conversation = {
       ...buildSession().conversation,
