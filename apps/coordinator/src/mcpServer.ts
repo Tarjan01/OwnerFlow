@@ -156,7 +156,19 @@ function validateArguments(
     }
   }
   for (const [key, property] of Object.entries(schema.properties)) {
-    if (args[key] !== undefined && typeof args[key] !== property.type) {
+    if (args[key] !== undefined && property.type === "array") {
+      if (!Array.isArray(args[key])) {
+        throw new Error(name + " argument " + key + " must be an array");
+      }
+      if (
+        property.items?.type === "string" &&
+        args[key].some((item: unknown) => typeof item !== "string")
+      ) {
+        throw new Error(
+          name + " argument " + key + " must be an array of strings",
+        );
+      }
+    } else if (args[key] !== undefined && typeof args[key] !== property.type) {
       throw new Error(
         name + " argument " + key + " must be a " + property.type,
       );
@@ -338,15 +350,19 @@ export class McpServerSession {
               name === "worker_preset_list" ||
               name === "worker_preset_read" ||
               name === "artifact_list" ||
-              name === "artifact_read",
+              name === "artifact_read" ||
+              name === "todo_list" ||
+              name === "todo_read",
             destructiveHint:
               name === "memory_delete" ||
               name === "worker_interrupt" ||
-              name === "worker_close",
+              name === "worker_close" ||
+              name === "todo_delete",
             idempotentHint:
               name !== "memory_create" &&
               name !== "create_worker" &&
               name !== "worker_read" &&
+              name !== "todo_create" &&
               name !== "worker_notify_owner",
           },
         })),
@@ -428,6 +444,14 @@ export class McpServerSession {
         : {}),
       ...(typeof args.reference === "string"
         ? { reference: args.reference }
+        : {}),
+      ...(typeof args.id === "number" ? { id: args.id } : {}),
+      ...(typeof args.title === "string" ? { title: args.title } : {}),
+      ...(typeof args.status === "string" ? { status: args.status } : {}),
+      ...(Array.isArray(args.workers) ? { workers: args.workers } : {}),
+      ...(Array.isArray(args.docs) ? { docs: args.docs } : {}),
+      ...(typeof args.includeCompleted === "boolean"
+        ? { includeCompleted: args.includeCompleted }
         : {}),
       ...(typeof args.archived === "boolean"
         ? { archived: args.archived }

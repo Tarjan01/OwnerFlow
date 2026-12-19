@@ -33,6 +33,11 @@ export const OWNER_TOOL_NAMES = [
   "worker_preset_read",
   "artifact_list",
   "artifact_read",
+  "todo_create",
+  "todo_list",
+  "todo_read",
+  "todo_update",
+  "todo_delete",
 ] as const;
 
 export type OwnerToolName = (typeof OWNER_TOOL_NAMES)[number];
@@ -75,7 +80,7 @@ export const OWNER_PRESET_CATALOG = [
 export type OwnerPresetId = (typeof OWNER_PRESET_CATALOG)[number]["id"];
 
 export interface MemoryToolStringProperty {
-  type: "string" | "boolean" | "number";
+  type: "string" | "boolean" | "number" | "array";
   title?: string;
   description?: string;
   enum?: Array<string>;
@@ -84,6 +89,7 @@ export interface MemoryToolStringProperty {
   maximum?: number;
   minimum?: number;
   multipleOf?: number;
+  items?: { type: "string" };
 }
 
 export interface MemoryToolInputSchema {
@@ -111,6 +117,10 @@ const numberProperty = (
 
 const positiveIntegerProperty = (): MemoryToolStringProperty =>
   numberProperty({ minimum: 1, multipleOf: 1 });
+const stringArrayProperty = (): MemoryToolStringProperty => ({
+  type: "array",
+  items: { type: "string" },
+});
 
 export const WORKER_PRESET_INHERIT_OWNER = "inherit-owner" as const;
 
@@ -312,6 +322,57 @@ export const OWNER_TOOL_SCHEMAS: Record<OwnerToolName, McpToolInputSchema> = {
       reference: stringProperty(),
     },
     required: ["reference"],
+    additionalProperties: false,
+  },
+  todo_create: {
+    type: "object",
+    properties: {
+      title: stringProperty(),
+      workers: stringArrayProperty(),
+      docs: stringArrayProperty(),
+    },
+    required: ["title"],
+    additionalProperties: false,
+  },
+  todo_list: {
+    type: "object",
+    properties: {
+      includeCompleted: {
+        ...booleanProperty(),
+        default: false,
+      },
+    },
+    additionalProperties: false,
+  },
+  todo_read: {
+    type: "object",
+    properties: {
+      id: positiveIntegerProperty(),
+    },
+    required: ["id"],
+    additionalProperties: false,
+  },
+  todo_update: {
+    type: "object",
+    properties: {
+      id: positiveIntegerProperty(),
+      title: stringProperty(),
+      status: {
+        type: "string",
+        enum: ["pending", "in_progress", "completed"],
+      },
+      workers: stringArrayProperty(),
+      docs: stringArrayProperty(),
+    },
+    required: ["id"],
+    additionalProperties: false,
+  },
+  todo_delete: {
+    type: "object",
+    properties: {
+      id: positiveIntegerProperty(),
+    },
+    required: ["id"],
     additionalProperties: false,
   },
 };

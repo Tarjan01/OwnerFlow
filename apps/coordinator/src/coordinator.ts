@@ -147,6 +147,7 @@ import {
   writePersistedState,
 } from "./storage/persistence";
 import { TemporaryDocumentStore } from "./storage/temporaryDocuments";
+import { OwnerTodoStore } from "./todo/store";
 import { getPromptCatalog, writePrompt } from "./promptCatalog";
 import { resolveTemporarySessionPrompt } from "./promptRegistry";
 import { WorkerPresetCatalog } from "./worker/presetCatalog";
@@ -628,6 +629,7 @@ export class Coordinator {
   private readonly workerPresetCatalog: WorkerPresetCatalog;
   private readonly artifactService: ArtifactService;
   private readonly temporaryDocumentStore: TemporaryDocumentStore;
+  private readonly ownerTodoStore: OwnerTodoStore;
   private readonly settingsService: SettingsService;
   private readonly approvalRulesCatalog: ApprovalRulesCatalog;
   private automaticCommandApproval: RuntimeAutomaticCommandApproval = {
@@ -761,6 +763,7 @@ export class Coordinator {
       options.persistedStateWriter ?? writePersistedState;
     this.workerPresetCatalog = new WorkerPresetCatalog(this.now);
     this.temporaryDocumentStore = new TemporaryDocumentStore();
+    this.ownerTodoStore = new OwnerTodoStore(this.temporaryDocumentStore);
     this.workerTerminalAttention = new WorkerTerminalAttention({
       getProject: (projectId) =>
         findProjectById(this.state.projects, projectId),
@@ -1690,6 +1693,9 @@ export class Coordinator {
           withSourceMutation(projectId, () =>
             this.projectGitMemoryController.commitMemory(projectId),
           ),
+      },
+      todo: {
+        execute: (input) => this.ownerTodoStore.execute(input),
       },
       createWorker: (projectId, ownerId, request, context) =>
         this.createWorker(projectId, ownerId, request, context),

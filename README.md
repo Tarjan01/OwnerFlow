@@ -165,7 +165,7 @@ shared or persistent logs without reviewing the resulting data.
 - Coordinator uses the matching terminal turn event to record the Worker report
   and Artifact references. A healthy App Server transport with no such event
   leaves the Worker visibly `Running`.
-- Ordinary live Owner threads receive a Coordinator-owned `ownerflow_memory`
+- Ordinary live Owner threads receive a Coordinator-owned `owner`
   MCP server with `memory_list`, `memory_read`, `memory_create`,
   `memory_update`, and `memory_delete`. Reads include source `AGENTS.md` and
   `FlowMemory/`; mutations are confined to source `FlowMemory/`, use exact

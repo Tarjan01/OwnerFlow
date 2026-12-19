@@ -49,6 +49,12 @@ import { fileChangePath } from "../app-server/protocol";
 import { findConversation, isProjectOpen } from "../project/state";
 import { workerReportExtras, workerTurnMessageId } from "../worker/terminal";
 import { summarizeWorker, workerTurnItemsViewError } from "../worker/state";
+import {
+  OWNER_TODO_OPERATIONS,
+  type OwnerTodoExecutionRequest,
+  type OwnerTodoOperation,
+  type OwnerTodoOperationResult,
+} from "../todo/store";
 import type {
   WorkerInterruptContext,
   WorkerSendContext,
@@ -72,6 +78,10 @@ function memoryOperationPathForLog(path?: string): string | undefined {
     return undefined;
   }
   return path;
+}
+
+function isOwnerTodoOperation(value: unknown): value is OwnerTodoOperation {
+  return (OWNER_TODO_OPERATIONS as readonly unknown[]).includes(value);
 }
 
 export interface McpBinding {
@@ -138,6 +148,11 @@ export interface McpBridgeControllerHost {
       expectedMarkdown: unknown,
     ): Promise<MemoryOperationResult>;
     commit(projectId: string): Promise<MemoryOperationResult>;
+  };
+  todo: {
+    execute(
+      input: OwnerTodoExecutionRequest,
+    ): Promise<OwnerTodoOperationResult>;
   };
 
   createWorker(
@@ -713,6 +728,14 @@ export class McpBridgeController {
     ) {
       throw new McpUnauthorizedError();
     }
+    if (
+      isOwnerTodoOperation(operation) &&
+      (binding.kind !== "owner" ||
+        agent.kind !== "owner" ||
+        agent.id !== binding.ownerId)
+    ) {
+      throw new McpUnauthorizedError();
+    }
     this.host.assertProjectLifecycleAllowsMcp(project.id, agent.activeTurnId);
     const projectOperation =
       operation === "worker_close"
@@ -734,6 +757,16 @@ export class McpBridgeController {
           project,
           body,
         );
+      }
+      if (isOwnerTodoOperation(operation)) {
+        return await this.host.todo.execute({
+          operation,
+          projectId: project.id,
+          ownerId: binding.ownerId,
+          repoRoot: project.repoPath,
+          worktreePath: agent.worktreePath!,
+          body,
+        });
       }
 
       const result = await this.runMemoryOperation(project.id, operation, body);

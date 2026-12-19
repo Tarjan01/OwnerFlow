@@ -68,6 +68,99 @@ test("routes memory_commit without arguments or delete elicitation", async () =>
   ).toBe(false);
 });
 
+test("registers Owner To-do tools and returns compact mutation results", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "owner-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push(request);
+      return response({
+        status: "succeeded",
+        operation: "todo_create",
+        id: 7,
+      });
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  );
+  const tools =
+    (
+      writes[0]?.result as
+        { tools?: Array<Record<string, unknown>> } | undefined
+    )?.tools ?? [];
+  expect(tools.map((tool) => tool.name)).toEqual(
+    expect.arrayContaining([
+      "todo_create",
+      "todo_list",
+      "todo_read",
+      "todo_update",
+      "todo_delete",
+    ]),
+  );
+  const createTool = tools.find((tool) => tool.name === "todo_create");
+  expect(createTool?.inputSchema).toMatchObject({
+    properties: {
+      title: { type: "string" },
+      workers: { type: "array", items: { type: "string" } },
+      docs: { type: "array", items: { type: "string" } },
+    },
+    required: ["title"],
+  });
+  expect(createTool?.annotations).toMatchObject({
+    readOnlyHint: false,
+    idempotentHint: false,
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "todo_create",
+        arguments: {
+          title: "Review",
+          workers: ["Review Worker"],
+          docs: ["owner://review.md"],
+        },
+      },
+    }),
+  );
+
+  expect(requests).toEqual([
+    {
+      operation: "todo_create",
+      stage: "execute",
+      title: "Review",
+      workers: ["Review Worker"],
+      docs: ["owner://review.md"],
+    },
+  ]);
+  expect(writes.at(-1)).toMatchObject({
+    id: 2,
+    result: {
+      content: [
+        {
+          type: "text",
+          text: '{"status":"succeeded","operation":"todo_create","id":7}',
+        },
+      ],
+      structuredContent: {
+        status: "succeeded",
+        operation: "todo_create",
+        id: 7,
+      },
+      isError: false,
+    },
+  });
+});
+
 test("publishes and forwards bounded memory_read ranges", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const writes: Array<Record<string, unknown>> = [];
@@ -281,7 +374,7 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
     id: 1,
     result: {
       capabilities: { tools: {} },
-      serverInfo: { name: "ownerflow_memory" },
+      serverInfo: { name: "owner" },
     },
   });
   expect(
@@ -708,8 +801,15 @@ test("filters Owner-only tools from a Worker MCP session", async () => {
       "memory_update",
       "memory_delete",
       "memory_commit",
+      "todo_create",
+      "todo_list",
+      "todo_read",
+      "todo_update",
+      "todo_delete",
     ]),
   );
+  expect(workerTools).not.toContain("todo_create");
+  expect(workerTools).not.toContain("todo_list");
   expect(ownerTools).not.toContain("worker_notify_owner");
   expect(workerTools).not.toContain("sync_owner_to_source");
   expect(workerTools).not.toContain("memory_commit");

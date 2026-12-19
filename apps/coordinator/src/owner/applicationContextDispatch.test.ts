@@ -500,9 +500,7 @@ function bindWorkerRead(setup: Awaited<ReturnType<typeof harness>>) {
     agentId: "owner-a",
     kind: "owner",
   });
-  const server = getRecord(
-    getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
-  );
+  const server = getRecord(getRecord(lease?.config.mcp_servers)?.owner);
   const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
   if (!lease || !token) throw new Error("Missing Owner MCP binding");
   lease.handle.register("thread-owner-a");

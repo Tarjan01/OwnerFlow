@@ -262,7 +262,7 @@ describe("app-server protocol timeline normalization", () => {
       {
         id: "mcp-request",
         type: "mcpToolCall",
-        server: "ownerflow_memory",
+        server: "owner",
         tool: "memory_update",
         arguments: {
           path: "FlowMemory/decision.md",
@@ -282,7 +282,7 @@ describe("app-server protocol timeline normalization", () => {
       id: "mcp-request",
       kind: "activity",
       activityType: "mcpTool",
-      body: "ownerflow_memory/memory_update - FlowMemory/decision.md",
+      body: "owner/memory_update - FlowMemory/decision.md",
       status: "queued",
     });
     expect(item?.kind === "activity" ? item.detail : undefined).toContain(
@@ -304,7 +304,7 @@ describe("app-server protocol timeline normalization", () => {
       {
         id: "mcp-result",
         type: "mcpToolCall",
-        server: "ownerflow_memory",
+        server: "owner",
         tool: "memory_update",
         arguments: { path: "FlowMemory/decision.md" },
         result: {

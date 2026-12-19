@@ -9742,7 +9742,7 @@ describe("OwnerFlow live shell", () => {
       id: "memory-mcp-1",
       activityType: "mcpTool",
       title: "MCP tool",
-      body: "ownerflow_memory/memory_update - FlowMemory/decision.md",
+      body: "owner/memory_update - FlowMemory/decision.md",
       status: "conflict",
       detail: JSON.stringify(
         {
@@ -9797,7 +9797,7 @@ describe("OwnerFlow live shell", () => {
       id,
       activityType: "mcpTool",
       title: "MCP tool",
-      body: "ownerflow_memory/memory_update - FlowMemory/decision.md",
+      body: "owner/memory_update - FlowMemory/decision.md",
       status,
       detail: JSON.stringify({ status }, null, 2),
     }));
@@ -9822,7 +9822,7 @@ describe("OwnerFlow live shell", () => {
     const action = createMcpFormAction({
       id: "memory-delete-approval",
       title: "Project Memory approval",
-      serverName: "ownerflow_memory",
+      serverName: "owner",
       message:
         "Approve deleting only source-root FlowMemory/decision.md. No other file will be deleted.",
       requestedSchema: {

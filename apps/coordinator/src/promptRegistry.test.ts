@@ -21,6 +21,9 @@ describe("prompt registry", () => {
     expect(rendered).toContain("Enable the Codebase Explorer Worker");
     expect(rendered).toContain("launch the Implementation Worker");
     expect(rendered).toContain("Review Worker");
+    expect(rendered).toContain(
+      "Close the Worker after the task is accepted, its Artifacts have been inspected, there are no pending messages, and no further follow-up is needed.",
+    );
     expect(rendered).toContain("worker_preset_read");
     expect(rendered).toContain("worker_preset_list");
     expect(rendered).toContain("Worker completion and task wrap-up");
@@ -148,6 +151,67 @@ describe("prompt registry", () => {
     );
     expect(descriptions.memory_commit.replace(/\s+/g, " ")).toContain(
       "does not push",
+    );
+  });
+
+  test("uses the confirmed Owner To-do MCP descriptions", () => {
+    expect(readMcpToolDescriptions()).toMatchObject({
+      todo_create:
+        "Create one To-do item for you. Use a concise title with no more than 20 English words or 30 Chinese words. Returns its ID.",
+      todo_list:
+        "List unfinished To-do items. Set includeCompleted to include completed items.",
+      todo_read:
+        "Read one To-do item by ID, including Workers and document references.",
+      todo_update:
+        "Update specified fields by ID. Unspecified fields remain unchanged. workers and docs replace their full lists. Use [] to clear either list. Returns the ID.",
+      todo_delete:
+        "Delete one To-do item by ID. Linked documents remain intact. Returns the ID.",
+    });
+  });
+
+  test("registers Persistent To-do guidance and Owner/Worker document references", () => {
+    const owner = renderOwnerDeveloperInstruction({
+      ownerName: "Backend Owner",
+      resolvedProfilePrompt:
+        "Keep the implementation within the confirmed scope.",
+    });
+    const worker = renderWorkerDeveloperInstruction({
+      ownerName: "Backend Owner",
+      ownerProfile: "Keep the implementation within the confirmed scope.",
+      baseCommit: "abc1234",
+      workspaceAccess: "workspace-write",
+      stagingPath: "/tmp/ownerflow/staging/worker-1",
+      temporaryDocumentsPath: "/tmp/ownerflow/temporary/worker-1",
+      researchRepositoriesPath: "/tmp/ownerflow/cloned_repositories",
+      profilePrompt: "Implement the assigned task.",
+    });
+
+    expect(owner).toContain(
+      [
+        "### Persistent To-do",
+        "",
+        "Each Owner has a persistent To-do list shared with the user.",
+        "",
+        "At the start of every new user task, call `todo_list` once before planning. If the runtime explicitly reports context restoration or compaction, call `todo_list` once before continuing. Review unfinished items and follow the user's latest instructions.",
+        "",
+        "Create To-do items for confirmed work requiring continued tracking, including delegated work, multi-step tasks, and work spanning multiple turns. Reuse existing items when applicable.",
+        "",
+        "Use `pending` for accepted work, `in_progress` for active work, and `completed` once acceptance criteria are verified. Keep assigned Workers and document references up to date.",
+        "",
+        "You can link any number of documents to one To-do item.",
+        "",
+        "Keep titles concise. Store detailed background, plans, and acceptance criteria in linked documents. When confirmed decisions need durable detail, create a concise document under `owner://todo/` and link it to the item.",
+      ].join("\n"),
+    );
+    expect(owner).toContain(
+      "To-do document references use `./` for the original repository, `@<shortId>/` for a worktree, and `owner://` for the current Owner's private document directory.",
+    );
+    expect(worker).toContain(
+      "Use `./` for the original repository, `@<shortId>/` for a worktree, and `owner://` for the current Owner's private document directory.",
+    );
+    expect(worker).toContain("`owner://` is private to the current Owner.");
+    expect(worker).toContain(
+      "Put files that need to be shared in a shared root.",
     );
   });
 

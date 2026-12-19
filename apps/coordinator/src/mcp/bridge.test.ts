@@ -11,6 +11,7 @@ import {
   McpUnauthorizedError,
   type McpBridgeControllerHost,
 } from "./bridge";
+import type { OwnerTodoOperationResult } from "../todo/store";
 import { MCP_SERVER_NAME, McpServerSession } from "../mcpServer";
 import { getRecord, getString } from "../support/json";
 import {
@@ -104,6 +105,11 @@ function createHost(project?: Project): McpBridgeControllerHost {
       delete: unused,
       commit: unused,
     },
+    todo: {
+      execute: vi.fn(async (): Promise<OwnerTodoOperationResult> => {
+        throw new Error("Unexpected Host call");
+      }),
+    },
     createWorker: unused,
     getWorkerPreset: async () => undefined,
     listWorkerPresets: async () => [],
@@ -138,7 +144,7 @@ function registerOwnerToken(
     kind: "owner",
   });
   const server = getRecord(
-    getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
+    getRecord(lease?.config.mcp_servers)?.[MCP_SERVER_NAME],
   );
   const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
   if (!lease || !token) {
@@ -170,6 +176,61 @@ function registerWorkerToken(
 }
 
 describe("McpBridgeController", () => {
+  test("routes To-do tools through the authenticated Owner service", async () => {
+    const project = createWorkerProject();
+    const owner = project.agents.find((agent) => agent.kind === "owner");
+    if (!owner) {
+      throw new Error("Owner fixture is missing");
+    }
+    owner.worktreePath = "/worktrees/owner-a";
+    const host = createHost(project);
+    vi.mocked(host.todo.execute).mockResolvedValue({
+      status: "succeeded",
+      operation: "todo_create",
+      id: 7,
+    });
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const ownerToken = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "todo_create",
+        stage: "execute",
+        title: "Review document",
+        workers: ["Historical Worker"],
+        docs: ["owner://review.md"],
+      }),
+    ).resolves.toStrictEqual({
+      status: "succeeded",
+      operation: "todo_create",
+      id: 7,
+    });
+    expect(host.todo.execute).toHaveBeenCalledWith({
+      operation: "todo_create",
+      projectId: project.id,
+      ownerId: owner.id,
+      repoRoot: project.repoPath,
+      worktreePath: "/worktrees/owner-a",
+      body: {
+        operation: "todo_create",
+        stage: "execute",
+        title: "Review document",
+        workers: ["Historical Worker"],
+        docs: ["owner://review.md"],
+      },
+    });
+
+    const workerToken = registerWorkerToken(controller);
+    await expect(
+      controller.handleBridgeRequest(workerToken, {
+        operation: "todo_list",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+  });
+
   test("enables Code Mode MCP result deduplication only for Owner leases", () => {
     const controller = new McpBridgeController(
       createHost(createWorkerProject()),
@@ -431,7 +492,7 @@ describe("McpBridgeController", () => {
       kind: "owner",
     });
     const server = getRecord(
-      getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
+      getRecord(lease?.config.mcp_servers)?.[MCP_SERVER_NAME],
     );
     const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
     if (!lease || !token) {
@@ -1972,7 +2033,7 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
         kind: "owner",
       });
       const server = getRecord(
-        getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
+        getRecord(lease?.config.mcp_servers)?.[MCP_SERVER_NAME],
       );
       const ownerToken = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
       if (!lease || !ownerToken) {
@@ -2032,7 +2093,7 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
     });
     expect(lease).toBeDefined();
     const server = getRecord(
-      getRecord(lease?.config.mcp_servers)?.ownerflow_memory,
+      getRecord(lease?.config.mcp_servers)?.[MCP_SERVER_NAME],
     );
     const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
     expect(token).toBeTruthy();
@@ -2094,7 +2155,7 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
       throw new Error("Worker binding lease was not created");
     }
     const server = getRecord(
-      getRecord(lease.config.mcp_servers)?.ownerflow_memory,
+      getRecord(lease.config.mcp_servers)?.[MCP_SERVER_NAME],
     );
     const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
     if (!token) {
@@ -2130,7 +2191,7 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
       throw new Error("Owner binding lease was not created");
     }
     const ownerServer = getRecord(
-      getRecord(ownerLease.config.mcp_servers)?.ownerflow_memory,
+      getRecord(ownerLease.config.mcp_servers)?.[MCP_SERVER_NAME],
     );
     const ownerToken = getString(
       getRecord(ownerServer?.env)?.OWNERFLOW_MCP_TOKEN,
@@ -2164,7 +2225,7 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
       throw new Error("Worker binding lease was not created");
     }
     const server = getRecord(
-      getRecord(lease.config.mcp_servers)?.ownerflow_memory,
+      getRecord(lease.config.mcp_servers)?.[MCP_SERVER_NAME],
     );
     const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
     if (!token) {
@@ -2211,7 +2272,7 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
       throw new Error("Worker binding lease was not created");
     }
     const server = getRecord(
-      getRecord(lease.config.mcp_servers)?.ownerflow_memory,
+      getRecord(lease.config.mcp_servers)?.[MCP_SERVER_NAME],
     );
     const token = getString(getRecord(server?.env)?.OWNERFLOW_MCP_TOKEN);
     if (!token) {

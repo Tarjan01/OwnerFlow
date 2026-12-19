@@ -1,1 +1,1 @@
-export const MCP_SERVER_NAME = "ownerflow_memory";
+export const MCP_SERVER_NAME = "owner";

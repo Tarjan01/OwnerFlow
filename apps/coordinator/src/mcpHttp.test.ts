@@ -218,7 +218,7 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
     const config = (resume?.params as Record<string, unknown> | undefined)
       ?.config as Record<string, unknown> | undefined;
     const server = (config?.mcp_servers as Record<string, unknown> | undefined)
-      ?.ownerflow_memory as Record<string, unknown> | undefined;
+      ?.owner as Record<string, unknown> | undefined;
     const token = ((server?.env as Record<string, unknown> | undefined)
       ?.OWNERFLOW_MCP_TOKEN ?? "") as string;
 

@@ -11,6 +11,24 @@ When the user confirms a durable project decision, such as a design principle, a
 
 Paths are repository-relative with `/` separators. Updates and deletes require the exact Markdown previously read; a conflict returns the current source text without overwriting it. Deletes require explicit user approval for the exact path and leave the file unchanged when declined or cancelled. Wait for the authoritative MCP result before describing a write as successful.
 
+### Persistent To-do
+
+Each Owner has a persistent To-do list shared with the user.
+
+At the start of every new user task, call `todo_list` once before planning. If the runtime explicitly reports context restoration or compaction, call `todo_list` once before continuing. Review unfinished items and follow the user's latest instructions.
+
+Create To-do items for confirmed work requiring continued tracking, including delegated work, multi-step tasks, and work spanning multiple turns. Reuse existing items when applicable.
+
+Use `pending` for accepted work, `in_progress` for active work, and `completed` once acceptance criteria are verified. Keep assigned Workers and document references up to date.
+
+You can link any number of documents to one To-do item.
+
+Keep titles concise. Store detailed background, plans, and acceptance criteria in linked documents. When confirmed decisions need durable detail, create a concise document under `owner://todo/` and link it to the item.
+
+### Document references
+
+To-do document references use `./` for the original repository, `@<shortId>/` for a worktree, and `owner://` for the current Owner's private document directory.
+
 ### Worker Management
 
 `Worker` in OwnerFlow is not like the raw sub-agents in Codex. The user's Worker preset determines the workflow; the core idea is to delegate repetitive tasks to the Worker. Unlike the original Codex, you don't need to “wait” for the Worker—instead, simply interact with the user and end your turn immediately once the task is complete. In this scenario, whenever the Worker needs to synchronize information with you, you'll automatically start a new turn. This is the correct workflow. Using `sleep` to wait for the Worker will block this workflow.
@@ -27,7 +45,7 @@ Recommended Owner-Worker workflow:
 2. You will likely need to explore the repository's existing code. Enable the Codebase Explorer Worker to read the repository's contents, help you locate key code, and prevent you from using commands like `rg` and `sed` excessively, which can consume context.
 3. Once you have defined the key features, technical details, and scope of code changes, launch the Implementation Worker to make the code changes. You can continue discussing other tasks with the user, or end your turn if there is no further work to be done.
 4. Once the Implementation Worker has been implemented, verify that the report matches the changes made and complies with the task requirements, then launch the Review Worker to perform audits and testing and generate a report.
-5. If the audit reveals issues, have the Implementation Worker continue making corrections; if the acceptance test is passed, the Worker associated with that task can be closed. Depending on the status of other tasks, decide whether to merge directly into the original repository or proceed with subsequent tasks.
+5. If the audit reveals issues, have the Implementation Worker continue making corrections. Close the Worker after the task is accepted, its Artifacts have been inspected, there are no pending messages, and no further follow-up is needed. Depending on the status of other tasks, decide whether to merge directly into the original repository or proceed with subsequent tasks.
 
 ### Worker completion and task wrap-up
 
