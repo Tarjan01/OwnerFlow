@@ -103,6 +103,7 @@ export function ContentPane({
   onRequestTimelinePage,
   asyncChoiceStates,
   onChangeAsyncChoiceAnswer,
+  onDraftAsyncChoiceAnswer,
   onSubmitAsyncChoice,
   onRevertMessage,
   revertVerificationPending,
@@ -155,6 +156,7 @@ export function ContentPane({
           onRequestTimelinePage={onRequestTimelinePage}
           asyncChoiceStates={asyncChoiceStates}
           onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+          onDraftAsyncChoiceAnswer={onDraftAsyncChoiceAnswer}
           onSubmitAsyncChoice={onSubmitAsyncChoice}
           onRevertMessage={onRevertMessage}
           revertVerificationPending={revertVerificationPending}
@@ -207,6 +209,7 @@ export function ContentPane({
           onRequestTimelinePage={onRequestTimelinePage}
           asyncChoiceStates={asyncChoiceStates}
           onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+          onDraftAsyncChoiceAnswer={onDraftAsyncChoiceAnswer}
           onSubmitAsyncChoice={onSubmitAsyncChoice}
           onRevertMessage={onRevertMessage}
           revertVerificationPending={revertVerificationPending}

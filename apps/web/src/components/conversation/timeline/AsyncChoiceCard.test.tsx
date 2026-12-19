@@ -34,6 +34,8 @@ describe("AsyncChoiceCard", () => {
   test("supports freeform input and exposes Queue and Steer for an active turn", async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn(async () => {});
+    const onAnswerChange = vi.fn();
+    const onAnswerDraftChange = vi.fn();
     function Question() {
       const [answer, setAnswer] = useState("");
       return (
@@ -45,7 +47,11 @@ describe("AsyncChoiceCard", () => {
           }}
           showWorkingIndicator
           answer={answer}
-          onAnswerChange={setAnswer}
+          onAnswerChange={(nextAnswer) => {
+            onAnswerChange(nextAnswer);
+            setAnswer(nextAnswer);
+          }}
+          onAnswerDraftChange={onAnswerDraftChange}
           onSubmit={onSubmit}
         />
       );
@@ -55,7 +61,11 @@ describe("AsyncChoiceCard", () => {
     await user.click(screen.getByRole("radio", { name: "Write an answer" }));
     const answer = screen.getByRole("textbox", { name: "Answer: Add detail" });
     await user.type(answer, "More context");
+    expect(answer).toHaveValue("More context");
+    expect(onAnswerDraftChange).toHaveBeenLastCalledWith("More context");
+    expect(onAnswerChange).not.toHaveBeenCalled();
     await user.click(screen.getByRole("radio", { name: "Default" }));
+    expect(onAnswerChange).toHaveBeenCalledWith("More context");
     await user.click(screen.getByRole("radio", { name: "Write an answer" }));
     expect(
       screen.getByRole("textbox", { name: "Answer: Add detail" }),

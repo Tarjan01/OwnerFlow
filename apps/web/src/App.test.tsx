@@ -1586,6 +1586,53 @@ describe("OwnerFlow live shell", () => {
     expect(messageCardRenderCount.count).toBe(initialMessageCardRenders);
   });
 
+  test("typing in an async choice on a full page does not rerender message cards", async () => {
+    const activeTurnId = "async-choice-render-isolation-turn";
+    const history: Message[] = Array.from({ length: 256 }, (_, index) => ({
+      ...createOwnerMessage("Long history " + index),
+      id: "long-history-" + index,
+    }));
+    history[255] = {
+      ...history[255]!,
+      turnId: activeTurnId,
+      asyncQuestions: [
+        {
+          id: "async-choice-render-isolation-question",
+          title: "What should be checked?",
+          options: null,
+        },
+      ],
+    };
+    const conversation = createOwnerConversation({ timelineItems: history });
+    const owner = createOwnerAgent({ status: "Running", activeTurnId });
+    const project = createLiveProjectWithOwner({ conversation, owner });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: history,
+    });
+    const user = userEvent.setup();
+
+    render(<App />);
+    const question = await screen.findByRole("article", {
+      name: "What should be checked?",
+    });
+    await waitFor(() =>
+      expect(messageCardRenderCount.count).toBeGreaterThanOrEqual(256),
+    );
+    const initialMessageCardRenders = messageCardRenderCount.count;
+    await user.type(
+      within(question).getByRole("textbox", {
+        name: "Answer: What should be checked?",
+      }),
+      "Inspect the latest value",
+    );
+
+    expect(messageCardRenderCount.count).toBe(initialMessageCardRenders);
+  });
+
   test("refreshes the latest page and preserves relative scroll when away from the bottom", async () => {
     const history = Array.from({ length: 256 }, (_, index) => ({
       ...createOwnerMessage("Latest history " + index),
@@ -2842,15 +2889,14 @@ describe("OwnerFlow live shell", () => {
       name: "What should the Owner inspect?",
     });
     await user.type(
-      within(question).getByRole("textbox", {
-        name: "Answer: What should the Owner inspect?",
-      }),
-      "Inspect the request handler",
-    );
-    await user.type(
       screen.getByRole("textbox", { name: "Message" }),
       "Keep this existing draft",
     );
+    const answerInput = within(question).getByRole("textbox", {
+      name: "Answer: What should the Owner inspect?",
+    });
+    await user.type(answerInput, "Inspect the request handler");
+    expect(answerInput).toHaveFocus();
 
     await emitEvent({
       revision: 2,

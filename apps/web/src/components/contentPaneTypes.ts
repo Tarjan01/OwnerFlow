@@ -68,6 +68,7 @@ export interface ContentPaneProps {
   ) => void;
   asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
   onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
+  onDraftAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
   onSubmitAsyncChoice?: (
     question: AsyncChoiceQuestion,
     answer: string,

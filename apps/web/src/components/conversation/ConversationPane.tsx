@@ -637,6 +637,7 @@ export function ConversationPane({
   onRequestTimelinePage,
   asyncChoiceStates,
   onChangeAsyncChoiceAnswer,
+  onDraftAsyncChoiceAnswer,
   onSubmitAsyncChoice,
   onRevertMessage,
   revertVerificationPending = false,
@@ -675,6 +676,7 @@ export function ConversationPane({
   onRequestTimelinePage?: ContentPaneProps["onRequestTimelinePage"];
   asyncChoiceStates?: ContentPaneProps["asyncChoiceStates"];
   onChangeAsyncChoiceAnswer?: ContentPaneProps["onChangeAsyncChoiceAnswer"];
+  onDraftAsyncChoiceAnswer?: ContentPaneProps["onDraftAsyncChoiceAnswer"];
   onSubmitAsyncChoice?: ContentPaneProps["onSubmitAsyncChoice"];
   onRevertMessage?: ContentPaneProps["onRevertMessage"];
   revertVerificationPending?: ContentPaneProps["revertVerificationPending"];
@@ -1099,6 +1101,7 @@ export function ConversationPane({
           activeTurnId={activeTurnId}
           asyncChoiceStates={asyncChoiceStates}
           onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+          onDraftAsyncChoiceAnswer={onDraftAsyncChoiceAnswer}
           onSubmitAsyncChoice={onSubmitAsyncChoice}
           onOpenImageReference={onOpenImageReference}
           onOpenDocumentReference={onOpenDocumentReference}

@@ -1194,6 +1194,9 @@ function App({ demoMode = false }: AppProps) {
   >({});
   const asyncChoiceStatesByScopeRef = useRef(asyncChoiceStatesByScope);
   asyncChoiceStatesByScopeRef.current = asyncChoiceStatesByScope;
+  const asyncChoiceAnswerDraftsByScopeRef = useRef<
+    Record<string, Record<string, string>>
+  >({});
   const [revertVerificationByScope, setRevertVerificationByScope] = useState<
     Record<string, number>
   >({});
@@ -2272,9 +2275,30 @@ function App({ demoMode = false }: AppProps) {
   const activeTimelinePage = activeTimelineKey
     ? timelinePagesByKey[activeTimelineKey]
     : undefined;
-  const activeAsyncChoiceStates = activeConversationScope
-    ? asyncChoiceStatesByScope[timelineScopeKey(activeConversationScope)]
+  const activeAsyncChoiceScopeKey = activeConversationScope
+    ? timelineScopeKey(activeConversationScope)
     : undefined;
+  const storedActiveAsyncChoiceStates = activeAsyncChoiceScopeKey
+    ? asyncChoiceStatesByScope[activeAsyncChoiceScopeKey]
+    : undefined;
+  const activeAsyncChoiceAnswerDrafts = activeAsyncChoiceScopeKey
+    ? asyncChoiceAnswerDraftsByScopeRef.current[activeAsyncChoiceScopeKey]
+    : undefined;
+  const activeAsyncChoiceStates = activeAsyncChoiceAnswerDrafts
+    ? Object.entries(activeAsyncChoiceAnswerDrafts).reduce<
+        Record<string, AsyncChoiceUiState>
+      >(
+        (states, [questionId, answer]) => ({
+          ...states,
+          [questionId]: {
+            ...states[questionId],
+            answer,
+            touched: true,
+          },
+        }),
+        { ...(storedActiveAsyncChoiceStates ?? {}) },
+      )
+    : storedActiveAsyncChoiceStates;
   const updateAsyncChoiceState = (
     scope: TimelineScope,
     questionId: string,
@@ -2295,6 +2319,45 @@ function App({ demoMode = false }: AppProps) {
       asyncChoiceStatesByScopeRef.current = next;
       return next;
     });
+  };
+  const updateAsyncChoiceAnswerDraft = (
+    scope: TimelineScope,
+    questionId: string,
+    answer: string,
+  ) => {
+    const scopeKey = timelineScopeKey(scope);
+    asyncChoiceAnswerDraftsByScopeRef.current = {
+      ...asyncChoiceAnswerDraftsByScopeRef.current,
+      [scopeKey]: {
+        ...asyncChoiceAnswerDraftsByScopeRef.current[scopeKey],
+        [questionId]: answer,
+      },
+    };
+  };
+  const clearAsyncChoiceAnswerDrafts = (
+    scopeKey: string,
+    questionIds?: string[],
+  ) => {
+    const current = asyncChoiceAnswerDraftsByScopeRef.current;
+    const scoped = current[scopeKey];
+    if (!scoped) {
+      return;
+    }
+    const next = { ...current };
+    if (questionIds === undefined) {
+      delete next[scopeKey];
+    } else {
+      const nextScoped = { ...scoped };
+      for (const questionId of questionIds) {
+        delete nextScoped[questionId];
+      }
+      if (Object.keys(nextScoped).length === 0) {
+        delete next[scopeKey];
+      } else {
+        next[scopeKey] = nextScoped;
+      }
+    }
+    asyncChoiceAnswerDraftsByScopeRef.current = next;
   };
   const loadTimelinePage = useCallback(
     (
@@ -2571,6 +2634,7 @@ function App({ demoMode = false }: AppProps) {
     delete nextChoiceStates[key];
     asyncChoiceStatesByScopeRef.current = nextChoiceStates;
     setAsyncChoiceStatesByScope(nextChoiceStates);
+    clearAsyncChoiceAnswerDrafts(key);
     delete previousActiveChoiceTurnsRef.current[key];
 
     for (const [overlayKey, overlay] of localSendOverlays.current) {
@@ -2688,12 +2752,18 @@ function App({ demoMode = false }: AppProps) {
       const scopeKey = timelineScopeKey(ended.scope);
       const currentQuestionStates =
         asyncChoiceStatesByScopeRef.current[scopeKey] ?? {};
+      const latestAnswerDrafts =
+        asyncChoiceAnswerDraftsByScopeRef.current[scopeKey] ?? {};
       setAsyncChoiceStatesByScope((current) => {
         const next = { ...current };
         const scoped = { ...current[scopeKey] };
         for (const { question } of endedQuestions) {
+          const latestAnswer = latestAnswerDrafts[question.id];
           scoped[question.id] = {
             ...scoped[question.id],
+            ...(latestAnswer !== undefined
+              ? { answer: latestAnswer, touched: true }
+              : {}),
             dismissed: true,
           };
         }
@@ -2707,9 +2777,17 @@ function App({ demoMode = false }: AppProps) {
         if (state?.dismissed) {
           return [];
         }
-        const answer = state?.touched ? state.answer?.trim() : undefined;
+        const latestAnswer = latestAnswerDrafts[question.id];
+        const touched = latestAnswer !== undefined || state?.touched;
+        const answer = touched
+          ? (latestAnswer ?? state?.answer)?.trim()
+          : undefined;
         return answer ? ["> " + question.title + "\n\n" + answer] : [];
       });
+      clearAsyncChoiceAnswerDrafts(
+        scopeKey,
+        endedQuestions.map(({ question }) => question.id),
+      );
       if (recoveredAnswers.length === 0) {
         continue;
       }
@@ -2835,6 +2913,7 @@ function App({ demoMode = false }: AppProps) {
       asyncChoiceStatesByScopeRef.current = next;
       return next;
     });
+    clearAsyncChoiceAnswerDrafts(scopeKey, questionIds);
   };
 
   useEffect(() => {
@@ -4185,6 +4264,13 @@ function App({ demoMode = false }: AppProps) {
     });
   };
 
+  const handleDraftAsyncChoiceAnswer = (questionId: string, answer: string) => {
+    if (!activeConversationScope) {
+      return;
+    }
+    updateAsyncChoiceAnswerDraft(activeConversationScope, questionId, answer);
+  };
+
   const handleRevertMessage = async (message: Message) => {
     const scope = activeConversationScope
       ? { ...activeConversationScope }
@@ -5017,6 +5103,7 @@ function App({ demoMode = false }: AppProps) {
             }
             asyncChoiceStates={activeAsyncChoiceStates}
             onChangeAsyncChoiceAnswer={handleChangeAsyncChoiceAnswer}
+            onDraftAsyncChoiceAnswer={handleDraftAsyncChoiceAnswer}
             onSubmitAsyncChoice={handleSubmitAsyncChoice}
             onRevertMessage={handleRevertMessage}
             revertVerificationPending={

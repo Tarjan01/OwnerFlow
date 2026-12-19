@@ -282,6 +282,7 @@ function TimelineItemView({
   activeTurnId,
   asyncChoiceStates,
   onChangeAsyncChoiceAnswer,
+  onDraftAsyncChoiceAnswer,
   onSubmitAsyncChoice,
   onRevertMessage,
   onOpenImageReference,
@@ -301,6 +302,7 @@ function TimelineItemView({
   activeTurnId?: string;
   asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
   onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
+  onDraftAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
   onSubmitAsyncChoice?: (
     question: AsyncChoiceQuestion,
     answer: string,
@@ -344,6 +346,9 @@ function TimelineItemView({
                   error={state?.error}
                   onAnswerChange={(answer) =>
                     onChangeAsyncChoiceAnswer?.(question.id, answer)
+                  }
+                  onAnswerDraftChange={(answer) =>
+                    onDraftAsyncChoiceAnswer?.(question.id, answer)
                   }
                   onSubmit={(answer, dispatchMode) =>
                     onSubmitAsyncChoice(
@@ -392,6 +397,7 @@ export function TimelineList({
   sendActionsDisabled = false,
   asyncChoiceStates,
   onChangeAsyncChoiceAnswer,
+  onDraftAsyncChoiceAnswer,
   onSubmitAsyncChoice,
   onRevertMessage,
   actionDockEnabled = false,
@@ -418,6 +424,7 @@ export function TimelineList({
   sendActionsDisabled?: boolean;
   asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
   onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
+  onDraftAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
   onSubmitAsyncChoice?: (
     question: AsyncChoiceQuestion,
     answer: string,
@@ -773,6 +780,7 @@ export function TimelineList({
       activeTurnId={activeTurnId}
       asyncChoiceStates={asyncChoiceStates}
       onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+      onDraftAsyncChoiceAnswer={onDraftAsyncChoiceAnswer}
       onSubmitAsyncChoice={onSubmitAsyncChoice}
       onRevertMessage={onRevertMessage}
       onOpenImageReference={onOpenImageReference}
@@ -874,6 +882,7 @@ export function TimelineList({
             activeTurnId={activeTurnId}
             asyncChoiceStates={asyncChoiceStates}
             onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
+            onDraftAsyncChoiceAnswer={onDraftAsyncChoiceAnswer}
             onSubmitAsyncChoice={onSubmitAsyncChoice}
             onRevertMessage={onRevertMessage}
             onOpenImageReference={onOpenImageReference}

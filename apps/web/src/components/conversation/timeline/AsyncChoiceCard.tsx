@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { AsyncChoiceQuestion, UserDispatchMode } from "../../../domain";
 import { TimelineCardFrame } from "../TimelineCardFrame";
 
@@ -6,6 +6,7 @@ export function AsyncChoiceCard({
   question,
   answer,
   onAnswerChange,
+  onAnswerDraftChange,
   showWorkingIndicator,
   error,
   onSubmit,
@@ -13,6 +14,7 @@ export function AsyncChoiceCard({
   question: AsyncChoiceQuestion;
   answer?: string;
   onAnswerChange: (answer: string) => void;
+  onAnswerDraftChange?: (answer: string) => void;
   showWorkingIndicator: boolean;
   error?: string;
   onSubmit: (answer: string, dispatchMode: UserDispatchMode) => Promise<void>;
@@ -20,11 +22,23 @@ export function AsyncChoiceCard({
   const [submitting, setSubmitting] = useState(false);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
   const options = question.options ?? [];
+  const [answerDraft, setAnswerDraft] = useState(answer ?? "");
+  const answerDraftRef = useRef(answerDraft);
   const [selectedOption, setSelectedOption] = useState<number | null>(
     answer || options.length === 0 ? null : 0,
   );
   const selectedAnswer =
-    selectedOption === null ? (answer ?? "") : (options[selectedOption] ?? "");
+    selectedOption === null ? answerDraft : (options[selectedOption] ?? "");
+
+  const handleAnswerDraftChange = (nextAnswer: string) => {
+    answerDraftRef.current = nextAnswer;
+    setAnswerDraft(nextAnswer);
+    onAnswerDraftChange?.(nextAnswer);
+  };
+
+  const commitAnswerDraft = () => {
+    onAnswerChange(answerDraftRef.current);
+  };
 
   const submit = async (dispatchMode: UserDispatchMode) => {
     const trimmedAnswer = selectedAnswer.trim();
@@ -33,6 +47,9 @@ export function AsyncChoiceCard({
     }
     setSubmitting(true);
     setSubmissionError(null);
+    if (selectedOption === null) {
+      commitAnswerDraft();
+    }
     try {
       await onSubmit(trimmedAnswer, dispatchMode);
     } catch (submitError) {
@@ -84,10 +101,11 @@ export function AsyncChoiceCard({
             <textarea
               className="text-field text-field--multiline"
               aria-label={"Answer: " + (question.title || "Question")}
-              value={answer ?? ""}
+              value={answerDraft}
               rows={3}
               disabled={submitting}
-              onChange={(event) => onAnswerChange(event.target.value)}
+              onChange={(event) => handleAnswerDraftChange(event.target.value)}
+              onBlur={commitAnswerDraft}
             />
           </label>
         ) : null}
