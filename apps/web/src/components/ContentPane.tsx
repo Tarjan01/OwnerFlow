@@ -111,7 +111,6 @@ export function ContentPane({
   onDraftChange,
   onClearDraftIfCurrent,
   agent,
-  modelCatalog,
   liveSendPhase,
   showBackButton,
   onBack,
@@ -123,7 +122,7 @@ export function ContentPane({
   onCompactAgent,
   compactPending,
   ownerModelPending,
-  onChangeOwnerModel,
+  onOpenOwnerSettings,
   onSendMessage,
   onInterruptAgent,
   onRespondAction,
@@ -163,7 +162,6 @@ export function ContentPane({
           draftState={draftState}
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}
-          modelCatalog={modelCatalog}
           liveSendPhase={liveSendPhase}
           showBackButton={showBackButton}
           onBack={onBack}
@@ -174,7 +172,7 @@ export function ContentPane({
           onCompactAgent={onCompactAgent}
           compactPending={compactPending}
           ownerModelPending={ownerModelPending}
-          onChangeOwnerModel={onChangeOwnerModel}
+          onOpenOwnerSettings={onOpenOwnerSettings}
           onInterruptAgent={onInterruptAgent}
           onRespondAction={onRespondAction}
           onInspectContext={onInspectContext}
@@ -217,7 +215,6 @@ export function ContentPane({
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}
           agent={agent}
-          modelCatalog={modelCatalog}
           liveSendPhase={liveSendPhase}
           showBackButton={showBackButton}
           onBack={onBack}
@@ -228,7 +225,7 @@ export function ContentPane({
           onCompactAgent={onCompactAgent}
           compactPending={compactPending}
           ownerModelPending={ownerModelPending}
-          onChangeOwnerModel={onChangeOwnerModel}
+          onOpenOwnerSettings={onOpenOwnerSettings}
           onInterruptAgent={onInterruptAgent}
           onRespondAction={onRespondAction}
           onInspectContext={onInspectContext}

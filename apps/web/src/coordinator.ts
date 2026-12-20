@@ -36,6 +36,7 @@ import type {
   OwnerDiffPreviewResponse,
   MergeOwnerToDefaultBranchRequest,
   MergeOwnerToDefaultBranchResponse,
+  SyncSourceToOwnerResponse,
   MessageImageUploadResponse,
   UpdateProjectDevelopmentStageResponse,
   RepositoryInspectionRequest,
@@ -46,6 +47,9 @@ import type {
   RetryQueuedMessageResponse,
   SendMessageRequest,
   SendMessageResponse,
+  SteerQueuedMessageAuthor,
+  SteerQueuedMessagesRequest,
+  SteerQueuedMessagesTarget,
   SteerQueuedMessagesResponse,
   SendTemporarySessionMessageRequest,
   SendTemporarySessionMessageResponse,
@@ -80,7 +84,9 @@ import type {
   ArtifactReadResponse,
   ArtifactStorageConfigResponse,
   ArtifactStorageMode,
+  OwnerTodoOperationResult,
   ApiErrorResponse,
+  UpdateOwnerTodoRequest,
 } from "./domain";
 import { isAbsoluteLocalPath } from "./projectImageReference";
 
@@ -567,10 +573,10 @@ export async function sendWorkerMessage(
   );
 }
 
-export async function steerQueuedMessages(target: {
-  kind: "owner" | "worker" | "temporary-session";
-  id: string;
-}): ApiResult<SteerQueuedMessagesResponse> {
+export async function steerQueuedMessages(
+  target: SteerQueuedMessagesTarget,
+  author?: SteerQueuedMessageAuthor,
+): ApiResult<SteerQueuedMessagesResponse> {
   const path =
     target.kind === "temporary-session"
       ? "/api/temporary-sessions/" + encodeURIComponent(target.id)
@@ -579,12 +585,17 @@ export async function steerQueuedMessages(target: {
         : "/api/owners/" + encodeURIComponent(target.id);
   return requestJson<SteerQueuedMessagesResponse>(
     path + "/messages/steer-queue",
-    {},
+    {
+      ...(target.kind === "temporary-session"
+        ? {}
+        : { projectId: target.projectId }),
+      ...(author ? { author } : {}),
+    } satisfies SteerQueuedMessagesRequest,
   );
 }
 
 export async function retryQueuedMessage(
-  target: { kind: "owner" | "worker" | "temporary-session"; id: string },
+  target: SteerQueuedMessagesTarget,
   clientUserMessageId: string,
 ): ApiResult<RetryQueuedMessageResponse> {
   const path =
@@ -595,11 +606,14 @@ export async function retryQueuedMessage(
         : "/api/owners/" + encodeURIComponent(target.id);
   return requestJson<RetryQueuedMessageResponse>(
     path + "/messages/" + encodeURIComponent(clientUserMessageId) + "/retry",
+    target.kind === "temporary-session"
+      ? undefined
+      : { projectId: target.projectId },
   );
 }
 
 export async function removeQueuedMessage(
-  target: { kind: "owner" | "worker" | "temporary-session"; id: string },
+  target: SteerQueuedMessagesTarget,
   clientUserMessageId: string,
 ): ApiResult<RemoveQueuedMessageResponse> {
   const path =
@@ -610,11 +624,14 @@ export async function removeQueuedMessage(
         : "/api/owners/" + encodeURIComponent(target.id);
   return requestJson<RemoveQueuedMessageResponse>(
     path + "/messages/" + encodeURIComponent(clientUserMessageId) + "/remove",
+    target.kind === "temporary-session"
+      ? undefined
+      : { projectId: target.projectId },
   );
 }
 
 export async function resendAcceptedMessage(
-  target: { kind: "owner" | "worker" | "temporary-session"; id: string },
+  target: SteerQueuedMessagesTarget,
   clientUserMessageId: string,
 ): ApiResult<SendMessageResponse> {
   const path =
@@ -625,6 +642,9 @@ export async function resendAcceptedMessage(
         : "/api/owners/" + encodeURIComponent(target.id);
   return requestJson<SendMessageResponse>(
     path + "/messages/" + encodeURIComponent(clientUserMessageId) + "/resend",
+    target.kind === "temporary-session"
+      ? undefined
+      : { projectId: target.projectId },
   );
 }
 
@@ -780,6 +800,20 @@ export async function mergeOwnerToDefaultBranch(
   );
 }
 
+export async function syncSourceToOwner(
+  projectId: string,
+  ownerId: string,
+): ApiResult<SyncSourceToOwnerResponse> {
+  return requestJson<SyncSourceToOwnerResponse>(
+    "/api/projects/" +
+      encodeURIComponent(projectId) +
+      "/git/owners/" +
+      encodeURIComponent(ownerId) +
+      "/sync",
+    {},
+  );
+}
+
 export async function fetchArtifact(
   projectId: string,
   ownerId: string,
@@ -805,6 +839,41 @@ export async function updateOwnerModel(
   return requestJson<UpdateOwnerModelResponse>(
     "/api/owners/" + encodeURIComponent(ownerId) + "/model",
     request,
+  );
+}
+
+export async function fetchOwnerTodos(
+  ownerId: string,
+  projectId?: string,
+): ApiResult<OwnerTodoOperationResult> {
+  const path = "/api/owners/" + encodeURIComponent(ownerId) + "/todos";
+  const query = new URLSearchParams();
+  if (projectId !== undefined) query.set("projectId", projectId);
+  const queryString = query.toString();
+  return getJson<OwnerTodoOperationResult>(
+    path + (queryString ? "?" + queryString : ""),
+    "Failed to load Owner To-do list",
+  );
+}
+
+export async function updateOwnerTodo(
+  ownerId: string,
+  todoId: number,
+  request: UpdateOwnerTodoRequest,
+  projectId?: string,
+): ApiResult<OwnerTodoOperationResult> {
+  const path =
+    "/api/owners/" +
+    encodeURIComponent(ownerId) +
+    "/todos/" +
+    encodeURIComponent(String(todoId));
+  const query = new URLSearchParams();
+  if (projectId !== undefined) query.set("projectId", projectId);
+  const queryString = query.toString();
+  return requestJson<OwnerTodoOperationResult>(
+    path + (queryString ? "?" + queryString : ""),
+    request,
+    "PATCH",
   );
 }
 

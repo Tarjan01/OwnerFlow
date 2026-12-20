@@ -1,4 +1,10 @@
-import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  FileCode2,
+  FileText,
+} from "lucide-react";
 import {
   useEffect,
   useId,
@@ -17,6 +23,68 @@ import type { FormatPath } from "../../../displayPath";
 import "./ActivityCard.css";
 
 const ACTIVITY_DETAILS_CLICK_DELAY_MS = 500;
+
+export function fileChangePaths(activity: ActivityItem): string[] {
+  const paths = activity.paths?.filter(Boolean) ?? [];
+  return paths.length > 0
+    ? paths
+    : activity.body?.trim()
+      ? [activity.body]
+      : [];
+}
+
+export function ModifiedFilePath({
+  path,
+  formatPath,
+  count,
+}: {
+  path: string;
+  formatPath?: FormatPath;
+  count?: number;
+}) {
+  const codeFile = /\.(?:cjs|js|jsx|mjs|py|ts|tsx)$/i.test(path);
+  const Icon = codeFile ? FileCode2 : FileText;
+
+  return (
+    <span className="timeline-file-path" title={path}>
+      <Icon size={14} aria-hidden="true" />
+      <span className="timeline-file-path__label">
+        {formatPath?.(path) ?? path}
+      </span>
+      {count && count > 1 ? (
+        <span className="timeline-file-path__count">*{count}</span>
+      ) : null}
+    </span>
+  );
+}
+
+function FileChangeDetail({ detail }: { detail: string }) {
+  const lines = detail.split(/\r?\n/);
+
+  return (
+    <pre
+      className="timeline-card__detail timeline-card__detail--diff"
+      aria-label={detail}
+    >
+      {lines.map((line, index) => {
+        const kind =
+          line.startsWith("+") && !line.startsWith("+++ ")
+            ? "addition"
+            : line.startsWith("-") && !line.startsWith("--- ")
+              ? "deletion"
+              : "context";
+        return (
+          <span
+            key={String(index)}
+            className={`timeline-card__diff-line timeline-card__diff-line--${kind}`}
+          >
+            {line}
+          </span>
+        );
+      })}
+    </pre>
+  );
+}
 
 type ActivityStatusMeta = {
   label: string;
@@ -352,16 +420,17 @@ function ActivityDetails({
           </button>
         </div>
       ) : null}
-      {activity.activityType === "fileChange" && activity.paths?.length ? (
+      {activity.activityType === "fileChange" &&
+      fileChangePaths(activity).length > 0 ? (
         <ul className="timeline-card__path-list">
-          {activity.paths.map((path) => (
+          {fileChangePaths(activity).map((path, index) => (
             <li
-              key={path}
+              key={`${path}-${index}`}
               className="timeline-card__path"
               title={path}
               aria-label={path}
             >
-              {formatPath?.(path) ?? path}
+              <ModifiedFilePath path={path} formatPath={formatPath} />
             </li>
           ))}
         </ul>
@@ -369,6 +438,8 @@ function ActivityDetails({
       {detail ? (
         activity.activityType === "mcpTool" ? (
           <McpActivityDetails detail={detail} />
+        ) : activity.activityType === "fileChange" ? (
+          <FileChangeDetail detail={detail} />
         ) : (
           <pre className="timeline-card__detail">{detail}</pre>
         )
@@ -487,7 +558,11 @@ function ExpandableActivityCard({
   const commandLabel = statusMeta?.isRunning ? "Running" : "Ran";
   const title = isCommand ? commandLabel : activity.title;
   const paths =
-    !isCommand && activity.paths?.length ? activity.paths : undefined;
+    activity.activityType === "fileChange"
+      ? fileChangePaths(activity)
+      : !isCommand && activity.paths?.length
+        ? activity.paths
+        : undefined;
   const fullPreview =
     paths?.join(", ") ??
     (isCommand ? displayCommand(activity.body) : activity.body);
@@ -621,13 +696,29 @@ function ExpandableActivityCard({
       >
         <div className="timeline-activity-bubble__summary">
           <span className="timeline-activity-bubble__title">{title}</span>
-          <code
-            className="timeline-activity-bubble__preview"
-            title={fullPreview}
-            aria-label={fullPreview}
-          >
-            {preview}
-          </code>
+          {activity.activityType === "fileChange" && paths?.length ? (
+            <code
+              className="timeline-activity-bubble__preview timeline-activity-bubble__file-paths"
+              title={fullPreview}
+              aria-label={fullPreview}
+            >
+              {paths.map((path, index) => (
+                <ModifiedFilePath
+                  key={`${path}-${index}`}
+                  path={path}
+                  formatPath={formatPath}
+                />
+              ))}
+            </code>
+          ) : (
+            <code
+              className="timeline-activity-bubble__preview"
+              title={fullPreview}
+              aria-label={fullPreview}
+            >
+              {preview}
+            </code>
+          )}
           {statusMeta ? (
             <Badge label={statusMeta.label} tone={statusMeta.tone} />
           ) : null}

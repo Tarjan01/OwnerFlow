@@ -13,6 +13,8 @@ import { ContextInspector, DiagnosticsPanel } from "./ContextInspector";
 
 vi.mock("../coordinator", () => ({
   fetchDiagnostics: vi.fn(),
+  fetchOwnerTodos: vi.fn(),
+  updateOwnerTodo: vi.fn(),
   fetchOwnerContext: vi.fn(),
   fetchOwnerContextHistory: vi.fn(),
   fetchTemporarySessionContext: vi.fn(),
@@ -38,6 +40,7 @@ vi.mock("./preview/PanelHost", () => ({
 const fetchOwnerContextMock = vi.mocked(coordinator.fetchOwnerContext);
 const fetchOwnerHistoryMock = vi.mocked(coordinator.fetchOwnerContextHistory);
 const fetchDiagnosticsMock = vi.mocked(coordinator.fetchDiagnostics);
+const fetchOwnerTodosMock = vi.mocked(coordinator.fetchOwnerTodos);
 const fetchTemporarySessionContextMock = vi.mocked(
   coordinator.fetchTemporarySessionContext,
 );
@@ -594,7 +597,7 @@ describe("DiagnosticsPanel", () => {
     expect(screen.queryByText(/old-filter-event/)).not.toBeInTheDocument();
   });
 
-  test("source Owner inspector presents one project checkout under Changes", async () => {
+  test("keeps the moved Git status out of the Agent Inspector", async () => {
     fetchOwnerContextMock.mockResolvedValue(context("Owner A"));
     const project: Project = {
       id: "project-a",
@@ -629,8 +632,6 @@ describe("DiagnosticsPanel", () => {
       worktreeOrigin: "source",
       worktreePath: "/repo",
     };
-    const onOpenDiffReview = vi.fn();
-    const user = userEvent.setup();
     render(
       <ContextInspector
         target={{
@@ -642,27 +643,77 @@ describe("DiagnosticsPanel", () => {
         project={project}
         agent={agent}
         onClose={() => undefined}
-        onOpenDiffReview={onOpenDiffReview}
       />,
     );
 
-    const changesTab = await screen.findByRole("tab", { name: "Changes" });
+    await screen.findByRole("tab", { name: "Context" });
     expect(screen.queryByRole("tab", { name: "Git Status" })).toBeNull();
-    expect(changesTab).toHaveAttribute("aria-selected", "true");
-    const changes = screen.getByRole("region", { name: "Changes" });
-    await user.click(within(changes).getByText("Changes"));
-    expect(changes).toHaveTextContent("Project checkout");
-    expect(changes).toHaveTextContent("checkout-head");
-    await user.click(
-      within(changes).getByRole("button", { name: "Changed paths (1)" }),
+    expect(screen.queryByRole("tab", { name: "Changes" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Changes" })).toBeNull();
+  });
+
+  test("uses the existing responsive panel shell for Owner settings", async () => {
+    const project: Project = {
+      id: "project-settings",
+      name: "Settings Project",
+      repoPath: "/repo",
+      origin: "live",
+      badge: "Live",
+      selection: { kind: "empty" },
+      memory: [],
+      expandedFolderIds: [],
+      conversations: [],
+      agents: [],
+      ownerRequests: [],
+    };
+    const agent: Agent = {
+      id: "owner-settings",
+      kind: "owner",
+      name: "Settings Owner",
+      prompt: "",
+      model: "model-a",
+      status: "Idle",
+      origin: "live",
+      conversationId: "conversation-settings",
+    };
+    fetchOwnerTodosMock.mockResolvedValue({
+      status: "succeeded",
+      operation: "todo_list",
+      items: [
+        {
+          id: 1,
+          title: "Review task",
+          status: "pending",
+          workers: [],
+          docs: [],
+        },
+      ],
+    });
+    render(
+      <ContextInspector
+        target={{
+          kind: "owner",
+          id: agent.id,
+          projectId: project.id,
+          view: "settings",
+        }}
+        project={project}
+        agent={agent}
+        onClose={() => undefined}
+        onChangeOwnerModel={() => undefined}
+      />,
     );
-    expect(changes).toHaveTextContent("shared.txt");
-    expect(changes).not.toHaveTextContent("Source checkout");
-    expect(changes).not.toHaveTextContent("Owner worktree");
-    expect(changes).not.toHaveTextContent("Branch");
-    await user.click(
-      within(changes).getByRole("button", { name: "View Changes" }),
+
+    expect(
+      screen.getByRole("dialog", { name: "Owner Settings" }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Settings Owner" }),
+    ).toBeInTheDocument();
+    expect(await screen.findByLabelText("To-do title 1")).toHaveValue(
+      "Review task",
     );
-    expect(onOpenDiffReview).toHaveBeenCalledWith(project.id, agent.id);
+    expect(fetchOwnerTodosMock).toHaveBeenCalledWith(agent.id, project.id);
+    expect(fetchOwnerContextMock).not.toHaveBeenCalled();
   });
 });

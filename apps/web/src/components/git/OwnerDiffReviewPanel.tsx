@@ -36,6 +36,8 @@ function checkoutStateKey(
     project?.gitStatus?.branch,
     project?.gitStatus?.currentHead,
     project?.gitStatus?.clean,
+    project?.gitStatus?.operation?.kind,
+    project?.gitStatus?.operation?.conflictPaths.join("\u0000"),
     sourcePaths,
     agent?.id,
     agent?.branch,
@@ -44,6 +46,8 @@ function checkoutStateKey(
     agent?.worktreeStatus?.branch,
     agent?.worktreeStatus?.currentHead,
     agent?.worktreeStatus?.clean,
+    agent?.worktreeStatus?.operation?.kind,
+    agent?.worktreeStatus?.operation?.conflictPaths.join("\u0000"),
     ownerPaths,
   ]);
 }

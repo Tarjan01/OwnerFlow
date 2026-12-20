@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
 import type { Agent, GitCheckoutStatus, Project } from "../../../domain";
 import { GitStatusPanel } from "./GitStatusPanel";
@@ -103,5 +103,75 @@ test("formats source and Owner worktree paths for the inspected Owner", () => {
   expect(screen.getByLabelText("/home/tester/source")).toBeInTheDocument();
   expect(
     screen.getByLabelText("/home/tester/owners/owner-a"),
+  ).toBeInTheDocument();
+});
+
+test("shows retained merge conflicts and syncs the source checkout", async () => {
+  const onSyncSourceToOwner = vi.fn().mockResolvedValue({
+    sourceBranch: "main",
+    sourceHead: "source-head",
+    ownerBranch: "owner/a",
+    ownerHeadBefore: "owner-head",
+    ownerHead: "owner-head",
+    outcome: "conflict" as const,
+    merged: false,
+    conflicts: ["src/app.ts"],
+  });
+  const currentOwner = {
+    ...owner(),
+    worktreeStatus: {
+      ...owner().worktreeStatus!,
+      operation: { kind: "merge" as const, conflictPaths: ["src/app.ts"] },
+    },
+  };
+  render(
+    <GitStatusPanel
+      project={project()}
+      agent={currentOwner}
+      onSyncSourceToOwner={onSyncSourceToOwner}
+    />,
+  );
+
+  fireEvent.click(screen.getByText("Git status"));
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Merge conflict in progress",
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("src/app.ts");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Sync source into Owner" }),
+  );
+  await waitFor(() =>
+    expect(onSyncSourceToOwner).toHaveBeenCalledWith("project-a", "owner-a"),
+  );
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  expect(
+    screen.queryByText("Source changes synced into the Owner worktree"),
+  ).not.toBeInTheDocument();
+});
+
+test("shows success only for a successful source sync outcome", async () => {
+  const onSyncSourceToOwner = vi.fn().mockResolvedValue({
+    sourceBranch: "main",
+    sourceHead: "source-head",
+    ownerBranch: "owner/a",
+    ownerHeadBefore: "owner-head",
+    ownerHead: "source-head",
+    outcome: "fast-forward" as const,
+    merged: true,
+    conflicts: [],
+  });
+  render(
+    <GitStatusPanel
+      project={project()}
+      agent={owner()}
+      onSyncSourceToOwner={onSyncSourceToOwner}
+    />,
+  );
+  fireEvent.click(screen.getByText("Git status"));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Sync source into Owner" }),
+  );
+  expect(
+    await screen.findByText("Source changes synced into the Owner worktree"),
   ).toBeInTheDocument();
 });

@@ -22,6 +22,7 @@ import * as coordinator from "./coordinator";
 import mermaid from "mermaid";
 import { selectTimelinePage } from "@ownerflow/shared";
 import { missingApprovals } from "./approvalTimeline";
+import { APPEARANCE_STORAGE_KEY } from "./appearance";
 import type {
   ActivityItem,
   Agent,
@@ -51,6 +52,46 @@ const originalViewportSize = {
 };
 
 const messageCardRenderCount = vi.hoisted(() => ({ count: 0 }));
+const timelineListRenderCount = vi.hoisted(() => ({ count: 0 }));
+let systemPrefersDark = false;
+const systemAppearanceListeners = new Set<
+  (event: MediaQueryListEvent) => void
+>();
+
+function mockSystemAppearance() {
+  systemPrefersDark = false;
+  systemAppearanceListeners.clear();
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    value: vi.fn((media: string) => ({
+      media,
+      get matches() {
+        return systemPrefersDark;
+      },
+      onchange: null,
+      addEventListener: (
+        _type: string,
+        listener: (event: MediaQueryListEvent) => void,
+      ) => {
+        systemAppearanceListeners.add(listener);
+      },
+      removeEventListener: (
+        _type: string,
+        listener: (event: MediaQueryListEvent) => void,
+      ) => {
+        systemAppearanceListeners.delete(listener);
+      },
+      dispatchEvent: vi.fn(() => true),
+    })),
+  });
+}
+
+function setSystemAppearance(prefersDark: boolean) {
+  systemPrefersDark = prefersDark;
+  for (const listener of systemAppearanceListeners) {
+    listener({ matches: prefersDark } as MediaQueryListEvent);
+  }
+}
 
 afterEach(() => {
   Object.defineProperty(window, "innerWidth", {
@@ -81,6 +122,8 @@ vi.mock("./coordinator", () => ({
   fetchCoordinatorState: vi.fn(),
   fetchConversationTimeline: vi.fn(),
   fetchOwnerDeletionWorktreeStatus: vi.fn(),
+  fetchOwnerTodos: vi.fn(),
+  updateOwnerTodo: vi.fn(),
   fetchOwnerCheckoutChanges: vi.fn(),
   repairCoordinatorRecovery: vi.fn(),
   fetchCoordinatorSettings: vi.fn(),
@@ -138,6 +181,24 @@ vi.mock("mermaid", () => ({
 }));
 
 vi.mock(
+  "./components/conversation/timeline/TimelineList",
+  async (importOriginal) => {
+    const actual =
+      await importOriginal<
+        typeof import("./components/conversation/timeline/TimelineList")
+      >();
+    const { createElement } = await import("react");
+    return {
+      ...actual,
+      TimelineList: (props: Parameters<typeof actual.TimelineList>[0]) => {
+        timelineListRenderCount.count += 1;
+        return createElement(actual.TimelineList, props);
+      },
+    };
+  },
+);
+
+vi.mock(
   "./components/conversation/timeline/MessageCard",
   async (importOriginal) => {
     const actual =
@@ -188,6 +249,8 @@ const fetchProjectGitBranchesMock = vi.mocked(
 const fetchOwnerDeletionWorktreeStatusMock = vi.mocked(
   coordinator.fetchOwnerDeletionWorktreeStatus,
 );
+const fetchOwnerTodosMock = vi.mocked(coordinator.fetchOwnerTodos);
+const updateOwnerTodoMock = vi.mocked(coordinator.updateOwnerTodo);
 const updateProjectDefaultBranchMock = vi.mocked(
   coordinator.updateProjectDefaultBranch,
 );
@@ -651,23 +714,23 @@ function createPromptCatalogSnapshot(): PromptCatalogSnapshot {
       "prompts/build/temporary-session-developer-instruction.md",
     ),
   ];
-  const memoryTools = [
-    "memory_list",
-    "memory_read",
-    "memory_create",
-    "memory_update",
-    "memory_delete",
-  ];
+  const memoryTools = ["memory_list", "memory_commit"];
+  const documentTools = ["document", "document_create"];
+  const ownerTools = ["todo", "worker_preset_list"];
   const workerTools = [
     "create_worker",
     "worker_list",
-    "worker_preset_read",
     "worker_read",
     "worker_send",
     "worker_interrupt",
     "worker_close",
   ];
-  const mcpEntries = [...memoryTools, ...workerTools].map((name) =>
+  const mcpEntries = [
+    ...memoryTools,
+    ...documentTools,
+    ...ownerTools,
+    ...workerTools,
+  ].map((name) =>
     promptEntry(
       "mcp-tool:" + name,
       "mcp",
@@ -888,7 +951,27 @@ async function waitForCoordinatorReady() {
   });
 }
 
+async function openSystemSettings(user = userEvent.setup()) {
+  if (screen.queryByRole("region", { name: "System Settings" })) {
+    return;
+  }
+  await user.click(screen.getByRole("button", { name: "Workspace actions" }));
+  await user.click(screen.getByRole("menuitem", { name: "System Settings" }));
+  await screen.findByRole("region", { name: "System Settings" });
+}
+
+async function openOwnerSettings(user = userEvent.setup()) {
+  const existing = screen.queryByRole("dialog", { name: "Owner Settings" });
+  if (existing) return existing;
+  await waitForCoordinatorReady();
+  await user.click(
+    await screen.findByRole("button", { name: "Owner settings" }),
+  );
+  return screen.findByRole("dialog", { name: "Owner Settings" });
+}
+
 async function openSettingsSection(title: string, user = userEvent.setup()) {
+  await openSystemSettings(user);
   if (
     title === "Account and Authentication" ||
     title === "Models" ||
@@ -906,7 +989,12 @@ async function openSettingsSection(title: string, user = userEvent.setup()) {
 }
 
 function getToolbarOpenRepositoryButton() {
-  return screen.getAllByRole("button", { name: "Open repository" })[0];
+  return screen.getByRole("button", { name: "Workspace actions" });
+}
+
+async function openToolbarRepository(user = userEvent.setup()) {
+  await user.click(getToolbarOpenRepositoryButton());
+  await user.click(screen.getByRole("menuitem", { name: "Import Repo" }));
 }
 
 function mockBrowserNotifications(
@@ -1035,7 +1123,12 @@ function finishWorkgroupProject(
 
 beforeEach(() => {
   vi.resetAllMocks();
+  localStorage.removeItem(APPEARANCE_STORAGE_KEY);
+  document.documentElement.removeAttribute("style");
+  document.documentElement.removeAttribute("data-theme");
+  mockSystemAppearance();
   messageCardRenderCount.count = 0;
+  timelineListRenderCount.count = 0;
   vi.mocked(coordinator.conversationMessageImageUrl).mockImplementation(
     (conversationId, imageId) =>
       "/api/conversations/" +
@@ -1073,6 +1166,15 @@ beforeEach(() => {
   fetchCoordinatorSettingsMock.mockResolvedValue({
     revision: 1,
     settings: createSettingsSnapshot(),
+  });
+  fetchOwnerTodosMock.mockResolvedValue({
+    status: "succeeded",
+    operation: "todo_list",
+    items: [],
+  });
+  updateOwnerTodoMock.mockResolvedValue({
+    status: "succeeded",
+    operation: "todo_update",
   });
   fetchPromptCatalogMock.mockResolvedValue({
     prompts: createPromptCatalogSnapshot(),
@@ -1553,7 +1655,7 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
 
     const section = await openSettingsSection("Browser Notifications", user);
     expect(
@@ -1561,6 +1663,69 @@ describe("OwnerFlow live shell", () => {
         "Approval and work group completion notifications are enabled.",
       ),
     ).toBeInTheDocument();
+  });
+
+  test("typing leaves history list renders, message items, and history DOM unchanged", async () => {
+    const user = userEvent.setup();
+    const history: Message[] = Array.from({ length: 256 }, (_, index) => ({
+      ...createOwnerMessage("Baseline history " + index),
+      id: "baseline-history-" + index,
+    }));
+    const conversation = createOwnerConversation({ timelineItems: history });
+    const project = createLiveProjectWithOwner({ conversation });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: history,
+    });
+
+    render(<App />);
+    const timeline = await screen.findByLabelText("Conversation timeline");
+    await waitFor(() => {
+      expect(timelineListRenderCount.count).toBeGreaterThan(0);
+      expect(messageCardRenderCount.count).toBeGreaterThanOrEqual(256);
+    });
+    const initialTimelineListRenders = timelineListRenderCount.count;
+    const initialMessageCardRenders = messageCardRenderCount.count;
+    const mutations: MutationRecord[] = [];
+    const observer = new MutationObserver((records) =>
+      mutations.push(...records),
+    );
+    observer.observe(timeline, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+    });
+
+    await user.type(screen.getByRole("textbox", { name: "Message" }), "typing");
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    observer.disconnect();
+
+    expect(timelineListRenderCount.count - initialTimelineListRenders).toBe(0);
+    expect(messageCardRenderCount.count).toBe(initialMessageCardRenders);
+    const mutationSummaries = Array.from(
+      new Set(
+        mutations.map((record) => {
+          const target =
+            record.target instanceof Element
+              ? record.target
+              : record.target.parentElement;
+          return [
+            record.type,
+            target?.nodeName,
+            target?.className,
+            target?.getAttribute("aria-label"),
+            record.attributeName,
+          ].join("|");
+        }),
+      ),
+    );
+    expect(mutationSummaries, JSON.stringify(mutationSummaries)).toEqual([]);
   });
 
   test("typing in the composer does not rerender timeline message cards", async () => {
@@ -1586,7 +1751,7 @@ describe("OwnerFlow live shell", () => {
     expect(messageCardRenderCount.count).toBe(initialMessageCardRenders);
   });
 
-  test("typing in an async choice on a full page does not rerender message cards", async () => {
+  test("typing in an async choice on a full page does not rerender history or message items", async () => {
     const activeTurnId = "async-choice-render-isolation-turn";
     const history: Message[] = Array.from({ length: 256 }, (_, index) => ({
       ...createOwnerMessage("Long history " + index),
@@ -1622,15 +1787,38 @@ describe("OwnerFlow live shell", () => {
     await waitFor(() =>
       expect(messageCardRenderCount.count).toBeGreaterThanOrEqual(256),
     );
+    const timeline = screen.getByLabelText("Conversation timeline");
+    const initialTimelineListRenders = timelineListRenderCount.count;
     const initialMessageCardRenders = messageCardRenderCount.count;
+    const mutations: MutationRecord[] = [];
+    const observer = new MutationObserver((records) =>
+      mutations.push(...records),
+    );
+    observer.observe(timeline, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+    });
     await user.type(
       within(question).getByRole("textbox", {
         name: "Answer: What should be checked?",
       }),
       "Inspect the latest value",
     );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    observer.disconnect();
 
+    expect(timelineListRenderCount.count - initialTimelineListRenders).toBe(0);
     expect(messageCardRenderCount.count).toBe(initialMessageCardRenders);
+    expect(
+      mutations.filter((record) => question.contains(record.target)).length,
+    ).toBeGreaterThan(0);
+    expect(
+      mutations.filter((record) => !question.contains(record.target)),
+    ).toHaveLength(0);
   });
 
   test("refreshes the latest page and preserves relative scroll when away from the bottom", async () => {
@@ -2966,6 +3154,90 @@ describe("OwnerFlow live shell", () => {
     expect(
       screen.queryByRole("article", { name: "Which mode?" }),
     ).not.toBeInTheDocument();
+  });
+
+  test("async-choice Steer All drains the selected target queue before steering its answer", async () => {
+    const activeTurnId = "async-choice-steer-all-turn";
+    const queuedMessage: Message = {
+      ...createUserMessage("Earlier queued request", "queued"),
+      id: "async-choice-steer-all-queued",
+      clientUserMessageId: "async-choice-steer-all-queued-client",
+      dispatchMode: "queue",
+    };
+    const questionMessage: Message = {
+      ...createOwnerMessage("Choose one value"),
+      id: "async-choice-steer-all-question-message",
+      turnId: activeTurnId,
+      asyncQuestions: [
+        {
+          id: "async-choice-steer-all-question",
+          title: "Which mode?",
+          options: ["Fast", "Thorough"],
+        },
+      ],
+    };
+    const conversation = createOwnerConversation({
+      timelineItems: [queuedMessage, questionMessage],
+    });
+    const owner = createOwnerAgent({ status: "Running", activeTurnId });
+    const project = createLiveProjectWithOwner({ conversation, owner });
+    currentEnvelope = createEnvelope([project], project.id, 1);
+    fetchConversationTimelineMock.mockResolvedValueOnce({
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [queuedMessage, questionMessage],
+    });
+    steerQueuedMessagesMock.mockResolvedValueOnce([
+      {
+        accepted: true,
+        clientUserMessageId: "async-choice-steer-all-queued-client",
+        outcome: "accepted",
+        turnId: "async-choice-steer-all-queued-turn",
+      },
+    ]);
+    sendMessageMock.mockResolvedValueOnce({
+      accepted: true,
+      clientUserMessageId: "async-choice-steer-all-answer",
+      outcome: "accepted",
+      turnId: "async-choice-steer-all-answer-turn",
+    });
+    const user = userEvent.setup();
+
+    render(<App />);
+    const question = await screen.findByRole("article", {
+      name: "Which mode?",
+    });
+    await user.click(
+      within(question).getByRole("radio", { name: "Write an answer" }),
+    );
+    await user.type(
+      within(question).getByRole("textbox", {
+        name: "Answer: Which mode?",
+      }),
+      "Check the release",
+    );
+    await user.click(
+      within(question).getByRole("button", { name: "Steer All" }),
+    );
+
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+    expect(steerQueuedMessagesMock).toHaveBeenCalledExactlyOnceWith({
+      kind: "owner",
+      id: owner.id,
+      projectId: project.id,
+    });
+    expect(sendMessageMock).toHaveBeenCalledWith(
+      owner.id,
+      expect.objectContaining({
+        body: expect.stringContaining("Check the release"),
+        dispatchMode: "steer",
+        inputKind: "codex-async-question-reply",
+      }),
+    );
+    expect(steerQueuedMessagesMock.mock.invocationCallOrder[0]).toBeLessThan(
+      sendMessageMock.mock.invocationCallOrder[0]!,
+    );
   });
 
   test("discards an in-flight older page when history replacement arrives before revert response", async () => {
@@ -4657,15 +4929,11 @@ describe("OwnerFlow live shell", () => {
     render(<App />);
     await waitForCoordinatorReady();
 
-    await user.click(
-      screen.getByRole("button", { name: "More workspace actions" }),
-    );
+    await user.click(screen.getByRole("button", { name: "Workspace actions" }));
     expect(
-      screen.getByRole("menuitem", { name: "Import Repository" }),
+      screen.getByRole("menuitem", { name: "Import Repo" }),
     ).toBeInTheDocument();
-    await user.click(
-      screen.getByRole("menuitem", { name: "Temporary Session" }),
-    );
+    await user.click(screen.getByRole("menuitem", { name: "Temp Session" }));
     const dialog = await screen.findByRole("dialog", {
       name: "Temporary Session",
     });
@@ -4717,11 +4985,9 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([], "", 1, [closed]);
     render(<App />);
     await waitForCoordinatorReady();
+    await user.click(screen.getByRole("button", { name: "Workspace actions" }));
     await user.click(
-      screen.getByRole("button", { name: "More workspace actions" }),
-    );
-    await user.click(
-      screen.getByRole("menuitem", { name: "Resume Temporary Session" }),
+      screen.getByRole("menuitem", { name: "Resume Temp Session" }),
     );
     expect(
       await screen.findByRole("dialog", { name: "Resume Temporary Session" }),
@@ -4757,11 +5023,9 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
+    await user.click(screen.getByRole("button", { name: "Workspace actions" }));
     await user.click(
-      screen.getByRole("button", { name: "More workspace actions" }),
-    );
-    await user.click(
-      screen.getByRole("menuitem", { name: "Resume Temporary Session" }),
+      screen.getByRole("menuitem", { name: "Resume Temp Session" }),
     );
     const dialog = await screen.findByRole("dialog", {
       name: "Resume Temporary Session",
@@ -6371,7 +6635,7 @@ describe("OwnerFlow live shell", () => {
     expect(screen.queryByText("Sample data")).not.toBeInTheDocument();
   });
 
-  test("keeps System Settings permanent and preserves project selection when switching back", async () => {
+  test("opens System Settings from the menu and its close button returns to the prior view", async () => {
     const user = userEvent.setup();
     const alphaConversation = createOwnerConversation({
       id: "owner-alpha-conversation",
@@ -6409,14 +6673,13 @@ describe("OwnerFlow live shell", () => {
     );
 
     render(<App />);
-    await screen.findByRole("tab", { name: /System Settings/ });
-
+    await screen.findByRole("tab", { name: /Beta Repo/ });
     await user.click(screen.getByRole("tab", { name: /Beta Repo/ }));
     expect(
       screen.getByRole("heading", { name: "Beta Conversation" }),
     ).toBeInTheDocument();
 
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
     expect(
       await screen.findByRole("region", { name: "System Settings" }),
     ).toBeInTheDocument();
@@ -6434,7 +6697,9 @@ describe("OwnerFlow live shell", () => {
       screen.queryByRole("complementary", { name: "Project navigation" }),
     ).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("tab", { name: /Beta Repo/ }));
+    await user.click(
+      screen.getByRole("button", { name: "Close System Settings" }),
+    );
     expect(
       screen.getByRole("heading", { name: "Beta Conversation" }),
     ).toBeInTheDocument();
@@ -6445,6 +6710,15 @@ describe("OwnerFlow live shell", () => {
       "aria-selected",
       "true",
     );
+    expect(
+      screen.queryByRole("region", { name: "System Settings" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(screen.getByRole("tablist", { name: "Workspace" })).queryByRole(
+        "tab",
+        { name: /System Settings/ },
+      ),
+    ).not.toBeInTheDocument();
   });
 
   test("preserves an unsent draft when Settings temporarily unmounts the conversation", async () => {
@@ -6456,7 +6730,7 @@ describe("OwnerFlow live shell", () => {
     await waitForCoordinatorReady();
     const composer = screen.getByRole("textbox", { name: "Message" });
     await user.type(composer, "Keep this draft");
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
     await screen.findByRole("region", { name: "System Settings" });
     await user.click(screen.getByRole("tab", { name: /Draft Repo/ }));
     expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
@@ -6808,7 +7082,7 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
     const diagnostics = await openSettingsSection("Diagnostics", user);
     const form = await screen.findByRole("form", {
       name: "Diagnostics filters",
@@ -6835,7 +7109,8 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
-  test("shows close controls on project tabs but not on System Settings", async () => {
+  test("shows project tab close controls and the System Settings close button", async () => {
+    const user = userEvent.setup();
     const alphaConversation = createOwnerConversation({
       id: "owner-alpha-conversation",
       title: "Alpha Conversation",
@@ -6872,7 +7147,7 @@ describe("OwnerFlow live shell", () => {
     );
 
     render(<App />);
-    await screen.findByRole("tab", { name: /System Settings/ });
+    await openSystemSettings(user);
 
     expect(
       screen.getByRole("button", { name: "Close Alpha Repo" }),
@@ -6881,7 +7156,13 @@ describe("OwnerFlow live shell", () => {
       screen.getByRole("button", { name: "Close Beta Repo" }),
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("button", { name: /Close System Settings/ }),
+      screen.getByRole("button", { name: "Close System Settings" }),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByRole("tablist", { name: "Workspace" })).queryByRole(
+        "tab",
+        { name: /System Settings/ },
+      ),
     ).not.toBeInTheDocument();
   });
 
@@ -6979,8 +7260,8 @@ describe("OwnerFlow live shell", () => {
     );
     expect(screen.getByRole("tab", { name: /Beta Repo/ })).toBeInTheDocument();
     expect(
-      screen.getByRole("tab", { name: /System Settings/ }),
-    ).toBeInTheDocument();
+      screen.queryByRole("tab", { name: /System Settings/ }),
+    ).not.toBeInTheDocument();
     expect(
       screen.getByRole("heading", { name: "Beta Conversation" }),
     ).toBeInTheDocument();
@@ -7163,8 +7444,7 @@ describe("OwnerFlow live shell", () => {
     });
 
     render(<App />);
-    await screen.findByRole("tab", { name: /System Settings/ });
-    await user.click(getToolbarOpenRepositoryButton());
+    await openToolbarRepository(user);
     const dialog = await screen.findByRole("dialog", {
       name: "Open repository",
     });
@@ -7214,7 +7494,7 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(getToolbarOpenRepositoryButton());
+    await openToolbarRepository(user);
     const dialog = await screen.findByRole("dialog", {
       name: "Open repository",
     });
@@ -7237,6 +7517,47 @@ describe("OwnerFlow live shell", () => {
     expect(importProjectMock).not.toHaveBeenCalled();
   });
 
+  test("stores browser appearance locally and follows the system preference", async () => {
+    systemPrefersDark = true;
+    const user = userEvent.setup();
+    currentEnvelope = createEnvelope([]);
+
+    render(<App />);
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(window.matchMedia).toHaveBeenCalledTimes(1);
+    expect(systemAppearanceListeners.size).toBe(1);
+    await waitForCoordinatorReady();
+    await openSystemSettings(user);
+
+    const appearance = screen.getByRole("combobox", { name: "Appearance" });
+    expect(appearance).toHaveValue("system");
+    expect(localStorage.getItem(APPEARANCE_STORAGE_KEY)).toBeNull();
+
+    await user.selectOptions(appearance, "light");
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(localStorage.getItem(APPEARANCE_STORAGE_KEY)).toBe("light");
+    expect(systemAppearanceListeners.size).toBe(0);
+    act(() => setSystemAppearance(false));
+    expect(document.documentElement.dataset.theme).toBe("light");
+
+    await user.selectOptions(appearance, "dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(localStorage.getItem(APPEARANCE_STORAGE_KEY)).toBe("dark");
+    expect(systemAppearanceListeners.size).toBe(0);
+    act(() => setSystemAppearance(true));
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    await user.selectOptions(appearance, "system");
+    expect(systemAppearanceListeners.size).toBe(1);
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    act(() => setSystemAppearance(false));
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("light");
+    });
+    expect(localStorage.getItem(APPEARANCE_STORAGE_KEY)).toBe("system");
+    expect(fetchCoordinatorSettingsMock).toHaveBeenCalledTimes(1);
+  });
+
   test("loads settings even while Coordinator is still starting", async () => {
     const user = userEvent.setup();
     autoReady = false;
@@ -7252,8 +7573,7 @@ describe("OwnerFlow live shell", () => {
     fetchCoordinatorSettingsMock.mockReturnValueOnce(deferred.promise);
 
     render(<App />);
-    await screen.findByRole("tab", { name: /System Settings/ });
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
 
     await waitFor(() => {
       expect(fetchCoordinatorSettingsMock).toHaveBeenCalledTimes(1);
@@ -7285,8 +7605,7 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([project], project.id);
 
     render(<App />);
-    await screen.findByRole("tab", { name: /System Settings/ });
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
 
     expect(
       await screen.findByRole("region", { name: "System Settings" }),
@@ -7333,12 +7652,12 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
 
     const pane = screen.getByRole("region", { name: "System Settings" });
     expect(
-      screen.getByRole("tab", { name: /System Settings/ }),
-    ).toBeInTheDocument();
+      screen.queryByRole("tab", { name: /System Settings/ }),
+    ).not.toBeInTheDocument();
     expect(
       within(pane).queryByRole("heading", { name: "System Settings" }),
     ).not.toBeInTheDocument();
@@ -7374,7 +7693,7 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
 
     const group = screen.getByRole("region", { name: "Codex Configurations" });
     const groupDetails = group.querySelector("details");
@@ -7451,7 +7770,7 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
     const models = await openSettingsSection("Models", user);
 
     expect(within(models).getByText("GPT-5")).toBeInTheDocument();
@@ -7467,9 +7786,8 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([], "");
 
     render(<App />);
-    await screen.findByRole("tab", { name: /System Settings/ });
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
     await openSettingsSection("OwnerFlow Prompts", user);
     const editor = await screen.findByLabelText("Prompt text");
     await waitFor(() =>
@@ -7503,7 +7821,7 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
     const account = await openSettingsSection(
       "Account and Authentication",
       user,
@@ -7559,7 +7877,7 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
     await openSettingsSection("OwnerFlow Prompts", user);
     const selector = await screen.findByLabelText("Prompt file");
     const groups = Array.from(selector.querySelectorAll("optgroup")).map(
@@ -7572,6 +7890,12 @@ describe("OwnerFlow live shell", () => {
       "MCP tool instructions",
     ]);
     expect(selector.querySelectorAll("option")).toHaveLength(20);
+    expect(
+      selector.querySelector('option[value="mcp-tool:todo"]'),
+    ).toBeInTheDocument();
+    expect(
+      selector.querySelector('option[value="mcp-tool:worker_preset_read"]'),
+    ).toBeNull();
     expect(
       screen.getByRole("option", {
         name: "Worker controls: Worker List",
@@ -7634,7 +7958,7 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
     const prompts = await openSettingsSection("OwnerFlow Prompts");
     expect(
       await screen.findByText("Loading editable prompt files..."),
@@ -7708,8 +8032,7 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([project], project.id);
 
     render(<App />);
-    await screen.findByRole("tab", { name: /System Settings/ });
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
 
     await openSettingsSection("Skills", user);
     await openSettingsSection("MCP Servers", user);
@@ -7744,7 +8067,7 @@ describe("OwnerFlow live shell", () => {
     render(<App />);
     await waitForCoordinatorReady();
 
-    await user.click(getToolbarOpenRepositoryButton());
+    await openToolbarRepository(user);
     const dialog = await screen.findByRole("dialog", {
       name: "Open repository",
     });
@@ -7779,7 +8102,7 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(getToolbarOpenRepositoryButton());
+    await openToolbarRepository(user);
     const dialog = await screen.findByRole("dialog", {
       name: "Open repository",
     });
@@ -7828,7 +8151,7 @@ describe("OwnerFlow live shell", () => {
     await user.click(screen.getByRole("button", { name: "Inspect Agent" }));
     await screen.findByRole("dialog", { name: "Agent Inspector" });
 
-    await user.click(getToolbarOpenRepositoryButton());
+    await openToolbarRepository(user);
     let dialog = await screen.findByRole("dialog", { name: "Open repository" });
     await user.type(
       within(dialog).getAllByRole("textbox")[0],
@@ -7845,7 +8168,7 @@ describe("OwnerFlow live shell", () => {
       screen.queryByRole("tab", { name: /Blank Live Repo/ }),
     ).not.toBeInTheDocument();
 
-    await user.click(getToolbarOpenRepositoryButton());
+    await openToolbarRepository(user);
     dialog = await screen.findByRole("dialog", { name: "Open repository" });
     await user.type(
       within(dialog).getAllByRole("textbox")[0],
@@ -8169,6 +8492,27 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
+  test("opens Owner model and To-do controls from the header gear", async () => {
+    const project = createLiveProjectWithOwner({
+      owner: createOwnerAgent({ model: "gpt-5-coding", effort: "high" }),
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    const user = userEvent.setup();
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    expect(screen.queryByLabelText("Model")).not.toBeInTheDocument();
+    await openOwnerSettings(user);
+
+    expect(screen.getByLabelText("Model")).toBeInTheDocument();
+    expect(screen.getByLabelText("Effort")).toBeInTheDocument();
+    expect(await screen.findByText("No To-do items.")).toBeInTheDocument();
+    expect(fetchOwnerTodosMock).toHaveBeenCalledWith(
+      project.agents[0]?.id,
+      project.id,
+    );
+  });
+
   test("shows an unavailable persisted Owner model without silently replacing it", async () => {
     const project = createLiveProjectWithOwner({
       owner: createOwnerAgent({ model: "removed-model" }),
@@ -8177,7 +8521,9 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
 
-    const modelSelect = await screen.findByLabelText("Model");
+    const user = userEvent.setup();
+    await openOwnerSettings(user);
+    const modelSelect = screen.getByLabelText("Model");
     expect(modelSelect).toHaveValue("removed-model");
     expect(
       within(modelSelect).getByRole("option", {
@@ -8194,7 +8540,9 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
 
-    const modelSelect = await screen.findByLabelText("Model");
+    const user = userEvent.setup();
+    await openOwnerSettings(user);
+    const modelSelect = screen.getByLabelText("Model");
     expect(modelSelect).toHaveValue("");
     expect(
       within(modelSelect).getByRole("option", { name: "No model" }),
@@ -8212,7 +8560,9 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
 
-    const effortSelect = await screen.findByLabelText("Effort");
+    const user = userEvent.setup();
+    await openOwnerSettings(user);
+    const effortSelect = screen.getByLabelText("Effort");
     expect(effortSelect).toHaveValue("extreme");
     expect(
       within(effortSelect).getByRole("option", {
@@ -8222,7 +8572,7 @@ describe("OwnerFlow live shell", () => {
   });
 
   test.each(["Idle", "Interrupted"] as const)(
-    "changes the model from the live %s Owner header through the Coordinator API",
+    "changes the model from the live %s Owner settings through the Coordinator API",
     async (status) => {
       const project = createLiveProjectWithOwner({
         owner: createOwnerAgent({
@@ -8262,27 +8612,17 @@ describe("OwnerFlow live shell", () => {
       const user = userEvent.setup();
       render(<App />);
 
-      const modelSelect = await screen.findByLabelText("Model");
-      const effortSelect = screen.getByLabelText("Effort");
+      const settings = await openOwnerSettings(user);
+      const modelSelect = within(settings).getByLabelText("Model");
+      const effortSelect = within(settings).getByLabelText("Effort");
       const header = screen
-        .getByRole("heading", { name: "Frontend Owner" })
+        .getByRole("heading", { name: "Frontend Owner", level: 1 })
         .closest("header");
       expect(header).not.toBeNull();
-      const modelControl = header?.querySelector(
+      const headerModelControl = header?.querySelector(
         ".content-header__model-control",
       );
-      const actionStrip = header?.querySelector(".content-header__actions");
-      expect(modelControl).not.toBeNull();
-      expect(actionStrip).not.toBeNull();
-      expect(actionStrip?.contains(modelControl ?? null)).toBe(true);
-      expect(
-        actionStrip?.querySelectorAll(".icon-button").length,
-      ).toBeGreaterThan(0);
-      expect(modelControl).toContainElement(modelSelect);
-      expect(modelControl).toContainElement(effortSelect);
-      expect(
-        modelControl?.querySelectorAll(".content-header__model-label"),
-      ).toHaveLength(0);
+      expect(headerModelControl).toBeNull();
       expect(modelSelect).toHaveAccessibleName("Model");
       expect(modelSelect).toHaveAttribute("title", "Model: GPT-5 Coding");
       expect(effortSelect).toHaveAccessibleName("Effort");
@@ -8325,8 +8665,9 @@ describe("OwnerFlow live shell", () => {
     const user = userEvent.setup();
     render(<App />);
 
-    const modelSelect = await screen.findByLabelText("Model");
-    const effortSelect = screen.getByLabelText("Effort");
+    const settings = await openOwnerSettings(user);
+    const modelSelect = within(settings).getByLabelText("Model");
+    const effortSelect = within(settings).getByLabelText("Effort");
     await user.selectOptions(effortSelect, "low");
 
     await waitFor(() =>
@@ -8461,6 +8802,7 @@ describe("OwnerFlow live shell", () => {
     expect(steerQueuedMessagesMock).toHaveBeenCalledExactlyOnceWith({
       kind: "owner",
       id: project.agents[0].id,
+      projectId: project.id,
     });
     expect(sendMessageMock).toHaveBeenCalledWith(
       project.agents[0].id,
@@ -8510,8 +8852,70 @@ describe("OwnerFlow live shell", () => {
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() =>
       expect(retryQueuedMessageMock).toHaveBeenCalledWith(
-        { kind: "owner", id: project.agents[0].id },
+        {
+          kind: "owner",
+          id: project.agents[0].id,
+          projectId: project.id,
+        },
         "failed-queue-web",
+      ),
+    );
+  });
+
+  test("scopes Worker queue actions to the selected project", async () => {
+    const user = userEvent.setup();
+    const owner = createOwnerAgent({ id: "owner-for-shared-worker" });
+    const workerConversation: Conversation = {
+      id: "shared-worker-conversation",
+      kind: "worker",
+      title: "Shared ID Worker",
+      origin: "live",
+      agentId: "worker-shared-id",
+      messages: [],
+      timelineItems: [
+        {
+          ...createUserMessage("Retry this Worker message", "failed"),
+          clientUserMessageId: "failed-worker-queue-web",
+          requiresRetry: true,
+          deliveryError: "Previous turn failed",
+        },
+      ],
+    };
+    const worker = createWorkerAgent({
+      id: "worker-shared-id",
+      conversationId: workerConversation.id,
+      parentOwnerId: owner.id,
+      name: workerConversation.title,
+    });
+    const project = createLiveProjectWithOwner({
+      id: "project-with-shared-worker",
+      owner,
+      agents: [owner, worker],
+      conversations: [createOwnerConversation(), workerConversation],
+      selection: {
+        kind: "conversation",
+        conversationId: workerConversation.id,
+      },
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    retryQueuedMessageMock.mockResolvedValue({
+      accepted: true,
+      clientUserMessageId: "failed-worker-queue-web",
+      dispatchMode: "queue",
+      outcome: "queued",
+      queued: true,
+    });
+
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(retryQueuedMessageMock).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: "worker",
+          id: "worker-shared-id",
+          projectId: project.id,
+        },
+        "failed-worker-queue-web",
       ),
     );
   });
@@ -8527,6 +8931,7 @@ describe("OwnerFlow live shell", () => {
       ...createOwnerMessage("Keep this queued Worker report"),
       authorKind: "worker",
       authorLabel: "Worker Alice",
+      source: { kind: "worker", name: "Alice", workerId: "worker-alice" },
       clientUserMessageId: "worker-queue-web",
       deliveryStatus: "queued",
       dispatchMode: "queue",
@@ -8558,23 +8963,24 @@ describe("OwnerFlow live shell", () => {
     const row = within(queue).getByRole("article", {
       name: "User queued message",
     });
+    const queueRow = row.closest(".queue-drawer__row") as HTMLElement;
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
-    expect(within(row).queryByRole("button", { name: "Steer" })).toBeNull();
+    expect(
+      within(queueRow).getByRole("button", { name: "Steer User messages" }),
+    ).toBeEnabled();
     await user.click(
-      within(queue).getByRole("button", {
-        name: "Steer queued messages",
-      }),
+      within(queueRow).getByRole("button", { name: "Steer User messages" }),
     );
     await waitFor(() =>
-      expect(steerQueuedMessagesMock).toHaveBeenCalledWith({
-        kind: "owner",
-        id: project.agents[0].id,
-      }),
+      expect(steerQueuedMessagesMock).toHaveBeenCalledWith(
+        { kind: "owner", id: project.agents[0].id, projectId: project.id },
+        { kind: "user" },
+      ),
     );
-    expect(steerQueuedMessagesMock).toHaveBeenCalledExactlyOnceWith({
-      kind: "owner",
-      id: project.agents[0].id,
-    });
+    expect(steerQueuedMessagesMock).toHaveBeenCalledExactlyOnceWith(
+      { kind: "owner", id: project.agents[0].id, projectId: project.id },
+      { kind: "user" },
+    );
     const remove = within(row).getByRole("button", { name: "Remove" });
     await user.click(remove);
     const dialog = screen.getByRole("dialog", {
@@ -8589,7 +8995,11 @@ describe("OwnerFlow live shell", () => {
     await user.click(screen.getByRole("button", { name: "Remove message" }));
 
     expect(removeQueuedMessageMock).toHaveBeenCalledExactlyOnceWith(
-      { kind: "owner", id: project.agents[0].id },
+      {
+        kind: "owner",
+        id: project.agents[0].id,
+        projectId: project.id,
+      },
       "ordinary-queue-web",
     );
     await waitFor(() => expect(row).not.toBeInTheDocument());
@@ -8601,7 +9011,11 @@ describe("OwnerFlow live shell", () => {
         name: "Collapse queued messages, 1",
       }),
     );
-    expect(within(queue).getByText("1")).toBeVisible();
+    expect(
+      within(queue).getByRole("button", {
+        name: "Expand queued messages, 1",
+      }),
+    ).toHaveTextContent("Queue (1)");
   });
 
   test("steers a temporary session queue through its session target", async () => {
@@ -8634,16 +9048,14 @@ describe("OwnerFlow live shell", () => {
       name: "Queued messages",
     });
     await user.click(
-      within(queue).getByRole("button", {
-        name: "Steer queued messages",
-      }),
+      within(queue).getByRole("button", { name: "Steer User messages" }),
     );
 
     await waitFor(() =>
-      expect(steerQueuedMessagesMock).toHaveBeenCalledExactlyOnceWith({
-        kind: "temporary-session",
-        id: session.id,
-      }),
+      expect(steerQueuedMessagesMock).toHaveBeenCalledExactlyOnceWith(
+        { kind: "temporary-session", id: session.id },
+        { kind: "user" },
+      ),
     );
   });
 
@@ -8702,8 +9114,11 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
     await screen.findByText("Steer first");
+    const firstRow = screen
+      .getByText("Steer first")
+      .closest(".queue-drawer__row") as HTMLElement;
     await user.click(
-      screen.getByRole("button", { name: "Steer queued messages" }),
+      within(firstRow).getByRole("button", { name: "Steer User messages" }),
     );
 
     await waitFor(() =>
@@ -8880,7 +9295,11 @@ describe("OwnerFlow live shell", () => {
     );
     await waitFor(() =>
       expect(retryQueuedMessageMock).toHaveBeenCalledWith(
-        { kind: "owner", id: project.agents[0].id },
+        {
+          kind: "owner",
+          id: project.agents[0].id,
+          projectId: project.id,
+        },
         "worker-uncertain-message",
       ),
     );
@@ -9742,20 +10161,25 @@ describe("OwnerFlow live shell", () => {
       id: "memory-mcp-1",
       activityType: "mcpTool",
       title: "MCP tool",
-      body: "owner/memory_update - FlowMemory/decision.md",
-      status: "conflict",
+      body: "owner/document - FlowMemory/decision.md",
+      status: "failed",
       detail: JSON.stringify(
         {
           phase: "result",
           request: {
+            mode: "modify",
             path: "FlowMemory/decision.md",
-            expectedMarkdown: "old\n",
-            markdown: "replacement\n",
+            startLine: 1,
+            confirmPrefix: "old marker",
+            endLine: 2,
+            endSuffix: "end marker",
+            content: "replacement\n",
           },
           result: {
-            status: "conflict",
-            operation: "update",
-            currentMarkdown: "external change\n",
+            status: "failed",
+            operation: "document",
+            mode: "modify",
+            message: "confirmPrefix was not found on startLine",
           },
         },
         null,
@@ -9771,15 +10195,15 @@ describe("OwnerFlow live shell", () => {
     render(<App />);
 
     const card = await screen.findByRole("article", { name: "MCP tool" });
-    expect(card).toHaveTextContent("Conflict");
+    expect(card).toHaveTextContent("Failed");
     expect(card).toHaveTextContent("FlowMemory/decision.md");
     expect(card).not.toHaveTextContent("external change");
     const mcpBubble = within(card).getByRole("button", {
-      name: "MCP tool " + mcpTool.body + ", Conflict",
+      name: "MCP tool " + mcpTool.body + ", Failed",
     });
     expect(mcpBubble).toHaveAttribute("aria-expanded", "false");
     await user.click(mcpBubble);
-    expect(card).toHaveTextContent("external change");
+    expect(card).toHaveTextContent("confirmPrefix was not found");
     expect(mcpBubble).toHaveAttribute("aria-expanded", "true");
   });
 
@@ -9797,7 +10221,7 @@ describe("OwnerFlow live shell", () => {
       id,
       activityType: "mcpTool",
       title: "MCP tool",
-      body: "owner/memory_update - FlowMemory/decision.md",
+      body: "owner/document - FlowMemory/decision.md",
       status,
       detail: JSON.stringify({ status }, null, 2),
     }));
@@ -9810,7 +10234,13 @@ describe("OwnerFlow live shell", () => {
 
     const cards = await screen.findAllByRole("article", { name: "MCP tool" });
     expect(cards).toHaveLength(statuses.length);
-    statuses.forEach(([, , label], index) => {
+    statuses.forEach(([, status, label], index) => {
+      if (status === "succeeded") {
+        expect(
+          within(cards[index] as HTMLElement).queryByText(label),
+        ).toBeNull();
+        return;
+      }
       expect(within(cards[index] as HTMLElement).getByText(label)).toHaveClass(
         "badge",
       );
@@ -10185,7 +10615,7 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([], "", 1);
     render(<App />);
     await waitForCoordinatorReady();
-    await user.click(screen.getByRole("tab", { name: /System Settings/ }));
+    await openSystemSettings(user);
     const section = await openSettingsSection("Global Approval Rules", user);
     const mode = within(section).getByLabelText("Automatic command approvals");
     await waitFor(() => expect(mode).toHaveValue("until-disabled"));

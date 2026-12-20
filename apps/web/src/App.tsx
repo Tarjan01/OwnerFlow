@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -29,6 +30,7 @@ import { ArtifactPreview } from "./components/preview/ArtifactPreview";
 import { MemoryPreview } from "./components/preview/MemoryPreview";
 import { ProjectResourcePreview } from "./components/preview/ProjectResourcePreview";
 import { ContextInspector } from "./components/ContextInspector";
+import { timelineItemsForConversation } from "./components/conversation/timeline/selector";
 import {
   OwnerDiffReviewPanel,
   type DiffReviewTarget,
@@ -86,6 +88,7 @@ import {
   steerQueuedMessages,
   resumeTemporarySession,
   updateOwnerModel,
+  syncSourceToOwner,
   updatePrompt,
   updateApprovalRules,
   createWorkerPresetRecord,
@@ -126,6 +129,8 @@ import {
   type ProjectResourceConfirmationRequiredResponse,
   type ProjectResourceFileEntry,
   type RevertOwnerConversationResponse,
+  type SteerQueuedMessageAuthor,
+  type SteerQueuedMessagesTarget,
   type CreateTemporarySessionRequest,
   type RuntimeState,
   type Selection,
@@ -135,6 +140,7 @@ import {
   type UserDispatchMode,
   type UserMessageInputKind,
   type UpdateAutomaticCommandApprovalRequest,
+  type SyncSourceToOwnerResponse,
   type WorkerPresetCatalogSnapshot,
   type WorkerPresetFields,
   type WorkerPresetUpdateRequest,
@@ -150,6 +156,13 @@ import {
 import { appReducer, createInitialState } from "./state";
 import type { TimelinePageViewState } from "./components/contentPaneTypes";
 import { imageReferencePath } from "./projectImageReference";
+import {
+  applyAppearanceTheme,
+  readAppearancePreference,
+  resolveAppearance,
+  writeAppearancePreference,
+} from "./appearance";
+import type { AppearancePreference } from "./appearance";
 import type { ProjectDocumentReference } from "./projectDocumentReference";
 import {
   formatDisplayPath,
@@ -1150,6 +1163,47 @@ function liveBannerLabel(
 }
 
 function App({ demoMode = false }: AppProps) {
+  const [appearancePreference, setAppearancePreference] = useState(
+    readAppearancePreference,
+  );
+  const [systemAppearanceMedia] = useState(() =>
+    window.matchMedia("(prefers-color-scheme: dark)"),
+  );
+  const [systemPrefersDark, setSystemPrefersDark] = useState(
+    () => systemAppearanceMedia.matches,
+  );
+  const resolvedAppearance = resolveAppearance(
+    appearancePreference,
+    systemPrefersDark,
+  );
+
+  useEffect(() => {
+    if (appearancePreference !== "system") return;
+
+    const updateSystemAppearance = (event: MediaQueryListEvent) => {
+      setSystemPrefersDark(event.matches);
+    };
+    systemAppearanceMedia.addEventListener("change", updateSystemAppearance);
+    setSystemPrefersDark(systemAppearanceMedia.matches);
+    return () =>
+      systemAppearanceMedia.removeEventListener(
+        "change",
+        updateSystemAppearance,
+      );
+  }, [appearancePreference, systemAppearanceMedia]);
+
+  useLayoutEffect(() => {
+    applyAppearanceTheme(document.documentElement, resolvedAppearance);
+  }, [resolvedAppearance]);
+
+  const handleAppearanceChange = useCallback(
+    (preference: AppearancePreference) => {
+      writeAppearancePreference(preference);
+      setAppearancePreference(preference);
+    },
+    [],
+  );
+
   const [fixtureState, dispatch] = useReducer(appReducer, undefined, () =>
     createInitialState(demoMode),
   );
@@ -1321,6 +1375,7 @@ function App({ demoMode = false }: AppProps) {
     id: string;
     projectId?: string;
     threadId?: string;
+    view?: "context" | "settings";
   } | null>(null);
   const [liveSelectionOverrides, setLiveSelectionOverrides] = useState<
     Record<string, Selection>
@@ -1389,6 +1444,10 @@ function App({ demoMode = false }: AppProps) {
   const [selectedView, setSelectedView] = useState<
     "project" | "temporary" | "settings" | "diff-review"
   >("project");
+  const settingsReturnState = useRef<{
+    view: "project" | "temporary" | "diff-review";
+    mobileScreen: MobileScreen;
+  } | null>(null);
   const [diffReviewTarget, setDiffReviewTarget] =
     useState<DiffReviewTarget | null>(null);
   const diffReviewRequestId = useRef(0);
@@ -1894,6 +1953,7 @@ function App({ demoMode = false }: AppProps) {
     if (projects.length === 0 && openTemporarySessions.length > 0) {
       if (
         selectedView !== "temporary" &&
+        selectedView !== "settings" &&
         selectedView !== "diff-review" &&
         !hasUserSelectedProject.current
       ) {
@@ -1908,7 +1968,7 @@ function App({ demoMode = false }: AppProps) {
 
     if (projects.length === 0 && openTemporarySessions.length === 0) {
       if (selectedView !== "settings" && selectedView !== "diff-review") {
-        setSelectedView("settings");
+        setSelectedView("project");
       }
       if (selectedProjectId) {
         setSelectedProjectId("");
@@ -2272,9 +2332,33 @@ function App({ demoMode = false }: AppProps) {
     : null;
   activeTimelineKeyRef.current = activeTimelineKey;
   activeTimelineScopeRef.current = activeTimelineScope;
-  const activeTimelinePage = activeTimelineKey
+  const activeLocalSendOverlayIds = activeTimelineScope
+    ? Array.from(localSendOverlays.current.values())
+        .filter(
+          ({ target, message }) =>
+            target.projectId === activeTimelineScope.projectId &&
+            target.sessionId === activeTimelineScope.sessionId &&
+            target.conversationId === activeTimelineScope.conversationId &&
+            (message.deliveryStatus === "failed" ||
+              message.deliveryStatus === "uncertain"),
+        )
+        .map(({ message }) => message.id)
+    : [];
+  const activeStoredTimelinePage = activeTimelineKey
     ? timelinePagesByKey[activeTimelineKey]
     : undefined;
+  const activeTimelinePage =
+    activeTimelineKey &&
+    (activeStoredTimelinePage || activeLocalSendOverlayIds.length > 0)
+      ? {
+          ...(activeStoredTimelinePage ?? {
+            pageIndex: 0,
+            itemIds: [],
+            loading: false,
+          }),
+          localSendOverlayIds: activeLocalSendOverlayIds,
+        }
+      : undefined;
   const activeAsyncChoiceScopeKey = activeConversationScope
     ? timelineScopeKey(activeConversationScope)
     : undefined;
@@ -3397,10 +3481,23 @@ function App({ demoMode = false }: AppProps) {
   };
 
   const selectSettings = () => {
+    if (selectedView !== "settings") {
+      settingsReturnState.current = { view: selectedView, mobileScreen };
+    }
     setContextInspectorTarget(null);
-    setSelectedTemporarySessionId(null);
     setSelectedView("settings");
     setMobileScreen("content");
+  };
+
+  const closeSettings = () => {
+    const returnState = settingsReturnState.current;
+    settingsReturnState.current = null;
+    setSelectedView(
+      returnState?.view === "diff-review" && !diffReviewTarget
+        ? "project"
+        : (returnState?.view ?? "project"),
+    );
+    setMobileScreen(returnState?.mobileScreen ?? "content");
   };
 
   const openDiffReview = (projectId: string, ownerId: string) => {
@@ -3424,6 +3521,15 @@ function App({ demoMode = false }: AppProps) {
     setMemoryPreviewDocumentId(null);
     setSelectedView("diff-review");
     setMobileScreen("content");
+  };
+
+  const handleSyncSourceToOwner = async (
+    projectId: string,
+    ownerId: string,
+  ): Promise<SyncSourceToOwnerResponse> => {
+    const result = await syncSourceToOwner(projectId, ownerId);
+    await refreshCoordinatorState();
+    return result;
   };
 
   const selectDiffReview = () => {
@@ -4389,11 +4495,19 @@ function App({ demoMode = false }: AppProps) {
         id: activeTemporarySession.id,
       };
     }
-    if (selectedAgent?.kind === "worker") {
-      return { kind: "worker" as const, id: selectedAgent.id };
+    if (selectedAgent?.kind === "worker" && activeProject) {
+      return {
+        kind: "worker" as const,
+        id: selectedAgent.id,
+        projectId: activeProject.id,
+      };
     }
-    if (selectedAgent?.kind === "owner") {
-      return { kind: "owner" as const, id: selectedAgent.id };
+    if (selectedAgent?.kind === "owner" && activeProject) {
+      return {
+        kind: "owner" as const,
+        id: selectedAgent.id,
+        projectId: activeProject.id,
+      };
     }
     return undefined;
   };
@@ -4432,14 +4546,14 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
-  const handleSteerQueuedMessages = async (): Promise<boolean> => {
-    const target = selectedQueueTarget();
-    if (!target) {
-      setCoordinatorError("Queue steer failed: No active queue target");
-      return false;
-    }
+  const handleSteerQueuedMessages = async (
+    target: SteerQueuedMessagesTarget,
+    author?: SteerQueuedMessageAuthor,
+  ): Promise<boolean> => {
     try {
-      const results = await steerQueuedMessages(target);
+      const results = author
+        ? await steerQueuedMessages(target, author)
+        : await steerQueuedMessages(target);
       const failure = results.find((result) => !result.accepted);
       const refreshError = await refreshCoordinatorState();
       if (refreshError) {
@@ -4801,13 +4915,15 @@ function App({ demoMode = false }: AppProps) {
   const runtimeBadgeTone = bannerTone(runtime, coordinatorError);
   const runtimeLabel = liveBannerLabel(runtime, coordinatorError);
   const activeTabId =
-    selectedView === "settings"
-      ? "system-settings"
-      : selectedView === "diff-review"
-        ? "diff-review"
-        : selectedView === "temporary"
-          ? (activeTemporarySession?.id ?? "")
-          : selectedProjectId;
+    selectedView === "diff-review" ||
+    (selectedView === "settings" &&
+      settingsReturnState.current?.view === "diff-review")
+      ? "diff-review"
+      : selectedView === "temporary" ||
+          (selectedView === "settings" &&
+            settingsReturnState.current?.view === "temporary")
+        ? (selectedTemporarySessionId ?? "")
+        : selectedProjectId;
   const targetCompactionPending =
     selectedView === "temporary"
       ? activeTemporarySession?.pendingCompaction === true
@@ -4842,6 +4958,42 @@ function App({ demoMode = false }: AppProps) {
     selectedView === "project" &&
     selectedArtifact &&
     selectedArtifact.projectId === activeProject?.id,
+  );
+  const ownerSettingsTarget =
+    contextInspectorTarget?.kind === "owner" &&
+    contextInspectorTarget.view === "settings"
+      ? contextInspectorTarget
+      : undefined;
+  const ownerSettingsProject =
+    ownerSettingsTarget?.projectId === activeProject?.id
+      ? activeProject
+      : undefined;
+  const ownerSettingsAgent = ownerSettingsProject?.agents.find(
+    (candidate) =>
+      candidate.id === ownerSettingsTarget?.id && candidate.kind === "owner",
+  );
+  const ownerSettingsConversation = ownerSettingsProject?.conversations.find(
+    (conversation) => conversation.id === ownerSettingsAgent?.conversationId,
+  );
+  const ownerSettingsHasBlockingAction =
+    ownerSettingsConversation !== undefined &&
+    timelineItemsForConversation(ownerSettingsConversation).some(
+      (item) =>
+        item.kind === "action" &&
+        (item.status === "pending" || item.status === "responding"),
+    );
+  const canChangeOwnerSettings = Boolean(
+    ownerSettingsProject?.origin === "live" &&
+    ownerSettingsAgent?.origin === "live" &&
+    (ownerSettingsAgent.status === "Idle" ||
+      ownerSettingsAgent.status === "Interrupted") &&
+    !ownerSettingsAgent.activeTurnId &&
+    !ownerSettingsHasBlockingAction &&
+    !ownerSettingsAgent.pendingCompaction &&
+    !compactPendingByAgentId[ownerSettingsAgent.id] &&
+    !ownerModelPendingByOwnerId[ownerSettingsAgent.id] &&
+    !pendingProjectCloses[ownerSettingsProject.id] &&
+    liveModelCatalog?.status === "ready",
   );
   const hasContextInspector = Boolean(contextInspectorTarget);
   const effectiveDesktopPanelMaxWidth = Math.min(
@@ -4908,6 +5060,7 @@ function App({ demoMode = false }: AppProps) {
         onOpenResumeTemporarySession={() =>
           setResumeTemporarySessionDialogOpen(true)
         }
+        onOpenNewTerminal={() => undefined}
       />
 
       <WorkerAttentionNotice
@@ -5034,6 +5187,8 @@ function App({ demoMode = false }: AppProps) {
 
         {selectedView === "diff-review" ? null : selectedView === "settings" ? (
           <SystemSettingsPane
+            appearancePreference={appearancePreference}
+            onAppearanceChange={handleAppearanceChange}
             notificationPermission={notificationPermission}
             onEnableNotifications={() => {
               void handleEnableNotifications();
@@ -5050,6 +5205,7 @@ function App({ demoMode = false }: AppProps) {
             lastRefreshedAt={systemSettingsState.lastRefreshedAt}
             showBackButton={mobileScreen === "content"}
             onBack={() => setMobileScreen("navigation")}
+            onClose={closeSettings}
             onRefresh={() => {
               void refreshSystemSettings();
               void refreshPromptCatalog();
@@ -5117,7 +5273,6 @@ function App({ demoMode = false }: AppProps) {
             onDraftChange={updateActiveDraft}
             onClearDraftIfCurrent={clearActiveDraftIfCurrent}
             agent={selectedView === "project" ? selectedAgent : undefined}
-            modelCatalog={liveModelCatalog}
             liveSendPhase={
               selectedView === "temporary" && activeTemporarySession
                 ? liveSendPhases[activeTemporarySession.id]
@@ -5132,6 +5287,20 @@ function App({ demoMode = false }: AppProps) {
             onBack={() => setMobileScreen("navigation")}
             onOpenRepository={() => setRepositoryDialogOpen(true)}
             onOpenAddOwner={() => setOwnerDialogOpen(true)}
+            onOpenOwnerSettings={() => {
+              if (selectedAgent?.kind === "owner" && activeProject) {
+                setMemoryPreviewDocumentId(null);
+                setSelectedArtifact(null);
+                setSelectedResource(null);
+                setContextInspectorTarget({
+                  kind: "owner",
+                  id: selectedAgent.id,
+                  projectId: activeProject.id,
+                  threadId: selectedAgent.threadId ?? "",
+                  view: "settings",
+                });
+              }
+            }}
             onOpenDeleteOwner={() => {
               if (
                 selectedAgent?.kind === "owner" &&
@@ -5173,14 +5342,6 @@ function App({ demoMode = false }: AppProps) {
                 ? ownerModelPendingByOwnerId[selectedAgent.id]
                 : false
             }
-            onChangeOwnerModel={(model, effort) => {
-              if (
-                selectedAgent?.kind === "owner" &&
-                selectedAgent.origin === "live"
-              ) {
-                return handleUpdateOwnerModel(selectedAgent.id, model, effort);
-              }
-            }}
             onSendMessage={handleSendMessage}
             onInterruptAgent={() => {
               void handleInterruptAgent();
@@ -5215,6 +5376,7 @@ function App({ demoMode = false }: AppProps) {
                   id: selectedAgent.id,
                   projectId: activeProject.id,
                   threadId: selectedAgent.threadId ?? "",
+                  view: "context",
                 });
               } else if (selectedAgent?.kind === "worker" && activeProject) {
                 setMemoryPreviewDocumentId(null);
@@ -5338,7 +5500,9 @@ function App({ demoMode = false }: AppProps) {
               ":" +
               contextInspectorTarget.id +
               ":" +
-              contextInspectorTarget.threadId
+              contextInspectorTarget.threadId +
+              ":" +
+              (contextInspectorTarget.view ?? "context")
             }
             target={contextInspectorTarget}
             homeDirectory={coordinatorState?.homeDirectory}
@@ -5354,8 +5518,28 @@ function App({ demoMode = false }: AppProps) {
                   )
                 : undefined
             }
+            modelCatalog={liveModelCatalog}
+            canChangeOwnerModel={canChangeOwnerSettings}
+            ownerModelPending={
+              ownerSettingsAgent
+                ? ownerModelPendingByOwnerId[ownerSettingsAgent.id]
+                : false
+            }
+            onChangeOwnerModel={(model, effort) => {
+              if (
+                ownerSettingsAgent?.kind === "owner" &&
+                ownerSettingsAgent.origin === "live"
+              ) {
+                return handleUpdateOwnerModel(
+                  ownerSettingsAgent.id,
+                  model,
+                  effort,
+                );
+              }
+            }}
             onClose={() => setContextInspectorTarget(null)}
             onOpenDiffReview={openDiffReview}
+            onSyncSourceToOwner={handleSyncSourceToOwner}
             viewportMode={mobileViewport ? "mobile" : "desktop"}
             desktopWidth={effectiveDesktopPanelWidth}
             desktopMinWidth={effectiveDesktopPanelMinWidth}

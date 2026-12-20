@@ -16,23 +16,21 @@ import type {
   ContextSection,
   ContextSnapshotResponse,
   DiagnosticsResponse,
+  ModelCatalogState,
   Project,
+  SyncSourceToOwnerResponse,
 } from "../domain";
 import { Badge } from "./Badge";
-import { GitStatusPanel } from "./conversation/panels/GitStatusPanel";
 import { ProjectActivityPanel } from "./conversation/panels/ProjectActivityPanel";
+import { OwnerSettingsPanel } from "./OwnerSettingsPanel";
 import { PanelHost } from "./preview/PanelHost";
-import {
-  formatDisplayPath,
-  ownerWorktreeDisplayId,
-  ownerWorktreePath,
-} from "../displayPath";
 
 type InspectorTarget = {
   kind: "owner" | "worker" | "temporary-session";
   id: string;
   projectId?: string;
   threadId?: string;
+  view?: "context" | "settings";
 };
 
 type LoadState<T> = {
@@ -381,10 +379,15 @@ export function ContextInspector({
   target,
   project,
   agent,
+  modelCatalog,
+  canChangeOwnerModel = false,
+  ownerModelPending,
+  onChangeOwnerModel,
   homeDirectory,
   onClose,
   onPreviewMemory,
   onOpenDiffReview,
+  onSyncSourceToOwner,
   viewportMode,
   desktopWidth,
   desktopMinWidth,
@@ -396,10 +399,18 @@ export function ContextInspector({
   target: InspectorTarget;
   project?: Project;
   agent?: Agent;
+  modelCatalog?: ModelCatalogState;
+  canChangeOwnerModel?: boolean;
+  ownerModelPending?: boolean;
+  onChangeOwnerModel?: (model: string, effort: string) => Promise<void> | void;
   homeDirectory?: string;
   onClose: () => void;
   onPreviewMemory?: (documentId: string) => void;
   onOpenDiffReview?: (projectId: string, ownerId: string) => void;
+  onSyncSourceToOwner?: (
+    projectId: string,
+    ownerId: string,
+  ) => Promise<SyncSourceToOwnerResponse>;
   viewportMode?: "mobile" | "desktop";
   desktopWidth?: number;
   desktopMinWidth?: number;
@@ -408,24 +419,9 @@ export function ContextInspector({
   mobileHeight?: number;
   onMobileHeightChange?: (height: number) => void;
 }) {
-  const hasGitStatus =
-    target.kind === "owner" &&
-    agent?.kind === "owner" &&
-    project !== undefined &&
-    (agent.worktreeOrigin === "source"
-      ? project.gitStatus !== undefined
-      : project.gitStatus !== undefined || agent.worktreeStatus !== undefined);
-  const [tab, setTab] = useState<"git" | "context" | "diagnostics">(() =>
-    hasGitStatus ? "git" : "context",
-  );
-  const activeTab = tab === "git" && !hasGitStatus ? "context" : tab;
-  const formatPath = (path: string) =>
-    formatDisplayPath(path, {
-      repositoryPath: project?.repoPath,
-      homeDirectory,
-      worktreePath: ownerWorktreePath(project, agent),
-      worktreeId: ownerWorktreeDisplayId(project, agent),
-    });
+  const settingsMode = target.kind === "owner" && target.view === "settings";
+  const [tab, setTab] = useState<"context" | "diagnostics">("context");
+  const activeTab = tab;
   const [context, setContext] = useState<LoadState<ContextSnapshotResponse>>({
     loading: true,
     data: null,
@@ -496,10 +492,12 @@ export function ContextInspector({
     historyRequestSequence.current += 1;
     setContext({ loading: true, data: null, error: null });
     setHistory({ loading: false, data: null, error: null });
-    void loadContext(false);
+    if (!settingsMode) {
+      void loadContext(false);
+    }
     // The Inspector is keyed by target in App and mounts once per open target.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [target.kind, target.id, target.threadId]);
+  }, [target.kind, target.id, target.threadId, settingsMode]);
 
   const sections = context.data
     ? ([
@@ -534,7 +532,7 @@ export function ContextInspector({
   return (
     <PanelHost
       className="context-inspector"
-      ariaLabel="Agent Inspector"
+      ariaLabel={settingsMode ? "Owner Settings" : "Agent Inspector"}
       onClose={onClose}
       viewportMode={viewportMode}
       desktopWidth={desktopWidth}
@@ -546,135 +544,151 @@ export function ContextInspector({
     >
       <header className="context-inspector__header">
         <div>
-          <span className="memory-preview__eyebrow">Agent Inspector</span>
-          <h2>{context.data?.target.displayName ?? agent?.name ?? "Agent"}</h2>
-          <p>{target.threadId ?? "Not started"}</p>
+          <span className="memory-preview__eyebrow">
+            {settingsMode ? "Owner Settings" : "Agent Inspector"}
+          </span>
+          <h2>
+            {settingsMode
+              ? (agent?.name ?? "Owner")
+              : (context.data?.target.displayName ?? agent?.name ?? "Agent")}
+          </h2>
+          <p>
+            {settingsMode
+              ? (project?.name ?? "Project")
+              : (target.threadId ?? "Not started")}
+          </p>
         </div>
         <button
           type="button"
           className="icon-button"
-          aria-label="Close Agent Inspector"
-          title="Close Agent Inspector"
+          aria-label={
+            settingsMode ? "Close Owner Settings" : "Close Agent Inspector"
+          }
+          title={
+            settingsMode ? "Close Owner Settings" : "Close Agent Inspector"
+          }
           onClick={onClose}
         >
           <X size={18} />
         </button>
       </header>
-      <div className="context-inspector__tabs" role="tablist">
-        {(
-          [
-            ...(hasGitStatus ? (["git"] as const) : []),
-            "context",
-            "diagnostics",
-          ] as const
-        ).map((value) => (
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === value}
-            key={value}
-            onClick={() => setTab(value)}
-          >
-            {value === "git"
-              ? agent?.worktreeOrigin === "source"
-                ? "Changes"
-                : "Git Status"
-              : value === "context"
-                ? "Context"
-                : "Diagnostics"}
-          </button>
-        ))}
-      </div>
-      <div className="context-inspector__body">
-        {activeTab === "git" && hasGitStatus && project && agent ? (
-          <GitStatusPanel
-            project={project}
-            agent={agent}
-            formatPath={formatPath}
-            onOpenDiffReview={(projectId, ownerId) =>
-              onOpenDiffReview?.(projectId, ownerId)
-            }
-          />
-        ) : activeTab === "context" ? (
-          <>
-            <section className="stored-history inspector-section">
-              <header className="inspector-section__header">
-                <h3>Stored history</h3>
-                {!history.data ? (
-                  <button
-                    type="button"
-                    className="command-button"
-                    disabled={history.loading}
-                    onClick={() => void loadHistory()}
-                  >
-                    {history.loading
-                      ? "Loading stored history..."
-                      : "Load stored history"}
-                  </button>
-                ) : null}
-              </header>
-              {history.error ? (
-                <>
-                  <p role="alert">{history.error}</p>
-                  <button
-                    type="button"
-                    className="command-button"
-                    onClick={() => void loadHistory()}
-                  >
-                    Retry
-                  </button>
-                </>
-              ) : null}
-              {history.data ? (
-                <>
-                  <p>Thread: {history.data.threadId ?? "Not started"}</p>
-                  <Badge
-                    label={history.data.status}
-                    tone={history.data.status === "error" ? "failed" : "status"}
-                  />
-                  {history.data.message ? <p>{history.data.message}</p> : null}
-                  {history.data.data !== undefined ? (
-                    <details>
-                      <summary>Stored history JSON</summary>
-                      <pre>{JSON.stringify(history.data.data, null, 2)}</pre>
-                    </details>
-                  ) : null}
-                </>
-              ) : null}
-            </section>
-            {target.projectId && target.kind !== "temporary-session" ? (
-              <ProjectActivityPanel projectId={target.projectId} />
-            ) : null}
-            <div className="inspector-toolbar">
-              <p>Persisted facts and current observations</p>
+      {settingsMode && project && agent?.kind === "owner" ? (
+        <OwnerSettingsPanel
+          key={project.id + ":" + agent.id}
+          project={project}
+          agent={agent}
+          modelCatalog={modelCatalog}
+          canChangeModel={canChangeOwnerModel}
+          ownerModelPending={ownerModelPending}
+          onChangeOwnerModel={onChangeOwnerModel!}
+          homeDirectory={homeDirectory}
+          onOpenDiffReview={onOpenDiffReview}
+          onSyncSourceToOwner={onSyncSourceToOwner}
+        />
+      ) : (
+        <>
+          <div className="context-inspector__tabs" role="tablist">
+            {(["context", "diagnostics"] as const).map((value) => (
               <button
                 type="button"
-                className="icon-button"
-                aria-label="Refresh agent context"
-                title="Refresh current context"
-                disabled={context.loading}
-                onClick={() => void loadContext(true)}
+                role="tab"
+                aria-selected={activeTab === value}
+                key={value}
+                onClick={() => setTab(value)}
               >
-                <RefreshCw size={17} />
+                {value === "context" ? "Context" : "Diagnostics"}
               </button>
-            </div>
-            {context.error ? <p role="alert">{context.error}</p> : null}
-            {context.loading && !context.data ? (
-              <p>Loading context...</p>
-            ) : null}
-            {sections.map(([title, section]) => (
-              <ContextSectionView
-                key={title}
-                title={title}
-                section={section}
-                onPreviewMemory={onPreviewMemory}
-              />
             ))}
-          </>
-        ) : (
-          <DiagnosticsPanel filters={diagnosticsFilters} />
-        )}
-      </div>
+          </div>
+          <div className="context-inspector__body">
+            {activeTab === "context" ? (
+              <>
+                <section className="stored-history inspector-section">
+                  <header className="inspector-section__header">
+                    <h3>Stored history</h3>
+                    {!history.data ? (
+                      <button
+                        type="button"
+                        className="command-button"
+                        disabled={history.loading}
+                        onClick={() => void loadHistory()}
+                      >
+                        {history.loading
+                          ? "Loading stored history..."
+                          : "Load stored history"}
+                      </button>
+                    ) : null}
+                  </header>
+                  {history.error ? (
+                    <>
+                      <p role="alert">{history.error}</p>
+                      <button
+                        type="button"
+                        className="command-button"
+                        onClick={() => void loadHistory()}
+                      >
+                        Retry
+                      </button>
+                    </>
+                  ) : null}
+                  {history.data ? (
+                    <>
+                      <p>Thread: {history.data.threadId ?? "Not started"}</p>
+                      <Badge
+                        label={history.data.status}
+                        tone={
+                          history.data.status === "error" ? "failed" : "status"
+                        }
+                      />
+                      {history.data.message ? (
+                        <p>{history.data.message}</p>
+                      ) : null}
+                      {history.data.data !== undefined ? (
+                        <details>
+                          <summary>Stored history JSON</summary>
+                          <pre>
+                            {JSON.stringify(history.data.data, null, 2)}
+                          </pre>
+                        </details>
+                      ) : null}
+                    </>
+                  ) : null}
+                </section>
+                {target.projectId && target.kind !== "temporary-session" ? (
+                  <ProjectActivityPanel projectId={target.projectId} />
+                ) : null}
+                <div className="inspector-toolbar">
+                  <p>Persisted facts and current observations</p>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    aria-label="Refresh agent context"
+                    title="Refresh current context"
+                    disabled={context.loading}
+                    onClick={() => void loadContext(true)}
+                  >
+                    <RefreshCw size={17} />
+                  </button>
+                </div>
+                {context.error ? <p role="alert">{context.error}</p> : null}
+                {context.loading && !context.data ? (
+                  <p>Loading context...</p>
+                ) : null}
+                {sections.map(([title, section]) => (
+                  <ContextSectionView
+                    key={title}
+                    title={title}
+                    section={section}
+                    onPreviewMemory={onPreviewMemory}
+                  />
+                ))}
+              </>
+            ) : (
+              <DiagnosticsPanel filters={diagnosticsFilters} />
+            )}
+          </div>
+        </>
+      )}
     </PanelHost>
   );
 }

@@ -1045,6 +1045,70 @@ describe("ActivityCard expandable activities", () => {
     expect(control).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("@@ patch @@")).not.toBeInTheDocument();
   });
+
+  test("shows file-type icons and highlights added and deleted diff lines", async () => {
+    const user = userEvent.setup();
+    const detail =
+      "diff --git a/src/App.tsx b/src/App.tsx\n--- a/src/App.tsx\n+++ b/src/App.tsx\n@@ -1 +1 @@\n-old source\n+new source";
+    const { container } = render(
+      <ActivityCard
+        activity={commandActivity({
+          id: "file-change-icons",
+          title: "Edited files",
+          activityType: "fileChange",
+          body: "src/App.tsx, scripts/task.py, docs/README.md",
+          paths: ["src/App.tsx", "scripts/task.py", "docs/README.md"],
+          detail,
+        })}
+      />,
+    );
+
+    const control = screen.getByRole("button", {
+      name: "Edited files src/App.tsx, scripts/task.py, docs/README.md",
+    });
+    const compactPaths = control.querySelectorAll(
+      ".timeline-activity-bubble__file-paths .timeline-file-path",
+    );
+    expect(compactPaths).toHaveLength(3);
+    expect(compactPaths[0]?.querySelector("svg")).toHaveClass(
+      "lucide-file-code-2",
+    );
+    expect(compactPaths[1]?.querySelector("svg")).toHaveClass(
+      "lucide-file-code-2",
+    );
+    expect(compactPaths[2]?.querySelector("svg")).toHaveClass(
+      "lucide-file-text",
+    );
+
+    await user.click(control);
+    const expandedPaths = screen.getAllByRole("listitem");
+    expect(expandedPaths).toHaveLength(3);
+    expect(expandedPaths[0]?.querySelector("svg")).toHaveClass(
+      "lucide-file-code-2",
+    );
+    expect(expandedPaths[1]?.querySelector("svg")).toHaveClass(
+      "lucide-file-code-2",
+    );
+    expect(expandedPaths[2]?.querySelector("svg")).toHaveClass(
+      "lucide-file-text",
+    );
+
+    const renderedDiff = container.querySelector(
+      ".timeline-card__detail--diff",
+    );
+    expect(renderedDiff).toHaveAttribute("aria-label", detail);
+    expect(
+      renderedDiff?.querySelector(".timeline-card__diff-line--deletion"),
+    ).toHaveTextContent("-old source");
+    expect(
+      renderedDiff?.querySelector(".timeline-card__diff-line--addition"),
+    ).toHaveTextContent("+new source");
+    expect(
+      renderedDiff?.querySelectorAll(
+        ".timeline-card__diff-line--deletion, .timeline-card__diff-line--addition",
+      ),
+    ).toHaveLength(2);
+  });
 });
 
 describe("CommandActivityDisclosure", () => {

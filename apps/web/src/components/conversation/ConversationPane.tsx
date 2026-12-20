@@ -1,25 +1,28 @@
-import { Ban, Minimize2, Plus, ScanSearch, Send, Trash2 } from "lucide-react";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  Ban,
+  Minimize2,
+  Plus,
+  ScanSearch,
+  Settings,
+  Trash2,
+} from "lucide-react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { createClientId } from "../../clientIds";
 import { getPresetLabel } from "../../agentCatalog";
-import {
-  getEffortSelectOptions,
-  getModelSelectOptions,
-  resolveEffortSelection,
-  resolveModelSelection,
-} from "../../modelCatalog";
 import type {
   Agent,
   Conversation,
   ConversationTokenUsageSample,
-  ModelCatalogState,
+  Message,
   Project,
+  SteerQueuedMessageAuthor,
+  SteerQueuedMessagesTarget,
   TemporarySession,
   Worker,
 } from "../../domain";
 import { isQueuedTimelineMessage, MESSAGE_IMAGE_MAX_BYTES } from "../../domain";
 import { getOwnerRequestsForOwner } from "../../selectors";
-import { Badge, type BadgeTone } from "../Badge";
+import type { BadgeTone } from "../Badge";
 import { ContentHeader } from "../ContentHeader";
 import { IconTextButton } from "../IconTextButton";
 import type {
@@ -27,8 +30,10 @@ import type {
   ContentPaneProps,
   ConversationImageDraft,
 } from "../contentPaneTypes";
+import { DispatchActionButtons } from "./DispatchActionButtons";
 import { OwnerQueue } from "./panels/OwnerQueue";
 import { timelineItemsForConversation } from "./timeline/selector";
+import { QueuedMessagesDrawer } from "./timeline/QueuedMessagesDrawer";
 import { TimelineList } from "./timeline/TimelineList";
 import type { FormatPath } from "../../displayPath";
 
@@ -212,6 +217,13 @@ function ConversationComposer({
   onClearDraftIfCurrent,
   onSendMessage,
   onSteerQueuedMessages,
+  onSteerAuthorMessages,
+  queueTarget,
+  queuedMessages,
+  onRetryQueuedMessage,
+  onRemoveQueuedMessage,
+  sendActionsDisabled,
+  onOpenImageReference,
   hasQueuedMessages,
   sendBlocked,
   submitBlocked,
@@ -224,7 +236,14 @@ function ConversationComposer({
   onDraftChange?: ContentPaneProps["onDraftChange"];
   onClearDraftIfCurrent?: ContentPaneProps["onClearDraftIfCurrent"];
   onSendMessage: ContentPaneProps["onSendMessage"];
-  onSteerQueuedMessages: ContentPaneProps["onSteerQueuedMessages"];
+  onSteerQueuedMessages?: () => Promise<boolean | void> | boolean | void;
+  onSteerAuthorMessages?: ContentPaneProps["onSteerQueuedMessages"];
+  queueTarget?: SteerQueuedMessagesTarget;
+  queuedMessages: Message[];
+  onRetryQueuedMessage?: ContentPaneProps["onRetryQueuedMessage"];
+  onRemoveQueuedMessage?: ContentPaneProps["onRemoveQueuedMessage"];
+  sendActionsDisabled: boolean;
+  onOpenImageReference?: ContentPaneProps["onOpenImageReference"];
   hasQueuedMessages: boolean;
   sendBlocked: boolean;
   submitBlocked: boolean;
@@ -483,6 +502,16 @@ function ConversationComposer({
         sample={conversation.latestTokenUsage}
         activeTurnId={activeTurnId}
       />
+      <QueuedMessagesDrawer
+        items={queuedMessages}
+        conversationId={conversation.id}
+        onRetryQueuedMessage={onRetryQueuedMessage}
+        onRemoveQueuedMessage={onRemoveQueuedMessage}
+        sendActionsDisabled={sendActionsDisabled}
+        onOpenImageReference={onOpenImageReference}
+        target={queueTarget}
+        onSteerQueuedMessages={onSteerAuthorMessages}
+      />
       <textarea
         ref={textareaRef}
         id="message-draft"
@@ -586,55 +615,15 @@ function ConversationComposer({
           ) : null}
         </div>
         <div className="composer__actions">
-          {showWorkingIndicator ? (
-            <>
-              <button
-                type="submit"
-                name="dispatchMode"
-                value="queue"
-                className="command-button command-button--primary"
-                disabled={sendBlocked || steerAllPending || !draft.trim()}
-              >
-                Queue
-              </button>
-              <button
-                type="submit"
-                name="dispatchMode"
-                value="steer"
-                className="command-button"
-                disabled={sendBlocked || steerAllPending || !draft.trim()}
-              >
-                Steer
-              </button>
-              <button
-                type="button"
-                className="command-button"
-                disabled={
-                  sendBlocked ||
-                  steerAllPending ||
-                  !hasQueuedMessages ||
-                  !onSteerQueuedMessages
-                }
-                aria-busy={steerAllPending}
-                onClick={() => {
-                  void steerAllQueuedMessages();
-                }}
-              >
-                Steer All
-              </button>
-            </>
-          ) : (
-            <IconTextButton
-              type="submit"
-              name="dispatchMode"
-              value="queue"
-              className="command-button command-button--primary"
-              disabled={sendBlocked || steerAllPending || !draft.trim()}
-              icon={<Send size={16} />}
-            >
-              Send
-            </IconTextButton>
-          )}
+          <DispatchActionButtons
+            showWorkingIndicator={showWorkingIndicator}
+            buttonType="submit"
+            disabled={sendBlocked}
+            pending={steerAllPending}
+            canDispatch={draft.trim().length > 0}
+            hasQueuedMessages={hasQueuedMessages}
+            onSteerAll={() => void steerAllQueuedMessages()}
+          />
         </div>
       </div>
     </form>
@@ -646,7 +635,6 @@ export function ConversationPane({
   temporarySession,
   conversation,
   agent,
-  modelCatalog,
   liveSendPhase,
   showBackButton,
   onBack,
@@ -668,7 +656,7 @@ export function ConversationPane({
   onCompactAgent,
   compactPending,
   ownerModelPending,
-  onChangeOwnerModel,
+  onOpenOwnerSettings,
   onInterruptAgent,
   onRespondAction,
   onInspectContext,
@@ -685,7 +673,6 @@ export function ConversationPane({
   temporarySession?: TemporarySession;
   conversation: Conversation;
   agent?: Agent;
-  modelCatalog?: ModelCatalogState;
   liveSendPhase?: ContentPaneProps["liveSendPhase"];
   showBackButton: boolean;
   onBack: () => void;
@@ -707,7 +694,7 @@ export function ConversationPane({
   onCompactAgent: () => void;
   compactPending?: boolean;
   ownerModelPending?: boolean;
-  onChangeOwnerModel: ContentPaneProps["onChangeOwnerModel"];
+  onOpenOwnerSettings: ContentPaneProps["onOpenOwnerSettings"];
   onInterruptAgent: () => void;
   onRespondAction: ContentPaneProps["onRespondAction"];
   onInspectContext?: () => void;
@@ -726,6 +713,22 @@ export function ConversationPane({
   }>();
 
   const timelineItems = timelineItemsForConversation(conversation);
+  const queuedMessages = timelineItems.filter(isQueuedTimelineMessage);
+  const queueTarget: SteerQueuedMessagesTarget | undefined = temporarySession
+    ? { kind: "temporary-session", id: temporarySession.id }
+    : project && agent
+      ? { kind: agent.kind, id: agent.id, projectId: project.id }
+      : undefined;
+  const steerCurrentQueueMessages =
+    queueTarget && onSteerQueuedMessages
+      ? (author?: SteerQueuedMessageAuthor) =>
+          author
+            ? onSteerQueuedMessages(queueTarget, author)
+            : onSteerQueuedMessages(queueTarget)
+      : undefined;
+  const steerAllQueueMessages = steerCurrentQueueMessages
+    ? () => steerCurrentQueueMessages()
+    : undefined;
   const serverPagingEnabled = Boolean(
     onRequestTimelinePage &&
     (temporarySession !== undefined || project?.origin === "live"),
@@ -761,39 +764,10 @@ export function ConversationPane({
     agent?.kind === "worker" &&
     agent.origin === "live";
   const isLiveAgent = isLiveOwner || isLiveWorker;
-  const ownerModelControlId = useId();
-  const ownerEffortControlId = useId();
-  const ownerModelSelection =
-    agent?.kind === "owner"
-      ? resolveModelSelection(modelCatalog, agent.model)
-      : undefined;
-  const ownerModelOptions =
-    agent?.kind === "owner"
-      ? getModelSelectOptions(modelCatalog, agent.model)
-      : [];
-  const ownerEffortSelection =
-    agent?.kind === "owner"
-      ? resolveEffortSelection(modelCatalog, agent.model, agent.effort)
-      : undefined;
-  const ownerEffortOptions =
-    agent?.kind === "owner"
-      ? getEffortSelectOptions(modelCatalog, agent.model, agent.effort)
-      : [];
-  const ownerHasNoActiveTurn =
-    isLiveOwner &&
-    (agent.status === "Idle" || agent.status === "Interrupted") &&
-    !agent.activeTurnId;
   const agentCanCompact =
     isLiveAgent &&
     (agent?.status === "Idle" || agent?.status === "Interrupted") &&
     !agent?.activeTurnId;
-  const canChangeModel =
-    ownerHasNoActiveTurn &&
-    !blockingAction &&
-    !compactPending &&
-    !ownerModelPending &&
-    !projectClosePending &&
-    modelCatalog?.status === "ready";
   const canDelete =
     isLiveAgent &&
     !deleteOwnerPending &&
@@ -927,96 +901,16 @@ export function ConversationPane({
                   {temporarySession.effort ?? "Default"}
                 </span>
               </div>
-            ) : isLiveOwner && ownerModelSelection && ownerEffortSelection ? (
-              <div className="content-header__model-control">
-                <div className="content-header__model-fields">
-                  <div className="content-header__model-field">
-                    {ownerModelOptions.length > 0 ? (
-                      <select
-                        id={ownerModelControlId}
-                        className="text-field content-header__model-select"
-                        aria-label="Model"
-                        title={`Model: ${ownerModelSelection.label}`}
-                        value={ownerModelSelection.value}
-                        disabled={!canChangeModel}
-                        onChange={(event) => {
-                          if (
-                            event.target.value === ownerModelSelection.value
-                          ) {
-                            return;
-                          }
-                          void onChangeOwnerModel(
-                            event.target.value,
-                            ownerEffortSelection.value,
-                          );
-                        }}
-                      >
-                        {ownerModelOptions.map((option) => (
-                          <option
-                            key={option.value}
-                            value={option.value}
-                            disabled={option.disabled}
-                          >
-                            {option.label}
-                          </option>
-                        ))}
-                      </select>
-                    ) : (
-                      <span
-                        className="content-header__model-text"
-                        aria-label={`Model: ${modelCatalog?.status === "loading" ? "Loading models..." : modelCatalog?.status === "error" ? (modelCatalog.error ?? "Model catalog unavailable") : "No models available"}`}
-                        title="Model catalog status"
-                        data-status={modelCatalog?.status ?? "loading"}
-                      >
-                        {modelCatalog?.status === "loading"
-                          ? "Loading models..."
-                          : modelCatalog?.status === "error"
-                            ? (modelCatalog.error ??
-                              "Model catalog unavailable")
-                            : "No models available"}
-                      </span>
-                    )}
-                  </div>
-                  <div className="content-header__model-field">
-                    {ownerEffortOptions.length > 0 ? (
-                      <select
-                        id={ownerEffortControlId}
-                        className="text-field content-header__model-select"
-                        aria-label="Effort"
-                        title={`Effort: ${ownerEffortSelection.label}`}
-                        value={ownerEffortSelection.value}
-                        disabled={!canChangeModel}
-                        onChange={(event) => {
-                          if (
-                            event.target.value === ownerEffortSelection.value
-                          ) {
-                            return;
-                          }
-                          void onChangeOwnerModel(
-                            ownerModelSelection.value,
-                            event.target.value,
-                          );
-                        }}
-                      >
-                        {ownerEffortOptions.map((option) => (
-                          <option
-                            key={option.value}
-                            value={option.value}
-                            disabled={option.disabled}
-                          >
-                            {option.label}
-                          </option>
-                        ))}
-                      </select>
-                    ) : null}
-                  </div>
-                </div>
-                {ownerModelPending ? (
-                  <span className="content-header__model-badge">
-                    <Badge label="Saving" tone="queued" />
-                  </span>
-                ) : null}
-              </div>
+            ) : isLiveOwner ? (
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Owner settings"
+                title="Owner settings"
+                onClick={onOpenOwnerSettings}
+              >
+                <Settings size={18} />
+              </button>
             ) : null}
             {isLiveAgent ? (
               <button
@@ -1116,8 +1010,9 @@ export function ConversationPane({
           }
           onRetryQueuedMessage={onRetryQueuedMessage}
           onRemoveQueuedMessage={onRemoveQueuedMessage}
-          onSteerQueuedMessages={onSteerQueuedMessages}
-          sendActionsDisabled={compactPending}
+          onSteerQueuedMessages={steerAllQueueMessages}
+          sendActionsDisabled={compactPending ?? false}
+          sendBlocked={sendBlocked}
           onRevertMessage={canRevertConversation ? onRevertMessage : undefined}
           activeTurnId={activeTurnId}
           asyncChoiceStates={asyncChoiceStates}
@@ -1142,7 +1037,14 @@ export function ConversationPane({
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}
           onSendMessage={onSendMessage}
-          onSteerQueuedMessages={onSteerQueuedMessages}
+          onSteerQueuedMessages={steerAllQueueMessages}
+          onSteerAuthorMessages={onSteerQueuedMessages}
+          queueTarget={queueTarget}
+          queuedMessages={queuedMessages}
+          onRetryQueuedMessage={onRetryQueuedMessage}
+          onRemoveQueuedMessage={onRemoveQueuedMessage}
+          sendActionsDisabled={compactPending ?? false}
+          onOpenImageReference={onOpenImageReference}
           hasQueuedMessages={hasQueuedMessages}
           sendBlocked={sendBlocked}
           submitBlocked={submitBlocked}

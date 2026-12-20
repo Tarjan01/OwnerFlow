@@ -7,8 +7,9 @@ import type {
   MemoryDocument,
   Message,
   MessageImageAttachmentReference,
-  ModelCatalogState,
   Project,
+  SteerQueuedMessageAuthor,
+  SteerQueuedMessagesTarget,
   TemporarySession,
   TimelinePageAnchor,
   UserDispatchMode,
@@ -40,6 +41,7 @@ export interface TimelinePageViewState {
   page?: ConversationTimelinePage;
   pageIndex: number;
   itemIds: string[];
+  localSendOverlayIds?: string[];
   anchor?: TimelinePageAnchor;
   pinnedActionIds?: string[];
   loading: boolean;
@@ -78,7 +80,6 @@ export interface ContentPaneProps {
   onRevertMessage?: (message: Message) => Promise<void>;
   revertVerificationPending?: boolean;
   agent?: Agent;
-  modelCatalog?: ModelCatalogState;
   liveSendPhase?: {
     phase: "requesting" | "working";
     clientUserMessageId: string;
@@ -100,7 +101,7 @@ export interface ContentPaneProps {
   onCompactAgent: () => void;
   compactPending?: boolean;
   ownerModelPending?: boolean;
-  onChangeOwnerModel: (model: string, effort: string) => Promise<void> | void;
+  onOpenOwnerSettings: () => void;
   onSendMessage: (request: {
     body: string;
     clientUserMessageId: string;
@@ -117,7 +118,10 @@ export interface ContentPaneProps {
   onSelectConversation?: (conversationId: string) => void;
   onRetryQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
   onRemoveQueuedMessage?: (clientUserMessageId: string) => Promise<void> | void;
-  onSteerQueuedMessages?: () => Promise<boolean | void> | boolean | void;
+  onSteerQueuedMessages?: (
+    target: SteerQueuedMessagesTarget,
+    author?: SteerQueuedMessageAuthor,
+  ) => Promise<boolean | void> | boolean | void;
   onOpenImageReference?: (source: string) => boolean;
   onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
   onOpenMermaidDiagram?: (source: string) => boolean;

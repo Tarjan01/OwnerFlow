@@ -41,8 +41,11 @@ function props(
     onCloseProject: vi.fn(),
     onOpenSettings: vi.fn(),
     onOpenRepository: vi.fn(),
+    onOpenTemporarySession: vi.fn(),
+    onOpenResumeTemporarySession: vi.fn(),
     onSelectTemporarySession: vi.fn(),
     onCloseTemporarySession: vi.fn(),
+    onOpenNewTerminal: vi.fn(),
     ...overrides,
   };
 }
@@ -82,7 +85,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test("pointer drag reorders temporary, Diff Review, and System Settings tabs", () => {
+test("pointer drag reorders temporary and Diff Review tabs", () => {
   const userProps = props();
   render(<ProjectTabs {...userProps} />);
   const tabList = getTabList();
@@ -91,20 +94,17 @@ test("pointer drag reorders temporary, Diff Review, and System Settings tabs", (
   expect(
     within(tabList).getByRole("tab", { name: "Diff Review" }),
   ).toBeVisible();
-  expect(
-    within(tabList).getByRole("tab", { name: "System Settings" }),
-  ).toBeVisible();
-  const settingsShell = tabList.querySelector<HTMLElement>(
-    '[data-workspace-tab-key="system-settings"]',
+  const diffReviewShell = tabList.querySelector<HTMLElement>(
+    '[data-workspace-tab-key="diff-review"]',
   );
-  if (!settingsShell) throw new Error("System Settings tab is missing");
+  if (!diffReviewShell) throw new Error("Diff Review tab is missing");
 
-  const elementFromPoint = vi.fn(() => settingsShell);
+  const elementFromPoint = vi.fn(() => diffReviewShell);
   Object.defineProperty(document, "elementFromPoint", {
     configurable: true,
     value: elementFromPoint,
   });
-  vi.spyOn(settingsShell, "getBoundingClientRect").mockReturnValue({
+  vi.spyOn(diffReviewShell, "getBoundingClientRect").mockReturnValue({
     x: 100,
     y: 0,
     left: 100,
@@ -131,15 +131,15 @@ test("pointer drag reorders temporary, Diff Review, and System Settings tabs", (
   });
   expect(userProps.onSelectTemporarySession).toHaveBeenCalledOnce();
   firePointerEvent(dragContent, "pointermove", {
-    clientX: 20,
+    clientX: 180,
     clientY: 20,
     pointerId: 7,
     pointerType: "mouse",
     timeStamp: 110,
   });
-  expect(settingsShell).toHaveAttribute("data-drop-position", "before");
+  expect(diffReviewShell).toHaveAttribute("data-drop-position", "after");
   firePointerEvent(dragContent, "pointerup", {
-    clientX: 20,
+    clientX: 180,
     clientY: 20,
     pointerId: 7,
     pointerType: "mouse",
@@ -151,11 +151,10 @@ test("pointer drag reorders temporary, Diff Review, and System Settings tabs", (
     "project:project-b",
     "diff-review",
     "temporary:session-a",
-    "system-settings",
   ]);
   expect(elementFromPoint).toHaveBeenCalled();
   expect(screen.getByRole("status")).toHaveTextContent(
-    "Scratch A moved to position 4 of 5.",
+    "Scratch A moved to position 4 of 4.",
   );
 });
 
@@ -201,7 +200,6 @@ test("quick horizontal touch swipe scrolls tabs without reordering", () => {
     "project:project-b",
     "temporary:session-a",
     "diff-review",
-    "system-settings",
   ]);
 });
 
@@ -212,16 +210,16 @@ test("held touch drag reorders a tab from its surface", () => {
   const sourceShell = tabList.querySelector<HTMLElement>(
     '[data-workspace-tab-key="temporary:session-a"]',
   );
-  const settingsShell = tabList.querySelector<HTMLElement>(
-    '[data-workspace-tab-key="system-settings"]',
+  const projectBShell = tabList.querySelector<HTMLElement>(
+    '[data-workspace-tab-key="project:project-b"]',
   );
-  if (!sourceShell || !settingsShell) throw new Error("Workspace tab missing");
+  if (!sourceShell || !projectBShell) throw new Error("Workspace tab missing");
 
   Object.defineProperty(document, "elementFromPoint", {
     configurable: true,
-    value: vi.fn(() => settingsShell),
+    value: vi.fn(() => projectBShell),
   });
-  vi.spyOn(settingsShell, "getBoundingClientRect").mockReturnValue({
+  vi.spyOn(projectBShell, "getBoundingClientRect").mockReturnValue({
     x: 100,
     y: 0,
     left: 100,
@@ -261,10 +259,9 @@ test("held touch drag reorders a tab from its surface", () => {
 
   expect(getOrderedKeys(tabList)).toEqual([
     "project:project-a",
+    "temporary:session-a",
     "project:project-b",
     "diff-review",
-    "temporary:session-a",
-    "system-settings",
   ]);
 });
 
@@ -273,27 +270,63 @@ test("keyboard reorders any tab and selection and close callbacks remain intact"
   const userProps = props();
   render(<ProjectTabs {...userProps} />);
   const tabList = getTabList();
-  const settingsTab = within(tabList).getByRole("tab", {
-    name: "System Settings",
-  });
-
-  expect(settingsTab).toHaveAttribute(
+  const projectB = within(tabList).getByRole("tab", { name: "Project B" });
+  expect(projectB).toHaveAttribute(
     "aria-keyshortcuts",
     "Alt+ArrowLeft Alt+ArrowRight",
   );
-  expect(settingsTab).toHaveAttribute("aria-describedby");
-  await user.click(settingsTab);
-  expect(userProps.onOpenSettings).toHaveBeenCalledOnce();
-  await user.keyboard("{Enter}");
-  expect(userProps.onOpenSettings).toHaveBeenCalledTimes(2);
-  fireEvent.keyDown(settingsTab, { altKey: true, key: "ArrowLeft" });
+  expect(projectB).toHaveAttribute("aria-describedby");
+  fireEvent.keyDown(projectB, { altKey: true, key: "ArrowLeft" });
   expect(getOrderedKeys(tabList)).toEqual([
-    "project:project-a",
     "project:project-b",
+    "project:project-a",
     "temporary:session-a",
-    "system-settings",
     "diff-review",
   ]);
+
+  const workspaceActionsButtons = screen.getAllByRole("button", {
+    name: "Workspace actions",
+  });
+  expect(workspaceActionsButtons).toHaveLength(1);
+  expect(
+    within(tabList).queryByRole("button", { name: "Open repository" }),
+  ).not.toBeInTheDocument();
+  await user.click(workspaceActionsButtons[0]!);
+  const menu = screen.getByRole("menu");
+  expect(userProps.onOpenRepository).not.toHaveBeenCalled();
+  expect(
+    within(menu)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent?.trim()),
+  ).toEqual([
+    "Import Repo",
+    "Temp Session",
+    "Resume Temp Session",
+    "New Terminal",
+    "System Settings",
+  ]);
+  await user.click(within(menu).getByRole("menuitem", { name: "Import Repo" }));
+  expect(userProps.onOpenRepository).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+
+  await user.click(workspaceActionsButtons[0]!);
+  await user.click(screen.getByRole("menuitem", { name: "Temp Session" }));
+  expect(userProps.onOpenTemporarySession).toHaveBeenCalledOnce();
+
+  await user.click(workspaceActionsButtons[0]!);
+  await user.click(
+    screen.getByRole("menuitem", { name: "Resume Temp Session" }),
+  );
+  expect(userProps.onOpenResumeTemporarySession).toHaveBeenCalledOnce();
+
+  await user.click(workspaceActionsButtons[0]!);
+  await user.click(screen.getByRole("menuitem", { name: "New Terminal" }));
+  expect(userProps.onOpenNewTerminal).toHaveBeenCalledOnce();
+
+  await user.click(workspaceActionsButtons[0]!);
+  await user.click(screen.getByRole("menuitem", { name: "System Settings" }));
+  expect(userProps.onOpenSettings).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("menu")).not.toBeInTheDocument();
 
   await user.click(within(tabList).getByRole("tab", { name: "Project B" }));
   await user.click(
@@ -338,7 +371,6 @@ test("removes closed tabs and appends newly opened tabs at the end", () => {
 
   expect(getOrderedKeys(tabList)).toEqual([
     "project:project-b",
-    "system-settings",
     "project:project-c",
     "temporary:session-b",
   ]);

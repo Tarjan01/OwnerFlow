@@ -1,5 +1,10 @@
 import { useEffect, useId, useState } from "react";
-import type { Agent, GitCheckoutStatus, Project } from "../../../domain";
+import type {
+  Agent,
+  GitCheckoutStatus,
+  Project,
+  SyncSourceToOwnerResponse,
+} from "../../../domain";
 import { Badge } from "../../Badge";
 import { AuxiliarySection } from "./AuxiliarySection";
 import type { FormatPath } from "../../../displayPath";
@@ -20,7 +25,14 @@ function GitCheckoutStatusBlock({
 
   useEffect(() => {
     setShowChangedPaths(false);
-  }, [status?.path, status?.branch, status?.currentHead, status?.clean]);
+  }, [
+    status?.path,
+    status?.branch,
+    status?.currentHead,
+    status?.clean,
+    status?.operation?.kind,
+    status?.operation?.conflictPaths.join("\u0000"),
+  ]);
 
   if (!status) {
     return null;
@@ -96,6 +108,32 @@ function GitCheckoutStatusBlock({
           </div>
         </div>
       ) : null}
+      {status.operation ? (
+        <div
+          className="git-status-panel__git-operation-warning"
+          role="alert"
+          aria-label={`${status.operation.kind} in progress`}
+        >
+          <strong>
+            {status.operation.kind === "merge" &&
+            status.operation.conflictPaths.length > 0
+              ? "Merge conflict in progress"
+              : `${status.operation.kind} in progress`}
+          </strong>
+          {status.operation.conflictPaths.length > 0 ? (
+            <>
+              <p>Resolve these paths, then commit to continue:</p>
+              <ul>
+                {status.operation.conflictPaths.map((path) => (
+                  <li key={path}>{path}</li>
+                ))}
+              </ul>
+            </>
+          ) : (
+            <p>Complete the operation in this worktree before continuing.</p>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -104,13 +142,21 @@ export function GitStatusPanel({
   project,
   agent,
   onOpenDiffReview,
+  onSyncSourceToOwner,
   formatPath,
 }: {
   project: Project;
   agent: Agent;
   onOpenDiffReview?: (projectId: string, ownerId: string) => void;
+  onSyncSourceToOwner?: (
+    projectId: string,
+    ownerId: string,
+  ) => Promise<SyncSourceToOwnerResponse>;
   formatPath?: FormatPath;
 }) {
+  const [syncPending, setSyncPending] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const isSourceCheckout = agent.worktreeOrigin === "source";
   const checkoutStatus = isSourceCheckout ? project.gitStatus : undefined;
   if (
@@ -144,6 +190,26 @@ export function GitStatusPanel({
     : hasChangedCheckout
       ? { label: "Changed", tone: "queued" as const }
       : { label: "Clean", tone: "sent" as const };
+
+  const syncSource = async () => {
+    if (!onSyncSourceToOwner || syncPending) return;
+    setSyncPending(true);
+    setSyncError(null);
+    setSyncMessage(null);
+    try {
+      const result = await onSyncSourceToOwner(project.id, agent.id);
+      if (result.outcome === "conflict") {
+        return;
+      }
+      setSyncMessage("Source changes synced into the Owner worktree");
+    } catch (error) {
+      setSyncError(
+        error instanceof Error ? error.message : "Source sync failed",
+      );
+    } finally {
+      setSyncPending(false);
+    }
+  };
 
   return (
     <AuxiliarySection
@@ -213,6 +279,26 @@ export function GitStatusPanel({
               {isSourceCheckout ? "View Changes" : "Preview Diff"}
             </button>
           </header>
+        </section>
+      ) : null}
+      {!isSourceCheckout && onSyncSourceToOwner ? (
+        <section
+          className="git-status-panel__sync"
+          aria-label="Source to Owner sync"
+        >
+          <header>
+            <strong>Source checkout</strong>
+            <button
+              type="button"
+              className="command-button"
+              disabled={syncPending}
+              onClick={() => void syncSource()}
+            >
+              {syncPending ? "Syncing…" : "Sync source into Owner"}
+            </button>
+          </header>
+          {syncMessage ? <p role="status">{syncMessage}</p> : null}
+          {syncError ? <p role="alert">{syncError}</p> : null}
         </section>
       ) : null}
     </AuxiliarySection>

@@ -96,7 +96,7 @@ function paneElement(
       onSendMessage={() => undefined}
       onOpenDeleteOwner={() => undefined}
       onCompactAgent={() => undefined}
-      onChangeOwnerModel={() => undefined}
+      onOpenOwnerSettings={() => undefined}
       onInterruptAgent={() => undefined}
       onRespondAction={async () => undefined}
       {...overrides}
@@ -132,6 +132,36 @@ function liveOwnerPaneOverrides(
 }
 
 describe("ConversationPane Working duration", () => {
+  test("opens Owner settings from the header gear", async () => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-conversation",
+      kind: "owner",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "owner-1",
+      kind: "owner",
+      name: "Owner One",
+      prompt: "Owner prompt",
+      status: "Idle",
+      origin: "live",
+      conversationId: conversation.id,
+    };
+    const onOpenOwnerSettings = vi.fn();
+    const user = userEvent.setup();
+    renderPane(conversation, {
+      ...liveOwnerPaneOverrides(conversation, agent),
+      onOpenOwnerSettings,
+    });
+
+    expect(
+      screen.queryByRole("combobox", { name: "Model" }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Owner settings" }));
+    expect(onOpenOwnerSettings).toHaveBeenCalledOnce();
+  });
+
   test("ticks from the active turn and retains elapsed time when reopened", () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 11, 15, 12, 0));
@@ -490,7 +520,7 @@ describe("ConversationPane token usage meter", () => {
         onSendMessage={() => undefined}
         onOpenDeleteOwner={() => undefined}
         onCompactAgent={() => undefined}
-        onChangeOwnerModel={() => undefined}
+        onOpenOwnerSettings={() => undefined}
         onInterruptAgent={() => undefined}
         onRespondAction={async () => undefined}
       />,
@@ -694,6 +724,77 @@ describe("ConversationPane inline image composer", () => {
 });
 
 describe("ConversationPane dispatch controls", () => {
+  test("places the queue drawer directly above the message input", () => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      timelineItems: [queuedUserMessage("queue-above-input", "Queued work")],
+    };
+    renderPane(conversation);
+
+    const queue = screen.getByRole("region", { name: "Queued messages" });
+    const input = screen.getByRole("textbox", { name: "Message" });
+    expect(queue.nextElementSibling).toBe(input);
+  });
+
+  test("applies Composer send blocking to async-choice Queue, Steer, and Steer All", async () => {
+    const activeTurnId = "blocked-async-choice-turn";
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "blocked-async-choice-conversation",
+      kind: "owner",
+      origin: "live",
+      messages: [
+        queuedUserMessage("queued-before-question", "Earlier queued work"),
+        {
+          id: "blocked-async-choice-message",
+          authorKind: "owner",
+          authorLabel: "Owner",
+          kind: "message",
+          body: "Choose the next action",
+          createdAt: "2026-01-01T00:00:00.000Z",
+          deliveryStatus: "sent",
+          turnId: activeTurnId,
+          asyncQuestions: [
+            {
+              id: "blocked-async-choice-question",
+              title: "Choose the next action",
+              options: ["Continue"],
+            },
+          ],
+        },
+      ],
+    };
+    const agent: Agent = {
+      id: "owner-blocked",
+      kind: "owner",
+      name: "Owner",
+      prompt: "",
+      status: "Running",
+      origin: "live",
+      conversationId: conversation.id,
+      activeTurnId,
+    };
+    renderPane(conversation, {
+      ...liveOwnerPaneOverrides(conversation, agent),
+      onSubmitAsyncChoice: async () => undefined,
+      onSteerQueuedMessages: async () => true,
+      projectClosePending: true,
+    });
+
+    const question = await screen.findByRole("article", {
+      name: "Choose the next action",
+    });
+    expect(
+      within(question).getByRole("button", { name: "Queue" }),
+    ).toBeDisabled();
+    expect(
+      within(question).getByRole("button", { name: "Steer" }),
+    ).toBeDisabled();
+    expect(
+      within(question).getByRole("button", { name: "Steer All" }),
+    ).toBeDisabled();
+  });
+
   test.each(["pending", "responding"] as const)(
     "renders a live %s Worker approval in the dock and blocks sending",
     (status) => {
@@ -872,7 +973,10 @@ describe("ConversationPane dispatch controls", () => {
     await user.click(screen.getByRole("button", { name: "Steer All" }));
 
     await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
-    expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith();
+    expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith({
+      kind: "temporary-session",
+      id: session.id,
+    });
     expect(onSteerQueuedMessages.mock.invocationCallOrder[0]).toBeLessThan(
       onSendMessage.mock.invocationCallOrder[0]!,
     );
@@ -924,7 +1028,10 @@ describe("ConversationPane dispatch controls", () => {
     await user.click(screen.getByRole("button", { name: "Steer All" }));
 
     await waitFor(() =>
-      expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith(),
+      expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith({
+        kind: "temporary-session",
+        id: session.id,
+      }),
     );
     expect(onSendMessage).not.toHaveBeenCalled();
   });
@@ -955,7 +1062,10 @@ describe("ConversationPane dispatch controls", () => {
     await user.click(screen.getByRole("button", { name: "Steer All" }));
 
     await waitFor(() =>
-      expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith(),
+      expect(onSteerQueuedMessages).toHaveBeenCalledExactlyOnceWith({
+        kind: "temporary-session",
+        id: session.id,
+      }),
     );
     expect(onSendMessage).not.toHaveBeenCalled();
     expect(onClearDraftIfCurrent).not.toHaveBeenCalled();

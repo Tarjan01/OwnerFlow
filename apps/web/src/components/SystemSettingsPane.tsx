@@ -1,4 +1,4 @@
-import { ArrowLeft, RefreshCw } from "lucide-react";
+import { ArrowLeft, RefreshCw, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { BadgeTone } from "./Badge";
 import { Badge } from "./Badge";
@@ -9,6 +9,7 @@ import {
   settingsStatusLabel,
 } from "./SettingsCollapsibleSection";
 import { WorkerPresetsSection } from "./WorkerPresetsSection";
+import type { AppearancePreference } from "../appearance";
 import type {
   ModelCatalogModel,
   ModelCatalogState,
@@ -33,6 +34,8 @@ import type {
 type FetchStatus = "loading" | "ready" | "error";
 
 interface SystemSettingsPaneProps {
+  appearancePreference: AppearancePreference;
+  onAppearanceChange: (preference: AppearancePreference) => void;
   notificationPermission: "default" | "granted" | "denied" | "unsupported";
   onEnableNotifications: () => void;
   runtimeBadgeTone?: BadgeTone;
@@ -43,6 +46,7 @@ interface SystemSettingsPaneProps {
   lastRefreshedAt: string | null;
   showBackButton: boolean;
   onBack: () => void;
+  onClose: () => void;
   onRefresh: () => void;
   promptCatalogState: {
     status: FetchStatus;
@@ -98,17 +102,18 @@ const promptGroupOrder = [
 
 const memoryPromptIds = new Set([
   "mcp-tool:memory_list",
-  "mcp-tool:memory_read",
-  "mcp-tool:memory_create",
-  "mcp-tool:memory_update",
-  "mcp-tool:memory_delete",
+  "mcp-tool:memory_commit",
+]);
+
+const documentPromptIds = new Set([
+  "mcp-tool:document",
+  "mcp-tool:document_create",
 ]);
 
 const workerPromptIds = new Set([
   "mcp-tool:create_worker",
   "mcp-tool:worker_list",
   "mcp-tool:worker_preset_list",
-  "mcp-tool:worker_preset_read",
   "mcp-tool:worker_read",
   "mcp-tool:worker_send",
   "mcp-tool:worker_interrupt",
@@ -132,6 +137,9 @@ function promptGroupLabel(entry: PromptCatalogEntry): string {
 function mcpPromptSubgroupLabel(entry: PromptCatalogEntry): string {
   if (memoryPromptIds.has(entry.id)) {
     return "Memory";
+  }
+  if (documentPromptIds.has(entry.id)) {
+    return "Documents";
   }
   return workerPromptIds.has(entry.id) ? "Worker controls" : "Other";
 }
@@ -637,6 +645,8 @@ function BrowserNotificationsSection({
 }
 
 export function SystemSettingsPane({
+  appearancePreference,
+  onAppearanceChange,
   notificationPermission,
   onEnableNotifications,
   runtimeBadgeTone = "status",
@@ -647,6 +657,7 @@ export function SystemSettingsPane({
   lastRefreshedAt,
   showBackButton,
   onBack,
+  onClose,
   onRefresh,
   promptCatalogState,
   onSavePrompt,
@@ -709,6 +720,15 @@ export function SystemSettingsPane({
           >
             <RefreshCw size={18} />
           </button>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label="Close System Settings"
+            title="Close System Settings"
+            onClick={onClose}
+          >
+            <X size={18} />
+          </button>
         </div>
       </header>
 
@@ -717,6 +737,26 @@ export function SystemSettingsPane({
       ) : null}
 
       <div className="settings-sections">
+        <SettingsCollapsibleSection
+          title="Appearance"
+          status="Browser preference"
+        >
+          <label className="dialog__field">
+            <span>Color theme</span>
+            <select
+              className="text-field"
+              aria-label="Appearance"
+              value={appearancePreference}
+              onChange={(event) =>
+                onAppearanceChange(event.target.value as AppearancePreference)
+              }
+            >
+              <option value="system">System</option>
+              <option value="light">Light</option>
+              <option value="dark">Dark</option>
+            </select>
+          </label>
+        </SettingsCollapsibleSection>
         <SettingsCollapsibleSection
           title="Codex Configurations"
           status="Read-only"

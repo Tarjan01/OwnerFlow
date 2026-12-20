@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, ChevronUp, Send } from "lucide-react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import {
   parseCommandSegments,
@@ -30,7 +30,12 @@ import { reportWorkerApprovalRender } from "../../../coordinator";
 import { TimelineActionCard } from "../actions/TimelineActionCard";
 import type { CommandApprovalAction, RespondAction } from "../actions/types";
 import { displayCommand } from "../commandDisplay";
-import { ActivityCard, CommandActivityDisclosure } from "./ActivityCard";
+import {
+  ActivityCard,
+  CommandActivityDisclosure,
+  fileChangePaths,
+  ModifiedFilePath,
+} from "./ActivityCard";
 import { AsyncChoiceCard } from "./AsyncChoiceCard";
 import { MessageCard, type MessageAction } from "./MessageCard";
 
@@ -53,10 +58,23 @@ type TimelineRenderEntry =
       id: string;
       activities: ActivityItem[];
       trailing: boolean;
+    }
+  | {
+      kind: "fileChangeGroup";
+      id: string;
+      activities: ActivityItem[];
     };
 
-function isCommandActivity(item: TimelineItem): item is ActivityItem {
+function isCommandActivity(
+  item: TimelineItem,
+): item is ActivityItem & { activityType: "command" } {
   return item.kind === "activity" && item.activityType === "command";
+}
+
+function isFileChangeActivity(
+  item: TimelineItem,
+): item is ActivityItem & { activityType: "fileChange" } {
+  return item.kind === "activity" && item.activityType === "fileChange";
 }
 
 function filePathsForApproval(
@@ -101,6 +119,39 @@ function timelineRenderEntries(
     const item = visibleItems[index];
     if (!item) {
       index += 1;
+      continue;
+    }
+    if (isFileChangeActivity(item)) {
+      const firstSourceIndex = sourceIndexes.get(item.id);
+      const activities = [item];
+      let lastSourceIndex = firstSourceIndex;
+      let nextIndex = index + 1;
+      while (nextIndex < visibleItems.length) {
+        const next = visibleItems[nextIndex];
+        const nextSourceIndex = next ? sourceIndexes.get(next.id) : undefined;
+        if (
+          !next ||
+          !isFileChangeActivity(next) ||
+          lastSourceIndex === undefined ||
+          nextSourceIndex !== lastSourceIndex + 1
+        ) {
+          break;
+        }
+        activities.push(next);
+        lastSourceIndex = nextSourceIndex;
+        nextIndex += 1;
+      }
+
+      entries.push(
+        activities.length > 1
+          ? {
+              kind: "fileChangeGroup",
+              id: "file-change-group-" + item.id,
+              activities,
+            }
+          : { kind: "item", item },
+      );
+      index = nextIndex;
       continue;
     }
     if (!isCommandActivity(item)) {
@@ -269,6 +320,78 @@ function TimelineCommandGroup({
   );
 }
 
+function TimelineFileChangeGroup({
+  activities,
+  formatPath,
+}: {
+  activities: ActivityItem[];
+  formatPath?: FormatPath;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const pathCounts = new Map<string, number>();
+  for (const activity of activities) {
+    for (const path of fileChangePaths(activity)) {
+      pathCounts.set(path, (pathCounts.get(path) ?? 0) + 1);
+    }
+  }
+  const paths = Array.from(pathCounts, ([path, count]) => ({ path, count }));
+  const accessibleSummary = paths
+    .map(({ path, count }) => path + (count > 1 ? "*" + count : ""))
+    .join(", ");
+
+  return (
+    <article className="timeline-card timeline-card--activity timeline-card--expandable timeline-file-change-group">
+      <button
+        type="button"
+        className="timeline-file-change-group__toggle"
+        aria-label={
+          "Edited files" + (accessibleSummary ? ": " + accessibleSummary : "")
+        }
+        aria-expanded={expanded}
+        aria-controls={detailsId}
+        onClick={() => setExpanded((current) => !current)}
+      >
+        <span className="timeline-file-change-group__summary">
+          <span className="timeline-activity-bubble__title">Edited files</span>
+          {paths.length > 0 ? (
+            <span className="timeline-file-change-group__paths">
+              {paths.map(({ path, count }) => (
+                <ModifiedFilePath
+                  key={path}
+                  path={path}
+                  count={count}
+                  formatPath={formatPath}
+                />
+              ))}
+            </span>
+          ) : null}
+        </span>
+        {expanded ? (
+          <ChevronUp size={16} aria-hidden="true" />
+        ) : (
+          <ChevronDown size={16} aria-hidden="true" />
+        )}
+      </button>
+      <div
+        id={detailsId}
+        className="timeline-file-change-group__events"
+        hidden={!expanded}
+      >
+        {expanded
+          ? activities.map((activity) => (
+              <ActivityCard
+                key={activity.id}
+                activity={activity}
+                formatPath={formatPath}
+              />
+            ))
+          : null}
+      </div>
+    </article>
+  );
+}
+
 function TimelineItemView({
   item,
   timelineItems,
@@ -283,6 +406,9 @@ function TimelineItemView({
   asyncChoiceStates,
   onChangeAsyncChoiceAnswer,
   onDraftAsyncChoiceAnswer,
+  hasQueuedMessages,
+  onSteerQueuedMessages,
+  sendBlocked,
   onSubmitAsyncChoice,
   onRevertMessage,
   onOpenImageReference,
@@ -303,6 +429,9 @@ function TimelineItemView({
   asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
   onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
   onDraftAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
+  hasQueuedMessages?: boolean;
+  onSteerQueuedMessages?: () => Promise<boolean | void> | boolean | void;
+  sendBlocked?: boolean;
   onSubmitAsyncChoice?: (
     question: AsyncChoiceQuestion,
     answer: string,
@@ -344,6 +473,9 @@ function TimelineItemView({
                   answer={state?.answer}
                   showWorkingIndicator={showWorkingIndicator === true}
                   error={state?.error}
+                  hasQueuedMessages={hasQueuedMessages}
+                  onSteerQueuedMessages={onSteerQueuedMessages}
+                  sendBlocked={sendBlocked}
                   onAnswerChange={(answer) =>
                     onChangeAsyncChoiceAnswer?.(question.id, answer)
                   }
@@ -399,6 +531,7 @@ export function TimelineList({
   onChangeAsyncChoiceAnswer,
   onDraftAsyncChoiceAnswer,
   onSubmitAsyncChoice,
+  sendBlocked,
   onRevertMessage,
   actionDockEnabled = false,
   approvalOverlay,
@@ -422,6 +555,7 @@ export function TimelineList({
   onRemoveQueuedMessage?: MessageAction;
   onSteerQueuedMessages?: () => Promise<boolean | void> | boolean | void;
   sendActionsDisabled?: boolean;
+  sendBlocked?: boolean;
   asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
   onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
   onDraftAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
@@ -464,23 +598,23 @@ export function TimelineList({
   const [anchoredHistoryIds, setAnchoredHistoryIds] = useState<string[] | null>(
     null,
   );
-  const [queueOpen, setQueueOpen] = useState(true);
-  const [queueSteerPending, setQueueSteerPending] = useState(false);
-  const queueSteerPendingRef = useRef(false);
-  const queueListId = useId();
   const pendingActions = items.filter(
     (item): item is TimelineActionItem =>
       item.kind === "action" && isPendingTimelineAction(item),
   );
   const overlayActions = actionDockEnabled ? pendingActions : [];
   const overlayActionIds = new Set(overlayActions.map((item) => item.id));
+  const localSendOverlayIds = new Set(serverPage?.localSendOverlayIds ?? []);
   const workerCommandAction = approvalOverlay
     ? overlayActions.find(
         (item): item is CommandApprovalAction =>
           item.actionKind === "item/commandExecution/requestApproval",
       )
     : undefined;
-  const queuedItems = items.filter(isQueuedTimelineMessage);
+  const queuedItems = items.filter(
+    (item) =>
+      isQueuedTimelineMessage(item) && !localSendOverlayIds.has(item.id),
+  );
   const queuedItemIds = new Set(queuedItems.map((item) => item.id));
   const pinnedActions = serverPagingEnabled
     ? items.filter(
@@ -489,7 +623,12 @@ export function TimelineList({
       )
     : [];
   const historyItems = serverPagingEnabled
-    ? timelineHistoryItems(items).filter((item) => !isUnavailableApproval(item))
+    ? [
+        ...timelineHistoryItems(items).filter(
+          (item) => !isUnavailableApproval(item),
+        ),
+        ...items.filter((item) => localSendOverlayIds.has(item.id)),
+      ]
     : items.filter(
         (item) => !queuedItemIds.has(item.id) && !overlayActionIds.has(item.id),
       );
@@ -544,8 +683,16 @@ export function TimelineList({
             item !== undefined && !visibleHistoryIds.has(item.id),
         )
     : [];
+  const visibleServerHistoryIds = new Set(
+    serverVisibleHistoryItems.map((item) => item.id),
+  );
+  const localSendOverlayItems = historyItems.filter(
+    (item) =>
+      localSendOverlayIds.has(item.id) && !visibleServerHistoryIds.has(item.id),
+  );
   const serverVisibleItems = [
     ...serverVisibleHistoryItems,
+    ...localSendOverlayItems,
     ...serverVisiblePinnedItems,
     ...items.filter(isUnavailableApproval),
   ];
@@ -556,9 +703,6 @@ export function TimelineList({
           .map((id) => historyItems.find((item) => item.id === id))
           .filter((item): item is TimelineItem => item !== undefined)
       : pagedItems;
-  const canSteerQueue =
-    onSteerQueuedMessages !== undefined &&
-    queuedItems.some((item) => item.deliveryStatus === "queued");
 
   useEffect(() => {
     if (!serverPagingEnabled && pageIndex !== currentPageIndex) {
@@ -608,12 +752,6 @@ export function TimelineList({
     serverPagingEnabled,
     visibleItems,
   ]);
-
-  useEffect(() => {
-    if (queuedItems.length === 0) {
-      setQueueOpen(true);
-    }
-  }, [queuedItems.length]);
 
   useLayoutEffect(() => {
     const element = containerRef.current;
@@ -781,6 +919,9 @@ export function TimelineList({
       asyncChoiceStates={asyncChoiceStates}
       onChangeAsyncChoiceAnswer={onChangeAsyncChoiceAnswer}
       onDraftAsyncChoiceAnswer={onDraftAsyncChoiceAnswer}
+      hasQueuedMessages={queuedItems.length > 0}
+      onSteerQueuedMessages={onSteerQueuedMessages}
+      sendBlocked={sendBlocked}
       onSubmitAsyncChoice={onSubmitAsyncChoice}
       onRevertMessage={onRevertMessage}
       onOpenImageReference={onOpenImageReference}
@@ -899,95 +1040,16 @@ export function TimelineList({
               trailing={entry.trailing}
               formatPath={formatPath}
             />
+          ) : entry.kind === "fileChangeGroup" ? (
+            <TimelineFileChangeGroup
+              key={entry.id}
+              activities={entry.activities}
+              formatPath={formatPath}
+            />
           ) : (
             renderTimelineItem(entry.item)
           ),
         )}
-        {queuedItems.length > 0 ? (
-          <section
-            className="auxiliary-section timeline-list__queue"
-            role="region"
-            aria-label="Queued messages"
-          >
-            <div
-              className="timeline-list__queue-layout"
-              data-inline-controls={!queueOpen || queuedItems.length === 1}
-            >
-              <div
-                id={queueListId}
-                className="timeline-list__queue-items"
-                aria-label="Queued message list"
-                hidden={!queueOpen}
-                tabIndex={queueOpen ? 0 : -1}
-              >
-                {queuedItems.map((item) => (
-                  <MessageCard
-                    key={item.id}
-                    message={item}
-                    conversationId={conversationId}
-                    presentation="queue"
-                    onRetryQueuedMessage={onRetryQueuedMessage}
-                    onRemoveQueuedMessage={onRemoveQueuedMessage}
-                    onOpenImageReference={onOpenImageReference}
-                    sendActionsDisabled={sendActionsDisabled}
-                  />
-                ))}
-              </div>
-              <div className="timeline-list__queue-controls">
-                <button
-                  type="button"
-                  className="timeline-list__queue-toggle"
-                  aria-expanded={queueOpen}
-                  aria-controls={queueListId}
-                  aria-label={
-                    (queueOpen ? "Collapse" : "Expand") +
-                    " queued messages, " +
-                    queuedItems.length
-                  }
-                  title={
-                    (queueOpen ? "Collapse" : "Expand") + " queued messages"
-                  }
-                  onClick={() => setQueueOpen((open) => !open)}
-                >
-                  <ChevronRight size={16} aria-hidden="true" />
-                  <span>Queue</span>
-                  <span className="timeline-list__queue-count">
-                    {queuedItems.length}
-                  </span>
-                </button>
-                {canSteerQueue ? (
-                  <button
-                    type="button"
-                    className="timeline-list__queue-steer"
-                    aria-label="Steer queued messages"
-                    title="Steer queued messages"
-                    disabled={queueSteerPending || sendActionsDisabled}
-                    onClick={() => {
-                      if (
-                        !onSteerQueuedMessages ||
-                        queueSteerPendingRef.current ||
-                        sendActionsDisabled
-                      ) {
-                        return;
-                      }
-                      queueSteerPendingRef.current = true;
-                      setQueueSteerPending(true);
-                      void Promise.resolve()
-                        .then(() => onSteerQueuedMessages())
-                        .finally(() => {
-                          queueSteerPendingRef.current = false;
-                          setQueueSteerPending(false);
-                        });
-                    }}
-                  >
-                    <Send size={14} aria-hidden="true" />
-                    <span>{queueSteerPending ? "Steering" : "Steer"}</span>
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          </section>
-        ) : null}
         {showWorkingIndicator ? <TimelineWorkingIndicator /> : null}
       </div>
       {overlayActions.length > 0 ? (

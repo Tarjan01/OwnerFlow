@@ -38,6 +38,44 @@
   font-size: 0.9rem;
 }
 
+.timeline-activity-bubble__file-paths {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.timeline-activity-bubble__file-paths > .timeline-file-path {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.timeline-activity-bubble__file-paths .timeline-file-path__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.timeline-file-path {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.timeline-file-path > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.timeline-file-path__label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.timeline-file-path__count {
+  flex: none;
+}
+
 .timeline-activity-bubble__summary > svg {
   flex: none;
 }
@@ -174,4 +212,80 @@
 
 .timeline-command-group__command-details:not([hidden]) {
   padding: 0 8px 8px;
+}
+
+.timeline-file-change-group {
+  flex-shrink: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+.timeline-file-change-group__toggle {
+  width: 100%;
+  min-width: 0;
+  padding: 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.timeline-file-change-group__toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.timeline-file-change-group__summary {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.timeline-file-change-group__paths {
+  min-width: 0;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.timeline-file-change-group__toggle > svg {
+  flex: none;
+}
+
+.timeline-file-change-group__events:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 12px 12px;
+}
+
+.timeline-card__detail--diff {
+  padding-inline: 0;
+}
+
+.timeline-card__diff-line {
+  min-height: 1.5em;
+  display: block;
+  padding-inline: 12px;
+  overflow-wrap: anywhere;
+}
+
+.timeline-card__diff-line--addition {
+  background: var(--surface-diff-added);
+}
+
+.timeline-card__diff-line--deletion {
+  background: var(--surface-diff-deleted);
 }

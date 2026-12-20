@@ -9,6 +9,7 @@ import type {
   Project,
 } from "../domain";
 import * as coordinator from "../coordinator";
+import { applyAppearanceTheme } from "../appearance";
 import { Sidebar } from "./Sidebar";
 
 let injectedLayoutStyles: HTMLStyleElement | undefined;
@@ -16,6 +17,8 @@ let injectedLayoutStyles: HTMLStyleElement | undefined;
 afterEach(() => {
   injectedLayoutStyles?.remove();
   injectedLayoutStyles = undefined;
+  document.documentElement.removeAttribute("style");
+  document.documentElement.removeAttribute("data-theme");
   vi.restoreAllMocks();
 });
 
@@ -24,6 +27,7 @@ function installLayoutStyles() {
   style.textContent = readFileSync("src/index.css", "utf8");
   document.head.append(style);
   injectedLayoutStyles = style;
+  applyAppearanceTheme(document.documentElement, "light");
 }
 
 function makeAgent(
@@ -382,7 +386,14 @@ describe("Sidebar artifact disclosures", () => {
           .querySelector(".tree-row__meta")!,
       ).fontSize,
     );
-    expect(getComputedStyle(documentName).color).toBe("rgb(0, 0, 0)");
+    expect(getComputedStyle(documentName).color).toBe(
+      "var(--typography-medium-text)",
+    );
+    expect(
+      getComputedStyle(document.documentElement).getPropertyValue(
+        "--typography-medium-text",
+      ),
+    ).toBe("#000000");
     const date = new Date(archiveTime);
     const twoDigits = (value: number) => String(value).padStart(2, "0");
     const localTime = `${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())} ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`;

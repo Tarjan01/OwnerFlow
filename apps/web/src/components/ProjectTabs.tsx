@@ -1,4 +1,4 @@
-import { MoreHorizontal, Plus, Settings2, X } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { Project, TemporarySession } from "../domain";
 import { Badge } from "./Badge";
@@ -20,11 +20,12 @@ interface ProjectTabsProps {
   onCloseTemporarySession?: (sessionId: string) => void;
   onOpenTemporarySession?: () => void;
   onOpenResumeTemporarySession?: () => void;
+  onOpenNewTerminal?: () => void;
 }
 
 interface WorkspaceTab {
   key: string;
-  kind: "project" | "temporary" | "diff-review" | "settings";
+  kind: "project" | "temporary" | "diff-review";
   label: string;
   selected: boolean;
   content: ReactNode;
@@ -113,6 +114,7 @@ export function ProjectTabs({
   onCloseTemporarySession,
   onOpenTemporarySession,
   onOpenResumeTemporarySession,
+  onOpenNewTerminal,
 }: ProjectTabsProps) {
   const helpId = useId();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -196,19 +198,6 @@ export function ProjectTabs({
           },
         ]
       : []),
-    {
-      key: "system-settings",
-      kind: "settings",
-      label: "System Settings",
-      selected: activeTabId === "system-settings",
-      content: (
-        <>
-          <Settings2 size={16} />
-          <span className="project-tab__label">System Settings</span>
-        </>
-      ),
-      onSelect: onOpenSettings,
-    },
   ];
   const currentKeys = currentTabs.map((tab) => tab.key);
   const currentKeysSignature = JSON.stringify(currentKeys);
@@ -415,20 +404,14 @@ export function ProjectTabs({
       "aria-describedby": helpId,
       "aria-keyshortcuts": "Alt+ArrowLeft Alt+ArrowRight",
       "aria-selected": tab.selected,
-      className:
-        tab.kind === "settings"
-          ? "project-tab project-tab--system"
-          : "project-tab",
+      className: "project-tab",
       "data-active": tab.selected,
       onKeyDown: keyDown,
       role: "tab" as const,
       type: "button" as const,
     };
     const shellProps = {
-      className:
-        tab.kind === "settings"
-          ? "project-tab-shell project-tab-shell--system"
-          : "project-tab-shell",
+      className: "project-tab-shell",
       "data-workspace-tab-key": tab.key,
       "data-dragging": draggingKey === tab.key ? "true" : undefined,
       "data-drop-position":
@@ -481,25 +464,16 @@ export function ProjectTabs({
         {announcement}
       </span>
       <div className="tabs-bar__actions">
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="Open repository"
-          title="Open repository"
-          onClick={onOpenRepository}
-        >
-          <Plus size={18} />
-        </button>
         <div className="tabs-bar__menu-wrap">
           <button
             type="button"
             className="icon-button"
-            aria-label="More workspace actions"
-            title="More workspace actions"
+            aria-label="Workspace actions"
+            title="Workspace actions"
             aria-expanded={menuOpen}
             onClick={() => setMenuOpen((current) => !current)}
           >
-            <MoreHorizontal size={18} />
+            <Plus size={18} />
           </button>
           {menuOpen ? (
             <div className="tabs-bar__menu" role="menu">
@@ -511,7 +485,7 @@ export function ProjectTabs({
                   onOpenRepository();
                 }}
               >
-                Import Repository
+                Import Repo
               </button>
               <button
                 type="button"
@@ -521,7 +495,7 @@ export function ProjectTabs({
                   onOpenTemporarySession?.();
                 }}
               >
-                Temporary Session
+                Temp Session
               </button>
               <button
                 type="button"
@@ -531,7 +505,27 @@ export function ProjectTabs({
                   onOpenResumeTemporarySession?.();
                 }}
               >
-                Resume Temporary Session
+                Resume Temp Session
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenNewTerminal?.();
+                }}
+              >
+                New Terminal
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onOpenSettings();
+                }}
+              >
+                System Settings
               </button>
             </div>
           ) : null}

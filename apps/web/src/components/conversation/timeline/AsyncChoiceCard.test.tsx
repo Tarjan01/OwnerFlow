@@ -71,8 +71,92 @@ describe("AsyncChoiceCard", () => {
       screen.getByRole("textbox", { name: "Answer: Add detail" }),
     ).toHaveValue("More context");
     expect(screen.getByRole("button", { name: "Queue" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Steer All" })).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Steer" }));
     expect(onSubmit).toHaveBeenCalledWith("More context", "steer");
+  });
+
+  test("Steer All waits for the existing queue callback before submitting as steer", async () => {
+    const user = userEvent.setup();
+    const order: string[] = [];
+    const onSteerQueuedMessages = vi.fn(async () => {
+      order.push("queue");
+      return true;
+    });
+    const onSubmit = vi.fn(async () => {
+      order.push("answer");
+    });
+    render(
+      <AsyncChoiceCard
+        question={{
+          id: "question-steer-all",
+          title: "Add detail",
+          options: [],
+        }}
+        showWorkingIndicator
+        hasQueuedMessages
+        onSteerQueuedMessages={onSteerQueuedMessages}
+        onAnswerChange={() => undefined}
+        onSubmit={onSubmit}
+      />,
+    );
+    const answer = screen.getByRole("textbox", {
+      name: "Answer: Add detail",
+    });
+    await user.type(answer, "Keep the draft");
+    await user.click(screen.getByRole("button", { name: "Steer All" }));
+
+    expect(onSteerQueuedMessages).toHaveBeenCalledOnce();
+    expect(onSubmit).toHaveBeenCalledWith("Keep the draft", "steer");
+    expect(order).toEqual(["queue", "answer"]);
+  });
+
+  test("does not submit the choice answer when the queue steer is rejected", async () => {
+    const user = userEvent.setup();
+    const onSteerQueuedMessages = vi.fn(async () => false);
+    const onSubmit = vi.fn(async () => {});
+    render(
+      <AsyncChoiceCard
+        question={{
+          id: "question-steer-rejected",
+          title: "Add detail",
+          options: [],
+        }}
+        showWorkingIndicator
+        hasQueuedMessages
+        onSteerQueuedMessages={onSteerQueuedMessages}
+        onAnswerChange={() => undefined}
+        onSubmit={onSubmit}
+      />,
+    );
+    const answer = screen.getByRole("textbox", {
+      name: "Answer: Add detail",
+    });
+    await user.type(answer, "Keep this answer");
+    await user.click(screen.getByRole("button", { name: "Steer All" }));
+
+    expect(onSteerQueuedMessages).toHaveBeenCalledOnce();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(answer).toHaveValue("Keep this answer");
+    expect(screen.getByRole("button", { name: "Steer All" })).toBeEnabled();
+  });
+
+  test("disables all active-turn answer dispatches while sending is blocked", () => {
+    render(
+      <AsyncChoiceCard
+        question={{ id: "question-blocked", title: "Pick", options: ["A"] }}
+        showWorkingIndicator
+        hasQueuedMessages
+        sendBlocked
+        onSteerQueuedMessages={() => true}
+        onAnswerChange={() => undefined}
+        onSubmit={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Queue" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Steer" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Steer All" })).toBeDisabled();
   });
 
   test("retains the choice and reports a failed send", async () => {

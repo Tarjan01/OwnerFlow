@@ -7,13 +7,19 @@ import {
   fetchConversationTimeline,
   fetchCoordinatorState,
   fetchCoordinatorSettings,
+  fetchOwnerTodos,
+  updateOwnerTodo,
   fetchOwnerCheckoutChanges,
   fetchProjectTextReferenceContent,
   reportWorkerApprovalRender,
   repairCoordinatorRecovery,
   openCoordinatorEventStream,
   revertOwnerConversation,
+  retryQueuedMessage,
+  removeQueuedMessage,
+  resendAcceptedMessage,
   sendMessage,
+  steerQueuedMessages,
   uploadConversationMessageImage,
 } from "./coordinator";
 
@@ -22,6 +28,194 @@ afterEach(() => {
 });
 
 describe("Coordinator HTTP client", () => {
+  test("scopes author Steer by project and keeps unfiltered Steer All compatible", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => [] });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(
+      steerQueuedMessages(
+        { kind: "worker", id: "worker/1", projectId: "project-a" },
+        { kind: "worker", workerId: "worker-2" },
+      ),
+    ).resolves.toEqual([]);
+    await expect(
+      steerQueuedMessages({ kind: "temporary-session", id: "session/1" }),
+    ).resolves.toEqual([]);
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/workers/worker%2F1/messages/steer-queue",
+      {
+        method: "POST",
+        headers: {
+          "x-ownerflow-activity-details": "lazy",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          projectId: "project-a",
+          author: { kind: "worker", workerId: "worker-2" },
+        }),
+      },
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/temporary-sessions/session%2F1/messages/steer-queue",
+      {
+        method: "POST",
+        headers: {
+          "x-ownerflow-activity-details": "lazy",
+          "content-type": "application/json",
+        },
+        body: "{}",
+      },
+    );
+  });
+
+  test("scopes Owner and Worker queue actions by project and keeps session targets", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => ({}) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const target = {
+      kind: "owner",
+      id: "owner/1",
+      projectId: "project-a",
+    } as const;
+    await retryQueuedMessage(target, "retry-message");
+    await removeQueuedMessage(target, "remove-message");
+    await resendAcceptedMessage(target, "resend-message");
+    await retryQueuedMessage(
+      { kind: "worker", id: "worker/1", projectId: "project-a" },
+      "worker-message",
+    );
+    await retryQueuedMessage(
+      { kind: "temporary-session", id: "session/1" },
+      "session-message",
+    );
+
+    for (const [index, action] of [
+      [0, "retry"],
+      [1, "remove"],
+      [2, "resend"],
+    ] as const) {
+      expect(fetchMock).toHaveBeenNthCalledWith(
+        index + 1,
+        `/api/owners/owner%2F1/messages/${action}-message/${action}`,
+        {
+          method: "POST",
+          headers: {
+            "x-ownerflow-activity-details": "lazy",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ projectId: "project-a" }),
+        },
+      );
+    }
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4,
+      "/api/workers/worker%2F1/messages/worker-message/retry",
+      {
+        method: "POST",
+        headers: {
+          "x-ownerflow-activity-details": "lazy",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ projectId: "project-a" }),
+      },
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      5,
+      "/api/temporary-sessions/session%2F1/messages/session-message/retry",
+      {
+        method: "POST",
+        headers: { "x-ownerflow-activity-details": "lazy" },
+        body: undefined,
+      },
+    );
+  });
+
+  test("loads and updates Owner To-dos through the owner scoped routes", async () => {
+    const listResponse = {
+      status: "succeeded" as const,
+      operation: "todo_list" as const,
+      items: [],
+    };
+    const updateResponse = {
+      status: "succeeded" as const,
+      operation: "todo_update" as const,
+      id: 7,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => listResponse })
+      .mockResolvedValueOnce({ ok: true, json: async () => updateResponse });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await expect(fetchOwnerTodos("owner/1")).resolves.toEqual(listResponse);
+    await expect(
+      updateOwnerTodo("owner/1", 7, {
+        title: "Updated title",
+        status: "in_progress",
+      }),
+    ).resolves.toEqual(updateResponse);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/owners/owner%2F1/todos",
+      { headers: { "x-ownerflow-activity-details": "lazy" } },
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/owners/owner%2F1/todos/7",
+      {
+        method: "PATCH",
+        headers: {
+          "x-ownerflow-activity-details": "lazy",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          title: "Updated title",
+          status: "in_progress",
+        }),
+      },
+    );
+  });
+
+  test("scopes Owner To-do requests by project query", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue({ ok: true, json: async () => ({}) });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchOwnerTodos("owner/1", "project/a");
+    await updateOwnerTodo(
+      "owner/1",
+      7,
+      { title: "Scoped title", status: "in_progress" },
+      "project/a",
+    );
+
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      "/api/owners/owner%2F1/todos?projectId=project%2Fa",
+      { headers: { "x-ownerflow-activity-details": "lazy" } },
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/owners/owner%2F1/todos/7?projectId=project%2Fa",
+      {
+        method: "PATCH",
+        headers: {
+          "x-ownerflow-activity-details": "lazy",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ title: "Scoped title", status: "in_progress" }),
+      },
+    );
+  });
+
   test("posts Worker compaction through the Worker route", async () => {
     const response = {
       accepted: true,
