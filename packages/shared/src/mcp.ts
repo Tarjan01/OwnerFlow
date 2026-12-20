@@ -1,15 +1,8 @@
-export const MEMORY_TOOL_NAMES = [
-  "memory_list",
-  "memory_read",
-  "memory_create",
-  "memory_update",
-  "memory_delete",
-  "memory_commit",
-] as const;
+export const MEMORY_TOOL_NAMES = ["memory_list", "memory_commit"] as const;
 
 export type MemoryToolName = (typeof MEMORY_TOOL_NAMES)[number];
 
-export const WORKER_MEMORY_TOOL_NAMES = ["memory_list", "memory_read"] as const;
+export const WORKER_MEMORY_TOOL_NAMES = ["memory_list"] as const;
 
 export type WorkerMemoryToolName = (typeof WORKER_MEMORY_TOOL_NAMES)[number];
 
@@ -30,14 +23,12 @@ export const WORKER_TO_OWNER_TOOL_NAMES = ["worker_notify_owner"] as const;
 export type WorkerToOwnerToolName = (typeof WORKER_TO_OWNER_TOOL_NAMES)[number];
 
 export const OWNER_TOOL_NAMES = [
-  "worker_preset_read",
   "artifact_list",
   "artifact_read",
-  "todo_create",
-  "todo_list",
-  "todo_read",
-  "todo_update",
-  "todo_delete",
+  "document",
+  "document_create",
+  "todo",
+  "message_queue",
 ] as const;
 
 export type OwnerToolName = (typeof OWNER_TOOL_NAMES)[number];
@@ -52,6 +43,7 @@ export type OwnerMcpToolName = (typeof OWNER_MCP_TOOL_NAMES)[number];
 
 export const WORKER_MCP_TOOL_NAMES = [
   ...WORKER_MEMORY_TOOL_NAMES,
+  "document",
   ...WORKER_TO_OWNER_TOOL_NAMES,
   "artifact_submit",
 ] as const;
@@ -89,7 +81,15 @@ export interface MemoryToolStringProperty {
   maximum?: number;
   minimum?: number;
   multipleOf?: number;
-  items?: { type: "string" };
+  minItems?: number;
+  items?:
+    | { type: "string" }
+    | {
+        type: "object";
+        properties: Record<string, MemoryToolStringProperty>;
+        required?: Array<string>;
+        additionalProperties: false;
+      };
 }
 
 export interface MemoryToolInputSchema {
@@ -133,64 +133,6 @@ export const MEMORY_TOOL_SCHEMAS: Record<
   memory_list: {
     type: "object",
     properties: {},
-    additionalProperties: false,
-  },
-  memory_read: {
-    type: "object",
-    properties: {
-      path: stringProperty(),
-      startLine: {
-        ...positiveIntegerProperty(),
-        default: 1,
-        description:
-          "Optional 1-based range start. Provide with lineCount; the default preview starts at line 1.",
-      },
-      lineCount: {
-        ...numberProperty({
-          minimum: 1,
-          maximum: MEMORY_READ_MAX_LINES,
-          multipleOf: 1,
-        }),
-        default: MEMORY_READ_MAX_LINES,
-        description:
-          "Optional range size, from 1 to 100 lines. The default preview returns at most 100 lines.",
-      },
-      full: {
-        ...booleanProperty(),
-        default: false,
-        description:
-          "Read the exact complete document. Cannot be combined with startLine or lineCount.",
-      },
-    },
-    required: ["path"],
-    additionalProperties: false,
-  },
-  memory_create: {
-    type: "object",
-    properties: {
-      path: stringProperty(),
-      markdown: stringProperty(),
-    },
-    required: ["path", "markdown"],
-    additionalProperties: false,
-  },
-  memory_update: {
-    type: "object",
-    properties: {
-      path: stringProperty(),
-      expectedMarkdown: stringProperty(),
-      markdown: stringProperty(),
-    },
-    required: ["path", "expectedMarkdown", "markdown"],
-    additionalProperties: false,
-  },
-  memory_delete: {
-    type: "object",
-    properties: {
-      path: stringProperty(),
-      expectedMarkdown: stringProperty(),
-    },
-    required: ["path", "expectedMarkdown"],
     additionalProperties: false,
   },
   memory_commit: {
@@ -302,12 +244,6 @@ export const WORKER_TO_OWNER_TOOL_SCHEMAS: Record<
 };
 
 export const OWNER_TOOL_SCHEMAS: Record<OwnerToolName, McpToolInputSchema> = {
-  worker_preset_read: {
-    type: "object",
-    properties: { preset: stringProperty() },
-    required: ["preset"],
-    additionalProperties: false,
-  },
   artifact_list: {
     type: "object",
     properties: {
@@ -324,55 +260,109 @@ export const OWNER_TOOL_SCHEMAS: Record<OwnerToolName, McpToolInputSchema> = {
     required: ["reference"],
     additionalProperties: false,
   },
-  todo_create: {
+  document: {
     type: "object",
     properties: {
+      mode: {
+        type: "string",
+        enum: ["read", "modify", "delete", "search", "grep", "sed", "pipeline"],
+      },
+      path: stringProperty(),
+      full: {
+        ...booleanProperty(),
+        default: false,
+        description:
+          "Read the complete file; cannot be combined with range fields.",
+      },
+      startLine: {
+        ...positiveIntegerProperty(),
+        default: 1,
+        description: "1-based read or delete line range start.",
+      },
+      lineCount: {
+        ...numberProperty({
+          minimum: 1,
+          multipleOf: 1,
+        }),
+        default: MEMORY_READ_MAX_LINES,
+        description:
+          "Read accepts 1–100 lines; delete removes this many lines, truncated at EOF.",
+      },
+      confirmPrefix: {
+        ...stringProperty(),
+        description:
+          "Modify marker on startLine; file deletion requires a matching file prefix of at least 10 characters.",
+      },
+      endLine: {
+        ...positiveIntegerProperty(),
+        description: "1-based line containing the modify endSuffix marker.",
+      },
+      endSuffix: stringProperty(),
+      content: stringProperty(),
+      keyword: stringProperty(),
+      pattern: stringProperty(),
+      script: stringProperty(),
+      inPlace: booleanProperty(),
+      stages: {
+        type: "array",
+        minItems: 2,
+        items: {
+          type: "object",
+          properties: {
+            tool: {
+              type: "string",
+              enum: ["sed", "grep"],
+            },
+            script: stringProperty(),
+            pattern: stringProperty(),
+          },
+          required: ["tool"],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ["mode"],
+    additionalProperties: false,
+  },
+  document_create: {
+    type: "object",
+    properties: {
+      path: stringProperty(),
+      content: stringProperty(),
+    },
+    required: ["path", "content"],
+    additionalProperties: false,
+  },
+  todo: {
+    type: "object",
+    properties: {
+      mode: {
+        type: "string",
+        enum: ["create", "list", "read", "update", "delete"],
+      },
       title: stringProperty(),
       workers: stringArrayProperty(),
       docs: stringArrayProperty(),
-    },
-    required: ["title"],
-    additionalProperties: false,
-  },
-  todo_list: {
-    type: "object",
-    properties: {
       includeCompleted: {
         ...booleanProperty(),
         default: false,
       },
-    },
-    additionalProperties: false,
-  },
-  todo_read: {
-    type: "object",
-    properties: {
       id: positiveIntegerProperty(),
-    },
-    required: ["id"],
-    additionalProperties: false,
-  },
-  todo_update: {
-    type: "object",
-    properties: {
-      id: positiveIntegerProperty(),
-      title: stringProperty(),
       status: {
         type: "string",
         enum: ["pending", "in_progress", "completed"],
       },
-      workers: stringArrayProperty(),
-      docs: stringArrayProperty(),
     },
-    required: ["id"],
+    required: ["mode"],
     additionalProperties: false,
   },
-  todo_delete: {
+  message_queue: {
     type: "object",
     properties: {
-      id: positiveIntegerProperty(),
+      mode: { type: "string", enum: ["summary", "read"] },
+      sender: stringProperty(),
     },
-    required: ["id"],
+    required: ["mode"],
     additionalProperties: false,
   },
 };
@@ -391,7 +381,7 @@ export const WORKER_MCP_TOOL_SCHEMAS: Record<
   McpToolInputSchema
 > = {
   memory_list: MEMORY_TOOL_SCHEMAS.memory_list,
-  memory_read: MEMORY_TOOL_SCHEMAS.memory_read,
+  document: OWNER_TOOL_SCHEMAS.document,
   ...WORKER_TO_OWNER_TOOL_SCHEMAS,
   artifact_submit: {
     type: "object",

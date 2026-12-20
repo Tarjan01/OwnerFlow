@@ -111,6 +111,28 @@ function post(
   });
 }
 
+function postBytes(
+  url: string,
+  contentType: string,
+  body: Buffer,
+): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const request = requestHttp(url, {
+      method: "POST",
+      headers: {
+        "content-type": contentType,
+        "content-length": body.byteLength,
+      },
+    });
+    request.on("error", reject);
+    request.on("response", (response) => {
+      response.resume();
+      response.on("end", () => resolve(response.statusCode ?? 0));
+    });
+    request.end(body);
+  });
+}
+
 afterEach(async () => {
   if (previousDataDir === undefined) {
     delete process.env.OWNERFLOW_DATA_DIR;
@@ -122,7 +144,7 @@ afterEach(async () => {
   );
 });
 
-test("serves the authenticated local MCP bridge and rejects unknown credentials", async () => {
+test("serves the MCP bridge, steers queued Owner messages with images, and rejects unknown credentials", async () => {
   const repoRoot = await mkdtemp(join(tmpdir(), "ownerflow-mcp-http-repo-"));
   const dataDir = await mkdtemp(join(tmpdir(), "ownerflow-mcp-http-data-"));
   roots.push(repoRoot, dataDir);
@@ -233,7 +255,8 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
     ).resolves.toMatchObject({ statusCode: 401 });
     await expect(
       post("http://127.0.0.1:" + address.port + "/api/internal/mcp", token, {
-        operation: "read",
+        operation: "document",
+        mode: "read",
         path: "AGENTS.md",
       }),
     ).resolves.toMatchObject({
@@ -247,13 +270,13 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
     }).trim();
     await expect(
       post("http://127.0.0.1:" + address.port + "/api/internal/mcp", token, {
-        operation: "create",
+        operation: "document_create",
         path: "FlowMemory/explicit.md",
-        markdown: "# Explicit commit\n",
+        content: "# Explicit commit\n",
       }),
     ).resolves.toMatchObject({
       statusCode: 200,
-      body: { status: "succeeded", operation: "create" },
+      body: { status: "succeeded", operation: "document_create" },
     });
     expect(
       execFileSync("git", ["rev-parse", "HEAD"], {
@@ -401,6 +424,140 @@ test("serves the authenticated local MCP bridge and rejects unknown credentials"
         (message) => message.body === "Steer through MCP while active",
       ),
     ).toBe(false);
+
+    const ownerStart = await post(
+      "http://127.0.0.1:" + address.port + "/api/owners/owner-a/messages",
+      undefined,
+      {
+        clientUserMessageId: "http-owner-start",
+        body: "Start the Owner turn for queue delivery",
+      },
+    );
+    expect(ownerStart).toMatchObject({
+      statusCode: 200,
+      body: { accepted: true, queued: false },
+    });
+
+    const imageId = "http-queued-owner-image";
+    const imageBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    ]);
+    expect(
+      await postBytes(
+        "http://127.0.0.1:" +
+          address.port +
+          "/api/conversations/owner-a-conversation/images/" +
+          imageId,
+        "image/png",
+        imageBytes,
+      ),
+    ).toBe(200);
+    const queuedBody = "Review this screenshot [Image #1]";
+    const imageMarker = "[Image #1]";
+    const imageStart = queuedBody.indexOf(imageMarker);
+    await expect(
+      post(
+        "http://127.0.0.1:" + address.port + "/api/owners/owner-a/messages",
+        undefined,
+        {
+          clientUserMessageId: "http-owner-queued-image",
+          body: queuedBody,
+          dispatchMode: "queue",
+          inlineImages: [
+            {
+              id: imageId,
+              placeholder: imageMarker,
+              start: imageStart,
+              end: imageStart + imageMarker.length,
+            },
+          ],
+        },
+      ),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: {
+        accepted: true,
+        clientUserMessageId: "http-owner-queued-image",
+        queued: true,
+      },
+    });
+
+    const queueSummary = await post(
+      "http://127.0.0.1:" + address.port + "/api/internal/mcp",
+      token,
+      { operation: "message_queue", mode: "summary" },
+    );
+    expect(queueSummary).toMatchObject({
+      statusCode: 200,
+      body: {
+        queuedMessageCount: 1,
+        messages: [
+          {
+            clientUserMessageId: "http-owner-queued-image",
+            sender: "User",
+            summary: queuedBody,
+          },
+        ],
+      },
+    });
+
+    const queueRead = await post(
+      "http://127.0.0.1:" + address.port + "/api/internal/mcp",
+      token,
+      { operation: "message_queue", mode: "read", sender: "user" },
+    );
+    expect(queueRead).toMatchObject({
+      statusCode: 200,
+      body: {
+        mode: "read",
+        queuedMessageCount: 1,
+        messages: [
+          {
+            clientUserMessageId: "http-owner-queued-image",
+            accepted: true,
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(queueRead.body)).not.toContain(queuedBody);
+    const ownerSteerCall = transport.requestCalls.find(
+      (call) =>
+        call.method === "turn/steer" &&
+        (call.params as Record<string, unknown>).threadId === "thread-a",
+    );
+    expect(ownerSteerCall).toBeDefined();
+    expect(ownerSteerCall?.params).toMatchObject({
+      expectedTurnId: "http-worker-turn-2",
+      input: expect.arrayContaining([
+        expect.objectContaining({
+          type: "text",
+          text: expect.stringContaining(queuedBody),
+        }),
+        expect.objectContaining({ type: "localImage" }),
+      ]),
+    });
+    persisted = await readPersistedState();
+    expect(persisted.queuedMessages ?? []).not.toContainEqual(
+      expect.objectContaining({
+        clientUserMessageId: "http-owner-queued-image",
+      }),
+    );
+    const ownerConversation = handle.runtime
+      .snapshot()
+      .projects[0]?.conversations.find(
+        (conversation) => conversation.id === "owner-a-conversation",
+      );
+    expect(ownerConversation?.messages).toContainEqual(
+      expect.objectContaining({
+        clientUserMessageId: "http-owner-queued-image",
+        body: queuedBody,
+        authorKind: "user",
+        deliveryStatus: "sent",
+        inlineImages: [
+          expect.objectContaining({ id: imageId, placeholder: imageMarker }),
+        ],
+      }),
+    );
 
     await expect(
       post("http://127.0.0.1:" + address.port + "/api/internal/mcp", "wrong", {

@@ -12,11 +12,13 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import type {
+  GitCheckoutOperation,
   GitCheckoutStatus,
   MergeOwnerToDefaultBranchResponse,
   OwnerCheckoutChangesResponse,
   OwnerDiffPreviewResponse,
   RepositoryInspectionResponse,
+  SyncSourceToOwnerResponse,
 } from "@ownerflow/shared";
 
 const execFileAsync = promisify(execFile);
@@ -234,6 +236,44 @@ function parseGitStatusPaths(status: string): string[] {
     }
   }
   return Array.from(new Set(paths.filter(Boolean)));
+}
+
+async function readGitOperation(
+  repoPath: string,
+): Promise<GitCheckoutOperation | undefined> {
+  const markers: Array<{
+    kind: GitCheckoutOperation["kind"];
+    path: string;
+  }> = [
+    { kind: "merge", path: "MERGE_HEAD" },
+    { kind: "rebase", path: "rebase-merge" },
+    { kind: "rebase", path: "rebase-apply" },
+    { kind: "cherry-pick", path: "CHERRY_PICK_HEAD" },
+  ];
+  for (const marker of markers) {
+    const markerPath = resolve(
+      repoPath,
+      (
+        await runGit(
+          ["-C", repoPath, "rev-parse", "--git-path", marker.path],
+          repoPath,
+        )
+      ).stdout.trim(),
+    );
+    if (!(await pathExists(markerPath))) {
+      continue;
+    }
+    const conflictPaths = (
+      await runGit(
+        ["-C", repoPath, "diff", "--name-only", "--diff-filter=U", "-z"],
+        repoPath,
+      )
+    ).stdout
+      .split("\0")
+      .filter(Boolean);
+    return { kind: marker.kind, conflictPaths };
+  }
+  return undefined;
 }
 
 function isFlowMemoryPath(path: string): boolean {
@@ -1634,6 +1674,7 @@ export async function readGitCheckoutStatus(
       shortHead: inspection.shortHead,
       clean: inspection.clean,
       changedPaths: inspection.dirtyPaths,
+      ...(inspection.operation ? { operation: inspection.operation } : {}),
     };
   } catch (error) {
     return {
@@ -1667,6 +1708,7 @@ export async function readProjectSourceCheckoutStatus(
       shortHead: inspection.shortHead,
       clean: inspection.clean,
       changedPaths: inspection.dirtyPaths,
+      ...(inspection.operation ? { operation: inspection.operation } : {}),
     };
   } catch (error) {
     return {
@@ -1769,6 +1811,7 @@ export async function inspectRepository(
       ...nestedSubmoduleDirtyPaths,
     ]),
   ];
+  const operation = await readGitOperation(canonicalRoot);
 
   return {
     repoPath: absoluteInput,
@@ -1782,6 +1825,7 @@ export async function inspectRepository(
     isBare,
     alreadyTrusted: false,
     trustKeyPath: 'projects."' + canonicalRoot + '".trust_level',
+    ...(operation ? { operation } : {}),
   };
 }
 
@@ -2064,11 +2108,13 @@ export async function readOwnerDiffPreview(
   );
   const sourceClean =
     source.clean &&
+    !source.operation &&
     sourceModulesClean &&
     source.currentBranch === options.targetBranch &&
     source.currentHead === targetHead;
   const ownerClean =
     owner.clean &&
+    !owner.operation &&
     ownerModulesClean &&
     owner.currentBranch === options.ownerBranch &&
     ownerRefHead === owner.currentHead;
@@ -2142,11 +2188,15 @@ export async function readOwnerDiffPreview(
   const diff = diffParts.join("");
 
   const blockedReason = !sourceClean
-    ? source.currentBranch !== options.targetBranch
-      ? "Source checkout is not on the selected default branch"
-      : "Source checkout has changes; commit or clean them, then preview again"
+    ? source.operation
+      ? "Source checkout has a " + source.operation.kind + " in progress"
+      : source.currentBranch !== options.targetBranch
+        ? "Source checkout is not on the selected default branch"
+        : "Source checkout has changes; commit or clean them, then preview again"
     : !ownerClean
-      ? "Owner worktree has changes or its branch reference moved; commit or clean it, then preview again"
+      ? owner.operation
+        ? "Owner worktree has a " + owner.operation.kind + " in progress"
+        : "Owner worktree has changes or its branch reference moved; commit or clean it, then preview again"
       : !targetInOwnerHistory
         ? "Owner branch is behind or diverged; merge the current target into the Owner worktree, resolve conflicts, commit, and preview again"
         : targetHead === owner.currentHead
@@ -2274,6 +2324,178 @@ export async function readOwnerCheckoutChanges(options: {
   };
 }
 
+export interface SourceToOwnerGitOptions {
+  repoRoot: string;
+  gitCommonDir: string;
+  ownerWorktreePath: string;
+  ownerBranch: string;
+  targetBranch: string;
+}
+
+export async function mergeSourceToOwner(
+  options: SourceToOwnerGitOptions,
+): Promise<SyncSourceToOwnerResponse> {
+  await assertRepositoryIdentity(options.repoRoot, options.gitCommonDir);
+  const [source, owner, sourceHead] = await Promise.all([
+    inspectProjectSource(options.repoRoot, options.gitCommonDir),
+    inspectManagedWorktree(
+      options.repoRoot,
+      options.gitCommonDir,
+      options.ownerWorktreePath,
+      true,
+    ),
+    localBranchHead(options.repoRoot, options.targetBranch),
+  ]);
+  if (source.currentBranch !== options.targetBranch) {
+    throw new GitError("Source checkout is not on the selected default branch");
+  }
+  if (source.currentHead !== sourceHead) {
+    throw new GitError(
+      "Source HEAD changed while preparing the Owner sync; retry the operation",
+    );
+  }
+  if (!source.clean) {
+    throw new GitError(
+      "Source checkout has changes; commit or clean them before syncing",
+    );
+  }
+  if (source.operation) {
+    throw new GitError(
+      "Source checkout has a " +
+        source.operation.kind +
+        " in progress; resolve it before syncing",
+    );
+  }
+  if (!owner.currentHead) {
+    throw new GitError("Owner worktree has no commit to sync");
+  }
+  if (!owner.clean) {
+    throw new GitError(
+      "Owner worktree has changes; commit or clean them before syncing",
+    );
+  }
+  if (owner.operation) {
+    throw new GitError(
+      "Owner worktree has a " +
+        owner.operation.kind +
+        " in progress; resolve it before syncing",
+    );
+  }
+  if (owner.currentBranch !== options.ownerBranch) {
+    throw new GitError("Owner worktree is not on its recorded branch");
+  }
+  const ownerRefHead = await localBranchHead(
+    options.repoRoot,
+    options.ownerBranch,
+  );
+  if (ownerRefHead !== owner.currentHead) {
+    throw new GitError(
+      "Owner branch reference changed; refresh Git status and retry the sync",
+    );
+  }
+
+  const baseResponse = {
+    sourceBranch: options.targetBranch,
+    sourceHead,
+    ownerBranch: options.ownerBranch,
+    ownerHeadBefore: owner.currentHead,
+  };
+  if (owner.currentHead === sourceHead) {
+    return {
+      ...baseResponse,
+      ownerHead: owner.currentHead,
+      outcome: "up-to-date",
+      merged: false,
+      conflicts: [],
+    };
+  }
+
+  const sourceIsAncestor = await isAncestor(
+    sourceHead,
+    owner.currentHead,
+    options.ownerWorktreePath,
+  );
+  if (sourceIsAncestor) {
+    return {
+      ...baseResponse,
+      ownerHead: owner.currentHead,
+      outcome: "up-to-date",
+      merged: false,
+      conflicts: [],
+    };
+  }
+
+  const ownerIsAncestor = await isAncestor(
+    owner.currentHead,
+    sourceHead,
+    options.ownerWorktreePath,
+  );
+  const mergeArgs = ownerIsAncestor
+    ? ["merge", "--ff-only", "--no-overwrite-ignore", sourceHead]
+    : ["merge", "--no-edit", "--no-overwrite-ignore", sourceHead];
+  try {
+    await runGit(mergeArgs, options.ownerWorktreePath);
+  } catch (error) {
+    const retainedOwner = await inspectManagedWorktree(
+      options.repoRoot,
+      options.gitCommonDir,
+      options.ownerWorktreePath,
+      true,
+    );
+    if (retainedOwner.operation?.kind === "merge") {
+      const conflicts = retainedOwner.operation.conflictPaths;
+      if (conflicts.length > 0) {
+        return {
+          ...baseResponse,
+          ownerHead: retainedOwner.currentHead ?? owner.currentHead,
+          outcome: "conflict",
+          merged: false,
+          conflicts,
+        };
+      }
+      const detail =
+        error instanceof GitError
+          ? error.stderr.trim() || error.message
+          : error instanceof Error
+            ? error.message
+            : "Git merge failed";
+      throw new GitError(
+        "Source sync merge failed while retaining the Owner merge state: " +
+          detail,
+        detail,
+      );
+    }
+    if (error instanceof GitError && error.stderr.trim()) {
+      throw new GitError(error.stderr.trim(), error.stderr);
+    }
+    throw error;
+  }
+
+  const mergedOwner = await inspectManagedWorktree(
+    options.repoRoot,
+    options.gitCommonDir,
+    options.ownerWorktreePath,
+    true,
+  );
+  if (
+    !mergedOwner.clean ||
+    mergedOwner.operation ||
+    mergedOwner.currentBranch !== options.ownerBranch ||
+    !mergedOwner.currentHead
+  ) {
+    throw new GitError(
+      "Owner worktree did not complete the source sync cleanly",
+    );
+  }
+  return {
+    ...baseResponse,
+    ownerHead: mergedOwner.currentHead,
+    outcome: ownerIsAncestor ? "fast-forward" : "merge-commit",
+    merged: true,
+    conflicts: [],
+  };
+}
+
 export async function mergeOwnerToSource(
   options: OwnerDiffGitOptions & {
     reviewedTargetHead: string;
@@ -2309,9 +2531,23 @@ export async function mergeOwnerToSource(
       "Source checkout has changes; commit or clean them and preview again",
     );
   }
+  if (source.operation) {
+    throw new GitError(
+      "Source checkout has a " +
+        source.operation.kind +
+        " in progress; resolve it before merging",
+    );
+  }
   if (!owner.clean) {
     throw new GitError(
       "Owner worktree has changes; commit or clean them and preview again",
+    );
+  }
+  if (owner.operation) {
+    throw new GitError(
+      "Owner worktree has a " +
+        owner.operation.kind +
+        " in progress; resolve it before merging",
     );
   }
   if (owner.currentBranch !== options.ownerBranch) {

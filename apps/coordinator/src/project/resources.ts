@@ -1,5 +1,5 @@
 import { constants, type Stats } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath } from "node:fs/promises";
 import {
   dirname,
   extname,
@@ -43,7 +43,7 @@ export type ProjectResourceReadResult =
       bytes: Buffer;
     };
 
-interface ResolvedResourcePath {
+export interface ResolvedResourcePath {
   canonicalRoot: string;
   absolutePath: string;
   relativePath: string;
@@ -176,7 +176,14 @@ async function resolveResourcePath(
   value: unknown,
   allowRoot: boolean,
   finalKind: "directory" | "file",
+  allowMissingFinal = false,
 ): Promise<ResolvedResourcePath> {
+  if (allowMissingFinal && finalKind !== "file") {
+    throw new ProjectResourceError(
+      "invalid-path",
+      "Only file resources may be resolved before creation",
+    );
+  }
   const relativePath = normalizeRelativePath(value, allowRoot);
   const root = await canonicalRoot(rootPath);
   if (!relativePath) {
@@ -198,11 +205,19 @@ async function resolveResourcePath(
       );
     }
 
+    const isFinal = index === parts.length - 1;
     let stats: Stats;
     try {
       stats = await lstat(absolutePath);
     } catch (error) {
       if (isMissing(error)) {
+        if (isFinal && allowMissingFinal) {
+          return {
+            canonicalRoot: root,
+            absolutePath,
+            relativePath,
+          };
+        }
         throw new ProjectResourceError(
           "unavailable",
           "Project resource is unavailable",
@@ -217,7 +232,6 @@ async function resolveResourcePath(
       );
     }
 
-    const isFinal = index === parts.length - 1;
     if (!isFinal && !stats.isDirectory()) {
       throw new ProjectResourceError(
         "invalid-path",
@@ -266,6 +280,91 @@ async function resolveResourcePath(
     "unavailable",
     "Project resource is unavailable",
   );
+}
+
+export async function resolveProjectResourcePath(
+  rootPath: string,
+  value: unknown,
+  allowRoot: boolean,
+  finalKind: "directory" | "file",
+  allowMissingFinal = false,
+): Promise<ResolvedResourcePath> {
+  return resolveResourcePath(
+    rootPath,
+    value,
+    allowRoot,
+    finalKind,
+    allowMissingFinal,
+  );
+}
+
+export async function ensureProjectResourceDirectory(
+  rootPath: string,
+  value: unknown,
+): Promise<string> {
+  const relativePath = normalizeRelativePath(value, true);
+  const root = await canonicalRoot(rootPath);
+  if (!relativePath) {
+    return root;
+  }
+
+  let absolutePath = root;
+  for (const part of relativePath.split("/")) {
+    absolutePath = resolve(absolutePath, part);
+    if (!isPathInside(root, absolutePath)) {
+      throw new ProjectResourceError(
+        "invalid-path",
+        "Project resource path escapes its authorized root",
+      );
+    }
+
+    let stats: Stats;
+    try {
+      stats = await lstat(absolutePath);
+    } catch (error) {
+      if (!isMissing(error)) {
+        throw error;
+      }
+      try {
+        await mkdir(absolutePath);
+      } catch (mkdirError) {
+        if (
+          typeof mkdirError !== "object" ||
+          mkdirError === null ||
+          !("code" in mkdirError) ||
+          mkdirError.code !== "EEXIST"
+        ) {
+          throw mkdirError;
+        }
+      }
+      stats = await lstat(absolutePath);
+    }
+
+    if (stats.isSymbolicLink() || !stats.isDirectory()) {
+      throw new ProjectResourceError(
+        "invalid-path",
+        "Project resource parent is not a real directory",
+      );
+    }
+    let canonicalPath: string;
+    try {
+      canonicalPath = await realpath(absolutePath);
+    } catch {
+      throw new ProjectResourceError(
+        "unavailable",
+        "Project resource is unavailable",
+      );
+    }
+    if (!isPathInside(root, canonicalPath)) {
+      throw new ProjectResourceError(
+        "invalid-path",
+        "Project resource path escapes its authorized root",
+      );
+    }
+    absolutePath = canonicalPath;
+  }
+
+  return absolutePath;
 }
 
 export async function listProjectResources(

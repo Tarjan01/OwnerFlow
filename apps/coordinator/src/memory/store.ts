@@ -26,13 +26,25 @@ import {
   type MemoryNode,
   type ProjectMemoryDocumentResponse,
 } from "@ownerflow/shared";
+import {
+  NativeDocumentToolError,
+  runNativeDocumentPipeline,
+  runNativeDocumentTool,
+  type NativePipelineStage,
+} from "../document/native";
+import {
+  deleteTextLines,
+  replaceTextLine,
+  replaceTextMarkerRange,
+  sliceTextLines,
+} from "../support/textLines";
 
 const FLOW_MEMORY_DIRECTORY = "FlowMemory";
 const ROOT_AGENTS_FILE = "AGENTS.md";
 const UNAVAILABLE_MESSAGE = "Document is unavailable";
 
 export type MemoryOperation =
-  "list" | "read" | "create" | "update" | "delete" | "commit";
+  "list" | "read" | "create" | "update" | "replace_line" | "delete" | "commit";
 
 type MemoryOperationStatus =
   "succeeded" | "conflict" | "rejected" | "failed" | "awaiting_approval";
@@ -47,7 +59,7 @@ export interface MemoryOperationResult {
   status: MemoryOperationStatus;
   operation: MemoryOperation;
   path?: string;
-  message: string;
+  message?: string;
   commitHash?: string;
   markdown?: string;
   startLine?: number;
@@ -57,6 +69,13 @@ export interface MemoryOperationResult {
   nextStartLine?: number;
   truncated?: boolean;
   currentMarkdown?: string;
+  lineNumber?: number;
+  currentLine?: string;
+  deletedLineCount?: number;
+  output?: string;
+  stderr?: string;
+  exitCode?: number;
+  stageIndex?: number;
   documents?: Array<MemoryListEntry>;
 }
 
@@ -569,15 +588,6 @@ function validateMemoryReadOptions(options: MemoryReadOptions = {}): {
   return { full: false, startLine, lineCount };
 }
 
-function memoryLineStarts(markdown: string): number[] {
-  if (markdown.length === 0) return [];
-  const starts = [0];
-  for (let index = 0; index < markdown.length - 1; index += 1) {
-    if (markdown[index] === "\n") starts.push(index + 1);
-  }
-  return starts;
-}
-
 export class ProjectMemoryOperations {
   private queueTail: Promise<void> = Promise.resolve();
 
@@ -615,37 +625,26 @@ export class ProjectMemoryOperations {
         );
       }
       const markdown = await readFile(resolved.absolutePath, "utf8");
-      const lineStarts = memoryLineStarts(markdown);
-      const totalLines = lineStarts.length;
       const startLine = readOptions.full ? 1 : (readOptions.startLine ?? 1);
       const requestedLineCount = readOptions.full
-        ? totalLines
+        ? Number.POSITIVE_INFINITY
         : (readOptions.lineCount ?? MEMORY_READ_MAX_LINES);
-      if (startLine > totalLines && !(totalLines === 0 && startLine === 1)) {
-        throw new Error("startLine is beyond the document");
-      }
-      const startIndex = startLine - 1;
-      const endIndex = Math.min(startIndex + requestedLineCount, totalLines);
-      const startOffset = lineStarts[startIndex] ?? markdown.length;
-      const endOffset = lineStarts[endIndex] ?? markdown.length;
-      const returnedMarkdown = markdown.slice(startOffset, endOffset);
-      const returnedLineCount = endIndex - startIndex;
-      const truncated = startIndex > 0 || endIndex < totalLines;
+      const lineSlice = sliceTextLines(markdown, startLine, requestedLineCount);
       return operationResult(
         "read",
         "succeeded",
         "Project Memory document read",
         resolved.relativePath,
         {
-          markdown: returnedMarkdown,
-          startLine,
-          lineCount: returnedLineCount,
-          totalLines,
+          markdown: lineSlice.text,
+          startLine: lineSlice.startLine,
+          lineCount: lineSlice.lineCount,
+          totalLines: lineSlice.totalLines,
           totalBytes: Buffer.byteLength(markdown, "utf8"),
-          ...(endIndex < totalLines
-            ? { nextStartLine: startLine + returnedLineCount }
+          ...(lineSlice.nextStartLine !== undefined
+            ? { nextStartLine: lineSlice.nextStartLine }
             : {}),
-          truncated,
+          truncated: lineSlice.truncated,
         },
       );
     } catch (error) {
@@ -655,6 +654,302 @@ export class ProjectMemoryOperations {
         error instanceof Error ? error.message : "Project Memory read failed",
         typeof path === "string" ? path : undefined,
       );
+    }
+  }
+
+  async modifyDocument(
+    path: unknown,
+    startLine: unknown,
+    confirmPrefix: unknown,
+    endLine: unknown,
+    endSuffix: unknown,
+    content: unknown,
+  ): Promise<MemoryOperationResult> {
+    return this.enqueue(async () => {
+      try {
+        const resolved = await resolveMemoryToolPath(
+          this.repoRoot,
+          path,
+          "write",
+        );
+        if (
+          !Number.isInteger(startLine) ||
+          (startLine as number) < 1 ||
+          !Number.isInteger(endLine) ||
+          (endLine as number) < 1
+        ) {
+          throw new Error("startLine and endLine must be positive integers");
+        }
+        if (typeof confirmPrefix !== "string" || !confirmPrefix) {
+          throw new Error("confirmPrefix must be a non-empty string");
+        }
+        if (typeof endSuffix !== "string" || !endSuffix) {
+          throw new Error("endSuffix must be a non-empty string");
+        }
+        if (typeof content !== "string") {
+          throw new Error("content must be a string");
+        }
+        if (!resolved.exists) {
+          return operationResult(
+            "update",
+            "failed",
+            "Project Memory document does not exist",
+            resolved.relativePath,
+          );
+        }
+        const current = await readFile(resolved.absolutePath, "utf8");
+        const updated = replaceTextMarkerRange(
+          current,
+          startLine as number,
+          confirmPrefix,
+          endLine as number,
+          endSuffix,
+          content,
+        );
+        await writeMemoryFileAtomically(
+          resolved.canonicalRoot,
+          resolved.absolutePath,
+          updated,
+        );
+        return await this.afterWrite("update", resolved.relativePath);
+      } catch (error) {
+        return operationResult(
+          "update",
+          "failed",
+          error instanceof Error ? error.message : "Document modify failed",
+          typeof path === "string" ? path : undefined,
+        );
+      }
+    });
+  }
+
+  async prepareDeleteByPrefix(
+    path: unknown,
+    confirmPrefix: unknown,
+  ): Promise<MemoryOperationResult> {
+    return this.enqueue(async () => {
+      try {
+        const resolved = await resolveMemoryToolPath(
+          this.repoRoot,
+          path,
+          "write",
+        );
+        if (typeof confirmPrefix !== "string" || !confirmPrefix) {
+          throw new Error("confirmPrefix must be a non-empty string");
+        }
+        if (Array.from(confirmPrefix).length < 10) {
+          throw new Error("confirmPrefix must contain at least 10 characters");
+        }
+        if (!resolved.exists) {
+          return operationResult(
+            "delete",
+            "failed",
+            "Project Memory document does not exist",
+            resolved.relativePath,
+          );
+        }
+        const current = await readFile(resolved.absolutePath, "utf8");
+        if (!current.startsWith(confirmPrefix)) {
+          throw new Error(
+            "confirmPrefix does not match the document beginning",
+          );
+        }
+        return operationResult(
+          "delete",
+          "awaiting_approval",
+          "Approve deleting " + resolved.relativePath,
+          resolved.relativePath,
+        );
+      } catch (error) {
+        return operationResult(
+          "delete",
+          "failed",
+          error instanceof Error ? error.message : "Document delete failed",
+          typeof path === "string" ? path : undefined,
+        );
+      }
+    });
+  }
+
+  async deleteByPrefix(
+    path: unknown,
+    confirmPrefix: unknown,
+  ): Promise<MemoryOperationResult> {
+    return this.enqueue(async () => {
+      try {
+        const resolved = await resolveMemoryToolPath(
+          this.repoRoot,
+          path,
+          "write",
+        );
+        if (typeof confirmPrefix !== "string" || !confirmPrefix) {
+          throw new Error("confirmPrefix must be a non-empty string");
+        }
+        if (Array.from(confirmPrefix).length < 10) {
+          throw new Error("confirmPrefix must contain at least 10 characters");
+        }
+        if (!resolved.exists) {
+          return operationResult(
+            "delete",
+            "failed",
+            "Project Memory document does not exist",
+            resolved.relativePath,
+          );
+        }
+        const current = await readFile(resolved.absolutePath, "utf8");
+        if (!current.startsWith(confirmPrefix)) {
+          throw new Error(
+            "confirmPrefix does not match the document beginning",
+          );
+        }
+        await unlink(resolved.absolutePath);
+        return await this.afterWrite("delete", resolved.relativePath);
+      } catch (error) {
+        return operationResult(
+          "delete",
+          "failed",
+          error instanceof Error ? error.message : "Document delete failed",
+          typeof path === "string" ? path : undefined,
+        );
+      }
+    });
+  }
+
+  async deleteDocumentLines(
+    path: unknown,
+    startLine: unknown,
+    lineCount: unknown,
+  ): Promise<MemoryOperationResult> {
+    return this.enqueue(async () => {
+      try {
+        const resolved = await resolveMemoryToolPath(
+          this.repoRoot,
+          path,
+          "write",
+        );
+        if (!Number.isInteger(startLine) || (startLine as number) < 1) {
+          throw new Error("startLine must be a positive integer");
+        }
+        if (!Number.isInteger(lineCount) || (lineCount as number) < 1) {
+          throw new Error("lineCount must be a positive integer");
+        }
+        if (!resolved.exists) {
+          return operationResult(
+            "delete",
+            "failed",
+            "Project Memory document does not exist",
+            resolved.relativePath,
+          );
+        }
+        const current = await readFile(resolved.absolutePath, "utf8");
+        const deleted = deleteTextLines(
+          current,
+          startLine as number,
+          lineCount as number,
+        );
+        await writeMemoryFileAtomically(
+          resolved.canonicalRoot,
+          resolved.absolutePath,
+          deleted.text,
+        );
+        const refreshed = await this.afterWrite(
+          "delete",
+          resolved.relativePath,
+        );
+        return {
+          ...refreshed,
+          startLine: deleted.startLine,
+          deletedLineCount: deleted.lineCount,
+        };
+      } catch (error) {
+        return operationResult(
+          "delete",
+          "failed",
+          error instanceof Error
+            ? error.message
+            : "Document line delete failed",
+          typeof path === "string" ? path : undefined,
+        );
+      }
+    });
+  }
+
+  async executeNativeDocument(input: {
+    mode: "grep" | "sed" | "pipeline";
+    path: unknown;
+    pattern?: unknown;
+    script?: unknown;
+    inPlace?: unknown;
+    stages?: unknown;
+  }): Promise<MemoryOperationResult> {
+    const writeMode = input.mode === "sed" && input.inPlace === true;
+    try {
+      const resolved = await resolveMemoryToolPath(
+        this.repoRoot,
+        input.path,
+        writeMode ? "write" : "read",
+      );
+      if (!resolved.exists) {
+        return operationResult(
+          writeMode ? "update" : "read",
+          "failed",
+          "Project Memory document does not exist",
+          resolved.relativePath,
+        );
+      }
+      const result =
+        input.mode === "pipeline"
+          ? await runNativeDocumentPipeline(
+              resolved.absolutePath,
+              input.stages as NativePipelineStage[],
+            )
+          : await runNativeDocumentTool({
+              mode: input.mode,
+              path: resolved.absolutePath,
+              ...(typeof input.pattern === "string"
+                ? { pattern: input.pattern }
+                : {}),
+              ...(typeof input.script === "string"
+                ? { script: input.script }
+                : {}),
+              ...(typeof input.inPlace === "boolean"
+                ? { inPlace: input.inPlace }
+                : {}),
+            });
+      if (writeMode) {
+        const refreshed = await this.afterWrite(
+          "update",
+          resolved.relativePath,
+        );
+        return { ...refreshed, output: result.output };
+      }
+      return {
+        status: "succeeded",
+        operation: "read",
+        path: resolved.relativePath,
+        output: result.output,
+      };
+    } catch (error) {
+      return {
+        status: "failed",
+        operation: writeMode ? "update" : "read",
+        ...(typeof input.path === "string" ? { path: input.path } : {}),
+        message:
+          error instanceof Error
+            ? error.message
+            : "Native document tool failed",
+        ...(error instanceof NativeDocumentToolError && error.stderr
+          ? { stderr: error.stderr }
+          : {}),
+        ...(error instanceof NativeDocumentToolError &&
+        error.exitCode !== undefined
+          ? { exitCode: error.exitCode }
+          : {}),
+        ...(error instanceof NativeDocumentToolError &&
+        error.stageIndex !== undefined
+          ? { stageIndex: error.stageIndex }
+          : {}),
+      };
     }
   }
 
@@ -756,6 +1051,103 @@ export class ProjectMemoryOperations {
             ? error.message
             : "Project Memory update failed",
           typeof path === "string" ? path : undefined,
+        );
+      }
+    });
+  }
+
+  async replaceLine(
+    path: unknown,
+    lineNumber: unknown,
+    expectedLine: unknown,
+    replacementLine: unknown,
+  ): Promise<MemoryOperationResult> {
+    return this.enqueue(async () => {
+      try {
+        const resolved = await resolveMemoryToolPath(
+          this.repoRoot,
+          path,
+          "write",
+        );
+        if (!Number.isInteger(lineNumber) || (lineNumber as number) < 1) {
+          throw new Error("lineNumber must be a positive integer");
+        }
+        if (typeof expectedLine !== "string") {
+          throw new Error("expectedLine must be a string");
+        }
+        if (typeof replacementLine !== "string") {
+          throw new Error("replacementLine must be a string");
+        }
+        if (replacementLine.includes("\n") || replacementLine.includes("\r")) {
+          throw new Error("replacementLine must be a single line");
+        }
+        if (!resolved.exists) {
+          return operationResult(
+            "replace_line",
+            "failed",
+            "Project Memory document does not exist",
+            resolved.relativePath,
+            { lineNumber: lineNumber as number },
+          );
+        }
+
+        const markdown = await readFile(resolved.absolutePath, "utf8");
+        const replacement = replaceTextLine(
+          markdown,
+          lineNumber as number,
+          expectedLine,
+          replacementLine,
+        );
+        if (!replacement) {
+          return operationResult(
+            "replace_line",
+            "failed",
+            "lineNumber is beyond the document",
+            resolved.relativePath,
+            { lineNumber: lineNumber as number },
+          );
+        }
+        if (replacement.updatedText === undefined) {
+          return operationResult(
+            "replace_line",
+            "conflict",
+            "Project Memory line changed; reread it before replacing",
+            resolved.relativePath,
+            {
+              lineNumber: lineNumber as number,
+              currentLine: replacement.currentLine,
+            },
+          );
+        }
+
+        await writeMemoryFileAtomically(
+          resolved.canonicalRoot,
+          resolved.absolutePath,
+          replacement.updatedText,
+          this.renameFile,
+        );
+        const refreshed = await this.afterWrite(
+          "replace_line",
+          resolved.relativePath,
+        );
+        if (refreshed.status !== "succeeded") {
+          return { ...refreshed, lineNumber: lineNumber as number };
+        }
+        return {
+          status: "succeeded",
+          operation: "replace_line",
+          path: resolved.relativePath,
+          lineNumber: lineNumber as number,
+        };
+      } catch (error) {
+        return operationResult(
+          "replace_line",
+          "failed",
+          error instanceof Error
+            ? error.message
+            : "Project Memory line replacement failed",
+          typeof path === "string" ? path : undefined,
+          typeof lineNumber === "number" ? { lineNumber } : {},
         );
       }
     });

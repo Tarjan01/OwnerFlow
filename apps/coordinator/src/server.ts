@@ -48,6 +48,7 @@ import type {
   OwnerDiffPreviewResponse,
   MergeOwnerToDefaultBranchRequest,
   MergeOwnerToDefaultBranchResponse,
+  SyncSourceToOwnerResponse,
   UpdateProjectDevelopmentStageRequest,
   UpdateProjectDevelopmentStageResponse,
   ProjectResourceContentRequest,
@@ -59,6 +60,7 @@ import type {
   RetryQueuedMessageResponse,
   SendMessageRequest,
   SendMessageResponse,
+  SteerQueuedMessagesRequest,
   SteerQueuedMessagesResponse,
   SendTemporarySessionMessageRequest,
   SendTemporarySessionMessageResponse,
@@ -92,10 +94,13 @@ import type {
   ArtifactStorageConfigResponse,
   ArtifactListResponse,
   ArtifactReadResponse,
+  OwnerTodoOperationResult,
+  UpdateOwnerTodoRequest,
 } from "@ownerflow/shared";
 import {
   isProjectDevelopmentStage,
   MESSAGE_IMAGE_MAX_BYTES,
+  OWNER_TODO_STATUSES,
   selectTimelinePage,
   TimelinePageAnchorNotFoundError,
 } from "@ownerflow/shared";
@@ -189,6 +194,43 @@ function parseOptionalPositiveInteger(
   return value;
 }
 
+function parsePositiveSafeInteger(value: string, field: string): number {
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new RequestValidationError(field + " must be a positive integer");
+  }
+  return parsed;
+}
+
+function parseUpdateOwnerTodoRequest(value: unknown): UpdateOwnerTodoRequest {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  if (Object.keys(value).some((key) => key !== "title" && key !== "status")) {
+    throw new RequestValidationError("Only title and status can be updated");
+  }
+  const request: UpdateOwnerTodoRequest = {};
+  if ("title" in value) {
+    if (typeof value.title !== "string") {
+      throw new RequestValidationError("title must be a string");
+    }
+    request.title = value.title;
+  }
+  if ("status" in value) {
+    if (
+      typeof value.status !== "string" ||
+      !(OWNER_TODO_STATUSES as readonly string[]).includes(value.status)
+    ) {
+      throw new RequestValidationError("status is not supported");
+    }
+    request.status = value.status as UpdateOwnerTodoRequest["status"];
+  }
+  if (Object.keys(value).length === 0) {
+    throw new RequestValidationError("Provide title or status to update");
+  }
+  return request;
+}
+
 function parseContextRefresh(url: URL): boolean {
   for (const key of url.searchParams.keys()) {
     if (key !== "refresh") {
@@ -209,6 +251,20 @@ function parseNoQuery(url: URL): void {
   if (Array.from(url.searchParams.keys()).length > 0) {
     throw new RequestValidationError("Query parameters are not supported");
   }
+}
+
+function parseOwnerTodoProjectId(url: URL): string | undefined {
+  for (const key of url.searchParams.keys()) {
+    if (key !== "projectId" || url.searchParams.getAll(key).length !== 1) {
+      throw new RequestValidationError("Invalid Owner To-do query parameter");
+    }
+  }
+  const projectId = url.searchParams.get("projectId");
+  if (projectId === null) return undefined;
+  if (!projectId.trim()) {
+    throw new RequestValidationError("projectId must be non-empty");
+  }
+  return projectId;
 }
 
 interface ConversationTimelineQuery {
@@ -278,6 +334,63 @@ function parseEmptyObjectRequest(value: unknown): void {
   if (!isRecord(value) || Object.keys(value).length > 0) {
     throw new RequestValidationError("Request body must be an empty object");
   }
+}
+
+function parseSteerQueuedMessagesRequest(
+  value: unknown,
+): SteerQueuedMessagesRequest {
+  if (
+    !isRecord(value) ||
+    Object.keys(value).some((key) => key !== "projectId" && key !== "author")
+  ) {
+    throw new RequestValidationError("Invalid queued-message steer request");
+  }
+  if (value.projectId === undefined) {
+    if (value.author === undefined) {
+      return {};
+    }
+  } else if (typeof value.projectId !== "string" || !value.projectId.trim()) {
+    throw new RequestValidationError("projectId must be a non-empty string");
+  }
+  const author = value.author;
+  if (author === undefined) {
+    return { projectId: value.projectId as string };
+  }
+  if (!isRecord(author)) {
+    throw new RequestValidationError("author must be an object");
+  }
+  if (author.kind === "user" || author.kind === "owner") {
+    if (Object.keys(author).length !== 1) {
+      throw new RequestValidationError("Invalid queued-message author");
+    }
+    return {
+      ...(typeof value.projectId === "string"
+        ? { projectId: value.projectId }
+        : {}),
+      author: author.kind === "user" ? { kind: "user" } : { kind: "owner" },
+    };
+  }
+  if (
+    author.kind === "worker" &&
+    Object.keys(author).every((key) => key === "kind" || key === "workerId") &&
+    typeof author.workerId === "string" &&
+    author.workerId.trim()
+  ) {
+    return {
+      ...(typeof value.projectId === "string"
+        ? { projectId: value.projectId }
+        : {}),
+      author: { kind: "worker", workerId: author.workerId },
+    };
+  }
+  throw new RequestValidationError("Invalid queued-message author");
+}
+
+function parseQueueActionProjectId(value: unknown): string {
+  if (!isRecord(value)) {
+    throw new RequestValidationError("Request body must be an object");
+  }
+  return requireNonEmptyString(value, "projectId");
 }
 
 function parseApprovalRulesRequest(value: unknown): UpdateApprovalRulesRequest {
@@ -442,6 +555,10 @@ function parseOwnerMergeRequest(
     reviewedTargetHead: requireNonEmptyString(value, "reviewedTargetHead"),
     reviewedOwnerHead: requireNonEmptyString(value, "reviewedOwnerHead"),
   };
+}
+
+function parseSyncSourceToOwnerRequest(value: unknown): void {
+  parseEmptyObjectRequest(value);
 }
 
 function parseArtifactListQuery(url: URL): {
@@ -1678,6 +1795,21 @@ export async function createCoordinatorServer(
         jsonResponse(response, 200, result);
         return;
       }
+      const ownerSyncMatch = url.pathname.match(
+        /^\/api\/projects\/([^/]+)\/git\/owners\/([^/]+)\/sync$/,
+      );
+      if (request.method === "POST" && ownerSyncMatch) {
+        parseNoQuery(url);
+        await runtime.start();
+        parseSyncSourceToOwnerRequest(await readJsonBody(request));
+        const result: SyncSourceToOwnerResponse =
+          await runtime.syncSourceToOwner(
+            decodeURIComponent(ownerSyncMatch[1] ?? ""),
+            decodeURIComponent(ownerSyncMatch[2] ?? ""),
+          );
+        jsonResponse(response, 200, result);
+        return;
+      }
       if (artifactConfigMatch) {
         parseNoQuery(url);
         await runtime.start();
@@ -2160,10 +2292,14 @@ export async function createCoordinatorServer(
       if (request.method === "POST" && temporarySteerQueueMatch) {
         parseNoQuery(url);
         await runtime.start();
-        parseEmptyObjectRequest(await readJsonBody(request));
+        const body = parseSteerQueuedMessagesRequest(
+          await readJsonBody(request),
+        );
         const result = await runtime.steerQueuedMessages(
           "temporary-session",
           decodeURIComponent(temporarySteerQueueMatch[1] ?? ""),
+          body.projectId,
+          body.author,
         );
         jsonResponse(response, 200, result as SteerQueuedMessagesResponse);
         return;
@@ -2342,10 +2478,19 @@ export async function createCoordinatorServer(
       if (request.method === "POST" && ownerSteerQueueMatch) {
         parseNoQuery(url);
         await runtime.start();
-        parseEmptyObjectRequest(await readJsonBody(request));
+        const body = parseSteerQueuedMessagesRequest(
+          await readJsonBody(request),
+        );
+        if (body.author && !body.projectId) {
+          throw new RequestValidationError(
+            "projectId is required for author-scoped queued-message steer",
+          );
+        }
         const result = await runtime.steerQueuedMessages(
           "agent",
           decodeURIComponent(ownerSteerQueueMatch[1] ?? ""),
+          body.projectId,
+          body.author,
         );
         jsonResponse(response, 200, result as SteerQueuedMessagesResponse);
         return;
@@ -2353,6 +2498,9 @@ export async function createCoordinatorServer(
       if (request.method === "POST" && ownerQueueActionMatch) {
         parseNoQuery(url);
         await runtime.start();
+        const projectId = parseQueueActionProjectId(
+          await readJsonBody(request),
+        );
         const ownerId = decodeURIComponent(ownerQueueActionMatch[1] ?? "");
         const clientUserMessageId = decodeURIComponent(
           ownerQueueActionMatch[2] ?? "",
@@ -2364,17 +2512,20 @@ export async function createCoordinatorServer(
                 "agent",
                 ownerId,
                 clientUserMessageId,
+                projectId,
               )
             : action === "remove"
               ? await runtime.removeQueuedMessage(
                   "agent",
                   ownerId,
                   clientUserMessageId,
+                  projectId,
                 )
               : await runtime.resendAcceptedMessage(
                   "agent",
                   ownerId,
                   clientUserMessageId,
+                  projectId,
                 );
         jsonResponse(
           response,
@@ -2409,10 +2560,19 @@ export async function createCoordinatorServer(
       if (request.method === "POST" && workerSteerQueueMatch) {
         parseNoQuery(url);
         await runtime.start();
-        parseEmptyObjectRequest(await readJsonBody(request));
+        const body = parseSteerQueuedMessagesRequest(
+          await readJsonBody(request),
+        );
+        if (body.author && !body.projectId) {
+          throw new RequestValidationError(
+            "projectId is required for author-scoped queued-message steer",
+          );
+        }
         const result = await runtime.steerQueuedMessages(
           "agent",
           decodeURIComponent(workerSteerQueueMatch[1] ?? ""),
+          body.projectId,
+          body.author,
         );
         jsonResponse(response, 200, result as SteerQueuedMessagesResponse);
         return;
@@ -2420,6 +2580,9 @@ export async function createCoordinatorServer(
       if (request.method === "POST" && workerQueueActionMatch) {
         parseNoQuery(url);
         await runtime.start();
+        const projectId = parseQueueActionProjectId(
+          await readJsonBody(request),
+        );
         const workerId = decodeURIComponent(workerQueueActionMatch[1] ?? "");
         const clientUserMessageId = decodeURIComponent(
           workerQueueActionMatch[2] ?? "",
@@ -2431,17 +2594,20 @@ export async function createCoordinatorServer(
                 "agent",
                 workerId,
                 clientUserMessageId,
+                projectId,
               )
             : action === "remove"
               ? await runtime.removeQueuedMessage(
                   "agent",
                   workerId,
                   clientUserMessageId,
+                  projectId,
                 )
               : await runtime.resendAcceptedMessage(
                   "agent",
                   workerId,
                   clientUserMessageId,
+                  projectId,
                 );
         jsonResponse(
           response,
@@ -2527,6 +2693,43 @@ export async function createCoordinatorServer(
           { requestId },
         );
         jsonResponse(response, 200, result as UpdateOwnerModelResponse);
+        return;
+      }
+
+      const ownerTodosMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/todos$/,
+      );
+      if (request.method === "GET" && ownerTodosMatch) {
+        const projectId = parseOwnerTodoProjectId(url);
+        await runtime.start();
+        const result: OwnerTodoOperationResult = await runtime.getOwnerTodos(
+          decodeURIComponent(ownerTodosMatch[1] ?? ""),
+          projectId,
+        );
+        jsonResponse(response, 200, result);
+        return;
+      }
+
+      const ownerTodoUpdateMatch = url.pathname.match(
+        /^\/api\/owners\/([^/]+)\/todos\/([^/]+)$/,
+      );
+      if (request.method === "PATCH" && ownerTodoUpdateMatch) {
+        const projectId = parseOwnerTodoProjectId(url);
+        const updateRequest = parseUpdateOwnerTodoRequest(
+          await readJsonBody(request),
+        );
+        const todoId = parsePositiveSafeInteger(
+          decodeURIComponent(ownerTodoUpdateMatch[2] ?? ""),
+          "To-do ID",
+        );
+        await runtime.start();
+        const result: OwnerTodoOperationResult = await runtime.updateOwnerTodo(
+          decodeURIComponent(ownerTodoUpdateMatch[1] ?? ""),
+          todoId,
+          updateRequest,
+          projectId,
+        );
+        jsonResponse(response, 200, result);
         return;
       }
 

@@ -24,7 +24,7 @@ describe("prompt registry", () => {
     expect(rendered).toContain(
       "Close the Worker after the task is accepted, its Artifacts have been inspected, there are no pending messages, and no further follow-up is needed.",
     );
-    expect(rendered).toContain("worker_preset_read");
+    expect(rendered).not.toContain("worker_preset_read");
     expect(rendered).toContain("worker_preset_list");
     expect(rendered).toContain("Worker completion and task wrap-up");
     expect(rendered).toContain("one final consolidated summary");
@@ -129,44 +129,32 @@ describe("prompt registry", () => {
   test("describes Worker preset discovery and creation separately", () => {
     const descriptions = readMcpToolDescriptions();
     expect(descriptions.worker_preset_list).toContain("preset");
-    expect(descriptions.worker_preset_read).toContain("preset");
+    expect(descriptions.worker_preset_list).toContain("prompt preview");
+    expect(descriptions).not.toHaveProperty("worker_preset_read");
     expect(descriptions.create_worker).toContain("custom");
     expect(descriptions.create_worker).toContain("message");
   });
 
-  test("describes explicit Project Memory commit separately from mutations", () => {
+  test("registers unified document prompts and explicit Memory commit", () => {
     const descriptions = readMcpToolDescriptions();
-    expect(descriptions.memory_create).toContain(
-      "does not create a Git commit",
-    );
-    expect(descriptions.memory_update).toContain(
-      "does not create a Git commit",
-    );
-    expect(descriptions.memory_update).toContain(
-      "`memory_read` with `full: true`",
-    );
-    expect(descriptions.memory_delete).toContain("explicit user approval");
-    expect(descriptions.memory_delete.replace(/\s+/g, " ")).toContain(
-      "does not create a Git commit",
-    );
+    expect(descriptions.document).toContain("pipeline");
+    expect(descriptions.document).toContain("endSuffix");
+    expect(descriptions.document_create).toContain("target must not exist");
     expect(descriptions.memory_commit.replace(/\s+/g, " ")).toContain(
       "does not push",
     );
+    expect(descriptions).not.toHaveProperty("memory_read");
+    expect(descriptions).not.toHaveProperty("owner_file_read");
   });
 
   test("uses the confirmed Owner To-do MCP descriptions", () => {
-    expect(readMcpToolDescriptions()).toMatchObject({
-      todo_create:
-        "Create one To-do item for you. Use a concise title with no more than 20 English words or 30 Chinese words. Returns its ID.",
-      todo_list:
-        "List unfinished To-do items. Set includeCompleted to include completed items.",
-      todo_read:
-        "Read one To-do item by ID, including Workers and document references.",
-      todo_update:
-        "Update specified fields by ID. Unspecified fields remain unchanged. workers and docs replace their full lists. Use [] to clear either list. Returns the ID.",
-      todo_delete:
-        "Delete one To-do item by ID. Linked documents remain intact. Returns the ID.",
-    });
+    const description = readMcpToolDescriptions().todo;
+    expect(description).toContain(
+      "`mode` set to `create`, `list`, `read`, `update`, or `delete`",
+    );
+    expect(description).toContain("includes `queuedMessageCount`");
+    expect(description).toContain("replaces `workers` and `docs` lists");
+    expect(description).toContain("Mutations return the ID.");
   });
 
   test("registers Persistent To-do guidance and Owner/Worker document references", () => {
@@ -192,7 +180,7 @@ describe("prompt registry", () => {
         "",
         "Each Owner has a persistent To-do list shared with the user.",
         "",
-        "At the start of every new user task, call `todo_list` once before planning. If the runtime explicitly reports context restoration or compaction, call `todo_list` once before continuing. Review unfinished items and follow the user's latest instructions.",
+        'At the start of every new user task, call `todo` with `mode: "list"` once before planning. If the runtime explicitly reports context restoration or compaction, call `todo` with `mode: "list"` once before continuing. Review unfinished items and follow the user\'s latest instructions.',
         "",
         "Create To-do items for confirmed work requiring continued tracking, including delegated work, multi-step tasks, and work spanning multiple turns. Reuse existing items when applicable.",
         "",

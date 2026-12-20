@@ -153,6 +153,189 @@ test("validates line ranges and keeps memory updates exact-content guarded", asy
   ).resolves.toMatchObject({ status: "succeeded" });
 });
 
+test("modifies marker ranges and deletes bounded line ranges", async () => {
+  const root = await createRoot();
+  const operations = new ProjectMemoryOperations(root, async () => {});
+  const path = "FlowMemory/nested/note.md";
+  await writeFile(
+    join(root, path),
+    "top\nleft START selected\nmiddle\nend SUFFIX right\nbottom\n",
+  );
+
+  await expect(
+    operations.modifyDocument(
+      path,
+      2,
+      "START",
+      4,
+      "SUFFIX",
+      "changed\ninserted",
+    ),
+  ).resolves.toMatchObject({ status: "succeeded", operation: "update" });
+  await expect(readFile(join(root, path), "utf8")).resolves.toBe(
+    "top\nleft changed\ninserted right\nbottom\n",
+  );
+
+  await expect(
+    operations.deleteDocumentLines(path, 3, 20),
+  ).resolves.toMatchObject({
+    status: "succeeded",
+    operation: "delete",
+    startLine: 3,
+    deletedLineCount: 2,
+  });
+  await expect(readFile(join(root, path), "utf8")).resolves.toBe(
+    "top\nleft changed\n",
+  );
+  await expect(
+    operations.deleteDocumentLines(path, 9, 1),
+  ).resolves.toMatchObject({
+    status: "failed",
+  });
+});
+
+test("deletes Project Memory files by a ten-character prefix and rechecks it", async () => {
+  const root = await createRoot();
+  const operations = new ProjectMemoryOperations(root, async () => {});
+  const path = "FlowMemory/delete.md";
+  await writeFile(join(root, path), "first ten and rest\n");
+
+  await expect(
+    operations.prepareDeleteByPrefix(path, "short"),
+  ).resolves.toMatchObject({
+    status: "failed",
+  });
+  await expect(
+    operations.prepareDeleteByPrefix(path, "first ten "),
+  ).resolves.toMatchObject({ status: "awaiting_approval" });
+  await writeFile(join(root, path), "first ten changed after approval\n");
+  await expect(
+    operations.deleteByPrefix(path, "first ten "),
+  ).resolves.toMatchObject({
+    status: "succeeded",
+    operation: "delete",
+  });
+  await expect(readFile(join(root, path), "utf8")).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+});
+
+test.skipIf(process.platform === "win32")(
+  "runs native grep, sed, in-place sed, and pipelines on Project Memory",
+  async () => {
+    const root = await createRoot();
+    const operations = new ProjectMemoryOperations(root, async () => {});
+    const path = "FlowMemory/native.md";
+    await writeFile(join(root, path), "one needle\ntwo needle\nother\n");
+
+    await expect(
+      operations.executeNativeDocument({
+        mode: "grep",
+        path,
+        pattern: "needle",
+      }),
+    ).resolves.toMatchObject({
+      status: "succeeded",
+      output: "one needle\ntwo needle\n",
+    });
+    await expect(
+      operations.executeNativeDocument({
+        mode: "pipeline",
+        path,
+        stages: [
+          { tool: "sed", script: "s/needle/mark/g" },
+          { tool: "grep", pattern: "mark" },
+        ],
+      }),
+    ).resolves.toMatchObject({
+      status: "succeeded",
+      output: "one mark\ntwo mark\n",
+    });
+    await expect(
+      operations.executeNativeDocument({
+        mode: "sed",
+        path,
+        script: "s/needle/changed/g",
+        inPlace: true,
+      }),
+    ).resolves.toMatchObject({ status: "succeeded" });
+    await expect(readFile(join(root, path), "utf8")).resolves.toBe(
+      "one changed\ntwo changed\nother\n",
+    );
+  },
+);
+
+test("replaces exactly one Memory line and preserves its original terminator", async () => {
+  const root = await createRoot();
+  const operations = new ProjectMemoryOperations(root, async () => {});
+  const path = "FlowMemory/lines.md";
+  await writeFile(join(root, path), "first\r\n\r\nlast");
+
+  await expect(operations.replaceLine(path, 2, "", "middle")).resolves.toEqual({
+    status: "succeeded",
+    operation: "replace_line",
+    path,
+    lineNumber: 2,
+  });
+  await expect(readFile(join(root, path), "utf8")).resolves.toBe(
+    "first\r\nmiddle\r\nlast",
+  );
+
+  await expect(
+    operations.replaceLine(path, 1, "first", ""),
+  ).resolves.toMatchObject({
+    status: "succeeded",
+    operation: "replace_line",
+    lineNumber: 1,
+  });
+  await expect(readFile(join(root, path), "utf8")).resolves.toBe(
+    "\r\nmiddle\r\nlast",
+  );
+
+  await expect(
+    operations.replaceLine(path, 3, "stale", "changed"),
+  ).resolves.toMatchObject({
+    status: "conflict",
+    operation: "replace_line",
+    path,
+    lineNumber: 3,
+    currentLine: "last",
+  });
+  await expect(
+    operations.replaceLine(path, 4, "", "out of range"),
+  ).resolves.toMatchObject({ status: "failed", operation: "replace_line" });
+  await expect(
+    operations.replaceLine(path, 1, "", "two\nlines"),
+  ).resolves.toMatchObject({ status: "failed", operation: "replace_line" });
+  await expect(readFile(join(root, path), "utf8")).resolves.toBe(
+    "\r\nmiddle\r\nlast",
+  );
+
+  await writeFile(join(root, path), "only line\n");
+  await expect(
+    operations.replaceLine(path, 2, "", "virtual line"),
+  ).resolves.toMatchObject({ status: "failed", operation: "replace_line" });
+});
+
+test("serializes Memory line replacements against the expected current line", async () => {
+  const root = await createRoot();
+  const operations = new ProjectMemoryOperations(root, async () => {});
+  const path = "FlowMemory/lines.md";
+  await writeFile(join(root, path), "before\n");
+
+  const results = await Promise.all([
+    operations.replaceLine(path, 1, "before", "first"),
+    operations.replaceLine(path, 1, "before", "second"),
+  ]);
+
+  expect(results.map((result) => result.status).sort()).toEqual([
+    "conflict",
+    "succeeded",
+  ]);
+  const replacement = await readFile(join(root, path), "utf8");
+  expect(["first\n", "second\n"]).toContain(replacement);
+});
+
 test("creates without overwriting and updates only with exact expected text", async () => {
   const root = await createRoot();
   const operations = new ProjectMemoryOperations(root, async () => {});

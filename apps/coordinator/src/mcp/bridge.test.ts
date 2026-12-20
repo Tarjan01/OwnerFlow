@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import type {
   ArtifactDocumentMetadata,
+  PersistedQueuedMessageV1,
   Project,
   SendMessageResponse,
   WorkerPreset,
@@ -98,11 +99,6 @@ function createHost(project?: Project): McpBridgeControllerHost {
     }),
     memory: {
       list: unused,
-      read: unused,
-      create: unused,
-      update: unused,
-      prepareDelete: unused,
-      delete: unused,
       commit: unused,
     },
     todo: {
@@ -110,13 +106,19 @@ function createHost(project?: Project): McpBridgeControllerHost {
         throw new Error("Unexpected Host call");
       }),
     },
+    documents: {
+      execute: vi.fn(unused),
+      create: vi.fn(unused),
+    },
     createWorker: unused,
-    getWorkerPreset: async () => undefined,
     listWorkerPresets: async () => [],
     sendWorkerMessage: vi.fn(async (): Promise<SendMessageResponse> => {
       throw new Error("Unexpected Host call");
     }),
     takeQueuedWorkerMessages: vi.fn(async () => []),
+    listQueuedOwnerMessages: vi.fn((): PersistedQueuedMessageV1[] => []),
+    steerQueuedOwnerMessages: vi.fn(async () => []),
+    now: () => new Date("2026-12-20T00:10:00.000Z"),
     interruptWorker: unused,
     closeWorker: unused,
     notifyOwnerFromWorker: vi.fn(unused),
@@ -176,7 +178,7 @@ function registerWorkerToken(
 }
 
 describe("McpBridgeController", () => {
-  test("routes To-do tools through the authenticated Owner service", async () => {
+  test("routes To-do modes through the authenticated Owner service", async () => {
     const project = createWorkerProject();
     const owner = project.agents.find((agent) => agent.kind === "owner");
     if (!owner) {
@@ -184,31 +186,51 @@ describe("McpBridgeController", () => {
     }
     owner.worktreePath = "/worktrees/owner-a";
     const host = createHost(project);
-    vi.mocked(host.todo.execute).mockResolvedValue({
+    vi.mocked(host.todo.execute).mockImplementation(async ({ operation }) => ({
       status: "succeeded",
-      operation: "todo_create",
-      id: 7,
-    });
+      operation,
+      ...(operation === "todo_list" ? { items: [] } : { id: 7 }),
+    }));
+    vi.mocked(host.listQueuedOwnerMessages).mockReturnValue([
+      { clientUserMessageId: "queued-count" } as PersistedQueuedMessageV1,
+    ]);
     const controller = new McpBridgeController(
       host,
       "http://127.0.0.1:9999/api/internal/mcp",
     );
     const ownerToken = registerOwnerToken(controller);
 
-    await expect(
-      controller.handleBridgeRequest(ownerToken, {
-        operation: "todo_create",
-        stage: "execute",
+    const modeRequests = [
+      {
+        mode: "create",
         title: "Review document",
         workers: ["Historical Worker"],
         docs: ["owner://review.md"],
-      }),
-    ).resolves.toStrictEqual({
-      status: "succeeded",
-      operation: "todo_create",
-      id: 7,
-    });
-    expect(host.todo.execute).toHaveBeenCalledWith({
+      },
+      { mode: "list", includeCompleted: true },
+      { mode: "read", id: 7 },
+      { mode: "update", id: 7, title: "Review the document" },
+      { mode: "delete", id: 7 },
+    ];
+    for (const [index, modeRequest] of modeRequests.entries()) {
+      await expect(
+        controller.handleBridgeRequest(ownerToken, {
+          operation: "todo",
+          stage: "execute",
+          ...modeRequest,
+        }),
+      ).resolves.toMatchObject({
+        status: "succeeded",
+        operation: [
+          "todo_create",
+          "todo_list",
+          "todo_read",
+          "todo_update",
+          "todo_delete",
+        ][index],
+      });
+    }
+    expect(host.todo.execute).toHaveBeenNthCalledWith(1, {
       operation: "todo_create",
       projectId: project.id,
       ownerId: owner.id,
@@ -222,13 +244,289 @@ describe("McpBridgeController", () => {
         docs: ["owner://review.md"],
       },
     });
+    expect(host.todo.execute).toHaveBeenNthCalledWith(2, {
+      operation: "todo_list",
+      projectId: project.id,
+      ownerId: owner.id,
+      repoRoot: project.repoPath,
+      worktreePath: "/worktrees/owner-a",
+      body: {
+        operation: "todo_list",
+        stage: "execute",
+        includeCompleted: true,
+      },
+    });
+    expect(host.todo.execute).toHaveBeenNthCalledWith(3, {
+      operation: "todo_read",
+      projectId: project.id,
+      ownerId: owner.id,
+      repoRoot: project.repoPath,
+      worktreePath: "/worktrees/owner-a",
+      body: { operation: "todo_read", stage: "execute", id: 7 },
+    });
+    expect(host.todo.execute).toHaveBeenNthCalledWith(4, {
+      operation: "todo_update",
+      projectId: project.id,
+      ownerId: owner.id,
+      repoRoot: project.repoPath,
+      worktreePath: "/worktrees/owner-a",
+      body: {
+        operation: "todo_update",
+        stage: "execute",
+        id: 7,
+        title: "Review the document",
+      },
+    });
+    expect(host.todo.execute).toHaveBeenNthCalledWith(5, {
+      operation: "todo_delete",
+      projectId: project.id,
+      ownerId: owner.id,
+      repoRoot: project.repoPath,
+      worktreePath: "/worktrees/owner-a",
+      body: { operation: "todo_delete", stage: "execute", id: 7 },
+    });
+
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "todo",
+        mode: "list",
+      }),
+    ).resolves.toMatchObject({ queuedMessageCount: 1 });
+
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "todo",
+        mode: "unsupported",
+      }),
+    ).resolves.toMatchObject({ status: "failed", operation: "todo" });
+    expect(host.todo.execute).toHaveBeenCalledTimes(6);
 
     const workerToken = registerWorkerToken(controller);
     await expect(
       controller.handleBridgeRequest(workerToken, {
-        operation: "todo_list",
+        operation: "todo",
+        mode: "list",
       }),
     ).rejects.toBeInstanceOf(McpUnauthorizedError);
+  });
+
+  test("summarizes and steers selected queued messages for the current Owner", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const queued: PersistedQueuedMessageV1[] = [
+      {
+        version: 1,
+        clientUserMessageId: "queued-user",
+        targetKind: "agent",
+        targetId: "owner-a",
+        projectId: "project-a",
+        conversationId: "owner-a-conversation",
+        body: "A user message whose preview is longer than forty characters.",
+        dispatchMode: "queue",
+        createdAt: "2026-12-20T00:07:00.000Z",
+      },
+      {
+        version: 1,
+        clientUserMessageId: "queued-worker",
+        targetKind: "agent",
+        targetId: "owner-a",
+        projectId: "project-a",
+        conversationId: "owner-a-conversation",
+        body: "Worker full message",
+        sender: { kind: "worker", name: "Worker A", workerId: "worker-a" },
+        dispatchMode: "queue",
+        createdAt: "2026-12-20T00:09:00.000Z",
+      },
+    ];
+    vi.mocked(host.listQueuedOwnerMessages).mockReturnValue(queued);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const ownerToken = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "message_queue",
+        mode: "summary",
+      }),
+    ).resolves.toStrictEqual({
+      status: "succeeded",
+      operation: "message_queue",
+      mode: "summary",
+      queuedMessageCount: 2,
+      messages: [
+        {
+          clientUserMessageId: "queued-user",
+          queuedFor: "3 minutes ago",
+          sender: "User",
+          senderKind: "user",
+          summary: "A user message whose preview is longer …",
+        },
+        {
+          clientUserMessageId: "queued-worker",
+          queuedFor: "1 minute ago",
+          sender: "Worker Worker A",
+          senderKind: "worker",
+          senderId: "worker-a",
+          summary: "Worker full message",
+        },
+      ],
+    });
+
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "message_queue",
+        mode: "read",
+        sender: "worker-a",
+      }),
+    ).resolves.toMatchObject({
+      mode: "read",
+      queuedMessageCount: 0,
+      messages: [],
+    });
+    expect(host.steerQueuedOwnerMessages).toHaveBeenCalledWith(
+      "project-a",
+      "owner-a",
+      { kind: "worker", workerId: "worker-a" },
+    );
+
+    vi.mocked(host.steerQueuedOwnerMessages).mockResolvedValueOnce([
+      {
+        accepted: true,
+        clientUserMessageId: "queued-worker",
+        dispatchMode: "queue",
+        outcome: "accepted",
+        queued: false,
+      },
+    ]);
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "message_queue",
+        mode: "read",
+        sender: "worker-a",
+      }),
+    ).resolves.toMatchObject({
+      mode: "read",
+      queuedMessageCount: 1,
+      messages: [
+        {
+          clientUserMessageId: "queued-worker",
+          accepted: true,
+          outcome: "accepted",
+        },
+      ],
+    });
+
+    vi.mocked(host.steerQueuedOwnerMessages).mockResolvedValueOnce([
+      {
+        accepted: true,
+        clientUserMessageId: "queued-user",
+        dispatchMode: "queue",
+        outcome: "accepted",
+        queued: false,
+      },
+      {
+        accepted: true,
+        clientUserMessageId: "queued-worker",
+        dispatchMode: "queue",
+        outcome: "accepted",
+        queued: false,
+      },
+    ]);
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "message_queue",
+        mode: "read",
+      }),
+    ).resolves.toMatchObject({
+      queuedMessageCount: 2,
+      messages: [
+        { clientUserMessageId: "queued-user", accepted: true },
+        { clientUserMessageId: "queued-worker", accepted: true },
+      ],
+    });
+
+    vi.mocked(host.steerQueuedOwnerMessages).mockResolvedValueOnce([
+      {
+        accepted: true,
+        clientUserMessageId: "queued-user",
+        dispatchMode: "queue",
+        outcome: "accepted",
+        queued: false,
+      },
+    ]);
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "message_queue",
+        mode: "read",
+        sender: "user",
+      }),
+    ).resolves.toMatchObject({
+      queuedMessageCount: 1,
+      messages: [{ clientUserMessageId: "queued-user", accepted: true }],
+    });
+
+    const workerToken = registerWorkerToken(controller);
+    await expect(
+      controller.handleBridgeRequest(workerToken, {
+        operation: "message_queue",
+        mode: "read",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+  });
+
+  test("routes Owner documents by binding and rejects Worker Owner paths", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const result = {
+      status: "succeeded" as const,
+      operation: "document" as const,
+      mode: "read" as const,
+      path: "owner://notes.md",
+      content: "Owner private note\n",
+      startLine: 1,
+      lineCount: 1,
+      totalLines: 1,
+      totalBytes: 19,
+      truncated: false,
+    };
+    vi.mocked(host.documents.execute).mockResolvedValue(result);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const ownerToken = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "document",
+        mode: "read",
+        path: "owner://notes.md",
+        ownerId: "owner-other",
+      }),
+    ).resolves.toEqual(result);
+    expect(host.documents.execute).toHaveBeenCalledWith({
+      projectId: project.id,
+      ownerId: "owner-a",
+      body: {
+        operation: "document",
+        mode: "read",
+        path: "owner://notes.md",
+        ownerId: "owner-other",
+      },
+      stage: "execute",
+    });
+
+    const workerToken = registerWorkerToken(controller);
+    await expect(
+      controller.handleBridgeRequest(workerToken, {
+        operation: "document",
+        mode: "read",
+        path: "owner://notes.md",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+    expect(host.documents.execute).toHaveBeenCalledTimes(1);
   });
 
   test("enables Code Mode MCP result deduplication only for Owner leases", () => {
@@ -299,7 +597,7 @@ describe("McpBridgeController", () => {
     expect(JSON.stringify(result)).not.toContain("private-session");
   });
 
-  test("exposes Worker preset owner descriptions through MCP list and read", async () => {
+  test("exposes Worker preset summaries through MCP list", async () => {
     const preset: WorkerPreset = {
       recordId: "preset-research",
       name: "Research Worker",
@@ -317,8 +615,6 @@ describe("McpBridgeController", () => {
     const controller = new McpBridgeController(
       {
         ...host,
-        getWorkerPreset: async (name) =>
-          name === preset.name ? preset : undefined,
         listWorkerPresets: async () => [preset],
       },
       "http://127.0.0.1:9999/api/internal/mcp",
@@ -339,57 +635,6 @@ describe("McpBridgeController", () => {
         },
       ],
     });
-    await expect(
-      controller.handleBridgeRequest(token, {
-        operation: "worker_preset_read",
-        preset: preset.name,
-      }),
-    ).resolves.toMatchObject({
-      accepted: true,
-      preset: {
-        name: "Research Worker",
-        ownerDescription: "Researches a focused question and reports evidence.",
-        prompt: "Private Worker preset prompt",
-        promptTruncated: false,
-      },
-    });
-  });
-
-  test("bounds Worker preset read prompts without splitting Unicode characters", async () => {
-    const prompt = "x".repeat(510) + "😀" + "tail".repeat(100);
-    const preset: WorkerPreset = {
-      recordId: "preset-research",
-      name: "Research Worker",
-      model: "inherit-owner",
-      effort: "inherit-owner",
-      prompt,
-      workspaceAccess: "read-only",
-      origin: "seed",
-      createdAt: "2026-10-27T00:00:00.000Z",
-      updatedAt: "2026-10-27T00:00:00.000Z",
-    };
-    const host = createHost(createWorkerProject());
-    const controller = new McpBridgeController(
-      {
-        ...host,
-        getWorkerPreset: async (name) =>
-          name === preset.name ? preset : undefined,
-      },
-      "http://127.0.0.1:9999/api/internal/mcp",
-    );
-    const token = registerOwnerToken(controller);
-
-    const result = await controller.handleBridgeRequest(token, {
-      operation: "worker_preset_read",
-      preset: preset.name,
-    });
-    const returnedPreset = getRecord(getRecord(result)?.preset);
-    const returnedPrompt = getString(returnedPreset?.prompt);
-    expect(returnedPrompt).toBe(
-      Array.from(prompt).slice(0, 511).join("") + "…",
-    );
-    expect(Array.from(returnedPrompt ?? "")).toHaveLength(512);
-    expect(returnedPreset?.promptTruncated).toBe(true);
   });
 
   test("returns compact Owner-scoped Worker snapshots through MCP", async () => {
@@ -2298,9 +2543,22 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
 
     await expect(
       controller.handleBridgeRequest(token, {
-        operation: "create",
+        operation: "document",
+        mode: "modify",
         path: "FlowMemory/worker-note.md",
-        markdown: "# Should be Owner-only\n",
+        startLine: 1,
+        confirmPrefix: "start",
+        endLine: 1,
+        endSuffix: "end",
+        content: "# Should be Owner-only\n",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "document_create",
+        path: "FlowMemory/worker-note.md",
+        content: "# Should be Owner-only\n",
       }),
     ).rejects.toBeInstanceOf(McpUnauthorizedError);
 
@@ -2309,42 +2567,126 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
     ).rejects.toBeInstanceOf(McpUnauthorizedError);
   });
 
-  test("keeps range reads available to authorized Worker bindings", async () => {
+  test("keeps Project Memory document read available to Workers", async () => {
     const project = createWorkerProject();
     const host = createHost(project);
     const readResult = {
       status: "succeeded" as const,
-      operation: "read" as const,
+      operation: "document" as const,
+      mode: "read" as const,
       path: "FlowMemory/notes.md",
-      message: "Project Memory document read",
-      markdown: "line 101\n",
+      content: "line 101\n",
       startLine: 101,
       lineCount: 1,
       totalLines: 101,
       totalBytes: 900,
       truncated: true,
     };
-    host.memory.read = vi.fn(async () => readResult);
+    vi.mocked(host.documents.execute).mockResolvedValue(readResult);
     const controller = new McpBridgeController(
       host,
       "http://127.0.0.1:9999/api/internal/mcp",
     );
     const token = registerWorkerToken(controller);
 
-    expect(WORKER_MCP_TOOL_NAMES).toContain("memory_read");
+    expect(WORKER_MCP_TOOL_NAMES).toContain("document");
     await expect(
       controller.handleBridgeRequest(token, {
-        operation: "read",
+        operation: "document",
+        mode: "read",
         path: "FlowMemory/notes.md",
         startLine: 101,
         lineCount: 1,
       }),
     ).resolves.toEqual(readResult);
-    expect(host.memory.read).toHaveBeenCalledWith(
-      project.id,
-      "FlowMemory/notes.md",
-      { startLine: 101, lineCount: 1 },
+    expect(host.documents.execute).toHaveBeenCalledWith({
+      projectId: project.id,
+      ownerId: "owner-a",
+      body: {
+        operation: "document",
+        mode: "read",
+        path: "FlowMemory/notes.md",
+        startLine: 101,
+        lineCount: 1,
+      },
+      stage: "execute",
+    });
+
+    const grepResult = {
+      status: "succeeded" as const,
+      operation: "document" as const,
+      mode: "grep" as const,
+      path: "FlowMemory/notes.md",
+      output: "match\n",
+    };
+    vi.mocked(host.documents.execute).mockResolvedValueOnce(grepResult);
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "document",
+        mode: "grep",
+        path: "FlowMemory/notes.md",
+        pattern: "match",
+      }),
+    ).resolves.toEqual(grepResult);
+  });
+
+  test("routes marker-based document modify only through Owner access", async () => {
+    const project = createWorkerProject();
+    const host = createHost(project);
+    const replacementResult = {
+      status: "succeeded" as const,
+      operation: "document" as const,
+      mode: "modify" as const,
+      path: "FlowMemory/notes.md",
+    };
+    vi.mocked(host.documents.execute).mockResolvedValue(replacementResult);
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
     );
+    const ownerToken = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "document",
+        mode: "modify",
+        path: "FlowMemory/notes.md",
+        startLine: 2,
+        confirmPrefix: "start",
+        endLine: 3,
+        endSuffix: "finish",
+        content: "new content",
+      }),
+    ).resolves.toEqual(replacementResult);
+    expect(host.documents.execute).toHaveBeenCalledWith({
+      projectId: project.id,
+      ownerId: "owner-a",
+      body: {
+        operation: "document",
+        mode: "modify",
+        path: "FlowMemory/notes.md",
+        startLine: 2,
+        confirmPrefix: "start",
+        endLine: 3,
+        endSuffix: "finish",
+        content: "new content",
+      },
+      stage: "execute",
+    });
+
+    const workerToken = registerWorkerToken(controller);
+    await expect(
+      controller.handleBridgeRequest(workerToken, {
+        operation: "document",
+        mode: "modify",
+        path: "FlowMemory/notes.md",
+        startLine: 2,
+        confirmPrefix: "start",
+        endLine: 3,
+        endSuffix: "finish",
+        content: "new content",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
   });
 
   test("routes explicit Memory commit through the Owner binding", async () => {

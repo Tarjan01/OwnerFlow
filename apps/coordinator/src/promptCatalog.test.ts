@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -40,7 +40,12 @@ describe("prompt catalog", () => {
     expect(ids).toContain("worker-system");
     expect(ids).toContain("worker-task-template");
     expect(ids).toContain("temporary-system");
-    expect(ids).toContain("mcp-tool:memory_read");
+    expect(ids).toContain("mcp-tool:document");
+    expect(ids).toContain("mcp-tool:document_create");
+    expect(ids).toContain("mcp-tool:todo");
+    expect(ids).toContain("mcp-tool:worker_preset_list");
+    expect(ids).not.toContain("mcp-tool:worker_preset_read");
+    expect(ids).not.toContain("mcp-tool:memory_read");
     expect(catalog.ownerPresets).toHaveLength(3);
     expect(catalog.workerPresets).toHaveLength(5);
     expect(catalog.ownerPresets[0]?.prompt).toBe(
@@ -80,5 +85,26 @@ describe("prompt catalog", () => {
     await expect(
       readFile(join(dataDir!, "prompt.json"), "utf8"),
     ).resolves.toContain(promptId);
+  });
+
+  test("ignores saved overrides for retired document tool prompts", async () => {
+    if (!dataDir) {
+      throw new Error("test app data directory is unavailable");
+    }
+    await writeFile(
+      join(dataDir, "prompt.json"),
+      JSON.stringify({
+        version: 1,
+        prompts: { "mcp-tool:memory_read": "Retired read prompt" },
+      }),
+      "utf8",
+    );
+
+    expect(readPrompt("mcp-tool:document")).not.toBe("Retired read prompt");
+    expect(
+      getPromptCatalog([]).entries.some(
+        (entry) => entry.id === "mcp-tool:memory_read",
+      ),
+    ).toBe(false);
   });
 });

@@ -14,6 +14,7 @@ import type {
   Project,
   SendMessageRequest,
   SendMessageResponse,
+  SteerQueuedMessageAuthor,
   WorkerInterruptResponse,
   WorkerPreset,
   WorkerPresetSummary,
@@ -32,7 +33,12 @@ import {
   ArtifactReferenceCollisionError,
 } from "../artifacts/store";
 import { getMcpServerLaunchSpec, MCP_SERVER_NAME } from "../mcpServer";
-import type { MemoryOperationResult, MemoryReadOptions } from "../memory/store";
+import type { MemoryOperationResult } from "../memory/store";
+import type {
+  DocumentCreateInput,
+  DocumentExecutionInput,
+  DocumentOperationResult,
+} from "../document/types";
 import type { CoordinatorLogRecord } from "../diagnostics/logger";
 import type { ProjectOperationHandle } from "../project/lifecycle";
 import {
@@ -84,6 +90,35 @@ function isOwnerTodoOperation(value: unknown): value is OwnerTodoOperation {
   return (OWNER_TODO_OPERATIONS as readonly unknown[]).includes(value);
 }
 
+function queuedSender(record: PersistedQueuedMessageV1): {
+  label: string;
+  kind: "user" | "worker";
+  workerId?: string;
+  workerName?: string;
+} {
+  if (record.sender?.kind === "worker") {
+    return {
+      label: `Worker ${record.sender.name}`,
+      kind: "worker",
+      ...(record.sender.workerId ? { workerId: record.sender.workerId } : {}),
+      workerName: record.sender.name,
+    };
+  }
+  return { label: "User", kind: "user" };
+}
+
+function queuedFor(createdAt: string, now: Date): string {
+  const created = Date.parse(createdAt);
+  if (!Number.isFinite(created)) return "unknown time ago";
+  const minutes = Math.max(0, Math.floor((now.getTime() - created) / 60_000));
+  return minutes === 1 ? "1 minute ago" : `${minutes} minutes ago`;
+}
+
+function summarizeQueuedBody(body: string): string {
+  const chars = Array.from(body);
+  return chars.length > 40 ? chars.slice(0, 39).join("") + "…" : body;
+}
+
 export interface McpBinding {
   projectId: string;
   ownerId: string;
@@ -118,41 +153,29 @@ export interface McpBridgeControllerHost {
     ownerId: string,
     workerId: string,
   ): Promise<PersistedQueuedMessageV1[]>;
+  listQueuedOwnerMessages(
+    projectId: string,
+    ownerId: string,
+  ): PersistedQueuedMessageV1[];
+  steerQueuedOwnerMessages(
+    projectId: string,
+    ownerId: string,
+    author?: SteerQueuedMessageAuthor,
+  ): Promise<SendMessageResponse[]>;
+  now?(): Date;
 
   memory: {
     list(projectId: string): Promise<MemoryOperationResult>;
-    read(
-      projectId: string,
-      path: unknown,
-      options?: MemoryReadOptions,
-    ): Promise<MemoryOperationResult>;
-    create(
-      projectId: string,
-      path: unknown,
-      markdown: unknown,
-    ): Promise<MemoryOperationResult>;
-    update(
-      projectId: string,
-      path: unknown,
-      expectedMarkdown: unknown,
-      markdown: unknown,
-    ): Promise<MemoryOperationResult>;
-    prepareDelete(
-      projectId: string,
-      path: unknown,
-      expectedMarkdown: unknown,
-    ): Promise<MemoryOperationResult>;
-    delete(
-      projectId: string,
-      path: unknown,
-      expectedMarkdown: unknown,
-    ): Promise<MemoryOperationResult>;
     commit(projectId: string): Promise<MemoryOperationResult>;
   };
   todo: {
     execute(
       input: OwnerTodoExecutionRequest,
     ): Promise<OwnerTodoOperationResult>;
+  };
+  documents: {
+    execute(input: DocumentExecutionInput): Promise<DocumentOperationResult>;
+    create(input: DocumentCreateInput): Promise<DocumentOperationResult>;
   };
 
   createWorker(
@@ -161,7 +184,6 @@ export interface McpBridgeControllerHost {
     request: CreateWorkerRequest,
     context?: WorkerSendContext,
   ): Promise<CreateWorkerResponse>;
-  getWorkerPreset(name: string): Promise<WorkerPreset | undefined>;
   listWorkerPresets(): Promise<WorkerPreset[]>;
   sendWorkerMessage(
     workerId: string,
@@ -219,13 +241,11 @@ type McpWorkerOperation =
   | "worker_send"
   | "worker_interrupt"
   | "worker_close"
-  | "worker_notify_owner"
-  | "worker_preset_read";
+  | "worker_notify_owner";
 type McpArtifactOperation =
   "artifact_submit" | "artifact_list" | "artifact_read";
 
 const WORKER_MCP_TEXT_LIMIT = 100;
-const WORKER_PRESET_PROMPT_LIMIT = 512;
 
 interface WorkerReadMessage {
   role: "input" | "worker";
@@ -692,7 +712,16 @@ export class McpBridgeController {
       };
     }
     const operation = body.operation;
-    const isWorkerMemoryRead = operation === "list" || operation === "read";
+    const documentMode = body.mode;
+    const documentPath = body.path;
+    const isProjectMemoryDocumentPath =
+      typeof documentPath === "string" &&
+      (documentPath === "AGENTS.md" || documentPath.startsWith("FlowMemory/"));
+    const isWorkerDocumentRead =
+      operation === "document" &&
+      isProjectMemoryDocumentPath &&
+      (documentMode === "read" || documentMode === "grep");
+    const isWorkerMemoryRead = operation === "list" || isWorkerDocumentRead;
     const isWorkerToOwnerOperation = operation === "worker_notify_owner";
     const isArtifactOperation =
       operation === "artifact_submit" ||
@@ -715,12 +744,6 @@ export class McpBridgeController {
       throw new McpUnauthorizedError();
     }
     if (
-      operation === "worker_preset_read" &&
-      (binding.kind !== "owner" || agent.kind !== "owner")
-    ) {
-      throw new McpUnauthorizedError();
-    }
-    if (
       isArtifactOperation &&
       ((operation === "artifact_submit" && binding.kind !== "worker") ||
         (operation !== "artifact_submit" && binding.kind !== "owner") ||
@@ -729,7 +752,24 @@ export class McpBridgeController {
       throw new McpUnauthorizedError();
     }
     if (
-      isOwnerTodoOperation(operation) &&
+      operation === "todo" &&
+      (binding.kind !== "owner" ||
+        agent.kind !== "owner" ||
+        agent.id !== binding.ownerId)
+    ) {
+      throw new McpUnauthorizedError();
+    }
+    if (
+      operation === "message_queue" &&
+      (binding.kind !== "owner" ||
+        agent.kind !== "owner" ||
+        agent.id !== binding.ownerId)
+    ) {
+      throw new McpUnauthorizedError();
+    }
+    if (
+      (operation === "document_create" ||
+        (operation === "document" && !isWorkerDocumentRead)) &&
       (binding.kind !== "owner" ||
         agent.kind !== "owner" ||
         agent.id !== binding.ownerId)
@@ -758,13 +798,168 @@ export class McpBridgeController {
           body,
         );
       }
-      if (isOwnerTodoOperation(operation)) {
-        return await this.host.todo.execute({
-          operation,
+      if (operation === "todo") {
+        const todoOperation =
+          typeof body.mode === "string" ? "todo_" + body.mode : undefined;
+        if (!isOwnerTodoOperation(todoOperation)) {
+          return {
+            status: "failed",
+            operation,
+            message: "todo mode must be create, list, read, update, or delete",
+          };
+        }
+        const { mode: _mode, ...todoBody } = body;
+        const result = await this.host.todo.execute({
+          operation: todoOperation,
           projectId: project.id,
           ownerId: binding.ownerId,
           repoRoot: project.repoPath,
           worktreePath: agent.worktreePath!,
+          body: { ...todoBody, operation: todoOperation },
+        });
+        if (todoOperation === "todo_list" && result.status === "succeeded") {
+          const queuedMessageCount = this.host.listQueuedOwnerMessages(
+            project.id,
+            binding.ownerId,
+          ).length;
+          return {
+            ...result,
+            ...(queuedMessageCount > 0 ? { queuedMessageCount } : {}),
+          };
+        }
+        return result;
+      }
+      if (operation === "message_queue") {
+        const mode = getString(body.mode);
+        if (mode !== "summary" && mode !== "read") {
+          return {
+            status: "failed",
+            operation,
+            message: "message_queue mode must be summary or read",
+          };
+        }
+        const senderFilter = getString(body.sender);
+        const queuedMessages = this.host.listQueuedOwnerMessages(
+          project.id,
+          binding.ownerId,
+        );
+        const matchingMessages =
+          mode === "summary" || !senderFilter
+            ? queuedMessages
+            : queuedMessages.filter((record) => {
+                const sender = queuedSender(record);
+                return sender.kind === "user"
+                  ? senderFilter === "user"
+                  : senderFilter === sender.workerId ||
+                      senderFilter === sender.workerName;
+              });
+        if (mode === "summary") {
+          const now = this.host.now?.() ?? new Date();
+          return {
+            status: "succeeded",
+            operation,
+            mode,
+            queuedMessageCount: matchingMessages.length,
+            messages: matchingMessages.map((record) => {
+              const sender = queuedSender(record);
+              return {
+                clientUserMessageId: record.clientUserMessageId,
+                queuedFor: queuedFor(record.createdAt, now),
+                sender: sender.label,
+                ...(sender.kind === "worker"
+                  ? {
+                      senderKind: sender.kind,
+                      ...(sender.workerId ? { senderId: sender.workerId } : {}),
+                    }
+                  : { senderKind: sender.kind }),
+                summary: summarizeQueuedBody(record.body),
+              };
+            }),
+          };
+        }
+
+        let author: SteerQueuedMessageAuthor | undefined;
+        if (senderFilter === "user") {
+          author = { kind: "user" };
+        } else if (senderFilter) {
+          const worker = (project.workers ?? []).find(
+            (candidate) =>
+              candidate.ownerId === binding.ownerId &&
+              (candidate.id === senderFilter ||
+                candidate.name === senderFilter),
+          );
+          if (!worker) {
+            return {
+              status: "failed",
+              operation,
+              message: "Worker sender was not found for the current Owner",
+            };
+          }
+          author = { kind: "worker", workerId: worker.id };
+        }
+        try {
+          const responses = await this.host.steerQueuedOwnerMessages(
+            project.id,
+            binding.ownerId,
+            author,
+          );
+          return {
+            status: "succeeded",
+            operation,
+            mode,
+            queuedMessageCount: responses.length,
+            messages: responses.map((response) => ({
+              clientUserMessageId: response.clientUserMessageId,
+              accepted: response.accepted,
+              outcome: response.outcome,
+              queued: response.queued,
+              ...(response.error ? { error: response.error } : {}),
+            })),
+          };
+        } catch (error) {
+          return {
+            status: "failed",
+            operation,
+            mode,
+            message:
+              error instanceof Error
+                ? error.message
+                : "Queued messages could not be steered",
+          };
+        }
+      }
+      if (operation === "document") {
+        const documentStage =
+          body.stage === "prepare" || body.stage === "rejected"
+            ? body.stage
+            : "execute";
+        const result = await this.host.documents.execute({
+          projectId: project.id,
+          ownerId: binding.ownerId,
+          body,
+          stage: documentStage,
+        });
+        if (isProjectMemoryDocumentPath && result.mode !== "search") {
+          const memoryOperation =
+            result.mode === "modify" ||
+            (result.mode === "sed" && body.inPlace === true)
+              ? "update"
+              : result.mode === "delete"
+                ? "delete"
+                : "read";
+          await this.logMemoryOperation(binding, {
+            status: result.status,
+            operation: memoryOperation,
+            ...(result.path ? { path: result.path } : {}),
+            ...(result.message ? { message: result.message } : {}),
+          });
+        }
+        return result;
+      }
+      if (operation === "document_create") {
+        return this.host.documents.create({
+          projectId: project.id,
+          ownerId: binding.ownerId,
           body,
         });
       }
@@ -809,8 +1004,7 @@ export class McpBridgeController {
       operation === "worker_send" ||
       operation === "worker_interrupt" ||
       operation === "worker_close" ||
-      operation === "worker_notify_owner" ||
-      operation === "worker_preset_read"
+      operation === "worker_notify_owner"
     );
   }
 
@@ -1070,49 +1264,6 @@ export class McpBridgeController {
         presets: (await this.host.listWorkerPresets()).map(
           summarizeWorkerPreset,
         ),
-      };
-    }
-    if (operation === "worker_preset_read") {
-      const presetName = getString(body.preset);
-      if (!presetName) {
-        return {
-          accepted: false,
-          error: "worker_preset_read requires preset",
-        };
-      }
-      const preset = await this.host.getWorkerPreset(presetName);
-      if (!preset) {
-        return { accepted: false, error: "Worker preset not found" };
-      }
-      const promptTruncated =
-        Array.from(preset.prompt).length > WORKER_PRESET_PROMPT_LIMIT;
-      return {
-        accepted: true,
-        preset: {
-          name: preset.name,
-          model: preset.model,
-          effort: preset.effort,
-          ...(preset.ownerDescription
-            ? { ownerDescription: preset.ownerDescription }
-            : {}),
-          prompt: promptTruncated
-            ? clipMcpText(preset.prompt, WORKER_PRESET_PROMPT_LIMIT - 1)
-            : preset.prompt,
-          promptTruncated,
-          workspaceAccess: preset.workspaceAccess,
-          ...(preset.modelContextWindow === undefined
-            ? {}
-            : { modelContextWindow: preset.modelContextWindow }),
-          ...(preset.modelAutoCompactTokenLimit === undefined
-            ? {}
-            : {
-                modelAutoCompactTokenLimit: preset.modelAutoCompactTokenLimit,
-              }),
-          origin: preset.origin,
-          ...(preset.seedId ? { seedId: preset.seedId } : {}),
-          createdAt: preset.createdAt,
-          updatedAt: preset.updatedAt,
-        },
       };
     }
     if (operation === "worker_read") {
@@ -1384,65 +1535,17 @@ export class McpBridgeController {
   private async runMemoryOperation(
     projectId: string,
     operation: unknown,
-    body: JsonRecord,
+    _body: JsonRecord,
   ): Promise<MemoryOperationResult> {
-    const stage = body.stage ?? "execute";
-    const path = body.path;
-    const expectedMarkdown = body.expectedMarkdown;
-    const markdown = body.markdown;
-    if (operation === "list" && stage === "execute") {
+    if (operation === "list") {
       return this.host.memory.list(projectId);
     }
-    if (operation === "read" && stage === "execute") {
-      return this.host.memory.read(projectId, path, {
-        ...(body.startLine !== undefined ? { startLine: body.startLine } : {}),
-        ...(body.lineCount !== undefined ? { lineCount: body.lineCount } : {}),
-        ...(body.full !== undefined ? { full: body.full } : {}),
-      });
-    }
-    if (operation === "create" && stage === "execute") {
-      return this.host.memory.create(projectId, path, markdown);
-    }
-    if (operation === "update" && stage === "execute") {
-      return this.host.memory.update(
-        projectId,
-        path,
-        expectedMarkdown,
-        markdown,
-      );
-    }
-    if (operation === "delete" && stage === "prepare") {
-      return this.host.memory.prepareDelete(projectId, path, expectedMarkdown);
-    }
-    if (operation === "delete" && stage === "rejected") {
-      return {
-        status: "rejected",
-        operation: "delete",
-        ...(memoryOperationPathForLog(
-          typeof path === "string" ? path : undefined,
-        )
-          ? { path: memoryOperationPathForLog(path as string) }
-          : {}),
-        message: "Project Memory delete was declined or cancelled",
-      };
-    }
-    if (operation === "delete" && stage === "execute") {
-      return this.host.memory.delete(projectId, path, expectedMarkdown);
-    }
-    if (operation === "commit" && stage === "execute") {
+    if (operation === "commit") {
       return this.host.memory.commit(projectId);
     }
     return {
       status: "failed",
-      operation:
-        operation === "read" ||
-        operation === "create" ||
-        operation === "update" ||
-        operation === "delete" ||
-        operation === "commit"
-          ? operation
-          : "list",
-      ...(typeof path === "string" ? { path } : {}),
+      operation: "list",
       message: "Unsupported MCP Memory operation",
     };
   }

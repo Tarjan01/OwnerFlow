@@ -1,42 +1,23 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import {
+  OWNER_TODO_STATUSES,
+  type OwnerTodoItem,
+  type OwnerTodoOperation,
+  type OwnerTodoOperationResult,
+  type OwnerTodoStatus,
+} from "@ownerflow/shared";
 import { TemporaryDocumentStore } from "../storage/temporaryDocuments";
 
-export const OWNER_TODO_STATUSES = [
-  "pending",
-  "in_progress",
-  "completed",
-] as const;
-
-export type OwnerTodoStatus = (typeof OWNER_TODO_STATUSES)[number];
-
-export const OWNER_TODO_OPERATIONS = [
-  "todo_create",
-  "todo_list",
-  "todo_read",
-  "todo_update",
-  "todo_delete",
-] as const;
-
-export type OwnerTodoOperation = (typeof OWNER_TODO_OPERATIONS)[number];
-
-export interface OwnerTodoItem {
-  id: number;
-  title: string;
-  status: OwnerTodoStatus;
-  workers: string[];
-  docs: string[];
-}
-
-export interface OwnerTodoOperationResult {
-  status: "succeeded" | "failed";
-  operation: OwnerTodoOperation;
-  id?: number;
-  item?: OwnerTodoItem;
-  items?: OwnerTodoItem[];
-  message?: string;
-}
+export {
+  OWNER_TODO_OPERATIONS,
+  OWNER_TODO_STATUSES,
+  type OwnerTodoItem,
+  type OwnerTodoOperation,
+  type OwnerTodoOperationResult,
+  type OwnerTodoStatus,
+} from "@ownerflow/shared";
 
 export interface OwnerTodoExecutionRequest {
   operation: OwnerTodoOperation;

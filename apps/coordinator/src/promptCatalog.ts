@@ -30,6 +30,9 @@ function mcpToolPromptPath(name: string): string {
   if (memoryPromptNames.has(name)) {
     return "tools/memory/" + fileName;
   }
+  if (name === "document" || name === "document_create") {
+    return "tools/owner/" + fileName;
+  }
   if (workerPromptNames.has(name)) {
     return "tools/worker/" + fileName;
   }
@@ -97,6 +100,17 @@ const definitions: PromptDefinition[] = [
 ];
 
 const definitionsById = new Map(definitions.map((entry) => [entry.id, entry]));
+const retiredDocumentPromptIds = new Set([
+  "mcp-tool:memory_read",
+  "mcp-tool:memory_create",
+  "mcp-tool:memory_update",
+  "mcp-tool:memory_replace_line",
+  "mcp-tool:memory_delete",
+  "mcp-tool:owner_file_read",
+  "mcp-tool:owner_file_write",
+  "mcp-tool:owner_file_search",
+  "mcp-tool:owner_file_replace_line",
+]);
 
 interface PersistedPromptCatalogV1 {
   version: 1;
@@ -128,6 +142,9 @@ function readPromptOverrides(): Record<string, string> {
 
   const prompts: Record<string, string> = {};
   for (const [promptId, text] of Object.entries(value.prompts)) {
+    if (retiredDocumentPromptIds.has(promptId)) {
+      continue;
+    }
     if (!definitionsById.has(promptId) || typeof text !== "string") {
       throw new Error("Prompt catalog contains an invalid prompt");
     }

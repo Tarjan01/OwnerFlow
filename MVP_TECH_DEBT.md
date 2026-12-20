@@ -76,6 +76,7 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | Keep diff review aggregation in process for the MVP | Bound complete diff previews to 32 MiB and return a visible error when the limit is exceeded                                                                     | Large concurrent diff layers still require temporary process memory during aggregation                                                                    | Measure real preview sizes before adding streaming or a configurable limit                        |
 | Keep reviewed Owner merges native in the MVP        | Revalidate the selected branch and reviewed OIDs, then run `git merge --ff-only --no-overwrite-ignore <reviewed Owner OID>` and surface configured hook failures | Independent Git commands can change refs or checkout state while the high-level merge runs; unusual hooks can refuse or mutate refs outside checkout flow | Add app-managed serialization or recovery only after observed failures establish a precise policy |
+| Keep source-to-Owner synchronization local in the MVP | Require clean source and Owner worktrees, merge only the saved local default branch HEAD, and retain native merge conflict state with paths for the user to resolve | External ref changes between validation and Git execution and complex submodule merge states are not independently covered | Add ref transaction checks and dedicated submodule synchronization fixtures after those repository layouts are part of the supported flow |
 
 ## Message previews
 
@@ -163,3 +164,46 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Cause | Compromise | Risk | Optimization guide |
 | --- | --- | --- | --- |
 | Keep shell parsing conservative for the MVP | Unsupported syntax falls back to raw or partial command display and is ineligible for automatic acceptance | Some valid shell commands may not receive per-command labels or automatic approval | Extend the grammar with focused parsing and approval coverage before supporting additional syntax |
+
+## Browser terminal
+
+|Cause|Compromise|Risk|Optimization guide|
+| --- | --- | --- | --- |
+|Deliver the PTY manager and xterm surface as independently integrable MVP modules|Add the New Terminal menu item and callback, but leave the callback unconnected until the Coordinator route and auth are ready|Selecting New Terminal closes the menu without opening a session; separately defined browser and Coordinator frame types could drift before integration|Wire the callback after route/auth integration, verify frame compatibility, then test session creation, reconnect after detach, explicit close, and Coordinator shutdown over WebSocket|
+
+## Browser appearance
+
+|Cause|Compromise|Risk|Optimization guide|
+| --- | --- | --- | --- |
+|Apply the confirmed HSL lightness inversion uniformly to the MVP color palette|Verify HSL edge cases and theme flow, then defer a full contrast audit|Some transformed foreground/background or status pairs may not meet contrast targets|Audit rendered Light and Dark pairs and review any role-specific exceptions separately|
+|Preserve existing color references while adding the browser theme|Keep nine existing `var(--muted)` declarations with the undefined variable name|Those labels inherit their surrounding text color instead of the intended muted tone|Confirm and map the references to their intended semantic text token|
+
+## Owner settings
+
+|Cause|Compromise|Risk|Optimization guide|
+| --- | --- | --- | --- |
+|Reuse the existing resizable panel for Owner settings in the MVP|Verify item order, model/effort updates, To-do edits, Git status and close return with DOM tests; skip browser layout inspection|Actual desktop side placement and mobile lower panel sizing are not measured in a browser|Check the settings panel and five-row workspace menu at desktop and phone widths when browser automation is available|
+
+## Chat input render verification
+
+|Cause|Compromise|Risk|Optimization guide|
+| --- | --- | --- | --- |
+|Keep chat typing checks within the MVP test environment|Use jsdom render counters and MutationObserver for input, history-list, and message-item updates; defer real-browser paint profiling|Long-history keystroke-to-paint latency in the browser remains unmeasured|Profile a 256+ message live conversation in Chromium if users continue to report typing lag|
+
+## Queue author steer scope
+
+|Cause|Compromise|Risk|Optimization guide|
+| --- | --- | --- | --- |
+|Preserve older unfiltered Steer All callers|Keep `projectId` optional only when no author selector is supplied|Legacy calls with duplicate agent IDs across projects still resolve through the existing first matching agent lookup|Update remaining non-web callers to send `projectId`, then require project scope for all agent queue steer requests|
+
+## Web production preview port verification
+
+|Cause|Compromise|Risk|Optimization guide|
+| --- | --- | --- | --- |
+|Preserve the existing listener found on port 5173 during MVP verification|Verify strictPort exits on the occupied port and serve a copied production bundle from an isolated root on temporary port 5180|Starting the preview successfully on 5173 was not observed; the `/api` proxy to a running Coordinator was not exercised|When 5173 is free, rerun `pnpm start:web` and verify the page plus `/api` proxy with the Coordinator running|
+
+## Owner file root identity
+
+| Cause                                                    | Compromise                                                                                                                  | Risk                                                                                                                                                                   | Optimization guide                                                                                                                               |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Keep Owner file root identity checks minimal for the MVP | Compare the expected lexical Owner directory and lstat every absolute path component before and after directory preparation | In the local single-user MVP, a filesystem replacement between checks and access is a low-probability residual risk that could redirect an operation through a symlink | Pin the directory identity across access with descriptor-relative no-follow operations and add race-focused coverage before filesystem hardening |

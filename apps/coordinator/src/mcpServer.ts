@@ -103,8 +103,17 @@ function jsonRpcError(
 }
 
 function safeResultText(result: Record<string, unknown>): string {
-  if (result.status === "succeeded" && result.operation === "read") {
-    return getString(result.markdown) ?? getString(result.message) ?? "";
+  if (result.status === "succeeded" && result.operation === "document") {
+    if (result.mode === "read") {
+      return getString(result.content) ?? getString(result.message) ?? "";
+    }
+    if (
+      result.mode === "grep" ||
+      result.mode === "sed" ||
+      result.mode === "pipeline"
+    ) {
+      return getString(result.output) ?? "";
+    }
   }
   try {
     return JSON.stringify(result);
@@ -224,8 +233,208 @@ function validateArguments(
           property.enum.join(", "),
       );
     }
+    if (
+      property.type === "array" &&
+      property.minItems !== undefined &&
+      Array.isArray(args[key]) &&
+      args[key].length < property.minItems
+    ) {
+      throw new Error(
+        name +
+          " argument " +
+          key +
+          " must contain at least " +
+          property.minItems +
+          " items",
+      );
+    }
+  }
+  if (name === "document") {
+    validateDocumentArguments(args);
+  }
+  if (name === "todo") {
+    validateTodoArguments(args);
   }
   return args;
+}
+
+function validateDocumentArguments(args: Record<string, unknown>): void {
+  const mode = args.mode;
+  const allowedByMode: Record<string, string[]> = {
+    read: ["mode", "path", "full", "startLine", "lineCount"],
+    modify: [
+      "mode",
+      "path",
+      "startLine",
+      "confirmPrefix",
+      "endLine",
+      "endSuffix",
+      "content",
+    ],
+    delete: ["mode", "path", "confirmPrefix", "startLine", "lineCount"],
+    search: ["mode", "keyword"],
+    grep: ["mode", "path", "pattern"],
+    sed: ["mode", "path", "script", "inPlace"],
+    pipeline: ["mode", "path", "stages"],
+  };
+  const allowedKeys = allowedByMode[String(mode)];
+  if (!allowedKeys) {
+    throw new Error("Unknown document mode");
+  }
+  const unexpectedKey = Object.keys(args).find(
+    (key) => !allowedKeys.includes(key),
+  );
+  if (unexpectedKey) {
+    throw new Error(
+      "document " + String(mode) + " does not accept " + unexpectedKey,
+    );
+  }
+  if (mode === "search") {
+    if (typeof args.keyword !== "string") {
+      throw new Error("document search requires a keyword string");
+    }
+    if (args.path !== undefined) {
+      throw new Error("document search does not accept a path");
+    }
+    return;
+  }
+  if (typeof args.path !== "string") {
+    throw new Error("document " + String(mode) + " requires a path string");
+  }
+  if (mode === "read") {
+    if (
+      args.full === true &&
+      (args.startLine !== undefined || args.lineCount !== undefined)
+    ) {
+      throw new Error("document read full cannot be combined with a range");
+    }
+    if ((args.startLine === undefined) !== (args.lineCount === undefined)) {
+      throw new Error(
+        "document read startLine and lineCount must be provided together",
+      );
+    }
+    if (args.lineCount !== undefined && (args.lineCount as number) > 100) {
+      throw new Error("document read lineCount must be at most 100");
+    }
+    return;
+  }
+  if (mode === "modify") {
+    if (
+      typeof args.startLine !== "number" ||
+      typeof args.confirmPrefix !== "string" ||
+      typeof args.endLine !== "number" ||
+      typeof args.endSuffix !== "string" ||
+      typeof args.content !== "string"
+    ) {
+      throw new Error(
+        "document modify requires startLine, confirmPrefix, endLine, endSuffix, and content",
+      );
+    }
+    if (!args.confirmPrefix || !args.endSuffix) {
+      throw new Error("document modify markers must be non-empty");
+    }
+    if ((args.endLine as number) < (args.startLine as number)) {
+      throw new Error("document modify endLine must not precede startLine");
+    }
+    return;
+  }
+  if (mode === "delete") {
+    const isFileDelete = args.confirmPrefix !== undefined;
+    const isLineDelete =
+      args.startLine !== undefined || args.lineCount !== undefined;
+    if (isFileDelete === isLineDelete) {
+      throw new Error(
+        "document delete requires either confirmPrefix or a line range",
+      );
+    }
+    if (isFileDelete) {
+      if (typeof args.confirmPrefix !== "string") {
+        throw new Error("document delete confirmPrefix must be a string");
+      }
+      if (Array.from(args.confirmPrefix).length < 10) {
+        throw new Error(
+          "document delete confirmPrefix must contain at least 10 characters",
+        );
+      }
+    } else if (
+      typeof args.startLine !== "number" ||
+      typeof args.lineCount !== "number"
+    ) {
+      throw new Error("document delete lines requires startLine and lineCount");
+    }
+    return;
+  }
+  if (mode === "grep" && typeof args.pattern !== "string") {
+    throw new Error("document grep requires a pattern string");
+  }
+  if (mode === "sed" && typeof args.script !== "string") {
+    throw new Error("document sed requires a script string");
+  }
+  if (mode !== "pipeline") {
+    return;
+  }
+  if (!Array.isArray(args.stages) || args.stages.length < 2) {
+    throw new Error("document pipeline requires at least two stages");
+  }
+  for (const [index, stage] of args.stages.entries()) {
+    if (!isRecord(stage)) {
+      throw new Error(
+        "document pipeline stage " + (index + 1) + " must be an object",
+      );
+    }
+    const keys = Object.keys(stage);
+    if (stage.tool === "sed") {
+      if (
+        typeof stage.script !== "string" ||
+        keys.some((key) => key !== "tool" && key !== "script")
+      ) {
+        throw new Error("document pipeline sed stages require only a script");
+      }
+    } else if (stage.tool === "grep") {
+      if (
+        typeof stage.pattern !== "string" ||
+        keys.some((key) => key !== "tool" && key !== "pattern")
+      ) {
+        throw new Error("document pipeline grep stages require only a pattern");
+      }
+    } else {
+      throw new Error("document pipeline stages must use sed or grep");
+    }
+  }
+}
+
+function validateTodoArguments(args: Record<string, unknown>): void {
+  const mode = args.mode as string;
+  const allowedByMode: Record<string, string[]> = {
+    create: ["mode", "title", "workers", "docs"],
+    list: ["mode", "includeCompleted"],
+    read: ["mode", "id"],
+    update: ["mode", "id", "title", "status", "workers", "docs"],
+    delete: ["mode", "id"],
+  };
+  const allowedKeys = allowedByMode[mode];
+  if (!allowedKeys) {
+    throw new Error("Unknown todo mode");
+  }
+  const unexpectedKey = Object.keys(args).find(
+    (key) => !allowedKeys.includes(key),
+  );
+  if (unexpectedKey) {
+    throw new Error("todo " + mode + " does not accept " + unexpectedKey);
+  }
+  const requiredByMode: Record<string, string[]> = {
+    create: ["title"],
+    list: [],
+    read: ["id"],
+    update: ["id"],
+    delete: ["id"],
+  };
+  const missingArgument = requiredByMode[mode]?.find(
+    (key) => args[key] === undefined,
+  );
+  if (missingArgument) {
+    throw new Error("todo " + mode + " requires " + missingArgument);
+  }
 }
 
 function approvalWasAccepted(value: unknown): boolean {
@@ -345,24 +554,23 @@ export class McpServerSession {
           annotations: {
             readOnlyHint:
               name === "memory_list" ||
-              name === "memory_read" ||
               name === "worker_list" ||
               name === "worker_preset_list" ||
-              name === "worker_preset_read" ||
               name === "artifact_list" ||
               name === "artifact_read" ||
-              name === "todo_list" ||
-              name === "todo_read",
+              name === "message_queue",
             destructiveHint:
-              name === "memory_delete" ||
+              name === "document" ||
+              name === "document_create" ||
               name === "worker_interrupt" ||
               name === "worker_close" ||
-              name === "todo_delete",
+              name === "todo",
             idempotentHint:
-              name !== "memory_create" &&
+              name !== "document" &&
+              name !== "document_create" &&
               name !== "create_worker" &&
               name !== "worker_read" &&
-              name !== "todo_create" &&
+              name !== "todo" &&
               name !== "worker_notify_owner",
           },
         })),
@@ -390,23 +598,35 @@ export class McpServerSession {
     }
     const toolName = name as McpToolName;
     const args = validateArguments(toolName, params.arguments);
-    const operation = toolName.replace("memory_", "");
+    const operation = toolName.startsWith("memory_")
+      ? toolName.slice("memory_".length)
+      : toolName;
     const path = typeof args.path === "string" ? args.path : undefined;
     const baseRequest: Record<string, unknown> = {
       operation,
       stage: "execute",
+      ...(typeof args.mode === "string" ? { mode: args.mode } : {}),
       ...(path ? { path } : {}),
-      ...(typeof args.markdown === "string" ? { markdown: args.markdown } : {}),
+      ...(typeof args.content === "string" ? { content: args.content } : {}),
+      ...(typeof args.keyword === "string" ? { keyword: args.keyword } : {}),
       ...(typeof args.startLine === "number"
         ? { startLine: args.startLine }
         : {}),
       ...(typeof args.lineCount === "number"
         ? { lineCount: args.lineCount }
         : {}),
-      ...(typeof args.full === "boolean" ? { full: args.full } : {}),
-      ...(typeof args.expectedMarkdown === "string"
-        ? { expectedMarkdown: args.expectedMarkdown }
+      ...(typeof args.confirmPrefix === "string"
+        ? { confirmPrefix: args.confirmPrefix }
         : {}),
+      ...(typeof args.endLine === "number" ? { endLine: args.endLine } : {}),
+      ...(typeof args.endSuffix === "string"
+        ? { endSuffix: args.endSuffix }
+        : {}),
+      ...(typeof args.full === "boolean" ? { full: args.full } : {}),
+      ...(typeof args.pattern === "string" ? { pattern: args.pattern } : {}),
+      ...(typeof args.script === "string" ? { script: args.script } : {}),
+      ...(typeof args.inPlace === "boolean" ? { inPlace: args.inPlace } : {}),
+      ...(Array.isArray(args.stages) ? { stages: args.stages } : {}),
       ...(typeof args.preset === "string" ? { preset: args.preset } : {}),
       ...(typeof args.custom === "string" ? { custom: args.custom } : {}),
       ...(typeof args.name === "string" ? { name: args.name } : {}),
@@ -462,7 +682,11 @@ export class McpServerSession {
         : {}),
     };
 
-    if (toolName !== "memory_delete") {
+    const isDocumentFileDelete =
+      toolName === "document" &&
+      args.mode === "delete" &&
+      typeof args.confirmPrefix === "string";
+    if (!isDocumentFileDelete) {
       return toToolResult(await this.callCoordinator(baseRequest));
     }
 
@@ -476,16 +700,14 @@ export class McpServerSession {
 
     const decision = await this.sendRequest("elicitation/create", {
       mode: "form",
-      message:
-        getString(prepared.message) ??
-        "Approve deleting this Project Memory document?",
+      message: getString(prepared.message) ?? "Approve deleting this document?",
       requestedSchema: {
         type: "object",
         properties: {
           confirm: {
             type: "boolean",
-            title: "Delete this exact FlowMemory file",
-            description: "Approve only the relative path shown above.",
+            title: "Delete this document",
+            description: "Approve only the path shown above.",
           },
         },
         required: ["confirm"],

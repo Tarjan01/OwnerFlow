@@ -7,6 +7,7 @@ import type {
   AgentStatus,
   PersistedQueuedMessageV1,
   PersistedMessageSenderV1,
+  SteerQueuedMessageAuthor,
   PersistedOwnerContextLifecycleV1,
   PersistedUserMessageAttemptV1,
   PersistedUserMessageOutcomeV1,
@@ -70,6 +71,23 @@ export function splitQueuedMessageBatchMembers(
     batches.push(ordinaryBatch);
   }
   return batches;
+}
+
+function queuedMessageMatchesAuthor(
+  record: PersistedQueuedMessageV1,
+  author: SteerQueuedMessageAuthor,
+): boolean {
+  switch (author.kind) {
+    case "user":
+      return record.sender === undefined;
+    case "owner":
+      return record.sender?.kind === "owner";
+    case "worker":
+      return (
+        record.sender?.kind === "worker" &&
+        record.sender.workerId === author.workerId
+      );
+  }
 }
 
 export interface QueueTargetSnapshot {
@@ -1202,9 +1220,12 @@ export class MessageDispatchController {
 
   async steerQueuedMessages(
     target: MessageDispatchTarget,
+    author?: SteerQueuedMessageAuthor,
   ): Promise<SendMessageResponse[]> {
     this.host.assertAcceptingRequests();
-    const records = this.queuedMessagesForTarget(target);
+    const records = this.queuedMessagesForTarget(target).filter((record) =>
+      author ? queuedMessageMatchesAuthor(record, author) : true,
+    );
     if (records.length === 0) {
       return [];
     }
@@ -1234,7 +1255,9 @@ export class MessageDispatchController {
       throw new Error("Queued message operation is already in progress");
     }
     const result = await operation.promise;
-    void this.maybeDispatchNextQueuedMessage(target);
+    if (!author) {
+      void this.maybeDispatchNextQueuedMessage(target);
+    }
     return result;
   }
 

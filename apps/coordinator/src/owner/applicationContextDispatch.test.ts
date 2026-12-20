@@ -16,6 +16,7 @@ import type {
   PersistedQueuedMessageV1,
   PersistedWorkerV1,
   PersistedUserMessageAttemptV1,
+  PersistedUserMessageOutcomeV1,
   PersistedTemporarySessionV1,
   Project,
   TemporarySession,
@@ -1048,10 +1049,20 @@ test("bootstrap releases an Owner recovery pause only after queued reconciliatio
       }),
     ).rejects.toThrow(error);
     await expect(
-      setup.coordinator.retryQueuedMessage("agent", "owner-a", acceptedId),
+      setup.coordinator.retryQueuedMessage(
+        "agent",
+        "owner-a",
+        acceptedId,
+        "project-a",
+      ),
     ).rejects.toThrow(error);
     await expect(
-      setup.coordinator.resendAcceptedMessage("agent", "owner-a", acceptedId),
+      setup.coordinator.resendAcceptedMessage(
+        "agent",
+        "owner-a",
+        acceptedId,
+        "project-a",
+      ),
     ).rejects.toThrow(error);
     expect(
       setup.durableState.queuedMessages?.some((record) =>
@@ -1645,6 +1656,7 @@ test("Owner resume persistence failure propagates and leaves its notice paused",
       "agent",
       "owner-a",
       "notice-before-owner-resume-write-failure",
+      "project-a",
     ),
   ).rejects.toThrow("Project recovery failed");
   expect(
@@ -1798,6 +1810,7 @@ test("accepted-marker persistence failure propagates from bootstrap and keeps Ow
       "agent",
       "owner-a",
       unknownHead.clientUserMessageId,
+      "project-a",
     ),
   ).rejects.toThrow("Project recovery failed");
   await expect(
@@ -1805,6 +1818,7 @@ test("accepted-marker persistence failure propagates from bootstrap and keeps Ow
       "agent",
       "owner-a",
       member.clientUserMessageId,
+      "project-a",
     ),
   ).rejects.toThrow("Project recovery failed");
   await setup.internals.enqueueWorkerMessageToOwner({
@@ -1906,6 +1920,7 @@ test("a later Owner recovery failure keeps earlier Owner queues behind bootstrap
       "agent",
       "owner-a",
       notice.clientUserMessageId,
+      "project-a",
     ),
   ).rejects.toThrow("Project recovery failed");
   expect(
@@ -2758,6 +2773,7 @@ test.each([
           "agent",
           "owner-a",
           "queued-report",
+          "project-a",
         ),
       ).resolves.toMatchObject({ outcome: "queued" });
     }
@@ -4775,6 +4791,141 @@ test("Resend creates a new original queue row while Retry remains attempt-scoped
   expect(resent?.clientUserMessageId).toMatch(/^resend:resend-source:/);
   expect(resent?.clientUserMessageId).not.toBe("resend-source");
   expect(resent?.body).toBe("resend-source");
+});
+
+test("queue actions stay scoped when projects reuse an agent id", async () => {
+  const setup = await harness();
+  const projectA = setup.internals.state.projects[0]!;
+  const ownerA = projectA.agents[0]!;
+  const projectB = structuredClone(projectA);
+  projectB.id = "project-b";
+  projectB.name = "Second Project";
+  projectB.repoPath = "/work/project-b";
+  projectB.selection = {
+    kind: "conversation",
+    conversationId: "owner-b-conversation",
+  };
+  projectB.conversations = projectB.conversations.map((conversation) =>
+    conversation.id === ownerA.conversationId
+      ? {
+          ...conversation,
+          id: "owner-b-conversation",
+          title: "Second Project Owner",
+        }
+      : conversation,
+  );
+  projectB.agents = projectB.agents.map((agent) =>
+    agent.id === ownerA.id
+      ? {
+          ...agent,
+          conversationId: "owner-b-conversation",
+          threadId: "thread-owner-b",
+          status: "Running",
+          activeTurnId: "project-b-active-turn",
+        }
+      : agent,
+  );
+  setup.internals.state.projects.push(projectB);
+
+  const persistedProjectB = structuredClone(
+    setup.internals.persistedState.projects[0]!,
+  );
+  persistedProjectB.id = "project-b";
+  persistedProjectB.name = projectB.name;
+  persistedProjectB.repoRoot = projectB.repoPath;
+  persistedProjectB.gitCommonDir = projectB.repoPath + "/.git";
+  persistedProjectB.owners[0]!.worktreePath = "/work/owner-b";
+  persistedProjectB.owners[0]!.threadId = "thread-owner-b";
+
+  const queueForProject = (
+    projectId: string,
+    clientUserMessageId: string,
+    conversationId: string,
+    threadId: string,
+  ): PersistedQueuedMessageV1 => ({
+    version: 1,
+    clientUserMessageId,
+    targetKind: "agent",
+    targetId: ownerA.id,
+    projectId,
+    conversationId,
+    threadId,
+    body: clientUserMessageId,
+    dispatchMode: "queue",
+    createdAt: "2026-12-19T00:00:00.000Z",
+  });
+  const firstProjectQueue = queueForProject(
+    "project-a",
+    "queue-project-a",
+    ownerA.conversationId,
+    ownerA.threadId!,
+  );
+  const secondProjectQueue = queueForProject(
+    "project-b",
+    "queue-project-b",
+    "owner-b-conversation",
+    "thread-owner-b",
+  );
+  const acceptedProjectBMessage: PersistedUserMessageOutcomeV1 = {
+    version: 1,
+    clientUserMessageId: "accepted-project-b",
+    targetKind: "agent",
+    targetId: ownerA.id,
+    projectId: "project-b",
+    body: "Resend only in project B",
+    dispatchMode: "queue",
+    outcome: "accepted",
+    createdAt: "2026-12-19T00:00:00.000Z",
+  };
+  await setup.internals.persistStateUpdate((state) => ({
+    ...state,
+    projects: [...state.projects, persistedProjectB],
+    queuedMessages: [firstProjectQueue, secondProjectQueue],
+    userMessageOutcomes: [acceptedProjectBMessage],
+  }));
+
+  await expect(
+    setup.coordinator.retryQueuedMessage(
+      "agent",
+      ownerA.id,
+      "queue-project-b",
+      "project-b",
+    ),
+  ).resolves.toMatchObject({
+    clientUserMessageId: "queue-project-b",
+    outcome: "queued",
+  });
+  expect(setup.durableState.queuedMessages).toEqual([
+    firstProjectQueue,
+    secondProjectQueue,
+  ]);
+
+  await expect(
+    setup.coordinator.removeQueuedMessage(
+      "agent",
+      ownerA.id,
+      "queue-project-b",
+      "project-b",
+    ),
+  ).resolves.toMatchObject({ removed: true });
+  expect(setup.durableState.queuedMessages).toEqual([firstProjectQueue]);
+
+  const resent = await setup.coordinator.resendAcceptedMessage(
+    "agent",
+    ownerA.id,
+    acceptedProjectBMessage.clientUserMessageId,
+    "project-b",
+  );
+  expect(resent.outcome).toBe("queued");
+  expect(setup.durableState.queuedMessages).toEqual([
+    firstProjectQueue,
+    expect.objectContaining({
+      targetKind: "agent",
+      targetId: ownerA.id,
+      projectId: "project-b",
+      body: acceptedProjectBMessage.body,
+    }),
+  ]);
 });
 
 test("direct user steer keeps its original ID and body while rendering user prefix", async () => {

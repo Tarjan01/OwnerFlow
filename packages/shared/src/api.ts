@@ -5,6 +5,7 @@ import type {
   BrowserState,
   Conversation,
   ConversationTokenUsageSample,
+  GitCheckoutOperation,
   GitCheckoutStatus,
   McpElicitationSchema,
   McpServerElicitationRequestResponse,
@@ -140,6 +141,7 @@ export interface DiagnosticsRecord {
     | "read"
     | "create"
     | "update"
+    | "replace_line"
     | "delete"
     | "commit"
     | "sync_owner_to_source";
@@ -191,6 +193,47 @@ export interface ApiErrorResponse {
   requestOutcome?: "rejected" | "uncertain";
 }
 
+export const OWNER_TODO_STATUSES = [
+  "pending",
+  "in_progress",
+  "completed",
+] as const;
+
+export type OwnerTodoStatus = (typeof OWNER_TODO_STATUSES)[number];
+
+export const OWNER_TODO_OPERATIONS = [
+  "todo_create",
+  "todo_list",
+  "todo_read",
+  "todo_update",
+  "todo_delete",
+] as const;
+
+export type OwnerTodoOperation = (typeof OWNER_TODO_OPERATIONS)[number];
+
+export interface OwnerTodoItem {
+  id: number;
+  title: string;
+  status: OwnerTodoStatus;
+  workers: string[];
+  docs: string[];
+}
+
+export interface OwnerTodoOperationResult {
+  status: "succeeded" | "failed";
+  operation: OwnerTodoOperation;
+  id?: number;
+  item?: OwnerTodoItem;
+  items?: OwnerTodoItem[];
+  queuedMessageCount?: number;
+  message?: string;
+}
+
+export interface UpdateOwnerTodoRequest {
+  title?: string;
+  status?: OwnerTodoStatus;
+}
+
 export interface RepositoryInspectionRequest {
   repoPath: string;
 }
@@ -207,6 +250,7 @@ export interface RepositoryInspectionResponse {
   isBare: boolean;
   alreadyTrusted: boolean;
   trustKeyPath: string;
+  operation?: GitCheckoutOperation;
   alreadyImported?: boolean;
   existingProjectId?: string;
   existingProjectName?: string;
@@ -321,6 +365,19 @@ export interface MergeOwnerToDefaultBranchResponse {
   targetHead: string;
   ownerHead: string;
   merged: boolean;
+}
+
+export interface SyncSourceToOwnerRequest {}
+
+export interface SyncSourceToOwnerResponse {
+  sourceBranch: string;
+  sourceHead: string;
+  ownerBranch: string;
+  ownerHeadBefore: string;
+  ownerHead: string;
+  outcome: "up-to-date" | "fast-forward" | "merge-commit" | "conflict";
+  merged: boolean;
+  conflicts: string[];
 }
 
 export const PROJECT_RESOURCE_CONFIRMATION_THRESHOLD_BYTES = 1_000_000;
@@ -578,6 +635,18 @@ export interface RevertOwnerConversationResponse {
 }
 
 export type SteerQueuedMessagesResponse = SendMessageResponse[];
+
+export type SteerQueuedMessagesTarget =
+  | { kind: "owner" | "worker"; id: string; projectId: string }
+  | { kind: "temporary-session"; id: string };
+
+export type SteerQueuedMessageAuthor =
+  { kind: "user" } | { kind: "worker"; workerId: string } | { kind: "owner" };
+
+export interface SteerQueuedMessagesRequest {
+  projectId?: string;
+  author?: SteerQueuedMessageAuthor;
+}
 
 export interface RetryQueuedMessageResponse {
   accepted: boolean;

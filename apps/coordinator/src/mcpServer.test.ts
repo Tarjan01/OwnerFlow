@@ -95,6 +95,9 @@ test("registers Owner To-do tools and returns compact mutation results", async (
         { tools?: Array<Record<string, unknown>> } | undefined
     )?.tools ?? [];
   expect(tools.map((tool) => tool.name)).toEqual(
+    expect.arrayContaining(["todo", "message_queue"]),
+  );
+  expect(tools.map((tool) => tool.name)).not.toEqual(
     expect.arrayContaining([
       "todo_create",
       "todo_list",
@@ -103,17 +106,37 @@ test("registers Owner To-do tools and returns compact mutation results", async (
       "todo_delete",
     ]),
   );
-  const createTool = tools.find((tool) => tool.name === "todo_create");
-  expect(createTool?.inputSchema).toMatchObject({
+  const queueTool = tools.find((tool) => tool.name === "message_queue");
+  expect(queueTool?.inputSchema).toMatchObject({
     properties: {
+      mode: { type: "string", enum: ["summary", "read"] },
+      sender: { type: "string" },
+    },
+    required: ["mode"],
+  });
+  expect(queueTool?.annotations).toMatchObject({ readOnlyHint: true });
+  const todoTool = tools.find((tool) => tool.name === "todo");
+  expect(todoTool?.inputSchema).toMatchObject({
+    properties: {
+      mode: {
+        type: "string",
+        enum: ["create", "list", "read", "update", "delete"],
+      },
       title: { type: "string" },
       workers: { type: "array", items: { type: "string" } },
       docs: { type: "array", items: { type: "string" } },
+      includeCompleted: { type: "boolean", default: false },
+      id: { type: "number", minimum: 1, multipleOf: 1 },
+      status: {
+        type: "string",
+        enum: ["pending", "in_progress", "completed"],
+      },
     },
-    required: ["title"],
+    required: ["mode"],
   });
-  expect(createTool?.annotations).toMatchObject({
+  expect(todoTool?.annotations).toMatchObject({
     readOnlyHint: false,
+    destructiveHint: true,
     idempotentHint: false,
   });
 
@@ -123,8 +146,9 @@ test("registers Owner To-do tools and returns compact mutation results", async (
       id: 2,
       method: "tools/call",
       params: {
-        name: "todo_create",
+        name: "todo",
         arguments: {
+          mode: "create",
           title: "Review",
           workers: ["Review Worker"],
           docs: ["owner://review.md"],
@@ -135,8 +159,9 @@ test("registers Owner To-do tools and returns compact mutation results", async (
 
   expect(requests).toEqual([
     {
-      operation: "todo_create",
+      operation: "todo",
       stage: "execute",
+      mode: "create",
       title: "Review",
       workers: ["Review Worker"],
       docs: ["owner://review.md"],
@@ -161,19 +186,91 @@ test("registers Owner To-do tools and returns compact mutation results", async (
   });
 });
 
-test("publishes and forwards bounded memory_read ranges", async () => {
+test("validates Owner To-do mode fields and keeps delete non-eliciting", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "owner-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return response({
+        status: "succeeded",
+        operation: "todo_delete",
+        id: 3,
+      });
+    },
+  });
+  const call = (id: number, arguments_: Record<string, unknown>) =>
+    session.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name: "todo", arguments: arguments_ },
+      }),
+    );
+
+  await call(1, {});
+  expect(writes.at(-1)).toMatchObject({
+    id: 1,
+    error: { message: "todo requires a string mode argument" },
+  });
+  await call(2, { mode: "create" });
+  expect(writes.at(-1)).toMatchObject({
+    id: 2,
+    error: { message: "todo create requires title" },
+  });
+  await call(3, { mode: "read" });
+  expect(writes.at(-1)).toMatchObject({
+    id: 3,
+    error: { message: "todo read requires id" },
+  });
+  await call(4, { mode: "create", id: 3 });
+  expect(writes.at(-1)).toMatchObject({
+    id: 4,
+    error: { message: "todo create does not accept id" },
+  });
+  await call(5, { mode: "delete", id: 3 });
+
+  expect(requests).toEqual([
+    {
+      operation: "todo",
+      stage: "execute",
+      mode: "delete",
+      id: 3,
+    },
+  ]);
+  expect(writes.at(-1)).toMatchObject({
+    id: 5,
+    result: {
+      structuredContent: {
+        status: "succeeded",
+        operation: "todo_delete",
+        id: 3,
+      },
+    },
+  });
+  expect(
+    writes.some((message) => message.method === "elicitation/create"),
+  ).toBe(false);
+});
+
+test("publishes the unified document schema and forwards bounded reads", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const writes: Array<Record<string, unknown>> = [];
   const readResult = {
     status: "succeeded",
-    operation: "read",
+    operation: "document",
+    mode: "read",
     path: "FlowMemory/note.md",
-    message: "Project Memory document read",
-    markdown: "line 101\n",
-    startLine: 101,
+    content: "line 2\n",
+    startLine: 2,
     lineCount: 1,
-    totalLines: 101,
+    totalLines: 205,
     totalBytes: 900,
+    nextStartLine: 3,
     truncated: true,
   };
   const session = new McpServerSession({
@@ -198,18 +295,23 @@ test("publishes and forwards bounded memory_read ranges", async () => {
         }>;
       }
     ).tools ?? [];
-  const readTool = tools.find((tool) => tool.name === "memory_read");
-  expect(readTool?.inputSchema.properties).toMatchObject({
-    startLine: { type: "number", default: 1, minimum: 1, multipleOf: 1 },
+  const documentTool = tools.find((tool) => tool.name === "document");
+  expect(documentTool?.inputSchema.properties).toMatchObject({
+    mode: {
+      type: "string",
+      enum: ["read", "modify", "delete", "search", "grep", "sed", "pipeline"],
+    },
+    startLine: { type: "number", minimum: 1, multipleOf: 1 },
     lineCount: {
       type: "number",
-      default: 100,
       minimum: 1,
-      maximum: 100,
       multipleOf: 1,
     },
-    full: { type: "boolean", default: false },
+    full: { type: "boolean" },
+    stages: { type: "array", minItems: 2 },
   });
+  expect(tools.map((tool) => tool.name)).toContain("document_create");
+  expect(tools.map((tool) => tool.name)).not.toContain("memory_read");
 
   await session.handleLine(
     JSON.stringify({
@@ -217,26 +319,28 @@ test("publishes and forwards bounded memory_read ranges", async () => {
       id: 2,
       method: "tools/call",
       params: {
-        name: "memory_read",
+        name: "document",
         arguments: {
+          mode: "read",
           path: "FlowMemory/note.md",
-          startLine: 101,
+          startLine: 2,
           lineCount: 1,
         },
       },
     }),
   );
   expect(requests[0]).toEqual({
-    operation: "read",
+    operation: "document",
     stage: "execute",
+    mode: "read",
     path: "FlowMemory/note.md",
-    startLine: 101,
+    startLine: 2,
     lineCount: 1,
   });
   expect(writes.at(-1)).toMatchObject({
     id: 2,
     result: {
-      content: [{ type: "text", text: "line 101\n" }],
+      content: [{ type: "text", text: "line 2\n" }],
       structuredContent: readResult,
     },
   });
@@ -247,14 +351,15 @@ test("publishes and forwards bounded memory_read ranges", async () => {
       id: 3,
       method: "tools/call",
       params: {
-        name: "memory_read",
-        arguments: { path: "FlowMemory/note.md", full: true },
+        name: "document",
+        arguments: { mode: "read", path: "FlowMemory/note.md", full: true },
       },
     }),
   );
   expect(requests[1]).toEqual({
-    operation: "read",
+    operation: "document",
     stage: "execute",
+    mode: "read",
     path: "FlowMemory/note.md",
     full: true,
   });
@@ -265,16 +370,179 @@ test("publishes and forwards bounded memory_read ranges", async () => {
       id: 4,
       method: "tools/call",
       params: {
-        name: "memory_read",
-        arguments: { path: "FlowMemory/note.md", lineCount: 101 },
+        name: "document",
+        arguments: {
+          mode: "read",
+          path: "FlowMemory/note.md",
+          startLine: 1,
+          lineCount: 101,
+        },
       },
     }),
   );
   expect(writes.at(-1)).toMatchObject({
     id: 4,
-    error: { message: "memory_read argument lineCount must be at most 100" },
+    error: { message: "document read lineCount must be at most 100" },
   });
   expect(requests).toHaveLength(2);
+});
+
+test("forwards document mutation, search, native tools, pipeline, and create", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "owner-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push(request);
+      return response({
+        status: "succeeded",
+        operation: request.operation,
+        mode: request.mode,
+        path: request.path,
+        output:
+          request.mode === "grep" ||
+          request.mode === "sed" ||
+          request.mode === "pipeline"
+            ? "raw output\n"
+            : undefined,
+        matches:
+          request.mode === "search"
+            ? [
+                {
+                  path: "owner://notes.md",
+                  lineNumber: 2,
+                  snippet: "owner line",
+                },
+              ]
+            : undefined,
+      });
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  );
+  const tools =
+    (writes[0]?.result as { tools?: Array<Record<string, unknown>> }).tools ??
+    [];
+  const names = tools.map((tool) => tool.name);
+  expect(names).toEqual(
+    expect.arrayContaining([
+      "document",
+      "document_create",
+      "memory_list",
+      "memory_commit",
+    ]),
+  );
+  const docCreate = tools.find((tool) => tool.name === "document_create");
+  expect(
+    (docCreate?.inputSchema as { required?: string[] } | undefined)?.required,
+  ).toEqual(["path", "content"]);
+  expect(allowedMcpToolNamesForKind("worker")).toContain("document");
+  expect(allowedMcpToolNamesForKind("worker")).not.toContain("document_create");
+
+  const call = async (
+    id: number,
+    name: string,
+    args: Record<string, unknown>,
+  ) => {
+    await session.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      }),
+    );
+  };
+  await call(2, "document", {
+    mode: "modify",
+    path: "owner://notes.md",
+    startLine: 2,
+    confirmPrefix: "start",
+    endLine: 3,
+    endSuffix: "finish",
+    content: "replacement",
+  });
+  expect(requests[0]).toEqual({
+    operation: "document",
+    stage: "execute",
+    mode: "modify",
+    path: "owner://notes.md",
+    startLine: 2,
+    confirmPrefix: "start",
+    endLine: 3,
+    endSuffix: "finish",
+    content: "replacement",
+  });
+  expect(writes.at(-1)).toMatchObject({
+    id: 2,
+    result: {
+      structuredContent: { operation: "document", mode: "modify" },
+    },
+  });
+
+  await call(3, "document", { mode: "search", keyword: "literal" });
+  await call(4, "document", {
+    mode: "grep",
+    path: "FlowMemory/a.md",
+    pattern: "needle",
+  });
+  await call(5, "document", {
+    mode: "sed",
+    path: "owner://notes.md",
+    script: "s/a/b/",
+  });
+  await call(6, "document", {
+    mode: "pipeline",
+    path: "FlowMemory/a.md",
+    stages: [
+      { tool: "sed", script: "s/a/b/" },
+      { tool: "grep", pattern: "b" },
+    ],
+  });
+  await call(7, "document_create", { path: "owner://new.md", content: "new" });
+  expect(requests.slice(1)).toEqual([
+    {
+      operation: "document",
+      stage: "execute",
+      mode: "search",
+      keyword: "literal",
+    },
+    {
+      operation: "document",
+      stage: "execute",
+      mode: "grep",
+      path: "FlowMemory/a.md",
+      pattern: "needle",
+    },
+    {
+      operation: "document",
+      stage: "execute",
+      mode: "sed",
+      path: "owner://notes.md",
+      script: "s/a/b/",
+    },
+    {
+      operation: "document",
+      stage: "execute",
+      mode: "pipeline",
+      path: "FlowMemory/a.md",
+      stages: [
+        { tool: "sed", script: "s/a/b/" },
+        { tool: "grep", pattern: "b" },
+      ],
+    },
+    {
+      operation: "document_create",
+      stage: "execute",
+      path: "owner://new.md",
+      content: "new",
+    },
+  ]);
 });
 
 test("scopes create and close operation IDs per MCP session without exposing them in tool input or output", async () => {
@@ -353,16 +621,18 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
     fetchImpl: async (_input, init) => {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       expect(body).toMatchObject({
-        operation: "read",
+        operation: "document",
+        mode: "read",
         stage: "execute",
         path: "AGENTS.md",
       });
       return response({
         status: "succeeded",
-        operation: "read",
+        operation: "document",
+        mode: "read",
         path: "AGENTS.md",
         message: "Project Memory document read",
-        markdown: "# Guidance\n",
+        content: "# Guidance\n",
       });
     },
   });
@@ -389,12 +659,11 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
       []) as Array<unknown>,
   ).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ name: "memory_read" }),
-      expect.objectContaining({ name: "memory_delete" }),
+      expect.objectContaining({ name: "document" }),
+      expect.objectContaining({ name: "document_create" }),
       expect.objectContaining({ name: "create_worker" }),
       expect.objectContaining({ name: "worker_list" }),
       expect.objectContaining({ name: "worker_preset_list" }),
-      expect.objectContaining({ name: "worker_preset_read" }),
     ]),
   );
   const tools =
@@ -498,7 +767,10 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
       jsonrpc: "2.0",
       id: 3,
       method: "tools/call",
-      params: { name: "memory_read", arguments: { path: "AGENTS.md" } },
+      params: {
+        name: "document",
+        arguments: { mode: "read", path: "AGENTS.md" },
+      },
     }),
   );
   expect(writes[2]).toMatchObject({
@@ -506,7 +778,12 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
     result: {
       isError: false,
       content: [{ type: "text", text: "# Guidance\n" }],
-      structuredContent: { status: "succeeded", markdown: "# Guidance\n" },
+      structuredContent: {
+        status: "succeeded",
+        operation: "document",
+        mode: "read",
+        content: "# Guidance\n",
+      },
     },
   });
   await session.handleLine(
@@ -515,14 +792,18 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
       id: 4,
       method: "tools/call",
       params: {
-        name: "memory_read",
-        arguments: { path: "AGENTS.md", ownerId: "model-supplied" },
+        name: "document",
+        arguments: {
+          mode: "read",
+          path: "AGENTS.md",
+          ownerId: "model-supplied",
+        },
       },
     }),
   );
   expect(writes[3]).toMatchObject({
     id: 4,
-    error: { message: "Unknown memory_read argument: ownerId" },
+    error: { message: "Unknown document argument: ownerId" },
   });
   await session.handleLine(
     JSON.stringify({
@@ -643,8 +924,8 @@ test("forwards Worker tool arguments and the MCP request id", async () => {
       id: 16,
       method: "tools/call",
       params: {
-        name: "worker_preset_read",
-        arguments: { preset: "Research Worker" },
+        name: "worker_preset_list",
+        arguments: {},
       },
     }),
   );
@@ -705,11 +986,7 @@ test("forwards Worker tool arguments and the MCP request id", async () => {
       stage: "execute",
       name: "Alice",
     },
-    {
-      operation: "worker_preset_read",
-      stage: "execute",
-      preset: "Research Worker",
-    },
+    { operation: "worker_preset_list", stage: "execute" },
     {
       operation: "artifact_list",
       stage: "execute",
@@ -771,7 +1048,7 @@ test("filters Owner-only tools from a Worker MCP session", async () => {
     token: "worker-token",
     allowedToolNames: [
       "memory_list",
-      "memory_read",
+      "document",
       "worker_notify_owner",
       "artifact_submit",
     ],
@@ -793,30 +1070,26 @@ test("filters Owner-only tools from a Worker MCP session", async () => {
       ?.tools ?? []
   ).map((tool) => tool.name);
   expect(ownerTools).not.toContain("sync_owner_to_source");
+  expect(ownerTools).toContain("todo");
+  expect(ownerTools).not.toContain("worker_preset_read");
   expect(ownerTools).toEqual(
     expect.arrayContaining([
       "memory_list",
-      "memory_read",
-      "memory_create",
-      "memory_update",
-      "memory_delete",
+      "document",
+      "document_create",
       "memory_commit",
-      "todo_create",
-      "todo_list",
-      "todo_read",
-      "todo_update",
-      "todo_delete",
+      "todo",
+      "message_queue",
     ]),
   );
-  expect(workerTools).not.toContain("todo_create");
-  expect(workerTools).not.toContain("todo_list");
+  expect(workerTools).not.toContain("todo");
   expect(ownerTools).not.toContain("worker_notify_owner");
   expect(workerTools).not.toContain("sync_owner_to_source");
   expect(workerTools).not.toContain("memory_commit");
   expect(workerTools).toContain("worker_notify_owner");
   expect(workerTools).toEqual([
     "memory_list",
-    "memory_read",
+    "document",
     "worker_notify_owner",
     "artifact_submit",
   ]);
@@ -905,7 +1178,7 @@ test("Worker MCP subprocess tools/list uses the configured Worker kind", () => {
 
   expect(names).toEqual([
     "memory_list",
-    "memory_read",
+    "document",
     "worker_notify_owner",
     "artifact_submit",
   ]);
@@ -969,14 +1242,16 @@ test("keeps delete pending until parent elicitation accepts, and reports rejecti
       if (body.stage === "prepare") {
         return response({
           status: "awaiting_approval",
-          operation: "delete",
+          operation: "document",
+          mode: "delete",
           path: "FlowMemory/note.md",
           message: "Approve deleting FlowMemory/note.md",
         });
       }
       return response({
         status: "succeeded",
-        operation: "delete",
+        operation: "document",
+        mode: "delete",
         path: "FlowMemory/note.md",
         message: "Project Memory delete succeeded and the tree was refreshed",
       });
@@ -989,8 +1264,12 @@ test("keeps delete pending until parent elicitation accepts, and reports rejecti
       id: 4,
       method: "tools/call",
       params: {
-        name: "memory_delete",
-        arguments: { path: "FlowMemory/note.md", expectedMarkdown: "body\n" },
+        name: "document",
+        arguments: {
+          mode: "delete",
+          path: "FlowMemory/note.md",
+          confirmPrefix: "body with more than ten",
+        },
       },
     }),
   );
@@ -1021,7 +1300,8 @@ test("keeps delete pending until parent elicitation accepts, and reports rejecti
     fetchImpl: async () =>
       response({
         status: "rejected",
-        operation: "delete",
+        operation: "document",
+        mode: "delete",
         path: "FlowMemory/note.md",
         message: "Project Memory delete was declined or cancelled",
       }),
@@ -1032,8 +1312,12 @@ test("keeps delete pending until parent elicitation accepts, and reports rejecti
       id: 5,
       method: "tools/call",
       params: {
-        name: "memory_delete",
-        arguments: { path: "FlowMemory/note.md", expectedMarkdown: "body\n" },
+        name: "document",
+        arguments: {
+          mode: "delete",
+          path: "FlowMemory/note.md",
+          confirmPrefix: "body with more than ten",
+        },
       },
     }),
   );
@@ -1064,7 +1348,8 @@ test("keeps delete pending until parent elicitation accepts, and reports rejecti
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       return response({
         status: body.stage === "prepare" ? "awaiting_approval" : "rejected",
-        operation: "delete",
+        operation: "document",
+        mode: "delete",
         path: "FlowMemory/note.md",
         message:
           body.stage === "prepare"
@@ -1079,8 +1364,12 @@ test("keeps delete pending until parent elicitation accepts, and reports rejecti
       id: 6,
       method: "tools/call",
       params: {
-        name: "memory_delete",
-        arguments: { path: "FlowMemory/note.md", expectedMarkdown: "body\n" },
+        name: "document",
+        arguments: {
+          mode: "delete",
+          path: "FlowMemory/note.md",
+          confirmPrefix: "body with more than ten",
+        },
       },
     }),
   );
@@ -1099,5 +1388,72 @@ test("keeps delete pending until parent elicitation accepts, and reports rejecti
   expect(cancelledWrites.at(-1)).toMatchObject({
     id: 6,
     result: { isError: true, structuredContent: { status: "rejected" } },
+  });
+});
+
+test("elicits confirmation for Owner document file deletion after prefix validation", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "owner-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      const request = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      requests.push(request);
+      return response(
+        request.stage === "prepare"
+          ? {
+              status: "awaiting_approval",
+              operation: "document",
+              mode: "delete",
+              path: "owner://private.md",
+              message: "Approve deleting owner://private.md",
+            }
+          : {
+              status: "succeeded",
+              operation: "document",
+              mode: "delete",
+              path: "owner://private.md",
+            },
+      );
+    },
+  });
+  const pending = session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "document",
+        arguments: {
+          mode: "delete",
+          path: "owner://private.md",
+          confirmPrefix: "first ten chars",
+        },
+      },
+    }),
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(requests).toHaveLength(1);
+  expect(requests[0]).toMatchObject({ stage: "prepare", mode: "delete" });
+  expect(writes[0]).toMatchObject({
+    method: "elicitation/create",
+    params: { message: "Approve deleting owner://private.md" },
+  });
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: writes[0]?.id,
+      result: { action: "accept", content: { confirm: true } },
+    }),
+  );
+  await pending;
+  expect(requests[1]).toMatchObject({ stage: "execute", mode: "delete" });
+  expect(writes.at(-1)).toMatchObject({
+    id: 1,
+    result: { isError: false, structuredContent: { status: "succeeded" } },
   });
 });

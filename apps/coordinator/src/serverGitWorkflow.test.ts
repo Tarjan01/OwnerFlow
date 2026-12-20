@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import type {
   Agent,
   BrowserState,
+  Conversation,
   PersistedProjectV1,
   PersistedStateV1,
   Project,
@@ -17,6 +18,25 @@ import { createCoordinatorServer } from "./server";
 class GitWorkflowTransport implements AppServerTransport {
   readonly deletedThreads: string[] = [];
   readonly startedThreads: Array<{ cwd: string; threadId: string }> = [];
+  readonly startedTurns: string[] = [];
+  nextTurnStatus: "inProgress" | "completed" = "inProgress";
+  private nextTurnStartGate?: {
+    entered: () => void;
+    release: Promise<void>;
+  };
+
+  pauseNextTurnStart(): { entered: Promise<void>; release: () => void } {
+    let entered!: () => void;
+    let release!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    const releasePromise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.nextTurnStartGate = { entered, release: releasePromise };
+    return { entered: enteredPromise, release };
+  }
 
   async initialize(): Promise<unknown> {
     return {};
@@ -59,6 +79,19 @@ class GitWorkflowTransport implements AppServerTransport {
     if (method === "thread/delete") {
       this.deletedThreads.push((params as { threadId: string }).threadId);
       return {} as T;
+    }
+    if (method === "turn/start") {
+      const turnId = "turn-http-source-" + this.startedTurns.length;
+      this.startedTurns.push(turnId);
+      const gate = this.nextTurnStartGate;
+      this.nextTurnStartGate = undefined;
+      if (gate) {
+        gate.entered();
+        await gate.release;
+      }
+      return {
+        turn: { id: turnId, status: this.nextTurnStatus, items: [] },
+      } as T;
     }
     throw new Error("Unexpected app-server request: " + method);
   }
@@ -413,6 +446,355 @@ test("project Git routes list local branches, persist selection, preview, and me
     body: { accepted: true, worktreeRemoved: true },
   });
 }, 10_000);
+
+test("source sync route retains conflicts, refreshes status, and merges back after resolution", async () => {
+  tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-source-sync-http-"));
+  repoRoot = join(tempRoot, "repo");
+  ownerWorktreePath = join(tempRoot, "owner");
+  await mkdir(repoRoot);
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "OwnerFlow Test"]);
+  git(["config", "user.email", "ownerflow-test@example.invalid"]);
+  await writeFile(join(repoRoot, "shared.txt"), "base\n");
+  git(["add", "shared.txt"]);
+  git(["commit", "-m", "base"]);
+  git(["worktree", "add", "-b", "owner/test", ownerWorktreePath, "HEAD"]);
+  const gitCommonDir = join(repoRoot, git(["rev-parse", "--git-common-dir"]));
+
+  const transport = new GitWorkflowTransport();
+  server = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => transport,
+    persistedStateReader: async () => ({ version: 1, projects: [] }),
+    persistedStateWriter: async () => undefined,
+  });
+  await server.runtime.start();
+
+  const owner: Agent = {
+    id: "owner-sync-http",
+    kind: "owner",
+    name: "Sync Owner",
+    prompt: "prompt",
+    status: "Idle",
+    origin: "live",
+    conversationId: "owner-sync-conversation",
+    threadId: "thread-sync",
+    branch: "owner/test",
+    worktreePath: ownerWorktreePath,
+  };
+  const project: Project = {
+    id: "project-sync-http",
+    name: "Source Sync",
+    repoPath: repoRoot,
+    origin: "live",
+    badge: "Live",
+    selection: { kind: "empty" },
+    memory: [],
+    expandedFolderIds: [],
+    conversations: [
+      {
+        id: owner.conversationId,
+        kind: "owner",
+        title: owner.name,
+        origin: "live",
+        messages: [],
+      } satisfies Conversation,
+    ],
+    agents: [owner],
+    ownerRequests: [],
+    gitCommonDir,
+    defaultBranch: "main",
+  };
+  const persistedProject: PersistedProjectV1 = {
+    id: project.id,
+    name: project.name,
+    repoRoot,
+    gitCommonDir,
+    importedAt: "2026-12-20T00:00:00.000Z",
+    trust: "trusted",
+    owners: [
+      {
+        id: owner.id,
+        clientCreateOwnerId: "create-owner-sync-http",
+        name: owner.name,
+        prompt: owner.prompt,
+        branch: owner.branch!,
+        worktreePath: owner.worktreePath!,
+        threadId: owner.threadId!,
+      },
+    ],
+    defaultBranch: "main",
+  };
+  installProject(server.runtime, project, persistedProject);
+
+  await writeFile(join(repoRoot, "shared.txt"), "source 1\n");
+  git(["add", "shared.txt"]);
+  git(["commit", "-m", "source 1"]);
+  const firstSourceHead = git(["rev-parse", "HEAD"]);
+  const fastForward = await requestJson(
+    server.url +
+      "/api/projects/" +
+      project.id +
+      "/git/owners/" +
+      owner.id +
+      "/sync",
+    "POST",
+    {},
+  );
+  expect(fastForward).toMatchObject({
+    status: 200,
+    body: { outcome: "fast-forward", sourceHead: firstSourceHead },
+  });
+
+  await writeFile(join(repoRoot, "shared.txt"), "source 2\n");
+  git(["add", "shared.txt"]);
+  git(["commit", "-m", "source 2"]);
+  const secondSourceHead = git(["rev-parse", "HEAD"]);
+  await writeFile(join(ownerWorktreePath, "shared.txt"), "owner 2\n");
+  git(["add", "shared.txt"], ownerWorktreePath);
+  git(["commit", "-m", "owner 2"], ownerWorktreePath);
+
+  const conflict = await requestJson(
+    server.url +
+      "/api/projects/" +
+      project.id +
+      "/git/owners/" +
+      owner.id +
+      "/sync",
+    "POST",
+    {},
+  );
+  expect(conflict).toMatchObject({
+    status: 200,
+    body: {
+      outcome: "conflict",
+      sourceHead: secondSourceHead,
+      conflicts: ["shared.txt"],
+    },
+  });
+  expect(
+    server.runtime.snapshot().projects[0]?.agents[0]?.worktreeStatus,
+  ).toMatchObject({
+    operation: { kind: "merge", conflictPaths: ["shared.txt"] },
+  });
+
+  await writeFile(join(ownerWorktreePath, "shared.txt"), "resolved\n");
+  git(["add", "shared.txt"], ownerWorktreePath);
+  git(["commit", "-m", "resolve source sync"], ownerWorktreePath);
+  const preview = await requestJson(
+    server.url +
+      "/api/projects/" +
+      project.id +
+      "/git/owners/" +
+      owner.id +
+      "/diff",
+    "GET",
+  );
+  expect(preview).toMatchObject({
+    status: 200,
+    body: { mergeReady: true, targetHead: secondSourceHead },
+  });
+  const merged = await requestJson(
+    server.url +
+      "/api/projects/" +
+      project.id +
+      "/git/owners/" +
+      owner.id +
+      "/merge",
+    "POST",
+    {
+      reviewId: preview.body.reviewId,
+      targetBranch: preview.body.targetBranch,
+      reviewedTargetHead: preview.body.targetHead,
+      reviewedOwnerHead: preview.body.ownerHead,
+    },
+  );
+  expect(merged).toMatchObject({ status: 200, body: { merged: true } });
+  expect(git(["rev-parse", "HEAD"])).toBe(preview.body.ownerHead);
+
+  const runtime = server.runtime as unknown as {
+    ownerTurnOrdering: {
+      acquire(ownerId: string): Promise<() => void>;
+    };
+  };
+  const originalAcquire = runtime.ownerTurnOrdering.acquire.bind(
+    runtime.ownerTurnOrdering,
+  );
+  let nextSyncGate: { promise: Promise<void>; started: () => void } | undefined;
+  let sendAttemptedSignal: (() => void) | undefined;
+  runtime.ownerTurnOrdering.acquire = async (ownerId) => {
+    if (nextSyncGate) {
+      const gate = nextSyncGate;
+      nextSyncGate = undefined;
+      const release = await originalAcquire(ownerId);
+      gate.started();
+      await gate.promise;
+      return release;
+    }
+    sendAttemptedSignal?.();
+    return originalAcquire(ownerId);
+  };
+  const holdNextSync = () => {
+    let release!: () => void;
+    let started!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const syncStarted = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    nextSyncGate = { promise, started };
+    return { syncStarted, release };
+  };
+  const runtimeState = server.runtime as unknown as { state: BrowserState };
+  const setOwnerIdle = () => {
+    runtimeState.state = {
+      ...runtimeState.state,
+      projects: runtimeState.state.projects.map((entry) =>
+        entry.id === project.id
+          ? {
+              ...entry,
+              agents: entry.agents.map((agent) =>
+                agent.id === owner.id
+                  ? {
+                      ...agent,
+                      status: "Idle" as const,
+                      activeTurnId: undefined,
+                    }
+                  : agent,
+              ),
+            }
+          : entry,
+      ),
+    };
+  };
+
+  const directSyncGate = holdNextSync();
+  const syncPromise = server.runtime.syncSourceToOwner(project.id, owner.id);
+  await directSyncGate.syncStarted;
+  let sendSettled = false;
+  const directSendAttempted = new Promise<void>((resolve) => {
+    sendAttemptedSignal = resolve;
+  });
+  const sendPromise = server.runtime
+    .sendMessage(
+      owner.id,
+      {
+        clientUserMessageId: "send-during-source-sync",
+        body: "send after source sync",
+        dispatchMode: "queue",
+      },
+      { dispatchQueued: true },
+    )
+    .finally(() => {
+      sendSettled = true;
+    });
+  await directSendAttempted;
+  expect(sendSettled).toBe(false);
+  expect(transport.startedTurns).toHaveLength(0);
+  sendAttemptedSignal = undefined;
+  directSyncGate.release();
+  await syncPromise;
+  await sendPromise;
+  expect(transport.startedTurns).toHaveLength(1);
+
+  setOwnerIdle();
+  await writeFile(join(repoRoot, "source-again.txt"), "source again\n");
+  git(["add", "source-again.txt"]);
+  git(["commit", "-m", "source again"]);
+  const queuedSyncGate = holdNextSync();
+  const queuedSyncPromise = server.runtime.syncSourceToOwner(
+    project.id,
+    owner.id,
+  );
+  await queuedSyncGate.syncStarted;
+  let batchSettled = false;
+  const batchAttempted = new Promise<void>((resolve) => {
+    sendAttemptedSignal = resolve;
+  });
+  transport.nextTurnStatus = "completed";
+  const batchPromise = server.runtime
+    .sendMessage(owner.id, {
+      clientUserMessageId: "queued-batch-during-sync",
+      body: "queued batch after sync",
+      dispatchMode: "queue",
+    })
+    .finally(() => {
+      batchSettled = true;
+    });
+  await batchAttempted;
+  expect(batchSettled).toBe(false);
+  expect(transport.startedTurns).toHaveLength(1);
+  sendAttemptedSignal = undefined;
+  queuedSyncGate.release();
+  await queuedSyncPromise;
+  await batchPromise;
+  expect(transport.startedTurns).toHaveLength(2);
+
+  setOwnerIdle();
+  await writeFile(join(repoRoot, "source-turn-race.txt"), "source turn race\n");
+  git(["add", "source-turn-race.txt"]);
+  git(["commit", "-m", "source turn race"]);
+  const queuedOwnerHeadBeforeStart = git(
+    ["rev-parse", "HEAD"],
+    ownerWorktreePath,
+  );
+  const turnStartGate = transport.pauseNextTurnStart();
+  const normalQueuedSend = requestJson(
+    server.url + "/api/owners/" + owner.id + "/messages",
+    "POST",
+    {
+      clientUserMessageId: "real-queued-dispatch-during-sync",
+      body: "send through the Owner FIFO",
+      dispatchMode: "queue",
+    },
+  );
+  await turnStartGate.entered;
+  let syncAtTurnStartSettled = false;
+  let syncAtTurnStartAttempted!: () => void;
+  const syncAtTurnStartAcquire = new Promise<void>((resolve) => {
+    syncAtTurnStartAttempted = resolve;
+  });
+  sendAttemptedSignal = syncAtTurnStartAttempted;
+  const syncAtTurnStart = server.runtime
+    .syncSourceToOwner(project.id, owner.id)
+    .finally(() => {
+      syncAtTurnStartSettled = true;
+    });
+  await syncAtTurnStartAcquire;
+  expect(syncAtTurnStartSettled).toBe(false);
+  expect(git(["rev-parse", "HEAD"], ownerWorktreePath)).toBe(
+    queuedOwnerHeadBeforeStart,
+  );
+  sendAttemptedSignal = undefined;
+  turnStartGate.release();
+  const normalQueuedResult = await normalQueuedSend;
+  expect(normalQueuedResult.status).toBe(200);
+  await expect(syncAtTurnStart).resolves.toMatchObject({
+    outcome: "fast-forward",
+    merged: true,
+  });
+  expect(git(["rev-parse", "HEAD"], ownerWorktreePath)).toBe(
+    git(["rev-parse", "main"]),
+  );
+  expect(transport.startedTurns).toHaveLength(3);
+
+  setOwnerIdle();
+  await writeFile(join(repoRoot, "sync-failure.txt"), "dirty\n");
+  await expect(
+    server.runtime.syncSourceToOwner(project.id, owner.id),
+  ).rejects.toThrow("Source checkout has changes");
+  await rm(join(repoRoot, "sync-failure.txt"));
+  await expect(
+    server.runtime.sendMessage(owner.id, {
+      clientUserMessageId: "queued-batch-after-sync-failure",
+      body: "queued batch after failed sync",
+      dispatchMode: "queue",
+    }),
+  ).resolves.toMatchObject({ accepted: true });
+  expect(transport.startedTurns).toHaveLength(4);
+}, 15_000);
 
 test("source Owner uses the dirty project checkout and can only be deleted with keep", async () => {
   tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-source-checkout-http-"));

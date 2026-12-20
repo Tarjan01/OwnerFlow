@@ -17,9 +17,11 @@ import {
   inspectProjectSource,
   inspectRepository,
   listLocalBranches,
+  mergeSourceToOwner,
   mergeOwnerToSource,
   readOwnerCheckoutChanges,
   removeManagedWorktree,
+  readGitCheckoutStatus,
   readOwnerDiffPreview,
   readProjectSourceCheckoutStatus,
   switchProjectSourceBranch,
@@ -956,6 +958,244 @@ test("FlowMemory switching treats a root backslash filename as outside and prese
   expect(git(["status", "--porcelain=v1", "-z"])).toContain(
     "FlowMemory/note.md",
   );
+});
+
+test("syncs a clean source commit into Owner with fast-forward", async () => {
+  await writeFile(join(repoRoot, "source.txt"), "source\n");
+  git(["add", "source.txt"]);
+  git(["commit", "-m", "source change"]);
+  const sourceHead = git(["rev-parse", "main"]).trim();
+
+  const result = await mergeSourceToOwner({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  expect(result).toMatchObject({
+    sourceHead,
+    ownerHead: sourceHead,
+    outcome: "fast-forward",
+    merged: true,
+    conflicts: [],
+  });
+  expect(git(["rev-parse", "HEAD"], ownerWorktreePath).trim()).toBe(sourceHead);
+});
+
+test("reports up-to-date when source is already an Owner ancestor", async () => {
+  await writeFile(join(repoRoot, "source.txt"), "source\n");
+  git(["add", "source.txt"]);
+  git(["commit", "-m", "source change"]);
+  const sourceHead = git(["rev-parse", "main"]).trim();
+  git(["merge", "--ff-only", "main"], ownerWorktreePath);
+  await writeFile(join(ownerWorktreePath, "owner.txt"), "owner\n");
+  git(["add", "owner.txt"], ownerWorktreePath);
+  git(["commit", "-m", "owner change"], ownerWorktreePath);
+  const ownerHead = git(["rev-parse", "HEAD"], ownerWorktreePath).trim();
+
+  await expect(
+    mergeSourceToOwner({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+    }),
+  ).resolves.toMatchObject({
+    sourceHead,
+    ownerHeadBefore: ownerHead,
+    ownerHead,
+    outcome: "up-to-date",
+    merged: false,
+    conflicts: [],
+  });
+  expect(
+    git(["rev-list", "--parents", "-n", "1", "HEAD"], ownerWorktreePath)
+      .trim()
+      .split(" "),
+  ).toHaveLength(2);
+});
+
+test("creates a merge commit when source and Owner diverge", async () => {
+  await writeFile(join(repoRoot, "source.txt"), "source\n");
+  git(["add", "source.txt"]);
+  git(["commit", "-m", "source change"]);
+  const sourceHead = git(["rev-parse", "main"]).trim();
+  await writeFile(join(ownerWorktreePath, "owner.txt"), "owner\n");
+  git(["add", "owner.txt"], ownerWorktreePath);
+  git(["commit", "-m", "owner change"], ownerWorktreePath);
+  const ownerBefore = git(["rev-parse", "HEAD"], ownerWorktreePath).trim();
+
+  const result = await mergeSourceToOwner({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+
+  expect(result).toMatchObject({
+    sourceHead,
+    ownerHeadBefore: ownerBefore,
+    outcome: "merge-commit",
+    merged: true,
+    conflicts: [],
+  });
+  const ownerAfter = git(["rev-parse", "HEAD"], ownerWorktreePath).trim();
+  expect(ownerAfter).toBe(result.ownerHead);
+  expect(
+    git(["rev-list", "--parents", "-n", "1", "HEAD"], ownerWorktreePath)
+      .trim()
+      .split(" "),
+  ).toHaveLength(3);
+});
+
+test("rejects dirty source or Owner before source sync", async () => {
+  await writeFile(join(repoRoot, "source-dirty.txt"), "dirty\n");
+  await expect(
+    mergeSourceToOwner({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+    }),
+  ).rejects.toThrow("Source checkout has changes");
+  await rm(join(repoRoot, "source-dirty.txt"));
+
+  await writeFile(join(ownerWorktreePath, "owner-dirty.txt"), "dirty\n");
+  await expect(
+    mergeSourceToOwner({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+    }),
+  ).rejects.toThrow("Owner worktree has changes");
+});
+
+test("rejects merge, rebase, and cherry-pick states before source sync", async () => {
+  const markers = [
+    { kind: "merge", path: "MERGE_HEAD", directory: false },
+    { kind: "rebase", path: "rebase-merge", directory: true },
+    { kind: "cherry-pick", path: "CHERRY_PICK_HEAD", directory: false },
+  ] as const;
+  for (const marker of markers) {
+    const markerPath = resolve(
+      ownerWorktreePath,
+      git(["rev-parse", "--git-path", marker.path], ownerWorktreePath).trim(),
+    );
+    if (marker.directory) {
+      await mkdir(markerPath);
+    } else {
+      await writeFile(markerPath, git(["rev-parse", "HEAD"]));
+    }
+    try {
+      expect(
+        (await readGitCheckoutStatus(ownerWorktreePath)).operation,
+      ).toEqual(expect.objectContaining({ kind: marker.kind }));
+      await expect(
+        mergeSourceToOwner({
+          repoRoot,
+          gitCommonDir,
+          ownerWorktreePath,
+          ownerBranch: "owner/test",
+          targetBranch: "main",
+        }),
+      ).rejects.toThrow(`Owner worktree has a ${marker.kind} in progress`);
+    } finally {
+      await rm(markerPath, { recursive: marker.directory, force: true });
+    }
+  }
+});
+
+test("preserves a pre-merge hook failure while retaining the merge state", async () => {
+  await writeFile(join(repoRoot, "source.txt"), "source\n");
+  git(["add", "source.txt"]);
+  git(["commit", "-m", "source change"]);
+  await writeFile(join(ownerWorktreePath, "owner.txt"), "owner\n");
+  git(["add", "owner.txt"], ownerWorktreePath);
+  git(["commit", "-m", "owner change"], ownerWorktreePath);
+
+  const hooksPath = join(tempRoot, "hooks");
+  await mkdir(hooksPath);
+  const hookPath = join(hooksPath, "pre-merge-commit");
+  await writeFile(
+    hookPath,
+    "#!/bin/sh\necho pre-merge hook failed >&2\nexit 1\n",
+  );
+  await chmod(hookPath, 0o755);
+  git(["config", "core.hooksPath", hooksPath], ownerWorktreePath);
+
+  await expect(
+    mergeSourceToOwner({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+    }),
+  ).rejects.toThrow("pre-merge hook failed");
+  expect(await readGitCheckoutStatus(ownerWorktreePath)).toMatchObject({
+    operation: { kind: "merge", conflictPaths: [] },
+  });
+});
+
+test("retains source sync conflicts and supports merge-back after resolution", async () => {
+  await writeFile(join(repoRoot, "shared.txt"), "source base\n");
+  git(["add", "shared.txt"]);
+  git(["commit", "-m", "shared base"]);
+  await writeFile(join(repoRoot, "shared.txt"), "source change\n");
+  git(["add", "shared.txt"]);
+  git(["commit", "-m", "source conflict"]);
+  const sourceHead = git(["rev-parse", "main"]).trim();
+
+  await writeFile(join(ownerWorktreePath, "shared.txt"), "owner change\n");
+  git(["add", "shared.txt"], ownerWorktreePath);
+  git(["commit", "-m", "owner conflict"], ownerWorktreePath);
+
+  const conflict = await mergeSourceToOwner({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+  expect(conflict).toMatchObject({
+    sourceHead,
+    outcome: "conflict",
+    merged: false,
+    conflicts: ["shared.txt"],
+  });
+  expect(
+    (await readGitCheckoutStatus(ownerWorktreePath)).operation,
+  ).toMatchObject({ kind: "merge", conflictPaths: ["shared.txt"] });
+
+  await writeFile(join(ownerWorktreePath, "shared.txt"), "resolved\n");
+  git(["add", "shared.txt"], ownerWorktreePath);
+  git(["commit", "-m", "resolve source sync"], ownerWorktreePath);
+  const preview = await readOwnerDiffPreview({
+    repoRoot,
+    gitCommonDir,
+    ownerWorktreePath,
+    ownerBranch: "owner/test",
+    targetBranch: "main",
+  });
+  expect(preview.mergeReady).toBe(true);
+  await expect(
+    mergeOwnerToSource({
+      repoRoot,
+      gitCommonDir,
+      ownerWorktreePath,
+      ownerBranch: "owner/test",
+      targetBranch: "main",
+      reviewedTargetHead: preview.targetHead,
+      reviewedOwnerHead: preview.ownerHead,
+    }),
+  ).resolves.toMatchObject({ merged: true, targetHead: preview.ownerHead });
 });
 
 test("merge requires clean worktrees and exact reviewed target and Owner HEADs", async () => {

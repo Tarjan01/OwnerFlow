@@ -114,9 +114,8 @@ This document records the current Worker behavior in OwnerFlow.
   Coordinator exits before that notice is queued, after restart the user
   inspects the resumed Worker conversation with `worker_read` and checks
   submitted Artifacts manually.
-- Worker MCP tools include `worker_list`, `worker_preset_list`,
-  `worker_preset_read`, `worker_read`, `worker_send`, `worker_interrupt`, and
-  `worker_close`. Owner-facing Worker tools identify Workers by display name;
+- Owner MCP tools include `worker_list`, `worker_preset_list`, `worker_read`,
+  `worker_send`, `worker_interrupt`, and `worker_close`. Owner-facing Worker tools identify Workers by display name;
   internal project, Owner, Worker, thread, and turn ids remain Coordinator
   details.
 - `worker_list` returns every unarchived Worker for the bound Owner regardless

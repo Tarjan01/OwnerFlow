@@ -497,3 +497,157 @@ describe("MessageDispatchController queue visibility", () => {
     expect(steeredIds).toEqual([]);
   });
 });
+
+describe("MessageDispatchController author-scoped queue steering", () => {
+  function scopedController() {
+    const target = {
+      kind: "agent" as const,
+      projectId: "project-a",
+      agentId: "worker-1",
+    };
+    const record = (
+      id: string,
+      projectId = "project-a",
+      targetId = "worker-1",
+      sender?: PersistedQueuedMessageV1["sender"],
+    ): PersistedQueuedMessageV1 => ({
+      ...queuedRecord(id),
+      projectId,
+      targetId,
+      ...(sender ? { sender } : {}),
+    });
+    const records = [
+      record("user-1"),
+      record("owner-1", "project-a", "worker-1", {
+        kind: "owner",
+        name: "Owner A",
+      }),
+      record("worker-1-a", "project-a", "worker-1", {
+        kind: "worker",
+        name: "Worker A",
+        workerId: "worker-a",
+      }),
+      record("worker-1-a-second", "project-a", "worker-1", {
+        kind: "worker",
+        name: "Worker A",
+        workerId: "worker-a",
+      }),
+      record("worker-2", "project-a", "worker-1", {
+        kind: "worker",
+        name: "Worker B",
+        workerId: "worker-b",
+      }),
+      record("user-2"),
+      record("other-project-worker", "project-b", "worker-1", {
+        kind: "worker",
+        name: "Worker A",
+        workerId: "worker-a",
+      }),
+      record("other-target-worker", "project-a", "worker-2", {
+        kind: "worker",
+        name: "Worker A",
+        workerId: "worker-a",
+      }),
+    ];
+    const steeredIds: string[] = [];
+    const host = {
+      assertAcceptingRequests: vi.fn(),
+      isShuttingDown: () => false,
+      getTargetSnapshot: () => ({
+        target,
+        exists: true,
+        open: true,
+        status: "Running" as const,
+        activeTurnId: "turn-a",
+        runtimeError: undefined,
+        closePending: false,
+        pendingAction: false,
+        pendingCompaction: false,
+        ownerMutationBusy: false,
+      }),
+      getDispatchReadiness: vi.fn(() => ({
+        ready: false as const,
+        message: "Target turn is still active",
+      })),
+      getRetryReadiness: () => ({ ready: false as const, message: "busy" }),
+      clearTerminalErrorIfUnchanged: async () => false,
+      listQueuedMessages: (requested: typeof target) =>
+        records.filter(
+          (item) =>
+            item.targetKind === "agent" &&
+            item.projectId === requested.projectId &&
+            item.targetId === requested.agentId,
+        ),
+      findQueuedMessage: (id: string) =>
+        records.find((item) => item.clientUserMessageId === id),
+      findUserMessageOutcome: () => undefined,
+      findUserMessageAttempt: () => undefined,
+      dispatchSteeredQueuedMessage: async (
+        item: PersistedQueuedMessageV1,
+      ): Promise<SendMessageResponse> => {
+        steeredIds.push(item.clientUserMessageId);
+        return {
+          accepted: true,
+          clientUserMessageId: item.clientUserMessageId,
+          outcome: "accepted",
+        };
+      },
+      log: async () => undefined,
+    } as unknown as MessageDispatchControllerHost;
+    return {
+      target,
+      records,
+      steeredIds,
+      getDispatchReadiness: host.getDispatchReadiness as ReturnType<
+        typeof vi.fn
+      >,
+      controller: new MessageDispatchController(host),
+    };
+  }
+
+  test.each([
+    ["user", { kind: "user" } as const, ["user-1", "user-2"]],
+    ["owner", { kind: "owner" } as const, ["owner-1"]],
+    [
+      "worker",
+      { kind: "worker", workerId: "worker-a" } as const,
+      ["worker-1-a", "worker-1-a-second"],
+    ],
+  ])(
+    "steers only the target author's FIFO messages for %s",
+    async (_label, author, expectedIds) => {
+      const setup = scopedController();
+      const result = await setup.controller.steerQueuedMessages(
+        setup.target,
+        author,
+      );
+      expect(setup.steeredIds).toEqual(expectedIds);
+      expect(result.map((item) => item.clientUserMessageId)).toEqual(
+        expectedIds,
+      );
+      expect(setup.records.map((item) => item.clientUserMessageId)).toContain(
+        "user-1",
+      );
+      expect(setup.records.map((item) => item.clientUserMessageId)).toContain(
+        "other-project-worker",
+      );
+      expect(setup.records.map((item) => item.clientUserMessageId)).toContain(
+        "other-target-worker",
+      );
+      expect(setup.getDispatchReadiness).not.toHaveBeenCalled();
+    },
+  );
+
+  test("steers all target authors when no selector is provided", async () => {
+    const setup = scopedController();
+    await setup.controller.steerQueuedMessages(setup.target);
+    expect(setup.steeredIds).toEqual([
+      "user-1",
+      "owner-1",
+      "worker-1-a",
+      "worker-1-a-second",
+      "worker-2",
+      "user-2",
+    ]);
+  });
+});

@@ -30,6 +30,7 @@ import type {
   GitCheckoutStatus,
   MergeOwnerToDefaultBranchRequest,
   MergeOwnerToDefaultBranchResponse,
+  SyncSourceToOwnerResponse,
   OwnerCheckoutChangesResponse,
   OwnerDiffPreviewResponse,
   ImportProjectRequest,
@@ -100,6 +101,8 @@ import type {
   UpdateAutomaticCommandApprovalRequest,
   UpdateAutomaticCommandApprovalResponse,
   WorkerApprovalRenderDiagnostic,
+  OwnerTodoOperationResult,
+  UpdateOwnerTodoRequest,
 } from "@ownerflow/shared";
 import { isProjectDevelopmentStage, workerNameKey } from "@ownerflow/shared";
 import type {
@@ -109,6 +112,7 @@ import type {
   PersistedTemporarySessionV1,
   PersistedQueuedMessageV1,
   PersistedMessageSenderV1,
+  SteerQueuedMessageAuthor,
 } from "@ownerflow/shared";
 import {
   AppServerClient,
@@ -127,6 +131,7 @@ import {
   ensureOwnerFlowLocalExclude,
   listLocalBranches,
   listProjectGitWorktrees,
+  mergeSourceToOwner,
   mergeOwnerToSource,
   readOwnerCheckoutChanges,
   readOwnerDiffPreview,
@@ -147,6 +152,7 @@ import {
   writePersistedState,
 } from "./storage/persistence";
 import { TemporaryDocumentStore } from "./storage/temporaryDocuments";
+import { OwnerFileStore } from "./storage/ownerFiles";
 import { OwnerTodoStore } from "./todo/store";
 import { getPromptCatalog, writePrompt } from "./promptCatalog";
 import { resolveTemporarySessionPrompt } from "./promptRegistry";
@@ -629,6 +635,7 @@ export class Coordinator {
   private readonly workerPresetCatalog: WorkerPresetCatalog;
   private readonly artifactService: ArtifactService;
   private readonly temporaryDocumentStore: TemporaryDocumentStore;
+  private readonly ownerFileStore: OwnerFileStore;
   private readonly ownerTodoStore: OwnerTodoStore;
   private readonly settingsService: SettingsService;
   private readonly approvalRulesCatalog: ApprovalRulesCatalog;
@@ -642,6 +649,7 @@ export class Coordinator {
     new ProjectDevelopmentStageOrdering();
   private readonly projectSourceMutationOrdering =
     new ProjectDevelopmentStageOrdering();
+  private readonly ownerTurnOrdering = new ProjectDevelopmentStageOrdering();
   private readonly ownerDiffReviewsById = new Map<string, OwnerDiffReview>();
   private readonly currentOwnerDiffReviewIdByKey = new Map<string, string>();
   private readonly ownerDiffPreviewGenerationByKey = new Map<string, number>();
@@ -763,6 +771,7 @@ export class Coordinator {
       options.persistedStateWriter ?? writePersistedState;
     this.workerPresetCatalog = new WorkerPresetCatalog(this.now);
     this.temporaryDocumentStore = new TemporaryDocumentStore();
+    this.ownerFileStore = new OwnerFileStore(this.temporaryDocumentStore);
     this.ownerTodoStore = new OwnerTodoStore(this.temporaryDocumentStore);
     this.workerTerminalAttention = new WorkerTerminalAttention({
       getProject: (projectId) =>
@@ -1658,37 +1667,17 @@ export class Coordinator {
           { kind: "agent", projectId, agentId: ownerId },
           workerId,
         ),
+      listQueuedOwnerMessages: (projectId, ownerId) =>
+        this.messageDispatchController.queuedMessagesForTarget({
+          kind: "agent",
+          projectId,
+          agentId: ownerId,
+        }),
+      steerQueuedOwnerMessages: (projectId, ownerId, author) =>
+        this.steerQueuedMessages("agent", ownerId, projectId, author),
+      now: this.now,
       memory: {
         list: (projectId) => memoryOperations(projectId).list(),
-        read: (projectId, path, options) =>
-          memoryOperations(projectId).read(path, options),
-        create: (projectId, path, markdown) =>
-          withSourceMutation(projectId, () =>
-            this.projectGitMemoryController.createMemory(
-              projectId,
-              path,
-              markdown,
-            ),
-          ),
-        update: (projectId, path, expectedMarkdown, markdown) =>
-          withSourceMutation(projectId, () =>
-            this.projectGitMemoryController.updateMemory(
-              projectId,
-              path,
-              expectedMarkdown,
-              markdown,
-            ),
-          ),
-        prepareDelete: (projectId, path, expectedMarkdown) =>
-          memoryOperations(projectId).prepareDelete(path, expectedMarkdown),
-        delete: (projectId, path, expectedMarkdown) =>
-          withSourceMutation(projectId, () =>
-            this.projectGitMemoryController.deleteMemory(
-              projectId,
-              path,
-              expectedMarkdown,
-            ),
-          ),
         commit: (projectId) =>
           withSourceMutation(projectId, () =>
             this.projectGitMemoryController.commitMemory(projectId),
@@ -1697,9 +1686,35 @@ export class Coordinator {
       todo: {
         execute: (input) => this.ownerTodoStore.execute(input),
       },
+      documents: {
+        execute: (input) => {
+          const path = input.body.path;
+          if (
+            input.body.mode === "search" ||
+            (typeof path === "string" && path.startsWith("owner://"))
+          ) {
+            return this.ownerFileStore.executeDocument(input);
+          }
+          return this.projectGitMemoryController.executeDocument(
+            input.projectId,
+            input.body,
+            input.stage,
+          );
+        },
+        create: (input) => {
+          const path = input.body.path;
+          if (typeof path === "string" && path.startsWith("owner://")) {
+            return this.ownerFileStore.createDocument(input);
+          }
+          return this.projectGitMemoryController.createDocument(
+            input.projectId,
+            input.body.path,
+            input.body.content,
+          );
+        },
+      },
       createWorker: (projectId, ownerId, request, context) =>
         this.createWorker(projectId, ownerId, request, context),
-      getWorkerPreset: (name) => this.workerPresetCatalog.get(name),
       listWorkerPresets: () => this.workerPresetCatalog.list(),
       sendWorkerMessage: (workerId, request, context) =>
         this.sendWorkerMessage(workerId, request, context),
@@ -3403,7 +3418,10 @@ export class Coordinator {
               ...(first.inputKind ? { inputKind: first.inputKind } : {}),
               dispatchMode: "queue",
             },
-            { dispatchQueued: true, queuedBatch: batch },
+            {
+              dispatchQueued: true,
+              queuedBatch: batch,
+            },
           );
           if (!response.turnId) {
             throw new Error("turn/start did not return a turn id");
@@ -6950,7 +6968,10 @@ export class Coordinator {
     return this.projectLifecycleController.rejectPendingProjectCloses(message);
   }
 
-  private isOwnerMutationBusy(ownerId: string): boolean {
+  private isOwnerMutationBusy(
+    ownerId: string,
+    includePendingSend = true,
+  ): boolean {
     const project = findProjectByOwnerId(this.state.projects, ownerId);
     const threadId = project?.agents.find(
       (agent) => agent.id === ownerId,
@@ -6960,9 +6981,10 @@ export class Coordinator {
         this.ownerRevertRecoveryRequired.has(threadId)) ||
       (threadId !== undefined &&
         this.pendingOwnerRevertsByThreadId.has(threadId)) ||
-      Array.from(this.pendingSendOperationsById.values()).some(
-        (entry) => entry.ownerId === ownerId,
-      ) ||
+      (includePendingSend &&
+        Array.from(this.pendingSendOperationsById.values()).some(
+          (entry) => entry.ownerId === ownerId,
+        )) ||
       this.ownerModelController.hasPending(ownerId) ||
       this.ownerDeletionController.hasPending(ownerId) ||
       this.compactionController.hasPendingForOwner(ownerId)
@@ -7047,12 +7069,10 @@ export class Coordinator {
     if (targetKind === "temporary-session") {
       return { kind: "temporary-session", sessionId: targetId };
     }
-    const resolvedProjectId =
-      projectId ?? findProjectByAgentId(this.state.projects, targetId)?.id;
-    if (!resolvedProjectId) {
+    if (!projectId) {
       throw new Error("Owner project is not available");
     }
-    return { kind: "agent", projectId: resolvedProjectId, agentId: targetId };
+    return { kind: "agent", projectId, agentId: targetId };
   }
 
   async resendAcceptedMessage(
@@ -7179,10 +7199,20 @@ export class Coordinator {
     targetKind: "agent" | "temporary-session",
     targetId: string,
     projectId?: string,
+    author?: SteerQueuedMessageAuthor,
   ): Promise<SendMessageResponse[]> {
     this.assertRuntimeAcceptingRequests();
+    const resolvedProjectId =
+      targetKind === "agent"
+        ? (projectId ?? findProjectByAgentId(this.state.projects, targetId)?.id)
+        : projectId;
     return this.messageDispatchController.steerQueuedMessages(
-      this.resolveMessageDispatchTarget(targetKind, targetId, projectId),
+      this.resolveMessageDispatchTarget(
+        targetKind,
+        targetId,
+        resolvedProjectId,
+      ),
+      author,
     );
   }
 
@@ -7274,6 +7304,9 @@ export class Coordinator {
                   shortHead: inspection.shortHead,
                   clean: inspection.clean,
                   changedPaths: inspection.dirtyPaths,
+                  ...(inspection.operation
+                    ? { operation: inspection.operation }
+                    : {}),
                 };
                 return gitStatus;
               })();
@@ -7933,6 +7966,154 @@ export class Coordinator {
       } finally {
         this.finishProjectOperation(operation);
         releaseSourceMutation();
+      }
+    }
+  }
+
+  async syncSourceToOwner(
+    projectId: string,
+    ownerId: string,
+  ): Promise<SyncSourceToOwnerResponse> {
+    this.assertRuntimeAcceptingRequests();
+    this.assertProjectLifecycleAllowsMutation(projectId);
+    const requestedProject = findProjectById(this.state.projects, projectId);
+    const requestedOwner = requestedProject?.agents.find(
+      (agent) => agent.id === ownerId,
+    );
+    if (
+      !requestedProject ||
+      !requestedProject.gitCommonDir ||
+      !requestedOwner ||
+      requestedOwner.kind !== "owner" ||
+      !requestedOwner.threadId ||
+      !requestedOwner.worktreePath ||
+      !requestedOwner.branch
+    ) {
+      throw new ArtifactProjectNotFoundError();
+    }
+    if (requestedOwner.worktreeOrigin === "source") {
+      throw new GitError("Source checkout Owners cannot be synced");
+    }
+    if (!requestedProject.defaultBranch) {
+      throw new GitError("Project default branch is not initialized");
+    }
+    if (isOwnerTurnBusy(requestedOwner)) {
+      throw new GitError(
+        "Wait for the Owner to finish before syncing the source checkout",
+      );
+    }
+    const activeWorker = requestedProject.agents.find(
+      (agent) =>
+        agent.kind === "worker" &&
+        (agent.activeTurnId !== undefined ||
+          agent.status === "Active" ||
+          agent.status === "Running" ||
+          agent.status === "Action required" ||
+          agent.status === "Interrupting"),
+    );
+    if (activeWorker) {
+      throw new GitError(
+        "A Worker turn is active; wait for all Worker activity to finish before syncing",
+      );
+    }
+    if (
+      this.findPendingActionForOwner(requestedOwner.id) ||
+      this.compactionController.hasPendingForOwner(requestedOwner.id)
+    ) {
+      throw new GitError(
+        "Owner has a pending action or operation; resolve it before syncing",
+      );
+    }
+
+    const releaseOwnerTurn = await this.ownerTurnOrdering.acquire(ownerId);
+    let releaseSourceMutation: (() => void) | undefined;
+    let operation: ProjectOperationWaiter | undefined;
+    try {
+      releaseSourceMutation =
+        await this.projectSourceMutationOrdering.acquire(projectId);
+      operation = this.beginProjectOperation(projectId);
+      this.assertProjectLifecycleAllowsMutation(projectId);
+      const latestProject = findProjectById(this.state.projects, projectId);
+      const latestPersistedProject = this.persistedState.projects.find(
+        (entry) => entry.id === projectId,
+      );
+      const latestOwner = latestProject?.agents.find(
+        (agent) => agent.id === ownerId,
+      );
+      const latestPersistedOwner = latestPersistedProject?.owners.find(
+        (owner) => owner.id === ownerId,
+      );
+      if (
+        !latestProject ||
+        !latestPersistedProject ||
+        !latestProject.gitCommonDir ||
+        !latestOwner ||
+        latestOwner.kind !== "owner" ||
+        latestOwner.worktreeOrigin === "source" ||
+        !latestOwner.threadId ||
+        latestOwner.threadId !== requestedOwner.threadId ||
+        !latestOwner.worktreePath ||
+        !latestOwner.branch ||
+        !latestPersistedOwner ||
+        latestPersistedOwner.worktreeOrigin === "source" ||
+        resolve(latestPersistedOwner.worktreePath) !==
+          resolve(latestOwner.worktreePath) ||
+        latestPersistedOwner.branch !== latestOwner.branch
+      ) {
+        throw new ArtifactProjectNotFoundError();
+      }
+      if (
+        !latestProject.defaultBranch ||
+        latestPersistedProject.defaultBranch !== latestProject.defaultBranch
+      ) {
+        throw new GitError(
+          "Project default branch changed while waiting to sync; retry the operation",
+        );
+      }
+      if (isOwnerTurnBusy(latestOwner)) {
+        throw new GitError(
+          "Wait for the Owner to finish before syncing the source checkout",
+        );
+      }
+      const latestActiveWorker = latestProject.agents.find(
+        (agent) =>
+          agent.kind === "worker" &&
+          (agent.activeTurnId !== undefined ||
+            agent.status === "Active" ||
+            agent.status === "Running" ||
+            agent.status === "Action required" ||
+            agent.status === "Interrupting"),
+      );
+      if (latestActiveWorker) {
+        throw new GitError(
+          "A Worker turn is active; wait for all Worker activity to finish before syncing",
+        );
+      }
+      if (
+        this.findPendingActionForOwner(latestOwner.id) ||
+        this.compactionController.hasPendingForOwner(latestOwner.id) ||
+        this.isOwnerMutationBusy(latestOwner.id, false)
+      ) {
+        throw new GitError(
+          "Owner has a pending action or operation; resolve it before syncing",
+        );
+      }
+      return await mergeSourceToOwner({
+        repoRoot: latestProject.repoPath,
+        gitCommonDir: latestProject.gitCommonDir,
+        targetBranch: latestProject.defaultBranch,
+        ownerWorktreePath: latestOwner.worktreePath,
+        ownerBranch: latestOwner.branch,
+      });
+    } finally {
+      try {
+        await this.refreshProjectGitStatus(projectId);
+      } finally {
+        if (operation) {
+          this.finishProjectOperation(operation);
+        }
+        releaseSourceMutation?.();
+        releaseOwnerTurn();
       }
     }
   }
@@ -8992,9 +9173,17 @@ export class Coordinator {
       }
     };
 
-    return owner.kind === "worker"
-      ? this.workerController.enqueueWorkerOperation(ownerId, execute)
-      : execute();
+    if (owner.kind === "worker") {
+      return this.workerController.enqueueWorkerOperation(ownerId, execute);
+    }
+    return (async () => {
+      const releaseOwnerTurn = await this.ownerTurnOrdering.acquire(ownerId);
+      try {
+        return await execute();
+      } finally {
+        releaseOwnerTurn();
+      }
+    })();
   }
 
   private async handleWorkerStartFailure(
@@ -9799,7 +9988,11 @@ export class Coordinator {
     const projectOperation = this.beginProjectOperation(project.id);
 
     let operationMode = mode;
+    let releaseOwnerTurn: (() => void) | undefined;
     const operation = async (): Promise<SendMessageResponse> => {
+      if (owner.kind === "owner") {
+        releaseOwnerTurn = await this.ownerTurnOrdering.acquire(ownerId);
+      }
       let currentProject =
         findProjectById(this.state.projects, project.id) ?? project;
       let currentOwner = findAgentById(currentProject, ownerId) ?? owner;
@@ -10310,6 +10503,7 @@ export class Coordinator {
         );
       })
       .finally(() => {
+        releaseOwnerTurn?.();
         this.pendingSendOperationsById.delete(request.clientUserMessageId);
         this.finishProjectOperation(projectOperation);
       })
@@ -10378,6 +10572,97 @@ export class Coordinator {
     return this.ownerModelController.updateOwnerModel(ownerId, request, {
       requestId: context.requestId,
     });
+  }
+
+  async getOwnerTodos(
+    ownerId: string,
+    projectId?: string,
+  ): Promise<OwnerTodoOperationResult> {
+    return this.executeOwnerTodo(
+      ownerId,
+      "todo_list",
+      {
+        includeCompleted: true,
+      },
+      projectId,
+    );
+  }
+
+  async updateOwnerTodo(
+    ownerId: string,
+    todoId: number,
+    request: UpdateOwnerTodoRequest,
+    projectId?: string,
+  ): Promise<OwnerTodoOperationResult> {
+    return this.executeOwnerTodo(
+      ownerId,
+      "todo_update",
+      {
+        id: todoId,
+        ...request,
+      },
+      projectId,
+    );
+  }
+
+  private async executeOwnerTodo(
+    ownerId: string,
+    operation: "todo_list" | "todo_update",
+    body: Record<string, unknown>,
+    requestedProjectId?: string,
+  ): Promise<OwnerTodoOperationResult> {
+    const targets = this.state.projects.flatMap((project) =>
+      project.agents
+        .filter(
+          (agent) =>
+            agent.id === ownerId &&
+            agent.kind === "owner" &&
+            (requestedProjectId === undefined ||
+              project.id === requestedProjectId),
+        )
+        .map((owner) => ({ project, owner })),
+    );
+    const target = targets.length === 1 ? targets[0] : undefined;
+    if (!target) {
+      throw new ContextTargetNotFoundError();
+    }
+    const { project, owner } = target;
+    if (!owner.worktreePath) {
+      throw new ContextTargetNotFoundError();
+    }
+    this.assertProjectLifecycleAllowsMcp(project.id, owner.activeTurnId);
+    const projectOperation = this.beginProjectOperation(project.id);
+    try {
+      const result = await this.ownerTodoStore.execute({
+        operation,
+        projectId: project.id,
+        ownerId: owner.id,
+        repoRoot: project.repoPath,
+        worktreePath: owner.worktreePath,
+        body,
+      });
+      if (operation !== "todo_list" || result.status !== "succeeded") {
+        return result;
+      }
+      const queuedMessageCount = this.queuedOwnerMessageCount(
+        project.id,
+        owner.id,
+      );
+      return {
+        ...result,
+        ...(queuedMessageCount > 0 ? { queuedMessageCount } : {}),
+      };
+    } finally {
+      this.finishProjectOperation(projectOperation);
+    }
+  }
+
+  private queuedOwnerMessageCount(projectId: string, ownerId: string): number {
+    return this.messageDispatchController.queuedMessagesForTarget({
+      kind: "agent",
+      projectId,
+      agentId: ownerId,
+    }).length;
   }
 
   private recordAutomaticApprovalWarning(

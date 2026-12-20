@@ -975,6 +975,7 @@ test("server exposes recovery failure and closes after bootstrap persistence rej
     const retry = await request(
       server.url + "/api/owners/owner-a/messages/unknown-head/retry",
       "POST",
+      { projectId: "project-a" },
     );
     expect(retry.status).toBe(500);
     expect(retry.body.detail).toBe(markerError.message);

@@ -22,6 +22,11 @@ import {
   type MemoryOperationResult,
   type MemoryDocumentSource,
 } from "../memory/store";
+import type {
+  DocumentMode,
+  DocumentOperationResult,
+  DocumentStage,
+} from "../document/types";
 
 export interface ProjectGitMemoryControllerHost {
   listProjects(): readonly Project[];
@@ -178,6 +183,7 @@ export class ProjectGitMemoryController {
       shortHead: inspection.shortHead,
       clean: inspection.clean,
       changedPaths: inspection.dirtyPaths,
+      ...(inspection.operation ? { operation: inspection.operation } : {}),
     };
   }
 
@@ -255,6 +261,23 @@ export class ProjectGitMemoryController {
     );
   }
 
+  async replaceLineMemory(
+    projectId: string,
+    path: unknown,
+    lineNumber: unknown,
+    expectedLine: unknown,
+    replacementLine: unknown,
+  ): Promise<MemoryOperationResult> {
+    return this.runMemoryWrite(projectId, "replace_line", path, () =>
+      this.getMemoryOperations(projectId).replaceLine(
+        path,
+        lineNumber,
+        expectedLine,
+        replacementLine,
+      ),
+    );
+  }
+
   async deleteMemory(
     projectId: string,
     path: unknown,
@@ -263,6 +286,161 @@ export class ProjectGitMemoryController {
     return this.runMemoryWrite(projectId, "delete", path, () =>
       this.getMemoryOperations(projectId).delete(path, expectedMarkdown),
     );
+  }
+
+  async executeDocument(
+    projectId: string,
+    body: Record<string, unknown>,
+    stage: DocumentStage = "execute",
+  ): Promise<DocumentOperationResult> {
+    const mode = body.mode as DocumentMode;
+    const path = body.path;
+    const operations = this.getMemoryOperations(projectId);
+    const toResult = (
+      result: MemoryOperationResult,
+      overrideMode: DocumentMode = mode,
+    ): DocumentOperationResult => ({
+      status: result.status,
+      operation: "document",
+      mode: overrideMode,
+      ...(result.path ? { path: result.path } : {}),
+      ...(result.message ? { message: result.message } : {}),
+      ...(typeof result.markdown === "string"
+        ? { content: result.markdown }
+        : {}),
+      ...(result.startLine !== undefined
+        ? { startLine: result.startLine }
+        : {}),
+      ...(result.lineCount !== undefined
+        ? { lineCount: result.lineCount }
+        : {}),
+      ...(result.totalLines !== undefined
+        ? { totalLines: result.totalLines }
+        : {}),
+      ...(result.totalBytes !== undefined
+        ? { totalBytes: result.totalBytes }
+        : {}),
+      ...(result.nextStartLine !== undefined
+        ? { nextStartLine: result.nextStartLine }
+        : {}),
+      ...(result.truncated !== undefined
+        ? { truncated: result.truncated }
+        : {}),
+      ...(result.deletedLineCount !== undefined
+        ? { deletedLineCount: result.deletedLineCount }
+        : {}),
+      ...(result.output !== undefined ? { output: result.output } : {}),
+      ...(result.stderr !== undefined ? { stderr: result.stderr } : {}),
+      ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
+      ...(result.stageIndex !== undefined
+        ? { stageIndex: result.stageIndex }
+        : {}),
+    });
+
+    if (mode === "read") {
+      return toResult(
+        await operations.read(path, {
+          ...(body.startLine !== undefined
+            ? { startLine: body.startLine }
+            : {}),
+          ...(body.lineCount !== undefined
+            ? { lineCount: body.lineCount }
+            : {}),
+          ...(body.full !== undefined ? { full: body.full } : {}),
+        }),
+      );
+    }
+    if (mode === "modify") {
+      return toResult(
+        await this.runMemoryWrite(projectId, "update", path, () =>
+          operations.modifyDocument(
+            path,
+            body.startLine,
+            body.confirmPrefix,
+            body.endLine,
+            body.endSuffix,
+            body.content,
+          ),
+        ),
+      );
+    }
+    if (mode === "delete") {
+      if (typeof body.confirmPrefix === "string") {
+        if (stage === "prepare") {
+          return toResult(
+            await operations.prepareDeleteByPrefix(path, body.confirmPrefix),
+          );
+        }
+        if (stage === "rejected") {
+          return {
+            status: "rejected",
+            operation: "document",
+            mode,
+            ...(typeof path === "string" ? { path } : {}),
+            message: "Document deletion was declined or cancelled",
+          };
+        }
+        return toResult(
+          await this.runMemoryWrite(projectId, "delete", path, () =>
+            operations.deleteByPrefix(path, body.confirmPrefix),
+          ),
+        );
+      }
+      return toResult(
+        await this.runMemoryWrite(projectId, "delete", path, () =>
+          operations.deleteDocumentLines(path, body.startLine, body.lineCount),
+        ),
+      );
+    }
+    if (mode === "grep" || mode === "sed" || mode === "pipeline") {
+      const runNative = () =>
+        operations.executeNativeDocument({
+          mode,
+          path,
+          ...(typeof body.pattern === "string"
+            ? { pattern: body.pattern }
+            : {}),
+          ...(typeof body.script === "string" ? { script: body.script } : {}),
+          ...(typeof body.inPlace === "boolean"
+            ? { inPlace: body.inPlace }
+            : {}),
+          ...(Array.isArray(body.stages)
+            ? {
+                stages: body.stages as Array<{
+                  tool: "sed" | "grep";
+                  script?: string;
+                  pattern?: string;
+                }>,
+              }
+            : {}),
+        });
+      const result =
+        mode === "sed" && body.inPlace === true
+          ? await this.runMemoryWrite(projectId, "update", path, runNative)
+          : await runNative();
+      return toResult(result);
+    }
+    return {
+      status: "failed",
+      operation: "document",
+      mode,
+      ...(typeof path === "string" ? { path } : {}),
+      message: "Unsupported Project Memory document mode",
+    };
+  }
+
+  async createDocument(
+    projectId: string,
+    path: unknown,
+    content: unknown,
+  ): Promise<DocumentOperationResult> {
+    const result = await this.createMemory(projectId, path, content);
+    return {
+      status: result.status,
+      operation: "document_create",
+      ...(result.path ? { path: result.path } : {}),
+      ...(result.message ? { message: result.message } : {}),
+    };
   }
 
   async commitMemory(projectId: string): Promise<MemoryOperationResult> {

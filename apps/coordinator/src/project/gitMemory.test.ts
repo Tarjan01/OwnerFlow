@@ -119,6 +119,24 @@ test("Memory mutations remain uncommitted until the explicit commit operation", 
     "second\n",
   );
 
+  const replaced = await controller.replaceLineMemory(
+    "project-memory",
+    path,
+    1,
+    "second",
+    "third",
+  );
+  expect(replaced).toEqual({
+    status: "succeeded",
+    operation: "replace_line",
+    path,
+    lineNumber: 1,
+  });
+  expect(git(["rev-parse", "HEAD"]).trim()).toBe(initialHead);
+  expect(await readFile(join(repoRoot, "FlowMemory", "new.md"), "utf8")).toBe(
+    "third\n",
+  );
+
   const committed = await controller.commitMemory("project-memory");
   expect(committed).toMatchObject({
     status: "succeeded",
@@ -126,7 +144,7 @@ test("Memory mutations remain uncommitted until the explicit commit operation", 
     commitHash: expect.any(String),
   });
   expect(git(["rev-parse", "HEAD"]).trim()).toBe(committed.commitHash);
-  expect(git(["show", "main:" + path])).toBe("second\n");
+  expect(git(["show", "main:" + path])).toBe("third\n");
   const committedHead = git(["rev-parse", "HEAD"]).trim();
 
   const prepared = await controller
@@ -344,11 +362,25 @@ test.each([
       "FlowMemory/rejected.md",
       "should not be written\n",
     );
+    const lineReplacement = await controller.replaceLineMemory(
+      "project-memory",
+      "FlowMemory/decision.md",
+      1,
+      "baseline memory",
+      "should not be written",
+    );
 
     expect(result.status).toBe("failed");
+    expect(lineReplacement).toMatchObject({
+      status: "failed",
+      operation: "replace_line",
+    });
     await expect(
       readFile(join(repoRoot, "FlowMemory", "rejected.md"), "utf8"),
     ).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(
+      readFile(join(repoRoot, "FlowMemory", "decision.md"), "utf8"),
+    ).resolves.toBe("baseline memory\n");
     expect(git(["status", "--porcelain"])).not.toContain("FlowMemory/");
   },
 );
@@ -446,6 +478,26 @@ test("reports a Memory write and explicit commit when Git status refresh fails",
   await expect(
     readFile(join(repoRoot, "FlowMemory", "status-refresh.md"), "utf8"),
   ).resolves.toBe("keep this file\n");
+
+  const replaced = await controller.replaceLineMemory(
+    "project-memory",
+    "FlowMemory/decision.md",
+    1,
+    "baseline memory",
+    "updated line",
+  );
+  expect(replaced).toMatchObject({
+    status: "failed",
+    operation: "replace_line",
+    path: "FlowMemory/decision.md",
+    lineNumber: 1,
+    message: expect.stringContaining(
+      "Project Memory replace_line was written, but Git status refresh failed",
+    ),
+  });
+  await expect(
+    readFile(join(repoRoot, "FlowMemory", "decision.md"), "utf8"),
+  ).resolves.toBe("updated line\n");
 
   const commit = await controller.commitMemory("project-memory");
   expect(commit).toMatchObject({

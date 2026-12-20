@@ -30,6 +30,13 @@ export type AgentKind = "owner" | "worker";
 export type WorkerWorkspaceAccess = "read-only" | "workspace-write";
 export type GitCheckoutAvailability = "available" | "missing" | "unavailable";
 
+export type GitCheckoutOperationKind = "merge" | "rebase" | "cherry-pick";
+
+export interface GitCheckoutOperation {
+  kind: GitCheckoutOperationKind;
+  conflictPaths: string[];
+}
+
 export type OwnerWorktreeOrigin = "created" | "adopted" | "source";
 
 export interface RetainedWorktree {
@@ -49,6 +56,7 @@ export interface GitCheckoutStatus {
   shortHead: string | null;
   clean: boolean | null;
   changedPaths: string[];
+  operation?: GitCheckoutOperation;
 }
 
 export type AgentStatus =

@@ -66,6 +66,7 @@ function isDiagnosticsRecord(value: unknown): value is DiagnosticsRecord {
         "read",
         "create",
         "update",
+        "replace_line",
         "delete",
         "commit",
         "sync_owner_to_source",
