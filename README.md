@@ -25,6 +25,13 @@ pnpm install
 pnpm dev
 ```
 
+To run the production Web bundle locally, use `pnpm start:web`. It rebuilds the
+Web app when its inputs change, then serves the Vite preview on port 5173. Stop
+the Web dev server first because both use that port. The Coordinator must run
+separately, for example with `pnpm dev:coordinator`; the preview keeps the
+same `/api` proxy and defaults to port 8787. This command previews the client
+bundle and does not start a production Coordinator.
+
 For local validation, run `pnpm lint`, `pnpm test`, and `pnpm build`.
 `pnpm dead-code` checks files and exports with test usage included;
 `pnpm dead-code:all` also checks dependencies and unresolved references.
@@ -74,7 +81,7 @@ shared or persistent logs without reviewing the resulting data.
 
 ## Current behavior
 
-- `Open repository` performs a server-side Git inspection first, then a
+- Workspace actions → `Import Repo` performs a server-side Git inspection first, then a
   `Trust and import` or reuse/reopen mutation that revalidates the canonical
   root, clean checkout, and confirmed `HEAD` (or the absence of a commit in a
   clean unborn repository).
@@ -166,11 +173,14 @@ shared or persistent logs without reviewing the resulting data.
   and Artifact references. A healthy App Server transport with no such event
   leaves the Worker visibly `Running`.
 - Ordinary live Owner threads receive a Coordinator-owned `owner`
-  MCP server with `memory_list`, `memory_read`, `memory_create`,
-  `memory_update`, and `memory_delete`. Reads include source `AGENTS.md` and
-  `FlowMemory/`; mutations are confined to source `FlowMemory/`, use exact
-  compare-and-write text, refresh the Project Memory tree after durable
-  success, and require the existing Action Required approval for deletes.
+  MCP server with `memory_list`, `memory_commit`, `document`, and
+  `document_create`. The unified `document` tool routes `owner://` to private
+  Owner documents and `FlowMemory/...`/`AGENTS.md` to Project Memory; Workers
+  can use only Project Memory read and grep modes. Reads support a default
+  100-line range, full reads, or explicit 1–100 line ranges. Modify uses
+  start/end line markers; file deletion checks a prefix and requires Action
+  Required approval. Project Memory writes refresh the tree; `memory_commit`
+  commits pending `FlowMemory/` changes to the saved default branch.
 - An Owner worktree's changed `FlowMemory/` paths show an explicit
   non-authoritative Project Memory warning in its Git status. The warning does
   not alter Agent context or synchronize, restore, or otherwise change files.
