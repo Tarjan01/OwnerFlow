@@ -1,1 +1,3 @@
-Send a message to a Worker by `name`. Omit `dispatchMode` to steer an active Worker immediately; when the Worker is idle, the message enters its normal FIFO queue. Set `dispatchMode: "queue"` to wait in FIFO order. Use `dispatchMode: "steer"` only for an active Worker turn.
+Send a message to a Worker by `name`.
+
+Omit `dispatchMode` to steer an active Worker immediately. When the Worker is idle, the message enters its normal FIFO queue. Set `dispatchMode: "queue"` to wait in FIFO order.

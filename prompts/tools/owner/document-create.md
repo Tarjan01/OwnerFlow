@@ -1,0 +1,1 @@
+Create a new document with its complete `content`. Use `owner://...` for private Owner documents or a new `FlowMemory/...` Markdown path for Project Memory. The target must not exist. `AGENTS.md` is read-only; `owner://todo.json` is reserved.

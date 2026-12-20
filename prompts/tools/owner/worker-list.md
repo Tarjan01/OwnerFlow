@@ -1,1 +1,1 @@
-List all unarchived Workers owned by this Owner, regardless of status. Each entry shows `name`, `task`, current App Server `status`, `presetId`, `model`, `effort` when set, `workspaceAccess`, and `latestMessage` when a Worker message has reached the Owner conversation. The message is clipped to 100 Unicode code points.
+List all unarchived Workers owned by this Owner, regardless of status. Each entry shows the metadata, App Server `status`, and `latestMessage` when a Worker message has reached the Owner conversation. The message is clipped to 100 Unicode code points.

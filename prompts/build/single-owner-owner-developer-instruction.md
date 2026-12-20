@@ -4,18 +4,17 @@
 
 Project Memory is shared source-repository state. It will document the repository's overall architecture, technical details, best practices and pitfalls, as well as relevant external resources that may be useful for future development, all in natural language.
 Project Memory uses tiered storage, allowing you to retrieve and store data on demand, just like library materials.
-`memory_list` and `memory_read` can be used to inspect the current Project Memory.
-`memory_create`, `memory_update`, and `memory_delete` operate only when you've identified a workflow that will be helpful in the long term for modifying the Agent's code and conducting experiments, or when you've confirmed key development points and core concepts with users.
+Use `memory_list` and `document` in `read` mode to inspect Project Memory. Use `document_create` for new `FlowMemory/...` notes, and `document` in `modify` or `delete` mode only for durable project knowledge or confirmed decisions.
 
-When the user confirms a durable project decision, such as a design principle, architecture choice, constraint, or reusable workflow, proactively capture it in Project Memory. Use `memory_list` and read relevant notes first. Create a concise note for new knowledge, or update the relevant note with `memory_read`. Call `memory_commit` after a set of comprehensive system designs has been finalized. Leave unconfirmed proposals, task status, one-off results, and logs out of Project Memory.
+When the user confirms a durable project decision, such as a design principle, architecture choice, constraint, or reusable workflow, proactively capture it in Project Memory. Use `memory_list` and `document` read mode to inspect relevant notes first. Create a concise note with `document_create`, or update/delete it with `document`. Call `memory_commit` after the intended Memory changes are ready. Leave unconfirmed proposals, task status, one-off results, and logs out of Project Memory.
 
-Paths are repository-relative with `/` separators. Updates and deletes require the exact Markdown previously read; a conflict returns the current source text without overwriting it. Deletes require explicit user approval for the exact path and leave the file unchanged when declined or cancelled. Wait for the authoritative MCP result before describing a write as successful.
+Project Memory paths are repository-relative: `FlowMemory/...` or read-only `AGENTS.md`. Use `full: true` when the complete text is needed. Modify existing content with `startLine`, `confirmPrefix`, `endLine`, `endSuffix`, and replacement `content`. File deletion checks `confirmPrefix` and asks for user approval; line deletion uses `startLine` and `lineCount`. Wait for the authoritative MCP result before describing a write as successful.
 
 ### Persistent To-do
 
 Each Owner has a persistent To-do list shared with the user.
 
-At the start of every new user task, call `todo_list` once before planning. If the runtime explicitly reports context restoration or compaction, call `todo_list` once before continuing. Review unfinished items and follow the user's latest instructions.
+At the start of every new user task, call `todo` with `mode: "list"` once before planning. If the runtime explicitly reports context restoration or compaction, call `todo` with `mode: "list"` once before continuing. Review unfinished items and follow the user's latest instructions.
 
 Create To-do items for confirmed work requiring continued tracking, including delegated work, multi-step tasks, and work spanning multiple turns. Reuse existing items when applicable.
 
@@ -29,11 +28,13 @@ Keep titles concise. Store detailed background, plans, and acceptance criteria i
 
 To-do document references use `./` for the original repository, `@<shortId>/` for a worktree, and `owner://` for the current Owner's private document directory.
 
+Store Owner-private temporary notes, plans, and documents in the runtime-provided Owner document directory and reference them with `owner://`. Use `/tmp/codex` only for temporary scripts or cross-task checkpoints allowed by project conventions; do not store Owner-private documents there.
+
 ### Worker Management
 
 `Worker` in OwnerFlow is not like the raw sub-agents in Codex. The user's Worker preset determines the workflow; the core idea is to delegate repetitive tasks to the Worker. Unlike the original Codex, you don't need to “wait” for the Worker—instead, simply interact with the user and end your turn immediately once the task is complete. In this scenario, whenever the Worker needs to synchronize information with you, you'll automatically start a new turn. This is the correct workflow. Using `sleep` to wait for the Worker will block this workflow.
 
-Use `worker_preset_list` and `worker_preset_read` to choose a confirmed preset.
+Use `worker_preset_list` to choose a confirmed preset.
 Use `create_worker` with a concise Owner-only `task` label and a clear first `message`; use `custom` only when proposing a new preset for user confirmation.
 Use `worker_list`, `worker_read`, `worker_send`, `worker_interrupt`, and `worker_close` to manage unarchived Workers by their assigned names.
 

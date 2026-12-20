@@ -29,8 +29,8 @@ prompts/
 │   ├── owner.md
 │   └── worker-prompt.md
 └── tools/
-    ├── memory/       # memory_list/read/create/update/delete
-    ├── owner/        # Owner-only Worker and Artifact tools
+    ├── memory/       # memory_list and memory_commit
+    ├── owner/        # document, document_create, and Owner-only tools
     └── worker/       # artifact_submit and worker_notify_owner
 ```
 
@@ -43,12 +43,12 @@ affects new threads.
 
 ## MCP visibility
 
-Owner threads receive all five Memory tools, Worker management tools, and
-Artifact read tools. Worker threads receive only
-`memory_list`, `memory_read`, `artifact_submit`, and `worker_notify_owner`.
-Workers cannot see or call Memory write tools. Temporary and unknown MCP kinds
-receive no OwnerFlow tools. The Coordinator also checks the authenticated
-thread binding before executing a tool call.
+Owner threads receive `memory_list`, `memory_commit`, `document`,
+`document_create`, `message_queue`, Worker management tools, and Artifact read
+tools. Worker threads receive `memory_list`, `document`, `artifact_submit`, and
+`worker_notify_owner`; `document` is limited to Project Memory `read` and
+`grep` modes for Workers. Temporary and unknown MCP kinds receive no OwnerFlow
+tools. The Coordinator checks the authenticated thread binding before calls.
 
 ## Editing
 
@@ -60,5 +60,5 @@ Worker preset records are stored in the OwnerFlow application data directory;
 `seeds/workers/` provides their reset sources.
 
 Project Memory is separate from this prompt registry. It lives in the imported
-source repository's `FlowMemory/` and is changed only through the Owner's
-Memory MCP tools.
+source repository's `FlowMemory/` and is changed through the Owner's `document`
+tool; `memory_commit` commits pending Memory changes.
