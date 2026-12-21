@@ -15,6 +15,7 @@ import {
   inspectProjectSource,
   inspectRepository,
 } from "../git/repository";
+import { EMPTY_BASE_INSTRUCTIONS } from "../app-server/protocol";
 import {
   OwnerCreationController,
   type OwnerCreationControllerHost,
@@ -323,6 +324,12 @@ test("creates an Owner from current source HEAD with empty static instructions",
     sourceInspection("current-source-head"),
   );
   const setup = createSetup();
+  const config = { mcp_servers: { ownerflow: { enabled: true } } };
+  setup.host.createOwnerMcpBinding = () => ({
+    config,
+    register: vi.fn(),
+    discard: vi.fn(),
+  });
   const response = await new OwnerCreationController(setup.host).createOwner(
     "project-a",
     createRequest("create-a", "Backend Owner", { kind: "new" }),
@@ -330,7 +337,12 @@ test("creates an Owner from current source HEAD with empty static instructions",
 
   expect(response.owner.threadId).toBe("thread-1");
   expect(setup.startThread).toHaveBeenCalledWith(
-    expect.objectContaining({ developerInstructions: "" }),
+    expect.objectContaining({
+      baseInstructions: EMPTY_BASE_INSTRUCTIONS,
+      config,
+      developerInstructions: "",
+      model: "gpt-6.1-sol",
+    }),
   );
   expect(addManagedWorktree).toHaveBeenCalledWith(
     "/work/project",

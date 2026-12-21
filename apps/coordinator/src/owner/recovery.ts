@@ -5,6 +5,7 @@ import {
   getString,
   type JsonRecord,
 } from "../support/json";
+import { EMPTY_BASE_INSTRUCTIONS } from "../app-server/protocol";
 
 export interface OwnerRecoveryOwner {
   id: string;
@@ -22,6 +23,7 @@ export interface OwnerRecoveryAppServerLease {
   resumeThread(input: {
     threadId: string;
     cwd: string;
+    baseInstructions: string;
     developerInstructions: string;
     model?: string;
     config?: JsonRecord;
@@ -120,6 +122,7 @@ export class OwnerRecoveryController {
       const response = await appServer.resumeThread({
         threadId: owner.threadId,
         cwd: owner.worktreePath,
+        baseInstructions: EMPTY_BASE_INSTRUCTIONS,
         developerInstructions: "",
         ...(owner.model ? { model: owner.model } : {}),
         ...(mcpBinding ? { config: mcpBinding.config } : {}),

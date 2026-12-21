@@ -65,6 +65,7 @@ interface McpServerSessionOptions {
   endpoint: string;
   token: string;
   write: (message: Record<string, unknown>) => void;
+  kind?: "owner" | "worker";
   allowedToolNames?: readonly McpToolName[];
   fetchImpl?: typeof fetch;
   requestTimeoutMs?: number;
@@ -141,12 +142,13 @@ function toToolResult(result: unknown): Record<string, unknown> {
 function validateArguments(
   name: McpToolName,
   value: unknown,
+  kind: "owner" | "worker",
 ): Record<string, unknown> {
   const args = value === undefined ? {} : value;
   if (!isRecord(args)) {
     throw new Error("Tool arguments must be an object");
   }
-  const schema = MCP_TOOL_SCHEMAS[name];
+  const schema = toolSchemaForKind(name, kind);
   for (const key of Object.keys(args)) {
     if (!(key in schema.properties)) {
       throw new Error("Unknown " + name + " argument: " + key);
@@ -256,6 +258,23 @@ function validateArguments(
     validateTodoArguments(args);
   }
   return args;
+}
+
+function toolSchemaForKind(name: McpToolName, kind: "owner" | "worker") {
+  return name === "document" && kind === "worker"
+    ? structuredClone(MCP_TOOL_SCHEMAS.document)
+    : MCP_TOOL_SCHEMAS[name];
+}
+
+function workerDocumentDescription(ownerDescription: string): string {
+  const readAndGrepDetails = ownerDescription
+    .split(/\r?\n/)
+    .filter((line) => /^- `(?:read|grep)`:/u.test(line));
+  return [
+    "Use `document` with `mode` to read Project Memory documents or run native grep.",
+    "Use `memory://...` for Project Memory under `FlowMemory/`, and `AGENTS.md` for read-only root guidance.",
+    ...readAndGrepDetails,
+  ].join("\n");
 }
 
 function validateDocumentArguments(args: Record<string, unknown>): void {
@@ -460,6 +479,7 @@ export class McpServerSession {
   private readonly fetchImpl: typeof fetch;
   private readonly requestTimeoutMs: number;
   private readonly allowedToolNames: readonly McpToolName[];
+  private readonly kind: "owner" | "worker";
   private readonly pending = new Map<string, Deferred<unknown>>();
   private nextId = 1;
 
@@ -467,6 +487,7 @@ export class McpServerSession {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 120_000;
     this.allowedToolNames = options.allowedToolNames ?? OWNER_MCP_TOOL_NAMES;
+    this.kind = options.kind ?? "owner";
   }
 
   async handleLine(line: string): Promise<void> {
@@ -559,8 +580,11 @@ export class McpServerSession {
       return {
         tools: this.allowedToolNames.map((name) => ({
           name,
-          description: descriptions[name],
-          inputSchema: MCP_TOOL_SCHEMAS[name],
+          description:
+            name === "document" && this.kind === "worker"
+              ? workerDocumentDescription(descriptions[name])
+              : descriptions[name],
+          inputSchema: toolSchemaForKind(name, this.kind),
           annotations: {
             readOnlyHint:
               name === "memory_list" ||
@@ -606,7 +630,7 @@ export class McpServerSession {
       throw new Error("Unknown OwnerFlow tool");
     }
     const toolName = name as McpToolName;
-    const args = validateArguments(toolName, params.arguments);
+    const args = validateArguments(toolName, params.arguments, this.kind);
     const operation = toolName.startsWith("memory_")
       ? toolName.slice("memory_".length)
       : toolName;
@@ -801,6 +825,7 @@ export async function runMcpServerProcess(): Promise<void> {
   const session = new McpServerSession({
     endpoint,
     token,
+    kind: process.env.OWNERFLOW_MCP_KIND === "worker" ? "worker" : "owner",
     allowedToolNames: allowedMcpToolNamesForKind(
       process.env.OWNERFLOW_MCP_KIND,
     ),

@@ -1,4 +1,7 @@
-import { parseStartedThreadResponse } from "../app-server/protocol";
+import {
+  EMPTY_BASE_INSTRUCTIONS,
+  parseStartedThreadResponse,
+} from "../app-server/protocol";
 import type { JsonRecord } from "../support/json";
 import type {
   WorkerCreationTransportLease,
@@ -73,6 +76,7 @@ export async function createWorkerCreationTransport(
       });
       const response = await appServer.request("thread/start", {
         cwd: input.cwd,
+        baseInstructions: EMPTY_BASE_INSTRUCTIONS,
         developerInstructions: input.developerInstructions,
         model: input.model,
         sandbox: input.sandbox,
@@ -115,6 +119,7 @@ export async function createWorkerRecoveryTransport(
       const response = await appServer.request("thread/resume", {
         threadId: input.threadId,
         cwd: input.cwd,
+        baseInstructions: EMPTY_BASE_INSTRUCTIONS,
         developerInstructions: input.developerInstructions,
         model: input.model,
         sandbox: input.sandbox,

@@ -29,6 +29,8 @@ import {
   type McpElicitationSchema,
 } from "@ownerflow/shared";
 
+export const EMPTY_BASE_INSTRUCTIONS = "";
+
 function trustedMessageTimestamp(
   rawItem: JsonRecord,
   receivedAt?: string,

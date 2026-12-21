@@ -1,5 +1,6 @@
 import { expect, test, vi } from "vitest";
 import type { PersistedOwnerV1 } from "@ownerflow/shared";
+import { EMPTY_BASE_INSTRUCTIONS } from "../app-server/protocol";
 import {
   OwnerRecoveryController,
   type OwnerRecoveryControllerHost,
@@ -67,6 +68,7 @@ test.each([true, false])(
     expect(setup.resumeThread).toHaveBeenCalledWith({
       threadId: "thread-a",
       cwd: "/work/owner-a",
+      baseInstructions: EMPTY_BASE_INSTRUCTIONS,
       developerInstructions: "",
     });
     expect(setup.owner).toEqual(before);
@@ -96,6 +98,27 @@ test("resume failure retains the existing recovery path without dispatching", as
     "resume failed",
   );
   expect(setup.host.dispatchNextQueuedMessage).not.toHaveBeenCalled();
+});
+
+test("resume keeps the existing model and MCP configuration", async () => {
+  const setup = fixture();
+  setup.owner.model = "gpt-5";
+  const config = { mcp_servers: { ownerflow: { enabled: true } } };
+  setup.host.createOwnerMcpBinding = () => ({
+    config,
+    register: vi.fn(),
+  });
+
+  await setup.controller.resumeOwner("project-a", setup.owner);
+
+  expect(setup.resumeThread).toHaveBeenCalledWith({
+    threadId: "thread-a",
+    cwd: "/work/owner-a",
+    baseInstructions: EMPTY_BASE_INSTRUCTIONS,
+    developerInstructions: "",
+    model: "gpt-5",
+    config,
+  });
 });
 
 test.each([

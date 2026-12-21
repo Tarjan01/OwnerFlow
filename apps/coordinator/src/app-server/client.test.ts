@@ -128,6 +128,87 @@ describe("app-server client", () => {
     expect(onExit).not.toHaveBeenCalled();
   });
 
+  test("serializes empty base instructions on thread start and resume", async () => {
+    const child = createFakeChild();
+    spawnMock.mockReturnValue(
+      child as unknown as ChildProcessWithoutNullStreams,
+    );
+
+    const client = new AppServerClient({
+      onRequest: vi.fn(),
+      onNotification: vi.fn(),
+      onProtocolError: vi.fn(),
+      onExit: vi.fn(),
+    });
+
+    const startPromise = client.request("thread/start", {
+      cwd: "/work/repo",
+      baseInstructions: "",
+      developerInstructions: "Worker context",
+      model: "gpt-5",
+      sandbox: "workspace-write",
+      runtimeWorkspaceRoots: ["/work/repo", "/work/staging"],
+      config: { mcp_servers: { ownerflow: { enabled: true } } },
+    });
+    await Promise.resolve();
+    const startFrame = JSON.parse(child.stdin.writes[0]!) as {
+      id: number;
+      method: string;
+      params: Record<string, unknown>;
+    };
+    expect(startFrame).toMatchObject({
+      method: "thread/start",
+      params: {
+        cwd: "/work/repo",
+        baseInstructions: "",
+        developerInstructions: "Worker context",
+        model: "gpt-5",
+        sandbox: "workspace-write",
+        runtimeWorkspaceRoots: ["/work/repo", "/work/staging"],
+        config: { mcp_servers: { ownerflow: { enabled: true } } },
+      },
+    });
+    child.stdout.emitData(
+      JSON.stringify({ id: startFrame.id, result: { started: true } }) + "\n",
+    );
+    await expect(startPromise).resolves.toEqual({ started: true });
+
+    const resumePromise = client.request("thread/resume", {
+      threadId: "thread-existing",
+      cwd: "/work/repo",
+      baseInstructions: "",
+      developerInstructions: "Worker context",
+      model: "gpt-5",
+      sandbox: "workspace-write",
+      runtimeWorkspaceRoots: ["/work/repo", "/work/staging"],
+      config: { mcp_servers: { ownerflow: { enabled: true } } },
+    });
+    await Promise.resolve();
+    const resumeFrame = JSON.parse(child.stdin.writes[1]!) as {
+      id: number;
+      method: string;
+      params: Record<string, unknown>;
+    };
+    expect(resumeFrame).toMatchObject({
+      method: "thread/resume",
+      params: {
+        threadId: "thread-existing",
+        cwd: "/work/repo",
+        baseInstructions: "",
+        developerInstructions: "Worker context",
+        model: "gpt-5",
+        sandbox: "workspace-write",
+        runtimeWorkspaceRoots: ["/work/repo", "/work/staging"],
+        config: { mcp_servers: { ownerflow: { enabled: true } } },
+      },
+    });
+    child.stdout.emitData(
+      JSON.stringify({ id: resumeFrame.id, result: { resumed: true } }) + "\n",
+    );
+    await expect(resumePromise).resolves.toEqual({ resumed: true });
+    client.stop();
+  });
+
   test("starts app-server with native multi-agent mode disabled", () => {
     const child = createFakeChild();
     spawnMock.mockReturnValue(

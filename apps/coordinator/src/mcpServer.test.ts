@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
+import { MCP_TOOL_SCHEMAS } from "@ownerflow/shared";
 import { expect, test } from "vitest";
 import { allowedMcpToolNamesForKind, McpServerSession } from "./mcpServer";
+import { readMcpToolDescriptions } from "./promptRegistry";
 
 function response(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -421,6 +423,149 @@ test("publishes the unified document schema and forwards bounded reads", async (
     error: { message: "document read lineCount must be at most 100" },
   });
   expect(requests).toHaveLength(2);
+});
+
+test("publishes role-specific document descriptions and schemas without changing calls", async () => {
+  const ownerRequests: Array<Record<string, unknown>> = [];
+  const workerRequests: Array<Record<string, unknown>> = [];
+  const ownerWrites: Array<Record<string, unknown>> = [];
+  const workerWrites: Array<Record<string, unknown>> = [];
+  const createSession = (
+    kind: "owner" | "worker",
+    requests: Array<Record<string, unknown>>,
+    writes: Array<Record<string, unknown>>,
+  ) =>
+    new McpServerSession({
+      endpoint: "http://127.0.0.1/internal",
+      token: kind + "-token",
+      kind,
+      allowedToolNames: ["document"],
+      write: (message) => writes.push(message),
+      fetchImpl: async (_input, init) => {
+        requests.push(
+          JSON.parse(String(init?.body)) as Record<string, unknown>,
+        );
+        return response({
+          status: "succeeded",
+          operation: "document",
+          mode: "read",
+          path: "FlowMemory/note.md",
+          content: "note\n",
+          output: "match\n",
+        });
+      },
+    });
+  const owner = createSession("owner", ownerRequests, ownerWrites);
+  const worker = createSession("worker", workerRequests, workerWrites);
+
+  await owner.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  );
+  await worker.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+  );
+  const readDocumentTool = (writes: Array<Record<string, unknown>>) => {
+    const tools =
+      (
+        writes[0]?.result as {
+          tools?: Array<{
+            name: string;
+            description: string;
+            inputSchema: unknown;
+          }>;
+        }
+      ).tools ?? [];
+    expect(tools.filter((tool) => tool.name === "document")).toHaveLength(1);
+    return tools.find((tool) => tool.name === "document");
+  };
+  const ownerDocument = readDocumentTool(ownerWrites)!;
+  const workerDocument = readDocumentTool(workerWrites)!;
+  expect(ownerDocument.description).toBe(readMcpToolDescriptions().document);
+  expect(ownerDocument.inputSchema).toEqual(MCP_TOOL_SCHEMAS.document);
+  expect(workerDocument.description).toContain("`read`");
+  expect(workerDocument.description).toContain("memory://");
+  expect(workerDocument.description).toContain("`grep`");
+  expect(workerDocument.description).not.toContain("`modify`");
+  expect(workerDocument.description).not.toContain("`delete`");
+  expect(workerDocument.description).not.toContain("`sed`");
+  expect(workerDocument.description).not.toContain("`pipeline`");
+  expect(workerDocument.inputSchema).not.toBe(ownerDocument.inputSchema);
+  expect(workerDocument.inputSchema).toEqual(ownerDocument.inputSchema);
+
+  const call = async (
+    session: McpServerSession,
+    id: number,
+    mode: string,
+    fields: Record<string, unknown>,
+  ) =>
+    session.handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        method: "tools/call",
+        params: { name: "document", arguments: { mode, ...fields } },
+      }),
+    );
+  await call(worker, 3, "read", { path: "memory://note.md" });
+  await call(worker, 4, "grep", {
+    path: "memory://note.md",
+    pattern: "match",
+  });
+  await call(worker, 5, "modify", {
+    path: "owner://note.md",
+    startLine: 1,
+    confirmPrefix: "start",
+    endLine: 1,
+    endSuffix: "finish",
+    content: "updated",
+  });
+  await call(owner, 6, "modify", {
+    path: "owner://note.md",
+    startLine: 1,
+    confirmPrefix: "start",
+    endLine: 1,
+    endSuffix: "finish",
+    content: "updated",
+  });
+  expect(workerRequests).toEqual([
+    {
+      operation: "document",
+      stage: "execute",
+      mode: "read",
+      path: "memory://note.md",
+    },
+    {
+      operation: "document",
+      stage: "execute",
+      mode: "grep",
+      path: "memory://note.md",
+      pattern: "match",
+    },
+    {
+      operation: "document",
+      stage: "execute",
+      mode: "modify",
+      path: "owner://note.md",
+      startLine: 1,
+      confirmPrefix: "start",
+      endLine: 1,
+      endSuffix: "finish",
+      content: "updated",
+    },
+  ]);
+  expect(ownerRequests).toEqual([
+    {
+      operation: "document",
+      stage: "execute",
+      mode: "modify",
+      path: "owner://note.md",
+      startLine: 1,
+      confirmPrefix: "start",
+      endLine: 1,
+      endSuffix: "finish",
+      content: "updated",
+    },
+  ]);
 });
 
 test("forwards document mutation, search, native tools, pipeline, and create", async () => {
@@ -1157,6 +1302,7 @@ test("filters Owner-only tools from a Worker MCP session", async () => {
   const worker = new McpServerSession({
     endpoint: "http://127.0.0.1/internal",
     token: "worker-token",
+    kind: "worker",
     allowedToolNames: [
       "memory_list",
       "document",
@@ -1212,6 +1358,7 @@ test("frames worker_notify_owner with only its message", async () => {
   const session = new McpServerSession({
     endpoint: "http://127.0.0.1/internal",
     token: "worker-token",
+    kind: "worker",
     allowedToolNames: allowedMcpToolNamesForKind("worker"),
     write: (message) => writes.push(message),
     fetchImpl: async (_input, init) => {
@@ -1283,9 +1430,16 @@ test("Worker MCP subprocess tools/list uses the configured Worker kind", () => {
     },
   );
   const response = JSON.parse(output.trim()) as {
-    result?: { tools?: Array<{ name: string }> };
+    result?: {
+      tools?: Array<{
+        name: string;
+        description?: string;
+        inputSchema?: unknown;
+      }>;
+    };
   };
-  const names = (response.result?.tools ?? []).map((tool) => tool.name);
+  const tools = response.result?.tools ?? [];
+  const names = tools.map((tool) => tool.name);
 
   expect(names).toEqual([
     "memory_list",
@@ -1293,6 +1447,11 @@ test("Worker MCP subprocess tools/list uses the configured Worker kind", () => {
     "worker_notify_owner",
     "artifact_submit",
   ]);
+  const documentTool = tools.find((tool) => tool.name === "document");
+  expect(documentTool?.description).toContain("`read`");
+  expect(documentTool?.description).toContain("`grep`");
+  expect(documentTool?.description).not.toContain("`modify`");
+  expect(documentTool?.description).not.toContain("`delete`");
 });
 
 test("accepts dynamic preset names without a static enum", async () => {

@@ -38,8 +38,10 @@ prompts/
 combined for live Owner threads. `system/worker-prompt.md`,
 `build/task-agent-template.md`, and the selected seed are combined for live
 Workers. The Temporary Session template is combined with its selected preset.
-Existing threads retain their rendered prompt snapshot; editing a prompt only
-affects new threads.
+Prompt text is rendered into a thread context snapshot. An existing thread
+keeps that snapshot during its current context cycle. Owner context
+compaction or rebuild can start a new cycle and render the current prompt
+files or local overrides.
 
 ## MCP visibility
 
@@ -47,7 +49,8 @@ Owner threads receive `memory_list`, `memory_commit`, `document`,
 `document_create`, `message_queue`, Worker management tools, and `artifact_list`.
 Artifact content is read with `document` and an `artifact://` reference. Worker threads receive `memory_list`, `document`, `artifact_submit`, and
 `worker_notify_owner`; `document` is limited to Project Memory `read` and
-`grep` modes for Workers. Temporary and unknown MCP kinds receive no OwnerFlow
+`grep` modes for Workers and uses the same tool name with a role-specific
+description and schema. Temporary and unknown MCP kinds receive no OwnerFlow
 tools. The Coordinator checks the authenticated thread binding before calls.
 
 ## Editing
@@ -55,7 +58,8 @@ tools. The Coordinator checks the authenticated thread binding before calls.
 System Settings exposes the same runtime catalog through `/api/prompts`, with
 expected-text conflict checks. Repository files are shipped defaults; edits
 made in System Settings are stored as local overrides in the OwnerFlow
-application data directory's `prompt.json` and are loaded for new threads.
+application data directory's `prompt.json` and are loaded when a new prompt
+snapshot is rendered.
 Worker preset records are stored in the OwnerFlow application data directory;
 `seeds/workers/` provides their reset sources.
 

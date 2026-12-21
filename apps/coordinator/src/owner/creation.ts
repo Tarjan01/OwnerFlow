@@ -19,7 +19,10 @@ import {
   removeManagedWorktree,
 } from "../git/repository";
 import { clipText, type JsonRecord } from "../support/json";
-import type { StartedThreadResponse } from "../app-server/protocol";
+import {
+  EMPTY_BASE_INSTRUCTIONS,
+  type StartedThreadResponse,
+} from "../app-server/protocol";
 import { sameCreateOwnerRequest, shortId } from "../support/identity";
 import { slugify } from "../support/paths";
 import { mkdir } from "node:fs/promises";
@@ -31,6 +34,7 @@ export interface OwnerCreationAppServerLease {
   readWorktreeTrustLevel(worktreePath: string): Promise<string | undefined>;
   startThread(input: {
     cwd: string;
+    baseInstructions: string;
     developerInstructions: string;
     model: string;
     config?: JsonRecord;
@@ -364,6 +368,7 @@ export class OwnerCreationController {
         mcpBindingLease = this.host.createOwnerMcpBinding(projectId, ownerId);
         threadStart = await appServer.startThread({
           cwd: worktreePath,
+          baseInstructions: EMPTY_BASE_INSTRUCTIONS,
           developerInstructions: "",
           model: request.model,
           ...(mcpBindingLease ? { config: mcpBindingLease.config } : {}),

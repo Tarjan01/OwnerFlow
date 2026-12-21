@@ -40,6 +40,7 @@ import {
   type JsonRecord,
 } from "../support/json";
 import {
+  EMPTY_BASE_INSTRUCTIONS,
   normalizeTemporaryThreadStatus,
   normalizeTurnItems,
   providerTurnStartedAt,
@@ -1391,6 +1392,7 @@ export class TemporarySessionController {
       const response = await lease.request("thread/resume", {
         threadId: persisted.threadId,
         cwd: persisted.scratchPath,
+        baseInstructions: EMPTY_BASE_INSTRUCTIONS,
         developerInstructions: persisted.developerInstructions,
         model: persisted.model,
         sandbox: policy.sandbox,
@@ -1460,6 +1462,7 @@ export class TemporarySessionController {
       assertTemporarySessionScratchPath(session.scratchPath);
       const threadStart = await lease.request("thread/start", {
         cwd: session.scratchPath,
+        baseInstructions: EMPTY_BASE_INSTRUCTIONS,
         developerInstructions: persisted.developerInstructions,
         model: session.model,
         sandbox: policy.sandbox,
@@ -1623,6 +1626,7 @@ export class TemporarySessionController {
           const response = await lease.request("thread/resume", {
             threadId: persisted.threadId,
             cwd: persisted.scratchPath,
+            baseInstructions: EMPTY_BASE_INSTRUCTIONS,
             developerInstructions: persisted.developerInstructions,
             model: persisted.model,
             sandbox: policy.sandbox,
