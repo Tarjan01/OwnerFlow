@@ -515,8 +515,7 @@ function parseScript(script: string, initiallyReliable: boolean): ParsedScript {
 function leadingExecutable(command: string): string | undefined {
   const trimmed = command.trim().replace(/^(?:[A-Za-z_]\w*=\S*\s+)+/, "");
   const windowsExecutable = /^[A-Za-z]:\\[^\s]*/.exec(trimmed)?.[0];
-  if (windowsExecutable)
-    return executableBaseName(windowsExecutable) || undefined;
+  if (windowsExecutable) return windowsExecutable;
   const words = shellWords(trimmed);
   let index = 0;
   while (/^[A-Za-z_]\w*=/.test(words[index] ?? "")) index += 1;
@@ -524,7 +523,81 @@ function leadingExecutable(command: string): string | undefined {
   if (!executable || executable.startsWith("#") || executable.includes("=")) {
     return undefined;
   }
-  return executableBaseName(executable) || undefined;
+  return executable;
+}
+
+function firstHeredocOperator(script: string): number | undefined {
+  let quote: "single" | "double" | undefined;
+  let escaped = false;
+  for (let index = 0; index < script.length - 1; index += 1) {
+    const character = script[index]!;
+    const next = script[index + 1];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === "single") {
+      if (character === "'") quote = undefined;
+      continue;
+    }
+    if (quote === "double") {
+      if (character === "\\") escaped = true;
+      else if (character === '"') quote = undefined;
+      continue;
+    }
+    if (character === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (character === "'") {
+      quote = "single";
+      continue;
+    }
+    if (character === '"') {
+      quote = "double";
+      continue;
+    }
+    if (
+      character === "<" &&
+      next === "<" &&
+      script[index - 1] !== "<" &&
+      script[index + 2] !== "<"
+    ) {
+      return index;
+    }
+  }
+  return undefined;
+}
+
+function heredocCommand(script: string): ParsedCommandSegment | undefined {
+  const operatorIndex = firstHeredocOperator(script);
+  if (operatorIndex === undefined) return undefined;
+  const beforeOperator = script.slice(0, operatorIndex);
+  const delimiters = [
+    ["&&", 2],
+    ["||", 2],
+    [";", 1],
+    ["\n", 1],
+    ["\r", 1],
+  ] as const;
+  let commandStart = -1;
+  let delimiterLength = 0;
+  for (const [delimiter, length] of delimiters) {
+    const index = beforeOperator.lastIndexOf(delimiter);
+    if (index > commandStart) {
+      commandStart = index;
+      delimiterLength = length;
+    }
+  }
+  const commandStartOffset =
+    commandStart < 0 ? 0 : commandStart + delimiterLength;
+  const command = beforeOperator.slice(commandStartOffset).trim();
+  const name = leadingExecutable(command);
+  if (!name) return undefined;
+  return {
+    text: script.trim().split(/\r?\n/, 1)[0] ?? command,
+    name,
+  };
 }
 
 function legacyCommandName(command: string): string | undefined {
@@ -538,6 +611,14 @@ function legacyCommandName(command: string): string | undefined {
 
 export function parseCommandSegments(command: string): ParsedCommandSegments {
   const wrapper = unwrapShellWrapper(command);
+  const heredoc = heredocCommand(wrapper.script);
+  if (heredoc) {
+    return {
+      segments: [heredoc],
+      reliable: false,
+      segmentationComplete: true,
+    };
+  }
   const parsed = wrapper.segmentationComplete
     ? parseScript(wrapper.script, wrapper.reliable)
     : {

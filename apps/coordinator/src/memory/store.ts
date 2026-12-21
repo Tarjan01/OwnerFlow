@@ -40,6 +40,12 @@ import {
 } from "../support/textLines";
 
 const FLOW_MEMORY_DIRECTORY = "FlowMemory";
+
+export function projectMemoryDocumentPath(path: string): string {
+  return path.startsWith("memory://")
+    ? FLOW_MEMORY_DIRECTORY + "/" + path.slice("memory://".length)
+    : path;
+}
 const ROOT_AGENTS_FILE = "AGENTS.md";
 const UNAVAILABLE_MESSAGE = "Document is unavailable";
 

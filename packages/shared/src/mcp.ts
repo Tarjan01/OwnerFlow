@@ -338,10 +338,11 @@ export const OWNER_TOOL_SCHEMAS: Record<OwnerToolName, McpToolInputSchema> = {
         ...booleanProperty(),
         default: false,
       },
-      id: positiveIntegerProperty(),
+      id: numberProperty({ minimum: 1, maximum: 2147483647, multipleOf: 1 }),
       status: {
         type: "string",
         enum: ["pending", "in_progress", "completed"],
+        default: "pending",
       },
     },
     required: ["mode"],

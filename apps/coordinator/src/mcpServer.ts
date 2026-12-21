@@ -406,7 +406,7 @@ function validateDocumentArguments(args: Record<string, unknown>): void {
 function validateTodoArguments(args: Record<string, unknown>): void {
   const mode = args.mode as string;
   const allowedByMode: Record<string, string[]> = {
-    create: ["mode", "title", "workers", "docs"],
+    create: ["mode", "title", "status", "workers", "docs"],
     list: ["mode", "includeCompleted"],
     read: ["mode", "id"],
     update: ["mode", "id", "title", "status", "workers", "docs"],
@@ -434,6 +434,16 @@ function validateTodoArguments(args: Record<string, unknown>): void {
   );
   if (missingArgument) {
     throw new Error("todo " + mode + " requires " + missingArgument);
+  }
+  if (
+    mode === "update" &&
+    !["title", "status", "workers", "docs"].some(
+      (key) => args[key] !== undefined,
+    )
+  ) {
+    throw new Error(
+      "todo update requires at least one of title, status, workers, or docs",
+    );
   }
 }
 

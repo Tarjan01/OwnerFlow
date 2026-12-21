@@ -2048,6 +2048,12 @@ function App({ demoMode = false }: AppProps) {
         (agent) => agent.id === diffReviewTarget.ownerId,
       )
     : undefined;
+  const workerArtifactMetadataSignature = JSON.stringify(
+    activeProject?.workers?.map((worker) => [
+      worker.id,
+      worker.artifacts ?? [],
+    ]) ?? [],
+  );
 
   const refreshProjectArtifacts = useCallback(async (projectId: string) => {
     setArtifactDataByProjectId((current) => ({
@@ -2100,7 +2106,12 @@ function App({ demoMode = false }: AppProps) {
       current?.projectId === activeProject.id ? current : null,
     );
     void refreshProjectArtifacts(activeProject.id);
-  }, [activeProject?.id, activeProject?.origin, refreshProjectArtifacts]);
+  }, [
+    activeProject?.id,
+    activeProject?.origin,
+    refreshProjectArtifacts,
+    workerArtifactMetadataSignature,
+  ]);
 
   useEffect(() => {
     setSelectedResource((current) =>
@@ -5654,6 +5665,7 @@ function App({ demoMode = false }: AppProps) {
             }}
             onClose={() => setContextInspectorTarget(null)}
             onOpenDiffReview={openDiffReview}
+            onOpenDocumentReference={openProjectTextReference}
             onSyncSourceToOwner={handleSyncSourceToOwner}
             viewportMode={mobileViewport ? "mobile" : "desktop"}
             desktopWidth={effectiveDesktopPanelWidth}

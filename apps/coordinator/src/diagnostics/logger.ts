@@ -60,6 +60,16 @@ function isDiagnosticsRecord(value: unknown): value is DiagnosticsRecord {
   }
   const record = value as Record<string, unknown>;
   const validOptional =
+    [
+      "route",
+      "operationName",
+      "agentId",
+      "errorName",
+      "errorMessage",
+      "errorStack",
+    ].every(
+      (key) => record[key] === undefined || typeof record[key] === "string",
+    ) &&
     (record.operation === undefined ||
       [
         "list",

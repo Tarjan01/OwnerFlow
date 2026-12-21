@@ -15,6 +15,7 @@ import type {
   ArtifactDocumentMetadata,
   PersistedProjectV1,
 } from "@ownerflow/shared";
+import { archiveFileName } from "./store";
 
 function isMissing(error: unknown): boolean {
   return (
@@ -200,7 +201,14 @@ async function migrateLegacyRoot(input: {
     const base = ownerRoot(project.id, archive.ownerId);
     const ownerId = safeSegment(archive.ownerId, "Owner ID");
     const workerName = safeSegment(archive.workerName, "Worker name");
-    const fileName = safeSegment(archive.sourceFileName, "Artifact filename");
+    safeSegment(archive.sourceFileName, "Artifact filename");
+    const fileName = safeSegment(
+      archiveFileName(
+        safeSegment(archive.documentName, "Artifact document name"),
+        archive.archivedAt,
+      ),
+      "Artifact filename",
+    );
     await moveFileWithoutOverwrite(
       join(legacyRoot, "archive", ownerId, workerName, fileName),
       join(base, "artifacts", "archive", ownerId, workerName, fileName),

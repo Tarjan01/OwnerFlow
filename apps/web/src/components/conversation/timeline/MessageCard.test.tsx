@@ -178,6 +178,58 @@ describe("MessageCard Markdown source", () => {
     ).toHaveValue(body);
   });
 
+  test.each(["timeline", "queue"] as const)(
+    "renders every persisted image in %s order when refs arrive out of order",
+    (presentation) => {
+      const body = "First [Image #1], then [Image #2].";
+      const firstStart = body.indexOf("[Image #1]");
+      const secondStart = body.indexOf("[Image #2]");
+      const message: Message = {
+        ...sentUserMessage(),
+        body,
+        inlineImages: [
+          {
+            id: "stored-image-2",
+            placeholder: "[Image #2]",
+            start: secondStart,
+            end: secondStart + "[Image #2]".length,
+          },
+          {
+            id: "stored-image-1",
+            placeholder: "[Image #1]",
+            start: firstStart,
+            end: firstStart + "[Image #1]".length,
+          },
+        ],
+      };
+
+      render(
+        <MessageCard
+          message={message}
+          conversationId="conversation-1"
+          presentation={presentation}
+        />,
+      );
+
+      const images = screen.getAllByRole("img");
+      expect(images).toHaveLength(2);
+      expect(images[0]).toHaveAccessibleName("Image #1");
+      expect(images[0]).toHaveAttribute(
+        "src",
+        expect.stringContaining(
+          "/api/conversations/conversation-1/images/stored-image-1",
+        ),
+      );
+      expect(images[1]).toHaveAccessibleName("Image #2");
+      expect(images[1]).toHaveAttribute(
+        "src",
+        expect.stringContaining(
+          "/api/conversations/conversation-1/images/stored-image-2",
+        ),
+      );
+    },
+  );
+
   test("renders queued images from their persisted attachment IDs", () => {
     const body = "Queued [Image #1]";
     const start = body.indexOf("[Image #1]");

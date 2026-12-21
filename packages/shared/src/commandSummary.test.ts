@@ -12,8 +12,9 @@ describe("summarizeCommands", () => {
         "/usr/bin/zsh -lc 'MODE=test rg another-pattern'",
       ]),
     ).toEqual([
-      { name: "sed", count: 2 },
+      { name: "/usr/bin/sed", count: 1 },
       { name: "rg", count: 2 },
+      { name: "./tools/sed", count: 1 },
       { name: "python3", count: 1 },
     ]);
   });
@@ -35,7 +36,7 @@ describe("summarizeCommands", () => {
     ).toEqual([
       { name: "python3", count: 2 },
       { name: "env", count: 1 },
-      { name: "git.exe", count: 1 },
+      { name: "C:\\tools\\git.exe", count: 1 },
     ]);
   });
 
@@ -240,6 +241,45 @@ lines"`,
         { text: "pwd", name: "pwd" },
         { text: "danger", name: "danger" },
       ],
+    });
+  });
+
+  test("groups heredoc commands by their executable and omits environment prefixes", () => {
+    expect(
+      parseCommandSegments(
+        "PYTHONPATH= ./venv/bin/python - <<'PY'\nprint(1)\nPY",
+      ),
+    ).toEqual({
+      reliable: false,
+      segmentationComplete: true,
+      segments: [
+        {
+          text: "PYTHONPATH= ./venv/bin/python - <<'PY'",
+          name: "./venv/bin/python",
+        },
+      ],
+    });
+    expect(
+      summarizeCommands([
+        "python3 - <<'PY'\nprint(1)\nPY",
+        "cat > /tmp/grid.py <<'PY'\nbody\nPY",
+        "python3 - <<'PY'\nprint(2)\nPY",
+      ]),
+    ).toEqual([
+      { name: "python3", count: 2 },
+      { name: "cat", count: 1 },
+    ]);
+  });
+
+  test("parses quoted executable names without merging explicit paths", () => {
+    expect(
+      parseCommandSegments(
+        `"./venv/bin/python" -c "print('x')" && 'python3' script.py`,
+      ),
+    ).toMatchObject({
+      reliable: true,
+      segmentationComplete: true,
+      segments: [{ name: "./venv/bin/python" }, { name: "python3" }],
     });
   });
 });

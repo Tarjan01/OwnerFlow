@@ -1,6 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
 import type {
-  ArtifactDocumentMetadata,
   PersistedQueuedMessageV1,
   Project,
   SendMessageResponse,
@@ -16,6 +15,7 @@ import type { OwnerTodoOperationResult } from "../todo/store";
 import { MCP_SERVER_NAME, McpServerSession } from "../mcpServer";
 import { getRecord, getString } from "../support/json";
 import { ArtifactReferenceCollisionError } from "../artifacts/store";
+import type { ArtifactListEntry } from "../artifacts/service";
 
 function createWorkerProject(): Project {
   return {
@@ -121,6 +121,7 @@ function createHost(project?: Project): McpBridgeControllerHost {
     notifyOwnerFromWorker: vi.fn(unused),
     submitArtifact: vi.fn(unused),
     listArtifacts: vi.fn(unused),
+    missingArchivedArtifactReferences: vi.fn(async () => new Set<string>()),
     assertProjectLifecycleAllowsMcp: () => {},
     beginProjectOperation: (projectId) => ({
       projectId,
@@ -200,6 +201,7 @@ describe("McpBridgeController", () => {
       {
         mode: "create",
         title: "Review document",
+        status: "completed",
         workers: ["Historical Worker"],
         docs: ["owner://review.md"],
       },
@@ -236,6 +238,7 @@ describe("McpBridgeController", () => {
         operation: "todo_create",
         stage: "execute",
         title: "Review document",
+        status: "completed",
         workers: ["Historical Worker"],
         docs: ["owner://review.md"],
       },
@@ -282,6 +285,18 @@ describe("McpBridgeController", () => {
       body: { operation: "todo_delete", stage: "execute", id: 7 },
     });
 
+    vi.mocked(host.listQueuedOwnerMessages).mockReturnValueOnce([]);
+    await expect(
+      controller.handleBridgeRequest(ownerToken, {
+        operation: "todo",
+        mode: "list",
+      }),
+    ).resolves.toMatchObject({
+      status: "succeeded",
+      operation: "todo_list",
+      queuedMessageCount: 0,
+    });
+
     await expect(
       controller.handleBridgeRequest(ownerToken, {
         operation: "todo",
@@ -295,7 +310,7 @@ describe("McpBridgeController", () => {
         mode: "unsupported",
       }),
     ).resolves.toMatchObject({ status: "failed", operation: "todo" });
-    expect(host.todo.execute).toHaveBeenCalledTimes(6);
+    expect(host.todo.execute).toHaveBeenCalledTimes(7);
 
     const workerToken = registerWorkerToken(controller);
     await expect(
@@ -2254,14 +2269,17 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
     vi.mocked(host.listArtifacts).mockImplementation(
       async (_projectId, ownerId) => [
         {
-          ownerId,
-          workerId: ownerId + "-worker",
-          workerName: "Alice",
-          documentName: "private-notes",
-          sourceFileName: "private-notes.md",
-          byteSize: 12,
-          submittedAt: "2026-10-27T00:00:00.000Z",
-        } satisfies ArtifactDocumentMetadata,
+          metadata: {
+            ownerId,
+            workerId: ownerId + "-worker",
+            workerName: "Alice",
+            documentName: "private-notes",
+            sourceFileName: "private-notes.md",
+            byteSize: 12,
+            submittedAt: "2026-10-27T00:00:00.000Z",
+          },
+          missing: false,
+        } satisfies ArtifactListEntry,
       ],
     );
     const controller = new McpBridgeController(
@@ -2554,8 +2572,51 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
 
     await expect(
       controller.handleBridgeRequest(token, {
+        operation: "document",
+        mode: "modify",
+        path: "memory://worker-note.md",
+        startLine: 1,
+        confirmPrefix: "start",
+        endLine: 1,
+        endSuffix: "end",
+        content: "# Should be Owner-only\n",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "document",
+        mode: "delete",
+        path: "memory://worker-note.md",
+        confirmPrefix: "# This is a long prefix",
+        stage: "prepare",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "document",
+        mode: "pipeline",
+        path: "memory://worker-note.md",
+        stages: [
+          { tool: "grep", pattern: "needle" },
+          { tool: "sed", script: "s/needle/blocked/" },
+        ],
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
         operation: "document_create",
         path: "FlowMemory/worker-note.md",
+        content: "# Should be Owner-only\n",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "document_create",
+        path: "memory://worker-note.md",
         content: "# Should be Owner-only\n",
       }),
     ).rejects.toBeInstanceOf(McpUnauthorizedError);
@@ -2573,7 +2634,7 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
     ).rejects.toBeInstanceOf(McpUnauthorizedError);
   });
 
-  test("keeps Project Memory document read available to Workers", async () => {
+  test("keeps Project Memory read and grep available to Workers", async () => {
     const project = createWorkerProject();
     const host = createHost(project);
     const readResult = {
@@ -2618,6 +2679,25 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
       stage: "execute",
     });
 
+    vi.mocked(host.documents.execute).mockResolvedValueOnce(readResult);
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "document",
+        mode: "read",
+        path: "memory://notes.md",
+      }),
+    ).resolves.toEqual(readResult);
+    expect(host.documents.execute).toHaveBeenLastCalledWith({
+      projectId: project.id,
+      ownerId: "owner-a",
+      body: {
+        operation: "document",
+        mode: "read",
+        path: "memory://notes.md",
+      },
+      stage: "execute",
+    });
+
     const grepResult = {
       status: "succeeded" as const,
       operation: "document" as const,
@@ -2635,17 +2715,24 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
       }),
     ).resolves.toEqual(grepResult);
 
-    vi.mocked(host.documents.execute).mockResolvedValueOnce({
-      ...readResult,
-      path: "memory://FlowMemory/notes.md",
-    });
+    vi.mocked(host.documents.execute).mockResolvedValueOnce(grepResult);
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "document",
+        mode: "grep",
+        path: "memory://notes.md",
+        pattern: "match",
+      }),
+    ).resolves.toEqual(grepResult);
+
+    vi.mocked(host.documents.execute).mockResolvedValueOnce(readResult);
     await expect(
       controller.handleBridgeRequest(token, {
         operation: "document",
         mode: "read",
-        path: "memory://FlowMemory/notes.md",
+        path: "AGENTS.md",
       }),
-    ).resolves.toMatchObject({ path: "memory://FlowMemory/notes.md" });
+    ).resolves.toEqual(readResult);
   });
 
   test("routes marker-based document modify only through Owner access", async () => {

@@ -9,9 +9,23 @@ import { workerNameReference } from "@ownerflow/shared";
 import {
   ArtifactReferenceAmbiguityError,
   ArtifactStore,
+  type ArtifactListEntry,
   type ArtifactArchiveScope,
   type ArtifactWorkerScope,
 } from "./store";
+
+export type { ArtifactListEntry } from "./store";
+
+export function displayArtifactListEntry(
+  entry: ArtifactListEntry,
+): ArtifactDocumentMetadata | ArtifactArchiveMetadata {
+  return {
+    ...entry.metadata,
+    ...(entry.missing
+      ? { documentName: entry.metadata.documentName + " (missing)" }
+      : {}),
+  };
+}
 
 export class ArtifactProjectNotFoundError extends Error {
   constructor() {
@@ -116,10 +130,10 @@ export class ArtifactService {
     ownerId: string | undefined,
     workerName: string | undefined,
     archived: boolean,
-  ): Promise<Array<ArtifactDocumentMetadata | ArtifactArchiveMetadata>> {
+  ): Promise<ArtifactListEntry[]> {
     const project = this.project(projectId);
     if (!archived) {
-      const entries: ArtifactDocumentMetadata[] = [];
+      const entries: ArtifactListEntry[] = [];
       for (const worker of project.workers ?? []) {
         if (
           (ownerId !== undefined && worker.ownerId !== ownerId) ||
@@ -140,10 +154,11 @@ export class ArtifactService {
       }
       return entries.sort(
         (left, right) =>
-          Date.parse(right.submittedAt) - Date.parse(left.submittedAt),
+          Date.parse(right.metadata.submittedAt) -
+          Date.parse(left.metadata.submittedAt),
       );
     }
-    const entries: ArtifactArchiveMetadata[] = [];
+    const entries: ArtifactListEntry[] = [];
     for (const archive of this.host.getArchives(projectId)) {
       if (
         (ownerId !== undefined && archive.ownerId !== ownerId) ||
@@ -163,8 +178,33 @@ export class ArtifactService {
     }
     return entries.sort(
       (left, right) =>
-        Date.parse(right.archivedAt) - Date.parse(left.archivedAt),
+        Date.parse((right.metadata as ArtifactArchiveMetadata).archivedAt) -
+        Date.parse((left.metadata as ArtifactArchiveMetadata).archivedAt),
     );
+  }
+
+  async missingArchivedArtifactReferences(
+    projectId: string,
+    ownerId: string,
+    metadata: readonly ArtifactArchiveMetadata[],
+  ): Promise<Set<string>> {
+    this.project(projectId);
+    const missingReferences = new Set<string>();
+    for (const archive of metadata) {
+      if (archive.ownerId !== ownerId) continue;
+      const entries = await this.store.listArchived(
+        archiveScope(
+          this.host.getOwnerRoot(projectId, ownerId),
+          ownerId,
+          archive.workerName,
+        ),
+        [archive],
+      );
+      if (entries[0]?.missing) {
+        missingReferences.add(archive.archiveReference);
+      }
+    }
+    return missingReferences;
   }
 
   async read(
@@ -252,9 +292,14 @@ export class ArtifactService {
         (artifact) => artifact.submittedTurnId === turnId,
       ),
     );
-    return metadata.map((entry) =>
-      workerNameReference(entry.workerName, entry.documentName),
-    );
+    if (metadata.some((entry) => entry.missing)) {
+      throw new Error("Artifact submitted file does not exist");
+    }
+    return metadata
+      .map((entry) => entry.metadata)
+      .map((entry) =>
+        workerNameReference(entry.workerName, entry.documentName),
+      );
   }
 
   async prepareStaging(

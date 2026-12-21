@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { TemporaryDocumentStore } from "../storage/temporaryDocuments";
 import { OwnerTodoStore } from "./store";
 
@@ -95,6 +95,38 @@ describe("OwnerTodoStore", () => {
           docs: [],
         },
       ],
+    });
+  });
+
+  test("uses the supplied create status and defaults omitted status to pending", async () => {
+    const store = new OwnerTodoStore(documentStore);
+    await expect(
+      store.execute(
+        request("todo_create", {
+          title: "Completed at creation",
+          status: "completed",
+        }),
+      ),
+    ).resolves.toMatchObject({ status: "succeeded", id: 1 });
+    await expect(
+      store.execute(request("todo_create", { title: "Default status" })),
+    ).resolves.toMatchObject({ status: "succeeded", id: 2 });
+    await expect(
+      store.execute(request("todo_read", { id: 1 })),
+    ).resolves.toMatchObject({ item: { status: "completed" } });
+    await expect(
+      store.execute(request("todo_read", { id: 2 })),
+    ).resolves.toMatchObject({ item: { status: "pending" } });
+    await expect(
+      store.execute(
+        request("todo_create", {
+          title: "Invalid status",
+          status: "blocked",
+        }),
+      ),
+    ).resolves.toMatchObject({
+      status: "failed",
+      message: "todo_create status must be pending, in_progress, or completed",
     });
   });
 
@@ -206,6 +238,65 @@ describe("OwnerTodoStore", () => {
         ],
       },
     });
+  });
+
+  test("rejects missing and unchanged updates without writing, then persists a real update", async () => {
+    const store = new OwnerTodoStore(documentStore);
+    await store.execute(
+      request("todo_create", {
+        title: "Original",
+        workers: ["Worker A"],
+        docs: ["./old.md"],
+      }),
+    );
+    const writeSpy = vi.spyOn(
+      store as unknown as {
+        write: (
+          filePath: string,
+          directory: string,
+          state: unknown,
+        ) => Promise<void>;
+      },
+      "write",
+    );
+    const todoPath = join(
+      documentStore.ownerDirectory(projectId, ownerId),
+      "todo.json",
+    );
+    const originalContents = await readFile(todoPath, "utf8");
+
+    await expect(
+      store.execute(request("todo_update", { id: 1 })),
+    ).resolves.toMatchObject({
+      status: "failed",
+      message:
+        "todo_update requires at least one of title, status, workers, or docs",
+    });
+    await expect(
+      store.execute(
+        request("todo_update", {
+          id: 1,
+          title: "Original",
+          status: "pending",
+          workers: ["Worker A"],
+          docs: ["./old.md"],
+        }),
+      ),
+    ).resolves.toMatchObject({
+      status: "failed",
+      message:
+        "todo_update values are equal to the current item; no changes were written",
+    });
+    expect(writeSpy).not.toHaveBeenCalled();
+    await expect(readFile(todoPath, "utf8")).resolves.toBe(originalContents);
+
+    await expect(
+      store.execute(request("todo_update", { id: 1, title: "Updated" })),
+    ).resolves.toMatchObject({ status: "succeeded", id: 1 });
+    expect(writeSpy).toHaveBeenCalledTimes(1);
+    await expect(
+      store.execute(request("todo_read", { id: 1 })),
+    ).resolves.toMatchObject({ item: { title: "Updated" } });
   });
 
   test("updates only supplied fields, replaces arrays, and deletes by ID", async () => {

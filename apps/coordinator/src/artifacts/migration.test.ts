@@ -12,6 +12,7 @@ import type {
   ArtifactArchiveMetadata,
   PersistedProjectV1,
 } from "@ownerflow/shared";
+import { ArtifactStore } from "./store";
 import { migrateLegacyArtifacts } from "./migration";
 
 const roots: string[] = [];
@@ -45,7 +46,7 @@ function project(root: string): PersistedProjectV1 {
     workerName: "Alice",
     documentName: "older",
     archiveReference: "Alice/older_261027100001",
-    sourceFileName: "older_261027100001.md",
+    sourceFileName: "older.md",
     byteSize: 7,
     submittedAt: "2026-10-26T10:00:00.000Z",
     archivedAt: "2026-10-27T10:00:01.000Z",
@@ -201,6 +202,23 @@ describe("legacy Artifact migration", () => {
         "utf8",
       ),
     ).resolves.toBe("Archive");
+    const archiveStore = new ArtifactStore();
+    const archiveScope = {
+      ownerRoot,
+      ownerId: "owner-1",
+      workerName: "Alice",
+    };
+    const archives = await archiveStore.listArchived(archiveScope, [
+      savedProject.artifactArchives![0]!,
+    ]);
+    expect(archives[0]?.metadata.sourceFileName).toBe("older.md");
+    await expect(
+      archiveStore.readArchived(
+        archiveScope,
+        (archives[0]!.metadata as ArtifactArchiveMetadata).archiveReference,
+        archives[0]!.metadata as ArtifactArchiveMetadata,
+      ),
+    ).resolves.toMatchObject({ markdown: "Archive" });
     await expect(access(appDataRoot)).rejects.toThrow();
     await expect(access(projectLocalRoot)).rejects.toThrow();
     await expect(access(unmappedAppDataRoot)).rejects.toThrow();

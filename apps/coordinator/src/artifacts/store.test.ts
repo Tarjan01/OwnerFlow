@@ -14,7 +14,11 @@ import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentMetadata,
 } from "@ownerflow/shared";
-import { ArtifactStore, type ArtifactWorkerScope } from "./store";
+import {
+  archiveFileName,
+  ArtifactStore,
+  type ArtifactWorkerScope,
+} from "./store";
 
 const temporaryDirectories: string[] = [];
 
@@ -98,7 +102,9 @@ describe("ArtifactStore", () => {
     const metadata = await store.submit(workerScope, draftPath);
 
     await expect(access(draftPath)).rejects.toThrow();
-    expect(await store.list(workerScope, [metadata])).toEqual([metadata]);
+    expect(await store.list(workerScope, [metadata])).toEqual([
+      { metadata, missing: false },
+    ]);
     await expect(
       store.read(workerScope, "Alice/report", [metadata]),
     ).resolves.toMatchObject({
@@ -362,7 +368,7 @@ describe("ArtifactStore", () => {
       ...secondArchive,
     ]);
 
-    expect(listed.map((entry) => entry.documentName)).toEqual([
+    expect(listed.map((entry) => entry.metadata.documentName)).toEqual([
       "second",
       "first",
     ]);
@@ -399,6 +405,77 @@ describe("ArtifactStore", () => {
     await expect(
       store.listArchived(workerScope, results[0].metadata),
     ).resolves.toHaveLength(1);
+  });
+
+  it("keeps missing Artifact metadata visible and archives available files on close", async () => {
+    const { store, scope: workerScope } = await createStore();
+    const missing = await store.submit(
+      workerScope,
+      await writeDraft(store, workerScope, "missing.md", "missing body"),
+    );
+    const available = await store.submit(
+      workerScope,
+      await writeDraft(store, workerScope, "available.md", "available body"),
+    );
+    const submittedRoot = store.paths(workerScope).workerSubmittedRoot;
+    await rm(join(submittedRoot, missing.sourceFileName));
+
+    await expect(
+      store.list(workerScope, [available, missing]),
+    ).resolves.toEqual([
+      { metadata: available, missing: false },
+      { metadata: missing, missing: true },
+    ]);
+
+    const archiveAt = "2026-12-21T10:00:00.000Z";
+    const archives = await store.archive(
+      workerScope,
+      [missing, available],
+      archiveAt,
+    );
+    expect(archives.metadata.map((entry) => entry.documentName)).toEqual([
+      "missing",
+      "available",
+    ]);
+    expect(archives.metadata[0]?.archiveReference).toBe(
+      "Alice/missing_261221100000",
+    );
+    expect(archives.metadata[0]?.sourceFileName).toBe("missing.md");
+    await expect(
+      access(
+        join(
+          store.paths(workerScope).workerArchiveRoot,
+          archiveFileName("missing", archiveAt),
+        ),
+      ),
+    ).rejects.toThrow();
+    await expect(
+      readFile(
+        join(
+          store.paths(workerScope).workerArchiveRoot,
+          archiveFileName("available", archiveAt),
+        ),
+        "utf8",
+      ),
+    ).resolves.toBe("available body");
+    await expect(
+      store.listArchived(
+        {
+          ownerRoot: workerScope.ownerRoot,
+          ownerId: workerScope.ownerId,
+          workerName: workerScope.workerName,
+        },
+        archives.metadata,
+      ),
+    ).resolves.toEqual([
+      { metadata: archives.metadata[0], missing: true },
+      { metadata: archives.metadata[1], missing: false },
+    ]);
+    await expect(
+      store.archive(workerScope, [missing, available], archiveAt, {
+        existingMetadata: archives.metadata,
+      }),
+    ).resolves.toEqual(archives);
   });
 
   it("rejects an archive-reference collision without replacing either document", async () => {

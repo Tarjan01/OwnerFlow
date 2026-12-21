@@ -89,7 +89,7 @@ const items = [
     title: "Plan the work",
     status: "pending" as const,
     workers: ["worker-alpha"],
-    docs: ["docs/implementation-plan.md"],
+    docs: ["docs/implementation-plan.md", "docs/acceptance.md"],
   },
   {
     id: 2,
@@ -149,40 +149,77 @@ test("keeps To-dos collapsible and shows completed items and references on deman
   expect(todoDetails).not.toHaveAttribute("open");
   await user.click(within(todoSection).getByText("To-do list"));
   const todoTitle = screen.getByLabelText("To-do title 1");
-  const todoStatus = screen.getByLabelText("To-do status 1");
+  const activeTodo = todoTitle.closest("li")!;
+  const todoId = within(activeTodo).getByText("To-do 1");
+  const todoStatus = within(activeTodo).getByRole("group", { name: "Status" });
   expect(todoTitle).toHaveClass("text-field");
-  expect(todoStatus).toHaveClass("text-field");
   expect(todoTitle).toHaveValue("Plan the work");
-  const activeReferences = screen
+  expect(
+    todoId.compareDocumentPosition(todoTitle) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  expect(within(todoStatus).getAllByRole("button")).toHaveLength(3);
+  expect(
+    within(todoStatus).getByRole("button", { name: "Pending" }),
+  ).toHaveAttribute("aria-pressed", "true");
+  expect(
+    within(activeTodo).queryByRole("button", { name: "Save To-do 1" }),
+  ).not.toBeInTheDocument();
+  const workersRow = screen
     .getByText("worker-alpha")
-    .closest(".owner-settings-panel__todo-references");
-  expect(activeReferences).toHaveTextContent("Workers: worker-alpha");
-  expect(activeReferences).toHaveTextContent(
-    "Docs: docs/implementation-plan.md",
-  );
+    .closest(".owner-settings-panel__todo-workers") as HTMLDivElement;
+  expect(within(workersRow!).getByText("Workers")).toBeInTheDocument();
+  expect(within(workersRow!).getByText("worker-alpha")).toBeInTheDocument();
+  const docsDetails = within(activeTodo)
+    .getByText("Docs (2)")
+    .closest("details");
+  expect(docsDetails).not.toHaveAttribute("open");
+  await user.click(within(docsDetails!).getByText("Docs (2)"));
+  expect(within(docsDetails!).getAllByRole("listitem")).toHaveLength(2);
+  expect(docsDetails).toHaveTextContent("docs/implementation-plan.md");
+  expect(docsDetails).toHaveTextContent("docs/acceptance.md");
   const completedSummary = within(todoSection).getByText("Completed (1)");
   const completedDetails = completedSummary.closest("details");
   expect(completedDetails).not.toHaveAttribute("open");
   await user.click(completedSummary);
   expect(screen.getByLabelText("To-do title 2")).toHaveValue("Completed work");
-  const completedReferences = screen
+  const completedTodo = screen.getByLabelText("To-do title 2").closest("li")!;
+  const completedWorkers = screen
     .getByText("worker-beta")
-    .closest(".owner-settings-panel__todo-references");
-  expect(completedReferences).toHaveTextContent("Workers: worker-beta");
-  expect(completedReferences).toHaveTextContent("Docs: docs/completed-work.md");
+    .closest(".owner-settings-panel__todo-workers") as HTMLDivElement;
+  expect(within(completedWorkers!).getByText("Workers")).toBeInTheDocument();
+  expect(
+    within(completedWorkers!).getByText("worker-beta"),
+  ).toBeInTheDocument();
+  const completedDocs = within(completedTodo)
+    .getByText("Docs (1)")
+    .closest("details");
+  expect(completedDocs).not.toHaveAttribute("open");
 
   await user.selectOptions(effortSelect, "high");
   expect(onChangeOwnerModel).toHaveBeenCalledWith("gpt-5", "high");
   await user.selectOptions(modelSelect, "gpt-5-coding");
   expect(onChangeOwnerModel).toHaveBeenLastCalledWith("gpt-5-coding", "medium");
 
+  await user.click(
+    within(todoStatus).getByRole("button", { name: "In progress" }),
+  );
+  expect(
+    within(activeTodo).getByRole("button", { name: "Save To-do 1" }),
+  ).toBeInTheDocument();
+  await user.click(within(todoStatus).getByRole("button", { name: "Pending" }));
+  expect(
+    within(activeTodo).queryByRole("button", { name: "Save To-do 1" }),
+  ).not.toBeInTheDocument();
+
   await user.clear(screen.getByLabelText("To-do title 1"));
   await user.type(screen.getByLabelText("To-do title 1"), "Updated plan");
-  await user.selectOptions(
-    screen.getByLabelText("To-do status 1"),
-    "in_progress",
+  await user.click(
+    within(todoStatus).getByRole("button", { name: "In progress" }),
   );
-  await user.click(screen.getByRole("button", { name: "Save To-do 1" }));
+  await user.click(
+    within(activeTodo).getByRole("button", { name: "Save To-do 1" }),
+  );
   await waitFor(() =>
     expect(updateOwnerTodoMock).toHaveBeenCalledWith(
       "owner-a",
@@ -195,6 +232,9 @@ test("keeps To-dos collapsible and shows completed items and references on deman
     ),
   );
   expect(screen.getByLabelText("To-do title 1")).toHaveValue("Updated plan");
+  expect(
+    within(activeTodo).queryByRole("button", { name: "Save To-do 1" }),
+  ).not.toBeInTheDocument();
 
   await user.click(within(gitStatus).getByText("Changes"));
   expect(gitStatus).toHaveTextContent("head-a");
@@ -207,6 +247,63 @@ test("keeps To-dos collapsible and shows completed items and references on deman
   );
   expect(onOpenDiffReview).toHaveBeenCalledWith(project.id, agent.id);
   expect(fetchOwnerTodosMock).toHaveBeenCalledWith(agent.id, project.id);
+});
+
+test("opens supported To-do document references and keeps unsupported refs visible", async () => {
+  const user = userEvent.setup();
+  const onOpenDocumentReference = vi.fn(() => true);
+  fetchOwnerTodosMock.mockResolvedValueOnce({
+    status: "succeeded",
+    operation: "todo_list",
+    items: [
+      {
+        id: 3,
+        title: "Review references",
+        status: "pending",
+        workers: ["worker-alpha"],
+        docs: [
+          "/repo/docs/guide.md#L12",
+          "owner://private.md",
+          "./docs/project-plan.md",
+        ],
+      },
+    ],
+  });
+
+  render(
+    <OwnerSettingsPanel
+      project={project}
+      agent={agent}
+      modelCatalog={modelCatalog}
+      canChangeModel
+      onChangeOwnerModel={() => undefined}
+      onOpenDocumentReference={onOpenDocumentReference}
+    />,
+  );
+
+  const todoSection = await screen.findByRole("region", {
+    name: "To-do list",
+  });
+  await user.click(within(todoSection).getByText("To-do list"));
+  const todo = screen.getByLabelText("To-do title 3").closest("li")!;
+  const docs = within(todo).getByText("Docs (3)").closest("details")!;
+  expect(docs).not.toHaveAttribute("open");
+  await user.click(within(docs).getByText("Docs (3)"));
+
+  expect(within(docs).getAllByRole("listitem")).toHaveLength(3);
+  const supportedReference = within(docs).getByRole("button", {
+    name: "/repo/docs/guide.md#L12",
+  });
+  expect(within(docs).getByText("owner://private.md")).toBeInTheDocument();
+  expect(within(docs).getByText("./docs/project-plan.md")).toBeInTheDocument();
+  expect(
+    within(docs).queryByRole("button", { name: "owner://private.md" }),
+  ).not.toBeInTheDocument();
+  await user.click(supportedReference);
+  expect(onOpenDocumentReference).toHaveBeenCalledWith({
+    path: "/repo/docs/guide.md",
+    lineNumber: 12,
+  });
 });
 
 test("reloads To-dos when the selected project changes for the same Owner ID", async () => {

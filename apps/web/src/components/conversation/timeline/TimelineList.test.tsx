@@ -1268,6 +1268,13 @@ describe("TimelineList file change groups", () => {
     expect(
       within(groups[0] as HTMLElement).queryByText("src/shared.ts"),
     ).toBeNull();
+    const expandedEvents = container.querySelector<HTMLElement>(
+      ".timeline-file-change-group__events",
+    )!;
+    expect(
+      expandedEvents.querySelectorAll(".timeline-activity-bubble__title"),
+    ).toHaveLength(0);
+    expect(within(expandedEvents).getAllByRole("button")).toHaveLength(2);
     const firstEvent = screen.getByRole("button", {
       name: "Edited files src/shared.ts, docs/README.md",
     });
@@ -1285,5 +1292,8 @@ describe("TimelineList file change groups", () => {
     expect(
       container.querySelector(".timeline-card__diff-line--addition"),
     ).toHaveTextContent("+after");
+    await user.click(secondEvent);
+    expect(secondEvent).toHaveAttribute("aria-expanded", "true");
+    expect(firstEvent).toHaveAttribute("aria-expanded", "true");
   });
 });

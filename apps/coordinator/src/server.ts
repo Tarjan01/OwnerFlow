@@ -116,6 +116,7 @@ import {
   ProjectResourceProjectNotFoundError,
   type CoordinatorOptions,
 } from "./coordinator";
+import { displayArtifactListEntry } from "./artifacts/service";
 import { ProjectResourceError } from "./project/resources";
 import { MessageImageStoreError } from "./messaging/attachments";
 import { GitError } from "./git/repository";
@@ -1560,10 +1561,19 @@ export async function createCoordinatorServer(
       if (request.method === "POST" && url.pathname === "/api/internal/mcp") {
         parseNoQuery(url);
         const token = parseMcpAuthorization(request);
-        const result = await runtime.handleMcpBridgeRequest(
-          token,
-          await readJsonBody(request),
-        );
+        const body = await readJsonBody(request);
+        let result: unknown;
+        try {
+          result = await runtime.handleMcpBridgeRequest(token, body);
+        } catch (error) {
+          await runtime.logMcpBridgeRequestFailure(
+            token,
+            body,
+            requestId,
+            error,
+          );
+          throw error;
+        }
         jsonResponse(response, 200, result);
         return;
       }
@@ -1926,12 +1936,14 @@ export async function createCoordinatorServer(
         const query = parseArtifactListQuery(url);
         const result: ArtifactListResponse = {
           archived: query.archived,
-          artifacts: await runtime.listArtifacts(
-            decodeURIComponent(artifactListMatch[1] ?? ""),
-            query.ownerId,
-            query.workerName,
-            query.archived,
-          ),
+          artifacts: (
+            await runtime.listArtifacts(
+              decodeURIComponent(artifactListMatch[1] ?? ""),
+              query.ownerId,
+              query.workerName,
+              query.archived,
+            )
+          ).map(displayArtifactListEntry),
         };
         jsonResponse(response, 200, result);
         return;

@@ -15,6 +15,8 @@ import type {
   Project,
   SyncSourceToOwnerResponse,
 } from "../domain";
+import { projectDocumentReference } from "../projectDocumentReference";
+import type { ProjectDocumentReference } from "../projectDocumentReference";
 import { Badge } from "./Badge";
 import type { FormatPath } from "../displayPath";
 import {
@@ -34,12 +36,14 @@ const OWNER_TODO_STATUS_LABELS: Record<OwnerTodoStatus, string> = {
 function OwnerTodoEditor({
   item,
   onSave,
+  onOpenDocumentReference,
 }: {
   item: OwnerTodoItem;
   onSave: (
     id: number,
     update: { title: string; status: OwnerTodoStatus },
   ) => Promise<void>;
+  onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
 }) {
   const [title, setTitle] = useState(item.title);
   const [status, setStatus] = useState(item.status);
@@ -70,51 +74,81 @@ function OwnerTodoEditor({
 
   return (
     <li className="owner-settings-panel__todo-item">
-      <label htmlFor={titleId}>To-do {item.id}</label>
-      <input
-        id={titleId}
-        className="text-field"
-        aria-label={`To-do title ${item.id}`}
-        value={title}
-        onChange={(event) => setTitle(event.target.value)}
-      />
-      <label htmlFor={statusId}>Status</label>
-      <select
-        id={statusId}
-        className="text-field"
-        aria-label={`To-do status ${item.id}`}
-        value={status}
-        onChange={(event) => setStatus(event.target.value as OwnerTodoStatus)}
-      >
-        {Object.entries(OWNER_TODO_STATUS_LABELS).map(([value, label]) => (
-          <option key={value} value={value}>
-            {label}
-          </option>
-        ))}
-      </select>
-      <button
-        type="button"
-        className="command-button"
-        aria-label={`Save To-do ${item.id}`}
-        disabled={!dirty || saving}
-        onClick={() => void save()}
-      >
-        {saving ? "Saving..." : "Save"}
-      </button>
-      {error ? <p role="alert">{error}</p> : null}
-      {item.workers.length > 0 || item.docs.length > 0 ? (
-        <div className="owner-settings-panel__todo-references">
-          {item.workers.length > 0 ? (
-            <p>
-              <strong>Workers:</strong> {item.workers.join(", ")}
-            </p>
-          ) : null}
-          {item.docs.length > 0 ? (
-            <p>
-              <strong>Docs:</strong> {item.docs.join(", ")}
-            </p>
-          ) : null}
+      <div className="owner-settings-panel__todo-title-field">
+        <label htmlFor={titleId}>To-do {item.id}</label>
+        <input
+          id={titleId}
+          className="text-field"
+          aria-label={`To-do title ${item.id}`}
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+        />
+      </div>
+      <div className="owner-settings-panel__todo-status-row">
+        <span id={statusId}>Status</span>
+        <div
+          className="owner-settings-panel__todo-status-options"
+          role="group"
+          aria-labelledby={statusId}
+        >
+          {Object.entries(OWNER_TODO_STATUS_LABELS).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              className="command-button owner-settings-panel__todo-status-button"
+              aria-pressed={status === value}
+              onClick={() => setStatus(value as OwnerTodoStatus)}
+            >
+              {label}
+            </button>
+          ))}
         </div>
+      </div>
+      {dirty ? (
+        <button
+          type="button"
+          className="command-button owner-settings-panel__todo-save"
+          aria-label={`Save To-do ${item.id}`}
+          disabled={saving}
+          onClick={() => void save()}
+        >
+          {saving ? "Saving..." : "Save"}
+        </button>
+      ) : null}
+      {error ? <p role="alert">{error}</p> : null}
+      {item.workers.length > 0 ? (
+        <div className="owner-settings-panel__todo-workers">
+          <strong>Workers</strong>
+          <span>{item.workers.join(", ")}</span>
+        </div>
+      ) : null}
+      {item.docs.length > 0 ? (
+        <details className="owner-settings-panel__todo-docs">
+          <summary>
+            <ChevronRight size={14} aria-hidden="true" />
+            <span>Docs ({item.docs.length})</span>
+          </summary>
+          <ul>
+            {item.docs.map((doc) => {
+              const reference = projectDocumentReference(doc);
+              return (
+                <li key={doc}>
+                  {reference && onOpenDocumentReference ? (
+                    <button
+                      type="button"
+                      className="owner-settings-panel__todo-doc-link"
+                      onClick={() => onOpenDocumentReference(reference)}
+                    >
+                      {doc}
+                    </button>
+                  ) : (
+                    doc
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </details>
       ) : null}
     </li>
   );
@@ -128,6 +162,7 @@ export function OwnerSettingsPanel({
   ownerModelPending,
   onChangeOwnerModel,
   onOpenDiffReview,
+  onOpenDocumentReference,
   onSyncSourceToOwner,
   homeDirectory,
 }: {
@@ -138,6 +173,7 @@ export function OwnerSettingsPanel({
   ownerModelPending?: boolean;
   onChangeOwnerModel: (model: string, effort: string) => Promise<void> | void;
   onOpenDiffReview?: (projectId: string, ownerId: string) => void;
+  onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
   onSyncSourceToOwner?: (
     projectId: string,
     ownerId: string,
@@ -318,7 +354,12 @@ export function OwnerSettingsPanel({
         {activeTodoItems.length > 0 ? (
           <ul>
             {activeTodoItems.map((item) => (
-              <OwnerTodoEditor key={item.id} item={item} onSave={saveTodo} />
+              <OwnerTodoEditor
+                key={item.id}
+                item={item}
+                onSave={saveTodo}
+                onOpenDocumentReference={onOpenDocumentReference}
+              />
             ))}
           </ul>
         ) : null}
@@ -330,7 +371,12 @@ export function OwnerSettingsPanel({
             </summary>
             <ul>
               {completedTodoItems.map((item) => (
-                <OwnerTodoEditor key={item.id} item={item} onSave={saveTodo} />
+                <OwnerTodoEditor
+                  key={item.id}
+                  item={item}
+                  onSave={saveTodo}
+                  onOpenDocumentReference={onOpenDocumentReference}
+                />
               ))}
             </ul>
           </details>

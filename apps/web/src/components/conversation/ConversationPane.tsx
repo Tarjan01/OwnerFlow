@@ -523,10 +523,6 @@ function ConversationComposer({
         await sendDraftSubmission(submission);
       }}
     >
-      <TokenUsageMeter
-        sample={conversation.latestTokenUsage}
-        activeTurnId={activeTurnId}
-      />
       <QueuedMessagesDrawer
         items={queuedMessages}
         conversationId={conversation.id}
@@ -536,6 +532,10 @@ function ConversationComposer({
         onOpenImageReference={onOpenImageReference}
         target={queueTarget}
         onSteerQueuedMessages={onSteerAuthorMessages}
+      />
+      <TokenUsageMeter
+        sample={conversation.latestTokenUsage}
+        activeTurnId={activeTurnId}
       />
       <textarea
         ref={textareaRef}
@@ -851,11 +851,7 @@ export function ConversationPane({
     : conversation.kind === "group"
       ? "Participants: " +
         (conversation.participantLabels?.join(", ") ?? "User")
-      : agent
-        ? agent.kind === "worker"
-          ? "Workspace: " + (workerRecord?.workspaceAccess ?? "workspace-write")
-          : undefined
-        : undefined;
+      : undefined;
   const contextLabel =
     agent && agent.kind === "owner"
       ? getPresetLabel("owner", agent.presetId)
@@ -877,7 +873,17 @@ export function ConversationPane({
           resolveModelSelection(modelCatalog, agent.model).label,
           resolveEffortSelection(modelCatalog, agent.model, agent.effort).label,
         ].join(" · ")
-      : ownerWorkingDirectory;
+      : conversation.kind === "worker" && agent?.kind === "worker" && project
+        ? [
+            formatPath?.(worktreePath ?? project.repoPath) ??
+              worktreePath ??
+              project.repoPath,
+            resolveModelSelection(modelCatalog, agent.model).label,
+            resolveEffortSelection(modelCatalog, agent.model, agent.effort)
+              .label,
+            workerRecord?.workspaceAccess ?? "workspace-write",
+          ].join(" · ")
+        : ownerWorkingDirectory;
   const ownerRequests =
     agent && agent.kind === "owner"
       ? getOwnerRequestsForOwner(project as Project, agent.id)

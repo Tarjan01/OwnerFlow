@@ -265,7 +265,7 @@ export function GitStatusPanel({
             isSourceCheckout ? "Project checkout changes" : "Owner diff review"
           }
         >
-          <header>
+          <header className="git-status-panel__action-row">
             <strong>
               {isSourceCheckout
                 ? "Project checkout changes"
@@ -286,7 +286,7 @@ export function GitStatusPanel({
           className="git-status-panel__sync"
           aria-label="Source to Owner sync"
         >
-          <header>
+          <header className="git-status-panel__action-row">
             <strong>Source checkout</strong>
             <button
               type="button"

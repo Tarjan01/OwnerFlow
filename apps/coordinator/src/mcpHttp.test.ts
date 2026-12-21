@@ -3,9 +3,11 @@ import { request as requestHttp } from "node:http";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { DiagnosticsRecord } from "@ownerflow/shared";
 import { afterEach, expect, test } from "vitest";
 import { readPersistedState, writePersistedState } from "./storage/persistence";
 import { createCoordinatorServer } from "./server";
+import { CoordinatorLogger } from "./diagnostics/logger";
 import type { AppServerTransport } from "./coordinator";
 
 const roots: Array<string> = [];
@@ -14,6 +16,7 @@ let previousDataDir: string | undefined;
 class RouteTransport implements AppServerTransport {
   readonly requestCalls: Array<{ method: string; params: unknown }> = [];
   private turnNumber = 0;
+  threadDeleteError?: Error;
 
   async initialize(): Promise<unknown> {
     return {};
@@ -50,6 +53,10 @@ class RouteTransport implements AppServerTransport {
       return {
         thread: { id: threadId, status: { type: "idle" }, turns: [] },
       } as T;
+    }
+    if (method === "thread/delete") {
+      if (this.threadDeleteError) throw this.threadDeleteError;
+      return {} as T;
     }
     if (method === "turn/start") {
       this.turnNumber += 1;
@@ -161,9 +168,21 @@ test("serves the MCP bridge, steers queued Owner messages with images, and rejec
       cwd: repoRoot,
     },
   );
-  await mkdir(join(repoRoot, "FlowMemory"), { recursive: true });
+  await mkdir(join(repoRoot, "FlowMemory", "nested"), { recursive: true });
   await writeFile(join(repoRoot, "AGENTS.md"), "# Guidance\n");
-  execFileSync("git", ["add", "AGENTS.md"], { cwd: repoRoot });
+  await writeFile(
+    join(repoRoot, "FlowMemory", "notes.md"),
+    "# Notes start\nstart marker\nold value\nend marker\nneedle\n",
+  );
+  await writeFile(
+    join(repoRoot, "FlowMemory", "nested", "notes.md"),
+    "# Nested notes\nnested needle\n",
+  );
+  execFileSync(
+    "git",
+    ["add", "AGENTS.md", "FlowMemory/notes.md", "FlowMemory/nested/notes.md"],
+    { cwd: repoRoot },
+  );
   execFileSync(
     "git",
     [
@@ -243,6 +262,20 @@ test("serves the MCP bridge, steers queued Owner messages with images, and rejec
       ?.owner as Record<string, unknown> | undefined;
     const token = ((server?.env as Record<string, unknown> | undefined)
       ?.OWNERFLOW_MCP_TOKEN ?? "") as string;
+    const workerResume = transport.requestCalls.find(
+      (call) =>
+        call.method === "thread/resume" &&
+        (call.params as { threadId?: string }).threadId === "thread-worker-a",
+    );
+    const workerConfig = (
+      workerResume?.params as Record<string, unknown> | undefined
+    )?.config as Record<string, unknown> | undefined;
+    const workerServer = (
+      workerConfig?.mcp_servers as Record<string, unknown> | undefined
+    )?.owner as Record<string, unknown> | undefined;
+    const workerToken = ((
+      workerServer?.env as Record<string, unknown> | undefined
+    )?.OWNERFLOW_MCP_TOKEN ?? "") as string;
 
     await expect(
       post(
@@ -263,6 +296,198 @@ test("serves the MCP bridge, steers queued Owner messages with images, and rejec
       statusCode: 200,
       body: { status: "succeeded" },
     });
+
+    const mcpEndpoint =
+      "http://127.0.0.1:" + address.port + "/api/internal/mcp";
+    await expect(
+      post(mcpEndpoint, token, {
+        operation: "document",
+        mode: "read",
+        path: "memory://notes.md",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: {
+        status: "succeeded",
+        mode: "read",
+        path: "FlowMemory/notes.md",
+        content: "# Notes start\nstart marker\nold value\nend marker\nneedle\n",
+      },
+    });
+    await expect(
+      post(mcpEndpoint, token, {
+        operation: "document",
+        mode: "read",
+        path: "memory://nested/notes.md",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded", path: "FlowMemory/nested/notes.md" },
+    });
+    await expect(
+      post(mcpEndpoint, token, {
+        operation: "document",
+        mode: "grep",
+        path: "memory://notes.md",
+        pattern: "needle",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: {
+        status: "succeeded",
+        path: "FlowMemory/notes.md",
+        output: "needle\n",
+      },
+    });
+    await expect(
+      post(mcpEndpoint, token, {
+        operation: "document",
+        mode: "modify",
+        path: "memory://notes.md",
+        startLine: 2,
+        confirmPrefix: "start marker",
+        endLine: 4,
+        endSuffix: "end marker",
+        content: "changed value",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded", path: "FlowMemory/notes.md" },
+    });
+    await expect(
+      post(mcpEndpoint, token, {
+        operation: "document",
+        mode: "delete",
+        stage: "prepare",
+        path: "memory://notes.md",
+        confirmPrefix: "# Notes start\n",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: {
+        status: "awaiting_approval",
+        path: "FlowMemory/notes.md",
+        message: "Approve deleting FlowMemory/notes.md",
+      },
+    });
+    await expect(
+      post(mcpEndpoint, token, {
+        operation: "document",
+        mode: "sed",
+        path: "memory://notes.md",
+        script: "s/needle/matched/",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded", path: "FlowMemory/notes.md" },
+    });
+    await expect(
+      post(mcpEndpoint, token, {
+        operation: "document",
+        mode: "pipeline",
+        path: "memory://nested/notes.md",
+        stages: [
+          { tool: "grep", pattern: "needle" },
+          { tool: "sed", script: "s/needle/matched/" },
+        ],
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: {
+        status: "succeeded",
+        path: "FlowMemory/nested/notes.md",
+        output: "nested matched\n",
+      },
+    });
+    await expect(
+      post(mcpEndpoint, token, {
+        operation: "document_create",
+        path: "memory://created.md",
+        content: "# Created through URI\n",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded", path: "FlowMemory/created.md" },
+    });
+    await expect(
+      post(mcpEndpoint, token, {
+        operation: "document",
+        mode: "read",
+        path: "FlowMemory/notes.md",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded", path: "FlowMemory/notes.md" },
+    });
+
+    await expect(
+      post(mcpEndpoint, workerToken, {
+        operation: "document",
+        mode: "read",
+        path: "memory://notes.md",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded" },
+    });
+    await expect(
+      post(mcpEndpoint, workerToken, {
+        operation: "document",
+        mode: "grep",
+        path: "memory://nested/notes.md",
+        pattern: "needle",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded" },
+    });
+    await expect(
+      post(mcpEndpoint, workerToken, {
+        operation: "document",
+        mode: "read",
+        path: "FlowMemory/notes.md",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded" },
+    });
+    await expect(
+      post(mcpEndpoint, workerToken, {
+        operation: "document",
+        mode: "read",
+        path: "AGENTS.md",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded" },
+    });
+    await expect(
+      post(mcpEndpoint, workerToken, {
+        operation: "document",
+        mode: "modify",
+        path: "memory://notes.md",
+        startLine: 2,
+        confirmPrefix: "start marker",
+        endLine: 4,
+        endSuffix: "end marker",
+        content: "Worker write denied",
+      }),
+    ).resolves.toMatchObject({ statusCode: 401 });
+    await expect(
+      post(mcpEndpoint, workerToken, {
+        operation: "document",
+        mode: "sed",
+        path: "memory://notes.md",
+        script: "s/needle/blocked/",
+      }),
+    ).resolves.toMatchObject({ statusCode: 401 });
+    await expect(
+      post(mcpEndpoint, workerToken, {
+        operation: "document_create",
+        path: "memory://worker-created.md",
+        content: "Worker write denied\n",
+      }),
+    ).resolves.toMatchObject({ statusCode: 401 });
 
     const initialHead = execFileSync("git", ["rev-parse", "HEAD"], {
       cwd: repoRoot,
@@ -564,6 +789,405 @@ test("serves the MCP bridge, steers queued Owner messages with images, and rejec
         operation: "list",
       }),
     ).resolves.toMatchObject({ statusCode: 401 });
+  } finally {
+    await handle.close();
+  }
+});
+
+test("migrates Artifacts before active listing and Worker close", async () => {
+  const repoRoot = await mkdtemp(
+    join(tmpdir(), "ownerflow-artifact-mcp-repo-"),
+  );
+  const dataDir = await mkdtemp(join(tmpdir(), "ownerflow-artifact-mcp-data-"));
+  roots.push(repoRoot, dataDir);
+  previousDataDir = process.env.OWNERFLOW_DATA_DIR;
+  process.env.OWNERFLOW_DATA_DIR = dataDir;
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoRoot });
+  execFileSync("git", ["config", "user.name", "OwnerFlow Test"], {
+    cwd: repoRoot,
+  });
+  execFileSync(
+    "git",
+    ["config", "user.email", "ownerflow-test@example.invalid"],
+    { cwd: repoRoot },
+  );
+  await writeFile(join(repoRoot, "AGENTS.md"), "# Guidance\n");
+  execFileSync("git", ["add", "AGENTS.md"], { cwd: repoRoot });
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=OwnerFlow Test",
+      "-c",
+      "user.email=ownerflow-test@example.invalid",
+      "commit",
+      "-m",
+      "Add project guidance",
+    ],
+    { cwd: repoRoot },
+  );
+
+  const ownerId = "owner-a";
+  const workerId = "worker-mia";
+  const submittedText = "# Active report\n";
+  const missingSubmittedMetadata = {
+    ownerId,
+    workerId,
+    workerName: "Mia",
+    documentName: "missing-report",
+    sourceFileName: "missing-report.md",
+    byteSize: Buffer.byteLength("# Missing report\n"),
+    submittedAt: "2026-12-20T09:00:00.000Z",
+  };
+  const archivedText = "# Previous report\n";
+  const submittedMetadata = {
+    ownerId,
+    workerId,
+    workerName: "Mia",
+    documentName: "active-report",
+    sourceFileName: "active-report.md",
+    byteSize: Buffer.byteLength(submittedText),
+    submittedAt: "2026-12-20T10:00:00.000Z",
+  };
+  const archivedMetadata = {
+    ownerId,
+    workerName: "Mia",
+    documentName: "previous-report",
+    archiveReference: "Mia/previous-report_261221100000",
+    sourceFileName: "previous-report.md",
+    byteSize: Buffer.byteLength(archivedText),
+    submittedAt: "2026-12-20T09:00:00.000Z",
+    archivedAt: "2026-12-21T10:00:00.000Z",
+  };
+  const missingSophiaArchive = {
+    ownerId,
+    workerName: "Sophia",
+    documentName: "missing-review",
+    archiveReference: "Sophia/missing-review_261220090000",
+    sourceFileName: "missing-review.md",
+    byteSize: Buffer.byteLength("# Missing review\n"),
+    submittedAt: "2026-12-20T08:00:00.000Z",
+    archivedAt: "2026-12-20T09:00:00.000Z",
+  };
+  const legacyRoot = join(dataDir, "projects", "project-a", "artifacts");
+  const submittedPath = join(
+    legacyRoot,
+    "submitted",
+    workerId,
+    submittedMetadata.sourceFileName,
+  );
+  const archivedPath = join(
+    repoRoot,
+    ".ownerflow",
+    "artifacts",
+    "archive",
+    ownerId,
+    "Mia",
+    "previous-report_261221100000.md",
+  );
+  await Promise.all(
+    [submittedPath, archivedPath].map((path) =>
+      mkdir(join(path, ".."), { recursive: true }),
+    ),
+  );
+  await writeFile(submittedPath, submittedText);
+  await writeFile(archivedPath, archivedText);
+
+  await writePersistedState({
+    version: 1,
+    activeProjectId: "project-a",
+    projects: [
+      {
+        id: "project-a",
+        name: "Project A",
+        repoRoot,
+        gitCommonDir: join(repoRoot, ".git"),
+        defaultBranch: "main",
+        importedAt: "2026-12-20T00:00:00.000Z",
+        trust: "trusted",
+        owners: [
+          {
+            id: ownerId,
+            clientCreateOwnerId: "owner-create-a",
+            name: "Owner A",
+            prompt: "Work carefully.",
+            branch: "owner/a",
+            worktreePath: join(repoRoot, "worktree"),
+            threadId: "thread-owner-a",
+          },
+        ],
+        workers: [
+          {
+            id: workerId,
+            clientCreateWorkerId: "worker-create-mia",
+            ownerId,
+            name: "Mia",
+            task: "Review the artifact flow",
+            prompt: "Work carefully.",
+            presetId: "custom-worker",
+            model: "gpt-5",
+            threadId: "thread-mia",
+            workspaceAccess: "read-only",
+            createdAt: "2026-12-20T00:00:00.000Z",
+            artifacts: [submittedMetadata, missingSubmittedMetadata],
+          },
+        ],
+        artifactArchives: [archivedMetadata, missingSophiaArchive],
+      },
+    ],
+  });
+
+  const diagnosticRecords: DiagnosticsRecord[] = [];
+  let transport: RouteTransport | undefined;
+  const handle = await createCoordinatorServer({
+    host: "127.0.0.1",
+    port: 0,
+    createAppServer: () => {
+      transport = new RouteTransport();
+      return transport;
+    },
+    logger: new CoordinatorLogger({
+      now: () => new Date("2026-12-21T11:00:00.000Z"),
+      writeLine: async (_path, line) => {
+        diagnosticRecords.push(JSON.parse(line) as DiagnosticsRecord);
+      },
+    }),
+  });
+  try {
+    await handle.runtime.start();
+    const address = handle.server.address();
+    if (!address || typeof address === "string" || !transport) {
+      throw new Error("server did not bind");
+    }
+    const ownerResume = transport.requestCalls.find(
+      (call) =>
+        call.method === "thread/resume" &&
+        (call.params as { threadId?: string }).threadId === "thread-owner-a",
+    );
+    const config = (ownerResume?.params as Record<string, unknown> | undefined)
+      ?.config as Record<string, unknown> | undefined;
+    const server = (config?.mcp_servers as Record<string, unknown> | undefined)
+      ?.owner as Record<string, unknown> | undefined;
+    const token = ((server?.env as Record<string, unknown> | undefined)
+      ?.OWNERFLOW_MCP_TOKEN ?? "") as string;
+    const endpoint = "http://127.0.0.1:" + address.port + "/api/internal/mcp";
+
+    const unfilteredActive = await post(endpoint, token, {
+      operation: "artifact_list",
+    });
+    expect(unfilteredActive).toMatchObject({
+      statusCode: 200,
+      body: {
+        accepted: true,
+        archived: false,
+        artifacts: [
+          { workerName: "Mia", documentName: "active-report" },
+          { workerName: "Mia", documentName: "missing-report (missing)" },
+        ],
+      },
+    });
+    const unfilteredArtifacts = (
+      unfilteredActive.body as { artifacts: Array<Record<string, unknown>> }
+    ).artifacts;
+    expect(unfilteredArtifacts[0]).toEqual({
+      workerName: "Mia",
+      documentName: "active-report",
+      byteSize: submittedMetadata.byteSize,
+      submittedAt: submittedMetadata.submittedAt,
+    });
+    expect(unfilteredArtifacts[0]).not.toHaveProperty("fileStatus");
+    expect(unfilteredArtifacts[1]).not.toHaveProperty("fileStatus");
+
+    const filteredActive = await post(endpoint, token, {
+      operation: "artifact_list",
+      workerName: "Mia",
+    });
+    expect(filteredActive).toMatchObject({
+      statusCode: 200,
+      body: {
+        accepted: true,
+        archived: false,
+        artifacts: [
+          { workerName: "Mia", documentName: "active-report" },
+          { workerName: "Mia", documentName: "missing-report (missing)" },
+        ],
+      },
+    });
+    const missingSophiaArchived = await post(endpoint, token, {
+      operation: "artifact_list",
+      workerName: "Sophia",
+      archived: true,
+    });
+    expect(missingSophiaArchived).toMatchObject({
+      statusCode: 200,
+      body: {
+        accepted: true,
+        archived: true,
+        artifacts: [
+          {
+            workerName: "Sophia",
+            documentName: "missing-review (missing)",
+            archiveReference: "Sophia/missing-review_261220090000",
+          },
+        ],
+      },
+    });
+    const archivedMia = await post(endpoint, token, {
+      operation: "artifact_list",
+      workerName: "Mia",
+      archived: true,
+    });
+    expect(archivedMia).toMatchObject({
+      statusCode: 200,
+      body: {
+        accepted: true,
+        archived: true,
+        artifacts: [{ workerName: "Mia", documentName: "previous-report" }],
+      },
+    });
+    await expect(
+      post(endpoint, token, {
+        operation: "document",
+        mode: "read",
+        path: "artifact://Mia/previous-report_261221100000",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded", content: archivedText },
+    });
+    await expect(
+      post(endpoint, token, {
+        operation: "document_create",
+        path: "memory://created.md",
+        content: "# Created through URI\n",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded", path: "FlowMemory/created.md" },
+    });
+    await expect(
+      post(endpoint, token, {
+        operation: "document",
+        mode: "read",
+        path: "memory://created.md",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: { status: "succeeded", path: "FlowMemory/created.md" },
+    });
+    const deletionFailure = new Error("Injected thread deletion failure");
+    deletionFailure.stack = "PRIVATE_MCP_FAILURE_STACK";
+    transport.threadDeleteError = deletionFailure;
+    const failedClose = await post(endpoint, token, {
+      operation: "worker_close",
+      name: "Mia",
+      requestId: "close-mia-with-missing-artifact",
+    });
+    expect(failedClose.statusCode).toBe(500);
+    expect(failedClose.body).toMatchObject({
+      error: "Coordinator request failed",
+      detail: "Injected thread deletion failure",
+    });
+    expect(JSON.stringify(failedClose.body)).not.toContain(
+      "PRIVATE_MCP_FAILURE_STACK",
+    );
+    const mcpFailure = diagnosticRecords.find(
+      (record) => record.event === "mcp.request.failed",
+    );
+    expect(mcpFailure).toMatchObject({
+      severity: "error",
+      component: "server",
+      event: "mcp.request.failed",
+      timestamp: "2026-12-21T11:00:00.000Z",
+      requestId: expect.any(String),
+      route: "POST /api/internal/mcp",
+      operationName: "worker_close",
+      projectId: "project-a",
+      ownerId,
+      agentId: ownerId,
+      errorName: "Error",
+      errorMessage: "Injected thread deletion failure",
+      errorStack: expect.stringContaining("WorkerCloseController.runClose"),
+    });
+    expect(JSON.stringify(mcpFailure)).not.toContain(
+      "PRIVATE_MCP_FAILURE_STACK",
+    );
+    expect(JSON.stringify(failedClose.body)).not.toContain(
+      "WorkerCloseController.runClose",
+    );
+    expect(
+      diagnosticRecords.find(
+        (record) =>
+          record.event === "http.request.failed" &&
+          record.requestId === mcpFailure?.requestId,
+      ),
+    ).toBeDefined();
+
+    transport.threadDeleteError = undefined;
+    await expect(
+      post(endpoint, token, {
+        operation: "worker_close",
+        name: "Mia",
+        requestId: "close-mia-with-missing-artifact",
+      }),
+    ).resolves.toMatchObject({
+      statusCode: 200,
+      body: {
+        accepted: true,
+        workerName: "Mia",
+        archivedArtifacts: [
+          { workerName: "Mia", documentName: "active-report" },
+          {
+            workerName: "Mia",
+            documentName: "missing-report (missing)",
+          },
+        ],
+      },
+    });
+
+    const archivedAfterClose = await post(endpoint, token, {
+      operation: "artifact_list",
+      workerName: "Mia",
+      archived: true,
+    });
+    expect(archivedAfterClose).toMatchObject({
+      statusCode: 200,
+      body: {
+        accepted: true,
+        archived: true,
+        artifacts: [
+          { workerName: "Mia", documentName: "active-report" },
+          { workerName: "Mia", documentName: "missing-report (missing)" },
+          { workerName: "Mia", documentName: "previous-report" },
+        ],
+      },
+    });
+    const persisted = await readPersistedState();
+    const retainedMissing = persisted.projects[0]?.artifactArchives?.find(
+      (entry) => entry.archiveReference.includes("/missing-report_"),
+    );
+    expect(retainedMissing).toMatchObject({
+      workerName: "Mia",
+      documentName: "missing-report",
+      sourceFileName: "missing-report.md",
+      archivedAt: expect.any(String),
+    });
+    const displayedMissing = (
+      archivedAfterClose.body as {
+        artifacts: Array<{
+          documentName: string;
+          archiveReference?: string;
+        }>;
+      }
+    ).artifacts.find(
+      (entry) => entry.documentName === "missing-report (missing)",
+    );
+    expect(displayedMissing?.archiveReference).toBe(
+      retainedMissing?.archiveReference,
+    );
+    expect(
+      persisted.projects[0]?.workers?.some((entry) => entry.name === "Mia"),
+    ).toBe(false);
   } finally {
     await handle.close();
   }

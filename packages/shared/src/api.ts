@@ -134,6 +134,12 @@ export interface DiagnosticsRecord {
   upstreamStatus?: number;
   direction?: "incoming" | "outgoing";
   method?: string;
+  route?: string;
+  operationName?: string;
+  agentId?: string;
+  errorName?: string;
+  errorMessage?: string;
+  errorStack?: string;
   operation?:
     | "list"
     | "read"

@@ -2649,7 +2649,9 @@ test("Worker terminal reports include only Artifacts first submitted in that tur
     "Research Worker",
     false,
   );
-  expect(artifacts.map((artifact) => artifact.documentName).sort()).toEqual([
+  expect(
+    artifacts.map((artifact) => artifact.metadata.documentName).sort(),
+  ).toEqual([
     "current",
     "legacy",
     "previous",

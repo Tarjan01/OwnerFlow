@@ -126,10 +126,16 @@ test("registers Owner To-do tools and returns compact mutation results", async (
       workers: { type: "array", items: { type: "string" } },
       docs: { type: "array", items: { type: "string" } },
       includeCompleted: { type: "boolean", default: false },
-      id: { type: "number", minimum: 1, multipleOf: 1 },
+      id: {
+        type: "number",
+        minimum: 1,
+        maximum: 2147483647,
+        multipleOf: 1,
+      },
       status: {
         type: "string",
         enum: ["pending", "in_progress", "completed"],
+        default: "pending",
       },
     },
     required: ["mode"],
@@ -150,6 +156,7 @@ test("registers Owner To-do tools and returns compact mutation results", async (
         arguments: {
           mode: "create",
           title: "Review",
+          status: "in_progress",
           workers: ["Review Worker"],
           docs: ["owner://review.md"],
         },
@@ -163,6 +170,7 @@ test("registers Owner To-do tools and returns compact mutation results", async (
       stage: "execute",
       mode: "create",
       title: "Review",
+      status: "in_progress",
       workers: ["Review Worker"],
       docs: ["owner://review.md"],
     },
@@ -232,9 +240,37 @@ test("validates Owner To-do mode fields and keeps delete non-eliciting", async (
     id: 4,
     error: { message: "todo create does not accept id" },
   });
-  await call(5, { mode: "delete", id: 3 });
+  await call(5, { mode: "update", id: 3 });
+  expect(writes.at(-1)).toMatchObject({
+    id: 5,
+    error: {
+      message:
+        "todo update requires at least one of title, status, workers, or docs",
+    },
+  });
+  await call(6, { mode: "read", id: 2147483647 });
+  await call(7, { mode: "read", id: 2147483648 });
+  expect(writes.at(-1)).toMatchObject({
+    id: 7,
+    error: { message: "todo argument id must be at most 2147483647" },
+  });
+  await call(8, { mode: "delete", id: 3 });
+  await call(9, { mode: "create", title: "Invalid status", status: "blocked" });
+  expect(writes.at(-1)).toMatchObject({
+    id: 9,
+    error: {
+      message:
+        "todo argument status must be one of: pending, in_progress, completed",
+    },
+  });
 
   expect(requests).toEqual([
+    {
+      operation: "todo",
+      stage: "execute",
+      mode: "read",
+      id: 2147483647,
+    },
     {
       operation: "todo",
       stage: "execute",
@@ -242,8 +278,8 @@ test("validates Owner To-do mode fields and keeps delete non-eliciting", async (
       id: 3,
     },
   ]);
-  expect(writes.at(-1)).toMatchObject({
-    id: 5,
+  expect(writes.find((message) => message.id === 8)).toMatchObject({
+    id: 8,
     result: {
       structuredContent: {
         status: "succeeded",

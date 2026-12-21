@@ -387,6 +387,7 @@ function TimelineFileChangeGroup({
                 key={activity.id}
                 activity={activity}
                 formatPath={formatPath}
+                showTitle={false}
               />
             ))
           : null}

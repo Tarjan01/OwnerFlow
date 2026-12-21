@@ -79,6 +79,17 @@ function cloneItem(item: OwnerTodoItem): OwnerTodoItem {
   };
 }
 
+function todoItemsEqual(left: OwnerTodoItem, right: OwnerTodoItem): boolean {
+  return (
+    left.title === right.title &&
+    left.status === right.status &&
+    left.workers.length === right.workers.length &&
+    left.workers.every((worker, index) => worker === right.workers[index]) &&
+    left.docs.length === right.docs.length &&
+    left.docs.every((doc, index) => doc === right.docs[index])
+  );
+}
+
 function isWithin(root: string, candidate: string): boolean {
   const path = relative(root, candidate);
   return (
@@ -213,7 +224,7 @@ export class OwnerTodoStore {
         const item: OwnerTodoItem = {
           id: state.nextId,
           title: body.title as string,
-          status: "pending",
+          status: (body.status as OwnerTodoStatus | undefined) ?? "pending",
           workers:
             body.workers === undefined ? [] : [...(body.workers as string[])],
           docs: (body.docs === undefined ? [] : (body.docs as string[])).map(
@@ -270,6 +281,12 @@ export class OwnerTodoStore {
               ),
             }),
       };
+      if (todoItemsEqual(current, updated)) {
+        return failed(
+          input.operation,
+          "todo_update values are equal to the current item; no changes were written",
+        );
+      }
       state.items[index] = updated;
       await this.write(filePath, directory, state);
       return succeeded(input.operation, { id });
@@ -288,6 +305,9 @@ export class OwnerTodoStore {
     if (operation === "todo_create") {
       if (typeof body.title !== "string") {
         return "todo_create requires a string title";
+      }
+      if (body.status !== undefined && !isOwnerTodoStatus(body.status)) {
+        return "todo_create status must be pending, in_progress, or completed";
       }
       if (body.workers !== undefined && !isStringArray(body.workers)) {
         return "todo_create workers must be an array of strings";
@@ -311,6 +331,14 @@ export class OwnerTodoStore {
     }
     if (operation !== "todo_update") {
       return undefined;
+    }
+    if (
+      body.title === undefined &&
+      body.status === undefined &&
+      body.workers === undefined &&
+      body.docs === undefined
+    ) {
+      return "todo_update requires at least one of title, status, workers, or docs";
     }
     if (body.title !== undefined && typeof body.title !== "string") {
       return "todo_update title must be a string";

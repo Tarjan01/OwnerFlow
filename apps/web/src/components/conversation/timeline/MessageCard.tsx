@@ -66,13 +66,15 @@ function markdownBodyWithInlineImages(
   conversationId: string | undefined,
 ): string {
   if (!conversationId || !message.inlineImages?.length) return message.body;
-  return [...message.inlineImages].reverse().reduce((body, image) => {
-    const alt = inlineImageAlt(image.placeholder)
-      .replaceAll("\\", "\\\\")
-      .replaceAll("]", "\\]");
-    const markdownImage = `![${alt}](${inlineImageUrl(conversationId, image.id)})`;
-    return body.slice(0, image.start) + markdownImage + body.slice(image.end);
-  }, message.body);
+  return [...message.inlineImages]
+    .sort((left, right) => right.start - left.start)
+    .reduce((body, image) => {
+      const alt = inlineImageAlt(image.placeholder)
+        .replaceAll("\\", "\\\\")
+        .replaceAll("]", "\\]");
+      const markdownImage = `![${alt}](${inlineImageUrl(conversationId, image.id)})`;
+      return body.slice(0, image.start) + markdownImage + body.slice(image.end);
+    }, message.body);
 }
 
 function queueBodyWithInlineImages(
@@ -83,7 +85,10 @@ function queueBodyWithInlineImages(
   if (!conversationId || !message.inlineImages?.length) return body;
   const parts: ReactNode[] = [];
   let cursor = 0;
-  for (const [index, image] of message.inlineImages.entries()) {
+  const inlineImages = [...message.inlineImages].sort(
+    (left, right) => left.start - right.start,
+  );
+  for (const [index, image] of inlineImages.entries()) {
     parts.push(body.slice(cursor, image.start));
     parts.push(
       <img

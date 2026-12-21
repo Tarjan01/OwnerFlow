@@ -153,6 +153,7 @@ import {
   writePersistedState,
 } from "./storage/persistence";
 import { migrateLegacyArtifacts } from "./artifacts/migration";
+import { projectMemoryDocumentPath } from "./memory/store";
 import { TemporaryDocumentStore } from "./storage/temporaryDocuments";
 import { TerminalSessionManager } from "./terminal/sessionManager";
 import { OwnerFileStore } from "./storage/ownerFiles";
@@ -244,6 +245,7 @@ import {
 import {
   ArtifactProjectNotFoundError,
   ArtifactService,
+  type ArtifactListEntry,
 } from "./artifacts/service";
 import { chooseWorkerName } from "./worker/namePool";
 import { WorkerTerminalAttention } from "./worker/terminalAttention";
@@ -1722,14 +1724,13 @@ export class Coordinator {
             }
           }
           const memoryPath =
-            typeof path === "string" &&
-            path.startsWith("memory://") &&
-            (input.body.mode === "read" || input.body.mode === "grep")
-              ? path.slice("memory://".length)
+            typeof path === "string" && path.startsWith("memory://")
+              ? projectMemoryDocumentPath(path)
               : undefined;
-          const documentBody = memoryPath
-            ? { ...input.body, path: memoryPath }
-            : input.body;
+          const documentBody =
+            memoryPath !== undefined
+              ? { ...input.body, path: memoryPath }
+              : input.body;
           if (
             input.body.mode === "search" ||
             (typeof path === "string" && path.startsWith("owner://"))
@@ -1749,7 +1750,7 @@ export class Coordinator {
           }
           return this.projectGitMemoryController.createDocument(
             input.projectId,
-            input.body.path,
+            typeof path === "string" ? projectMemoryDocumentPath(path) : path,
             input.body.content,
           );
         },
@@ -1789,6 +1790,12 @@ export class Coordinator {
         }),
       listArtifacts: (projectId, ownerId, workerName, archived) =>
         this.listArtifacts(projectId, ownerId, workerName, archived),
+      missingArchivedArtifactReferences: (projectId, ownerId, metadata) =>
+        this.artifactService.missingArchivedArtifactReferences(
+          projectId,
+          ownerId,
+          metadata,
+        ),
       assertProjectLifecycleAllowsMcp: (projectId, activeTurnId) =>
         this.assertProjectLifecycleAllowsMcp(projectId, activeTurnId),
       beginProjectOperation: (projectId) =>
@@ -4930,6 +4937,20 @@ export class Coordinator {
     return this.mcpBridgeController.handleBridgeRequest(token, body);
   }
 
+  async logMcpBridgeRequestFailure(
+    token: string,
+    body: unknown,
+    requestId: string,
+    error: unknown,
+  ): Promise<void> {
+    await this.mcpBridgeController.logRequestFailure(
+      token,
+      body,
+      requestId,
+      error,
+    );
+  }
+
   private async persistSubmittedArtifact(
     projectId: string,
     workerId: string,
@@ -5008,7 +5029,7 @@ export class Coordinator {
     ownerId: string | undefined,
     workerName: string | undefined,
     archived: boolean,
-  ): Promise<Array<ArtifactDocumentMetadata | ArtifactArchiveMetadata>> {
+  ): Promise<ArtifactListEntry[]> {
     this.assertRuntimeAcceptingRequests();
     return this.artifactService.list(projectId, ownerId, workerName, archived);
   }

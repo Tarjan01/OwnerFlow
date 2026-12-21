@@ -3757,6 +3757,95 @@ describe("OwnerFlow live shell", () => {
     );
   }, 10_000);
 
+  test("refreshes artifacts after a same-project Worker artifact metadata upsert", async () => {
+    const owner = createOwnerAgent();
+    const workerConversation: Conversation = {
+      id: "worker-artifact-refresh-conversation",
+      kind: "worker",
+      title: "Review Worker",
+      origin: "live",
+      agentId: "worker-artifact-refresh",
+      messages: [],
+      timelineItems: [],
+    };
+    const worker = createWorkerAgent({
+      id: "worker-artifact-refresh",
+      conversationId: workerConversation.id,
+      parentOwnerId: owner.id,
+      name: "Review Worker",
+      status: "Error",
+    });
+    const workerRecord: Worker = {
+      id: worker.id,
+      ownerId: owner.id,
+      clientCreateWorkerId: "worker-artifact-refresh-create",
+      name: worker.name,
+      task: "Submit a report",
+      prompt: worker.prompt,
+      presetId: worker.presetId ?? "implementation-worker",
+      model: worker.model ?? "gpt-5",
+      threadId: worker.threadId ?? "thread-worker-artifact-refresh",
+      workspaceAccess: "workspace-write",
+      status: "Error",
+      createdAt: "2026-11-10T00:00:00.000Z",
+      artifacts: [],
+    };
+    const project = createLiveProjectWithOwner({
+      owner,
+      agents: [owner, worker],
+      conversations: [createOwnerConversation(), workerConversation],
+      workers: [workerRecord],
+    });
+    const artifact: ArtifactDocumentMetadata = {
+      ownerId: owner.id,
+      workerId: worker.id,
+      workerName: worker.name,
+      documentName: "late-report.md",
+      sourceFileName: "report.md",
+      byteSize: 64,
+      submittedAt: "2026-11-10T00:00:00.000Z",
+    };
+    let artifactAvailable = false;
+    currentEnvelope = createEnvelope([project], project.id);
+    fetchProjectArtifactsMock.mockImplementation(
+      async (_projectId, options) => ({
+        artifacts: artifactAvailable && !options?.archived ? [artifact] : [],
+        archived: options?.archived ?? false,
+      }),
+    );
+
+    render(<App />);
+    await waitForCoordinatorReady();
+    await waitFor(() => expect(fetchProjectArtifactsMock).toHaveBeenCalled());
+    const initialFetchCount = fetchProjectArtifactsMock.mock.calls.length;
+    expect(initialFetchCount).toBe(2);
+
+    artifactAvailable = true;
+    await emitEvent({
+      revision: 2,
+      type: "project.upserted",
+      project: {
+        ...project,
+        workers: [{ ...workerRecord, artifacts: [artifact] }],
+      },
+    });
+
+    await waitFor(() =>
+      expect(fetchProjectArtifactsMock).toHaveBeenCalledTimes(
+        initialFetchCount + 2,
+      ),
+    );
+    const user = userEvent.setup();
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Expand artifacts for Review Worker",
+      }),
+    );
+    expect(
+      await screen.findByRole("button", { name: /late-report\.md/ }),
+    ).toBeInTheDocument();
+  });
+
   test("switching directly from an Artifact to Inspector keeps one panel", async () => {
     const owner = createOwnerAgent();
     const workerConversation: Conversation = {
@@ -4385,11 +4474,9 @@ describe("OwnerFlow live shell", () => {
       "data-tone",
       "working",
     );
-    expect(
-      within(workerHeader!).getByText("Workspace: read-only", {
-        exact: true,
-      }),
-    ).toBeInTheDocument();
+    expect(workerHeader).toHaveTextContent(" · read-only");
+    expect(workerHeader).not.toHaveTextContent("Workspace:");
+    expect(workerHeader).not.toHaveTextContent("Project:");
     expect(
       within(workerHeader!).queryByText("Implement - Completed"),
     ).not.toBeInTheDocument();
@@ -6815,10 +6902,13 @@ describe("OwnerFlow live shell", () => {
     );
   });
 
-  test("retries a failed image send with the same uploaded ID and Blob", async () => {
+  test("retries a failed multi-image send with every uploaded ID and Blob", async () => {
     const user = userEvent.setup();
     const project = createLiveProjectWithOwner();
-    const file = new File(["png bytes"], "sample.png", { type: "image/png" });
+    const files = [
+      new File(["png bytes"], "first.png", { type: "image/png" }),
+      new File(["jpeg bytes"], "second.jpg", { type: "image/jpeg" }),
+    ];
     const events: string[] = [];
     currentEnvelope = createEnvelope([project], project.id);
     uploadConversationMessageImageMock.mockImplementation(
@@ -6850,39 +6940,63 @@ describe("OwnerFlow live shell", () => {
     fireEvent.change(
       document.querySelector<HTMLInputElement>('input[type="file"]')!,
       {
-        target: { files: [file] },
+        target: { files },
       },
     );
 
     await user.click(screen.getByRole("button", { name: "Send" }));
     expect(await screen.findByText("Failed: Send failed")).toBeInTheDocument();
-    expect(
-      await screen.findByRole("img", { name: "Image #1" }),
-    ).toHaveAttribute(
+    const renderedImages = await screen.findAllByRole("img");
+    expect(renderedImages).toHaveLength(2);
+    expect(renderedImages[0]).toHaveAccessibleName("Image #1");
+    expect(renderedImages[0]).toHaveAttribute(
       "src",
       expect.stringContaining(
         "/api/conversations/owner-1-conversation/images/",
       ),
     );
-    expect(composer).toHaveValue("before[Image #1]after");
+    expect(renderedImages[1]).toHaveAccessibleName("Image #2");
+    expect(renderedImages[1]).toHaveAttribute(
+      "src",
+      expect.stringContaining(
+        "/api/conversations/owner-1-conversation/images/",
+      ),
+    );
+    expect(composer).toHaveValue("before[Image #1][Image #2]after");
     await user.click(screen.getByRole("button", { name: "Send" }));
 
     await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
-    expect(events).toEqual(["upload", "send", "upload", "send"]);
-    const firstUpload = uploadConversationMessageImageMock.mock.calls[0];
-    const retryUpload = uploadConversationMessageImageMock.mock.calls[1];
-    expect(retryUpload?.[1]).toBe(firstUpload?.[1]);
-    expect(retryUpload?.[2]).toBe(file);
+    expect(events).toEqual([
+      "upload",
+      "upload",
+      "send",
+      "upload",
+      "upload",
+      "send",
+    ]);
+    const uploads = uploadConversationMessageImageMock.mock.calls;
+    expect(uploads).toHaveLength(4);
+    expect(uploads[2]?.[1]).toBe(uploads[0]?.[1]);
+    expect(uploads[3]?.[1]).toBe(uploads[1]?.[1]);
+    expect(uploads[0]?.[2]).toBe(files[0]);
+    expect(uploads[1]?.[2]).toBe(files[1]);
+    expect(uploads[2]?.[2]).toBe(files[0]);
+    expect(uploads[3]?.[2]).toBe(files[1]);
     expect(sendMessageMock.mock.calls[0]?.[1]?.inlineImages).toEqual(
       sendMessageMock.mock.calls[1]?.[1]?.inlineImages,
     );
-    expect(sendMessageMock.mock.calls[0]?.[1]?.inlineImages?.[0]).toMatchObject(
+    expect(sendMessageMock.mock.calls[0]?.[1]?.inlineImages).toMatchObject([
       {
         placeholder: "[Image #1]",
         start: 6,
         end: 16,
       },
-    );
+      {
+        placeholder: "[Image #2]",
+        start: 16,
+        end: 26,
+      },
+    ]);
     expect(composer).toHaveValue("");
   });
 

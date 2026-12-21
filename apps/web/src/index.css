@@ -2328,6 +2328,20 @@ p {
   gap: 12px;
 }
 
+.owner-settings-panel__body .git-status-panel__action-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.84rem;
+}
+
+.owner-settings-panel__body .git-status-panel__action-row > button {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: inherit;
+}
+
 .git-status-panel__sync p {
   margin: 8px 0 0;
   overflow-wrap: anywhere;
@@ -3510,9 +3524,9 @@ p {
 
 .owner-settings-panel__todo-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
-  gap: 7px 10px;
+  gap: 8px;
   min-width: 0;
   padding: 10px;
   border: 1px solid var(--border);
@@ -3520,39 +3534,145 @@ p {
   background: var(--surface-muted);
 }
 
-.owner-settings-panel__todo-item label {
-  color: var(--text-muted);
-  font-size: 0.77rem;
+.owner-settings-panel__todo-title-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
 }
 
-.owner-settings-panel__todo-item > button,
+.owner-settings-panel__todo-title-field label,
+.owner-settings-panel__todo-status-row > span {
+  color: var(--text-muted);
+  font-size: 0.84rem;
+}
+
 .owner-settings-panel__todo-item > p {
-  grid-column: 2;
   justify-self: start;
   margin: 0;
 }
 
 .owner-settings-panel__todo-item p {
   color: var(--danger);
+  font-size: 0.78rem;
+}
+
+.owner-settings-panel__todo-status-row,
+.owner-settings-panel__todo-workers {
+  display: grid;
+  grid-template-columns: minmax(64px, 0.28fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
   font-size: 0.77rem;
 }
 
-.owner-settings-panel__todo-references {
-  grid-column: 1 / -1;
+.owner-settings-panel__todo-status-options {
   display: grid;
-  gap: 3px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
   min-width: 0;
+}
+
+.owner-settings-panel__todo-status-button {
+  min-width: 0;
+  min-height: 30px;
+  justify-content: center;
+  padding: 0 6px;
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+.owner-settings-panel__todo-status-button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.owner-settings-panel__todo-save {
+  min-height: 30px;
+  padding: 0 10px;
+  font-size: 0.8rem;
+}
+
+.owner-settings-panel__todo-workers {
   color: var(--text-muted);
-  font-size: 0.77rem;
   overflow-wrap: anywhere;
 }
 
-.owner-settings-panel__todo-references p {
-  margin: 0;
+.owner-settings-panel__todo-workers strong {
+  color: var(--text);
+  font-weight: 600;
 }
 
-.owner-settings-panel__todo-references strong {
+.owner-settings-panel__todo-docs {
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 0.77rem;
+}
+
+.owner-settings-panel__todo-docs > summary {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 24px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.owner-settings-panel__todo-docs > summary::-webkit-details-marker {
+  display: none;
+}
+
+.owner-settings-panel__todo-docs > summary svg {
+  flex: none;
+  transition: transform 120ms ease;
+}
+
+.owner-settings-panel__todo-docs[open] > summary svg {
+  transform: rotate(90deg);
+}
+
+.owner-settings-panel__todo-docs ul {
+  display: grid;
+  gap: 2px;
+  margin: 4px 0 0;
+  padding-inline-start: 18px;
   color: var(--text);
+}
+
+.owner-settings-panel__todo-docs li {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.owner-settings-panel__todo-doc-link {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.owner-settings-panel__todo-item > .owner-settings-panel__todo-docs {
+  margin-top: -2px;
+}
+
+.owner-settings-panel__todo-docs > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.owner-settings-panel__todo-title-field .text-field {
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 0.84rem;
+}
+
+.owner-settings-panel__todo-title-field label {
   font-weight: 600;
 }
 

@@ -39,6 +39,11 @@ export interface ArtifactArchiveScope {
   workerName: string;
 }
 
+export interface ArtifactListEntry {
+  metadata: ArtifactDocumentMetadata | ArtifactArchiveMetadata;
+  missing: boolean;
+}
+
 export interface ArtifactStorePaths {
   root: string;
   stagingRoot: string;
@@ -146,7 +151,10 @@ function archiveTimestamp(date: Date): string {
   return year + month + day + hours + minutes + seconds;
 }
 
-function archiveFileName(documentName: string, archivedAt: string): string {
+export function archiveFileName(
+  documentName: string,
+  archivedAt: string,
+): string {
   return `${documentName}_${archiveTimestamp(new Date(archivedAt))}.md`;
 }
 
@@ -338,38 +346,51 @@ export class ArtifactStore {
   async list(
     scope: ArtifactWorkerScope,
     metadata: readonly ArtifactDocumentMetadata[],
-  ): Promise<ArtifactDocumentMetadata[]> {
+  ): Promise<ArtifactListEntry[]> {
     const workerMetadata = metadata.filter(
       (entry) =>
         entry.ownerId === scope.ownerId &&
         entry.workerName === scope.workerName,
     );
     const paths = this.paths(scope);
+    const entries: ArtifactListEntry[] = [];
     for (const entry of workerMetadata) {
-      await this.assertSubmittedMetadata(paths, entry);
+      assertDocumentMetadata(entry);
+      const missing = !(await exists(
+        join(paths.workerSubmittedRoot, entry.sourceFileName),
+      ));
+      if (!missing) {
+        await this.assertSubmittedMetadata(paths, entry);
+      }
+      entries.push({ metadata: { ...entry }, missing });
     }
-    return workerMetadata.map((entry) => ({ ...entry }));
+    return entries;
   }
 
   async listArchived(
     scope: ArtifactArchiveScope,
     metadata: readonly ArtifactArchiveMetadata[],
-  ): Promise<ArtifactArchiveMetadata[]> {
+  ): Promise<ArtifactListEntry[]> {
     const workerMetadata = metadata.filter(
       (entry) =>
         entry.ownerId === scope.ownerId &&
         entry.workerName === scope.workerName,
     );
     const paths = workerArchivePaths(scope);
+    const entries: ArtifactListEntry[] = [];
     for (const entry of workerMetadata) {
-      await this.assertArchiveMetadata(paths, entry);
+      const filePath = this.archiveFilePath(paths, entry);
+      const missing = !(await exists(filePath));
+      if (!missing) {
+        await this.assertArchiveMetadata(paths, entry);
+      }
+      entries.push({ metadata: { ...entry }, missing });
     }
-    return workerMetadata
-      .map((entry) => ({ ...entry }))
-      .sort(
-        (left, right) =>
-          Date.parse(right.archivedAt) - Date.parse(left.archivedAt),
-      );
+    return entries.sort(
+      (left, right) =>
+        Date.parse((right.metadata as ArtifactArchiveMetadata).archivedAt) -
+        Date.parse((left.metadata as ArtifactArchiveMetadata).archivedAt),
+    );
   }
 
   async read(
@@ -515,7 +536,10 @@ export class ArtifactStore {
       ) {
         throw new Error("Artifact archive reference collision");
       }
-      await this.assertArchiveMetadata(paths, existing);
+      const existingArchivePath = this.archiveFilePath(paths, existing);
+      if (await exists(existingArchivePath)) {
+        await this.assertArchiveMetadata(paths, existing);
+      }
       return { ...existing };
     }
 
@@ -531,6 +555,21 @@ export class ArtifactStore {
     }
 
     const sourcePath = join(paths.workerSubmittedRoot, document.sourceFileName);
+    const missingArchive = (): ArtifactArchiveMetadata => {
+      const { workerId: _workerId, ...archiveDocument } = document;
+      return {
+        ...archiveDocument,
+        archiveReference: archiveReference(
+          scope.workerName,
+          document.documentName,
+          archivedAt,
+        ),
+        archivedAt,
+      };
+    };
+    if (!(await exists(sourcePath))) {
+      return missingArchive();
+    }
     await this.assertSubmittedMetadata(paths, document);
     await decodeMarkdown(sourcePath, document.byteSize);
     const fileName = archiveFileName(document.documentName, archivedAt);
@@ -553,6 +592,9 @@ export class ArtifactStore {
         );
         if (recovered) {
           return recovered;
+        }
+        if (isFileSystemError(error, "ENOENT") && !(await exists(sourcePath))) {
+          return missingArchive();
         }
       }
       throw error;
@@ -604,6 +646,18 @@ export class ArtifactStore {
     paths: ArtifactStorePaths,
     metadata: ArtifactArchiveMetadata,
   ): Promise<void> {
+    const filePath = this.archiveFilePath(paths, metadata);
+    await assertRegularFile(filePath, "Archived artifact");
+    const fileStat = await lstat(filePath);
+    if (fileStat.size !== metadata.byteSize) {
+      throw new Error("Archived artifact changed after metadata was recorded");
+    }
+  }
+
+  private archiveFilePath(
+    paths: ArtifactStorePaths,
+    metadata: ArtifactArchiveMetadata,
+  ): string {
     assertDocumentMetadata(metadata);
     const expectedReference = archiveReference(
       metadata.workerName,
@@ -617,15 +671,10 @@ export class ArtifactStore {
     if (!Number.isFinite(archivedAt.getTime())) {
       throw new Error("Archived artifact time is invalid");
     }
-    const filePath = join(
+    return join(
       paths.workerArchiveRoot,
       archiveFileName(metadata.documentName, metadata.archivedAt),
     );
-    await assertRegularFile(filePath, "Archived artifact");
-    const fileStat = await lstat(filePath);
-    if (fileStat.size !== metadata.byteSize) {
-      throw new Error("Archived artifact changed after metadata was recorded");
-    }
   }
 
   private async recoverExistingArchive(

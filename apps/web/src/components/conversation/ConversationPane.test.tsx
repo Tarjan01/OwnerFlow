@@ -16,6 +16,7 @@ import type {
   ModelCatalogState,
   Project,
   TemporarySession,
+  Worker,
 } from "../../domain";
 import type { CommandApprovalAction } from "./actions/types";
 import { ConversationPane } from "./ConversationPane";
@@ -232,6 +233,109 @@ describe("ConversationPane Working duration", () => {
     expect(metadata.item(0)).toHaveTextContent(
       "@abc123/ · Friendly Model Name · high",
     );
+  });
+
+  test("shows Worker directory, model, effort, and access in one meta line", () => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "worker-model-conversation",
+      kind: "worker",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "worker-abc123",
+      kind: "worker",
+      name: "CWD Worker",
+      prompt: "Worker prompt",
+      model: "provider-model-id",
+      effort: "high",
+      status: "Idle",
+      origin: "live",
+      conversationId: conversation.id,
+      parentOwnerId: "owner-abc123",
+    };
+    const workerRecord: Worker = {
+      id: agent.id,
+      ownerId: "owner-abc123",
+      clientCreateWorkerId: "worker-create",
+      name: agent.name,
+      task: "Inspect the header",
+      prompt: agent.prompt,
+      presetId: "implementation-worker",
+      model: "provider-model-id",
+      effort: agent.effort,
+      threadId: "worker-thread",
+      workspaceAccess: "read-only",
+      status: "Idle",
+      createdAt: "2026-01-01T00:00:00.000Z",
+    };
+    const modelCatalog: ModelCatalogState = {
+      status: "ready",
+      models: [
+        {
+          id: "provider-model-id",
+          model: "provider-model-id",
+          displayName: "Friendly Model Name",
+          description: "Worker model",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "medium",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "high", description: "Detailed" },
+          ],
+        },
+      ],
+    };
+    const overrides = liveOwnerPaneOverrides(conversation, agent);
+    const project = { ...overrides.project!, workers: [workerRecord] };
+    const { container } = renderPane(conversation, {
+      ...overrides,
+      project,
+      modelCatalog,
+      worktreePath: "/workspace/worktrees/owner-abc123",
+      formatPath: () => "@abc123/",
+    });
+    const metadata = container.querySelectorAll<HTMLElement>(
+      ".content-header__meta",
+    );
+
+    expect(metadata).toHaveLength(1);
+    expect(metadata.item(0)).toHaveTextContent(
+      "@abc123/ · Friendly Model Name · high · read-only",
+    );
+    expect(screen.queryByText("Workspace: read-only")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Project: Live Project/)).not.toBeInTheDocument();
+  });
+
+  test("keeps the Worker workspace access fallback in the combined metadata", () => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "worker-unconfigured-conversation",
+      kind: "worker",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "worker-abc123",
+      kind: "worker",
+      name: "CWD Worker",
+      prompt: "Worker prompt",
+      status: "Idle",
+      origin: "live",
+      conversationId: conversation.id,
+      parentOwnerId: "owner-abc123",
+    };
+    const overrides = liveOwnerPaneOverrides(conversation, agent);
+    const project = { ...overrides.project!, workers: [] };
+    const { container } = renderPane(conversation, {
+      ...overrides,
+      project,
+      formatPath: () => "@abc123/",
+    });
+
+    expect(container.querySelector(".content-header__meta")).toHaveTextContent(
+      "@abc123/ · No model · No effort · workspace-write",
+    );
+    expect(screen.queryByText(/Project: Live Project/)).not.toBeInTheDocument();
   });
 
   test("keeps existing no model and no effort labels for an unconfigured Owner", () => {
@@ -881,6 +985,61 @@ describe("ConversationPane inline image composer", () => {
     });
   });
 
+  test("sends both images and their body marker offsets from one selection", async () => {
+    const user = userEvent.setup();
+    const onSendMessage = vi.fn(() => undefined);
+    const firstFile = new File(["png bytes"], "first.png", {
+      type: "image/png",
+    });
+    const secondFile = new File(["jpeg bytes"], "second.jpg", {
+      type: "image/jpeg",
+    });
+    const { container } = renderPane(buildSession().conversation, {
+      draftState: {
+        draft: "beforeafter",
+        clientUserMessageId: "multi-image-client",
+        dispatchMode: "queue",
+      },
+      onSendMessage,
+    });
+    const textarea = screen.getByRole("textbox", { name: "Message" });
+    (textarea as HTMLTextAreaElement).setSelectionRange(6, 6);
+    await user.click(screen.getByRole("button", { name: "Add image" }));
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [firstFile, secondFile] },
+    });
+
+    expect(textarea).toHaveValue("before[Image #1][Image #2]after");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+    expect(onSendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        body: "before[Image #1][Image #2]after",
+        inlineImages: [
+          {
+            reference: {
+              id: expect.any(String),
+              placeholder: "[Image #1]",
+              start: 6,
+              end: 16,
+            },
+            blob: firstFile,
+          },
+          {
+            reference: {
+              id: expect.any(String),
+              placeholder: "[Image #2]",
+              start: 16,
+              end: 26,
+            },
+            blob: secondFile,
+          },
+        ],
+      }),
+    );
+  });
+
   test.each(["drop", "paste"] as const)(
     "inserts an image from %s at the current selection",
     (method) => {
@@ -955,16 +1114,25 @@ describe("ConversationPane inline image composer", () => {
 });
 
 describe("ConversationPane dispatch controls", () => {
-  test("places the queue drawer directly above the message input", () => {
+  test("places the queue drawer above the token estimate and message input", () => {
     const conversation: Conversation = {
       ...buildSession().conversation,
       timelineItems: [queuedUserMessage("queue-above-input", "Queued work")],
     };
-    renderPane(conversation);
+    const { container } = renderPane(conversation);
 
     const queue = screen.getByRole("region", { name: "Queued messages" });
+    const estimate = container.querySelector(".composer__token-usage");
     const input = screen.getByRole("textbox", { name: "Message" });
-    expect(queue.nextElementSibling).toBe(input);
+    expect(estimate).not.toBeNull();
+    expect(
+      queue.compareDocumentPosition(estimate!) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      estimate!.compareDocumentPosition(input) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
   });
 
   test("applies Composer send blocking to async-choice Queue, Steer, and Steer All", async () => {

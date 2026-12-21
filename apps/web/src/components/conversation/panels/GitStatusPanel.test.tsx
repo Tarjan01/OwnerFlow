@@ -64,6 +64,9 @@ test("Preview Diff opens the workspace review for the inspected Owner", () => {
   );
 
   fireEvent.click(screen.getByText("Git status"));
+  expect(screen.getByText("Diff against main").closest("header")).toHaveClass(
+    "git-status-panel__action-row",
+  );
   fireEvent.click(screen.getByRole("button", { name: "Preview Diff" }));
 
   expect(onOpenDiffReview).toHaveBeenCalledWith("project-a", "owner-a");
@@ -168,9 +171,13 @@ test("shows success only for a successful source sync outcome", async () => {
     />,
   );
   fireEvent.click(screen.getByText("Git status"));
-  fireEvent.click(
-    screen.getByRole("button", { name: "Sync source into Owner" }),
+  const syncButton = screen.getByRole("button", {
+    name: "Sync source into Owner",
+  });
+  expect(syncButton.closest("header")).toHaveClass(
+    "git-status-panel__action-row",
   );
+  fireEvent.click(syncButton);
   expect(
     await screen.findByText("Source changes synced into the Owner worktree"),
   ).toBeInTheDocument();

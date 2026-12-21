@@ -29,8 +29,12 @@ import {
   redactAppServerErrorText,
 } from "../app-server/client";
 import { ArtifactReferenceCollisionError } from "../artifacts/store";
+import type { ArtifactListEntry } from "../artifacts/service";
 import { getMcpServerLaunchSpec, MCP_SERVER_NAME } from "../mcpServer";
-import type { MemoryOperationResult } from "../memory/store";
+import {
+  projectMemoryDocumentPath,
+  type MemoryOperationResult,
+} from "../memory/store";
 import type {
   DocumentCreateInput,
   DocumentExecutionInput,
@@ -215,7 +219,12 @@ export interface McpBridgeControllerHost {
     ownerId: string,
     workerName: string | undefined,
     archived: boolean,
-  ): Promise<Array<ArtifactDocumentMetadata | ArtifactArchiveMetadata>>;
+  ): Promise<ArtifactListEntry[]>;
+  missingArchivedArtifactReferences(
+    projectId: string,
+    ownerId: string,
+    metadata: readonly ArtifactArchiveMetadata[],
+  ): Promise<Set<string>>;
   assertProjectLifecycleAllowsMcp(
     projectId: string,
     activeTurnId: string | undefined,
@@ -587,6 +596,7 @@ interface AuthorizedMcpBinding {
 
 function publicArtifactMetadata(
   metadata: ArtifactDocumentMetadata | ArtifactArchiveMetadata,
+  missing = false,
 ): {
   workerName: string;
   documentName: string;
@@ -597,7 +607,9 @@ function publicArtifactMetadata(
 } {
   return {
     workerName: metadata.workerName,
-    documentName: metadata.documentName,
+    documentName: missing
+      ? metadata.documentName + " (missing)"
+      : metadata.documentName,
     byteSize: metadata.byteSize,
     submittedAt: metadata.submittedAt,
     ...("archiveReference" in metadata
@@ -702,6 +714,36 @@ export class McpBridgeController {
     this.bindingsByToken.clear();
   }
 
+  async logRequestFailure(
+    token: string,
+    body: unknown,
+    requestId: string,
+    error: unknown,
+  ): Promise<void> {
+    const binding = this.bindingsByToken.get(token);
+    const operation = isRecord(body) ? getString(body.operation) : undefined;
+    await this.host.log({
+      severity: "error",
+      component: "server",
+      event: "mcp.request.failed",
+      requestId,
+      route: "POST /api/internal/mcp",
+      ...(operation ? { operationName: operation } : {}),
+      ...(binding
+        ? {
+            projectId: binding.projectId,
+            ownerId: binding.ownerId,
+            agentId: binding.agentId,
+          }
+        : {}),
+      errorName: error instanceof Error ? error.name : "UnknownError",
+      errorMessage: error instanceof Error ? error.message : String(error),
+      ...(error instanceof Error && error.stack
+        ? { errorStack: error.stack }
+        : {}),
+    });
+  }
+
   async handleBridgeRequest(token: string, body: unknown): Promise<unknown> {
     const { binding, project, agent } = await this.authorizeBinding(token);
     if (!isRecord(body)) {
@@ -715,8 +757,8 @@ export class McpBridgeController {
     const documentMode = body.mode;
     const documentPath = body.path;
     const projectMemoryPath =
-      typeof documentPath === "string" && documentPath.startsWith("memory://")
-        ? documentPath.slice("memory://".length)
+      typeof documentPath === "string"
+        ? projectMemoryDocumentPath(documentPath)
         : documentPath;
     const isProjectMemoryDocumentPath =
       typeof projectMemoryPath === "string" &&
@@ -827,7 +869,7 @@ export class McpBridgeController {
           ).length;
           return {
             ...result,
-            ...(queuedMessageCount > 0 ? { queuedMessageCount } : {}),
+            queuedMessageCount,
           };
         }
         return result;
@@ -1078,7 +1120,9 @@ export class McpBridgeController {
       return {
         accepted: true,
         archived,
-        artifacts: artifacts.map(publicArtifactMetadata),
+        artifacts: artifacts.map((entry) =>
+          publicArtifactMetadata(entry.metadata, entry.missing),
+        ),
       };
     }
     throw new Error("Unknown Artifact operation");
@@ -1457,10 +1501,21 @@ export class McpBridgeController {
         request,
         { requestId: normalizeRequestId(body.requestId) },
       );
+      const missingArchiveReferences =
+        await this.host.missingArchivedArtifactReferences(
+          project.id,
+          binding.ownerId,
+          closed.archivedArtifacts,
+        );
       const response = {
         accepted: closed.accepted,
         workerName: closed.workerName,
-        archivedArtifacts: closed.archivedArtifacts.map(publicArtifactMetadata),
+        archivedArtifacts: closed.archivedArtifacts.map((metadata) =>
+          publicArtifactMetadata(
+            metadata,
+            missingArchiveReferences.has(metadata.archiveReference),
+          ),
+        ),
         ...(closed.error ? { error: closed.error } : {}),
       };
       return response;

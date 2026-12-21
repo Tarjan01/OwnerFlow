@@ -549,9 +549,11 @@ export function CommandActivityDisclosure({
 function ExpandableActivityCard({
   activity,
   formatPath,
+  showTitle = true,
 }: {
   activity: ActivityItem;
   formatPath?: FormatPath;
+  showTitle?: boolean;
 }) {
   const statusMeta = activityStatusMeta(activity.status);
   const isCommand = activity.activityType === "command";
@@ -695,7 +697,9 @@ function ExpandableActivityCard({
         onPointerCancelCapture={clearPendingToggle}
       >
         <div className="timeline-activity-bubble__summary">
-          <span className="timeline-activity-bubble__title">{title}</span>
+          {showTitle ? (
+            <span className="timeline-activity-bubble__title">{title}</span>
+          ) : null}
           {activity.activityType === "fileChange" && paths?.length ? (
             <code
               className="timeline-activity-bubble__preview timeline-activity-bubble__file-paths"
@@ -806,14 +810,20 @@ function StandardActivityCard({
 export function ActivityCard({
   activity,
   formatPath,
+  showTitle,
 }: {
   activity: ActivityItem;
   formatPath?: FormatPath;
+  showTitle?: boolean;
 }) {
   return activity.activityType === "command" ||
     activity.activityType === "fileChange" ||
     activity.activityType === "mcpTool" ? (
-    <ExpandableActivityCard activity={activity} formatPath={formatPath} />
+    <ExpandableActivityCard
+      activity={activity}
+      formatPath={formatPath}
+      showTitle={showTitle}
+    />
   ) : (
     <StandardActivityCard activity={activity} formatPath={formatPath} />
   );

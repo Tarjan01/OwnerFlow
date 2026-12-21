@@ -20,6 +20,7 @@ import type {
   Project,
   SyncSourceToOwnerResponse,
 } from "../domain";
+import type { ProjectDocumentReference } from "../projectDocumentReference";
 import { Badge } from "./Badge";
 import { ProjectActivityPanel } from "./conversation/panels/ProjectActivityPanel";
 import { OwnerSettingsPanel } from "./OwnerSettingsPanel";
@@ -387,6 +388,7 @@ export function ContextInspector({
   onClose,
   onPreviewMemory,
   onOpenDiffReview,
+  onOpenDocumentReference,
   onSyncSourceToOwner,
   viewportMode,
   desktopWidth,
@@ -407,6 +409,7 @@ export function ContextInspector({
   onClose: () => void;
   onPreviewMemory?: (documentId: string) => void;
   onOpenDiffReview?: (projectId: string, ownerId: string) => void;
+  onOpenDocumentReference?: (reference: ProjectDocumentReference) => boolean;
   onSyncSourceToOwner?: (
     projectId: string,
     ownerId: string,
@@ -573,6 +576,7 @@ export function ContextInspector({
           onChangeOwnerModel={onChangeOwnerModel!}
           homeDirectory={homeDirectory}
           onOpenDiffReview={onOpenDiffReview}
+          onOpenDocumentReference={onOpenDocumentReference}
           onSyncSourceToOwner={onSyncSourceToOwner}
         />
       ) : (
