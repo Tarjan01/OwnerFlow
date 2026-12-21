@@ -205,9 +205,14 @@ describe("prompt registry", () => {
 
   test("explains how to read an Artifact after Worker close", () => {
     const descriptions = readMcpToolDescriptions();
-    expect(descriptions.artifact_read).toContain(
+    expect(descriptions.artifact_list).toContain(
       "artifact_list({ archived: true })",
     );
-    expect(descriptions.artifact_read).toContain("archiveReference");
+    expect(descriptions.artifact_list).toContain(
+      "artifact://<archiveReference>",
+    );
+    expect(descriptions.artifact_list).toContain(
+      "artifact://<workerName>/<documentName>",
+    );
   });
 });

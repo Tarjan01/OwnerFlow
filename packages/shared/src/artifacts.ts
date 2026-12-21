@@ -1,12 +1,5 @@
 export const WORKER_ARTIFACT_MAX_BYTES = 8192;
 
-export type ArtifactStorageMode = "app-data" | "project-local";
-
-export interface ArtifactStorageConfig {
-  mode: ArtifactStorageMode;
-  lockedAt?: string;
-}
-
 export interface ArtifactDocumentMetadata {
   ownerId: string;
   workerId: string;

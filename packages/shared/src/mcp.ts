@@ -24,7 +24,6 @@ export type WorkerToOwnerToolName = (typeof WORKER_TO_OWNER_TOOL_NAMES)[number];
 
 export const OWNER_TOOL_NAMES = [
   "artifact_list",
-  "artifact_read",
   "document",
   "document_create",
   "todo",
@@ -250,14 +249,6 @@ export const OWNER_TOOL_SCHEMAS: Record<OwnerToolName, McpToolInputSchema> = {
       workerName: stringProperty(),
       archived: booleanProperty(),
     },
-    additionalProperties: false,
-  },
-  artifact_read: {
-    type: "object",
-    properties: {
-      reference: stringProperty(),
-    },
-    required: ["reference"],
     additionalProperties: false,
   },
   document: {

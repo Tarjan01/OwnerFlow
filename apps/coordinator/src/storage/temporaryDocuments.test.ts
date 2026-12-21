@@ -1,4 +1,4 @@
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
@@ -30,6 +30,15 @@ test("isolates Owner and Worker directories and removes their matching scopes", 
     "owner-a",
     "worker-b",
   );
+  const artifactPath = join(
+    store.ownerRoot("project-a", "owner-a"),
+    "artifacts",
+    "staging",
+    "worker-a",
+    "draft.md",
+  );
+  await mkdir(join(artifactPath, ".."), { recursive: true });
+  await writeFile(artifactPath, "artifact draft", "utf8");
   expect(ownerDirectory).toBe(
     join(
       dataRoot,
@@ -68,6 +77,7 @@ test("isolates Owner and Worker directories and removes their matching scopes", 
 
   await expect(access(ownerDirectory)).rejects.toThrow();
   await expect(access(otherWorkerDirectory)).rejects.toThrow();
+  await expect(access(artifactPath)).rejects.toThrow();
 });
 
 test("rejects path separators in identity segments", async () => {

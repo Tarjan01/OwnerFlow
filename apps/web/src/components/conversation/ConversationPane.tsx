@@ -9,6 +9,10 @@ import {
 import { useLayoutEffect, useRef, useState } from "react";
 import { createClientId } from "../../clientIds";
 import { getPresetLabel } from "../../agentCatalog";
+import {
+  resolveEffortSelection,
+  resolveModelSelection,
+} from "../../modelCatalog";
 import type {
   Agent,
   Conversation,
@@ -308,6 +312,27 @@ function ConversationComposer({
     };
   };
 
+  const insertNewline = () => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    const { start, end } = textareaSelection();
+    const nextDraft =
+      draftRef.current.slice(0, start) + "\n" + draftRef.current.slice(end);
+    const nextClientUserMessageId =
+      nextDraft.trim() !== draftRef.current.trim()
+        ? createClientId("user-message")
+        : clientUserMessageIdRef.current;
+    publishDraft(
+      nextDraft,
+      inlineImageDraftsRef.current,
+      nextClientUserMessageId,
+    );
+    requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(start + 1, start + 1);
+    });
+  };
+
   const insertImageFiles = (
     files: File[],
     insertionRange = imageInsertionRangeRef.current ?? textareaSelection(),
@@ -521,10 +546,25 @@ function ConversationComposer({
         rows={4}
         onKeyDown={(event) => {
           if (
-            event.key === "Enter" &&
-            event.ctrlKey &&
-            !event.nativeEvent.isComposing
+            event.key !== "Enter" ||
+            event.nativeEvent.isComposing ||
+            event.keyCode === 229
           ) {
+            return;
+          }
+          const hasOnlyControlModifier =
+            event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey;
+          if (hasOnlyControlModifier) {
+            event.preventDefault();
+            insertNewline();
+            return;
+          }
+          const isBareEnter =
+            !event.ctrlKey &&
+            !event.shiftKey &&
+            !event.altKey &&
+            !event.metaKey;
+          if (isBareEnter) {
             event.preventDefault();
             event.currentTarget.form?.requestSubmit();
           }
@@ -635,6 +675,7 @@ export function ConversationPane({
   temporarySession,
   conversation,
   agent,
+  modelCatalog,
   liveSendPhase,
   showBackButton,
   onBack,
@@ -668,11 +709,13 @@ export function ConversationPane({
   onOpenDocumentReference,
   onOpenMermaidDiagram,
   formatPath,
+  worktreePath,
 }: {
   project?: Project;
   temporarySession?: TemporarySession;
   conversation: Conversation;
   agent?: Agent;
+  modelCatalog?: ContentPaneProps["modelCatalog"];
   liveSendPhase?: ContentPaneProps["liveSendPhase"];
   showBackButton: boolean;
   onBack: () => void;
@@ -706,6 +749,7 @@ export function ConversationPane({
   onOpenDocumentReference?: ContentPaneProps["onOpenDocumentReference"];
   onOpenMermaidDiagram?: ContentPaneProps["onOpenMermaidDiagram"];
   formatPath?: FormatPath;
+  worktreePath?: string;
 }) {
   const [latestSend, setLatestSend] = useState<{
     conversationId: string;
@@ -713,7 +757,11 @@ export function ConversationPane({
   }>();
 
   const timelineItems = timelineItemsForConversation(conversation);
-  const queuedMessages = timelineItems.filter(isQueuedTimelineMessage);
+  const queuedMessages = timelineItems.filter(
+    (item): item is Message =>
+      isQueuedTimelineMessage(item) &&
+      !(item.deliveryStatus === "failed" && !item.requiresRetry),
+  );
   const queueTarget: SteerQueuedMessagesTarget | undefined = temporarySession
     ? { kind: "temporary-session", id: temporarySession.id }
     : project && agent
@@ -814,6 +862,22 @@ export function ConversationPane({
       : agent && agent.kind === "worker"
         ? getPresetLabel("worker", agent.presetId)
         : undefined;
+  const ownerWorkingDirectory =
+    agent?.kind === "owner" && project
+      ? (formatPath?.(worktreePath ?? project.repoPath) ??
+        worktreePath ??
+        project.repoPath)
+      : undefined;
+  const workingDirectory =
+    ownerWorkingDirectory &&
+    conversation.kind === "owner" &&
+    agent?.kind === "owner"
+      ? [
+          ownerWorkingDirectory,
+          resolveModelSelection(modelCatalog, agent.model).label,
+          resolveEffortSelection(modelCatalog, agent.model, agent.effort).label,
+        ].join(" · ")
+      : ownerWorkingDirectory;
   const ownerRequests =
     agent && agent.kind === "owner"
       ? getOwnerRequestsForOwner(project as Project, agent.id)
@@ -878,6 +942,7 @@ export function ConversationPane({
             : contextLabel
         }
         subtitle={subtitle}
+        workingDirectory={workingDirectory}
         status={liveStatus ?? undefined}
         activeTurnStartedAt={activeTurnStartedAt}
         runtimeError={temporarySession?.runtimeError ?? agent?.runtimeError}

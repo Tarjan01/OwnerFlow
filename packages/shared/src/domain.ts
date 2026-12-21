@@ -1,8 +1,5 @@
 import type { PersistedDeveloperContextV1 } from "./persisted";
-import type {
-  ArtifactDocumentMetadata,
-  ArtifactStorageConfig,
-} from "./artifacts";
+import type { ArtifactDocumentMetadata } from "./artifacts";
 
 export type Origin = "fixture" | "session" | "live";
 
@@ -840,7 +837,6 @@ export interface Project {
   trust?: "trusted";
   gitStatus?: GitCheckoutStatus;
   retainedWorktrees?: RetainedWorktree[];
-  artifactStorage?: ArtifactStorageConfig;
 }
 
 export interface Worker {

@@ -10,8 +10,6 @@ import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentContent,
   ArtifactDocumentMetadata,
-  ArtifactStorageConfig,
-  ArtifactStorageMode,
   CloseWorkerRequest,
   CloseWorkerResponse,
   BrowserState,
@@ -103,6 +101,9 @@ import type {
   WorkerApprovalRenderDiagnostic,
   OwnerTodoOperationResult,
   UpdateOwnerTodoRequest,
+  TerminalClientMessage,
+  TerminalServerMessage,
+  TerminalSessionId,
 } from "@ownerflow/shared";
 import { isProjectDevelopmentStage, workerNameKey } from "@ownerflow/shared";
 import type {
@@ -128,7 +129,6 @@ import {
   inspectManagedWorktree,
   inspectProjectSource,
   inspectRepository,
-  ensureOwnerFlowLocalExclude,
   listLocalBranches,
   listProjectGitWorktrees,
   mergeSourceToOwner,
@@ -148,10 +148,13 @@ import {
 } from "./diagnostics/logger";
 import {
   createEmptyPersistedState,
+  getOwnerFlowDataDir,
   readPersistedState,
   writePersistedState,
 } from "./storage/persistence";
+import { migrateLegacyArtifacts } from "./artifacts/migration";
 import { TemporaryDocumentStore } from "./storage/temporaryDocuments";
+import { TerminalSessionManager } from "./terminal/sessionManager";
 import { OwnerFileStore } from "./storage/ownerFiles";
 import { OwnerTodoStore } from "./todo/store";
 import { getPromptCatalog, writePrompt } from "./promptCatalog";
@@ -239,14 +242,9 @@ import {
   type InitialMessageRepair,
 } from "./messaging/recovery";
 import {
-  artifactStorageConfigForProject,
-  lockArtifactStorage,
-} from "./artifacts/config";
-import {
   ArtifactProjectNotFoundError,
   ArtifactService,
 } from "./artifacts/service";
-import { ArtifactStorageLock } from "./artifacts/storageLock";
 import { chooseWorkerName } from "./worker/namePool";
 import { WorkerTerminalAttention } from "./worker/terminalAttention";
 import {
@@ -633,6 +631,7 @@ export class Coordinator {
   private readonly now: () => Date;
   private readonly logger: CoordinatorLogger;
   private readonly workerPresetCatalog: WorkerPresetCatalog;
+  private readonly terminalSessionManager = new TerminalSessionManager();
   private readonly artifactService: ArtifactService;
   private readonly temporaryDocumentStore: TemporaryDocumentStore;
   private readonly ownerFileStore: OwnerFileStore;
@@ -678,7 +677,6 @@ export class Coordinator {
   private shutdownPromise: Promise<void> | null = null;
   private persistedMutationChain: Promise<void> = Promise.resolve();
   private persistedWriteChain: Promise<void> = Promise.resolve();
-  private readonly artifactStorageLock = new ArtifactStorageLock();
   private readonly messageAttachmentStore = new MessageAttachmentStore();
   private readonly workerNameReservations = new Set<string>();
   private bootPromise: Promise<void> | null = null;
@@ -797,6 +795,8 @@ export class Coordinator {
     this.artifactService = new ArtifactService({
       getProject: (projectId) =>
         findProjectById(this.state.projects, projectId),
+      getOwnerRoot: (projectId, ownerId) =>
+        this.temporaryDocumentStore.ownerRoot(projectId, ownerId),
       getArchives: (projectId) =>
         this.persistedState.projects.find((project) => project.id === projectId)
           ?.artifactArchives ?? [],
@@ -1687,8 +1687,49 @@ export class Coordinator {
         execute: (input) => this.ownerTodoStore.execute(input),
       },
       documents: {
-        execute: (input) => {
+        execute: async (input) => {
           const path = input.body.path;
+          if (
+            input.body.mode === "read" &&
+            typeof path === "string" &&
+            path.startsWith("artifact://")
+          ) {
+            try {
+              const artifact = await this.readArtifact(
+                input.projectId,
+                input.ownerId,
+                path.slice("artifact://".length),
+              );
+              return {
+                status: "succeeded",
+                operation: "document",
+                mode: "read",
+                path: "artifact://" + artifact.reference,
+                content: artifact.markdown,
+                totalBytes: artifact.metadata.byteSize,
+              };
+            } catch (error) {
+              return {
+                status: "failed",
+                operation: "document",
+                mode: "read",
+                path,
+                message:
+                  error instanceof Error
+                    ? error.message
+                    : "Artifact could not be read",
+              };
+            }
+          }
+          const memoryPath =
+            typeof path === "string" &&
+            path.startsWith("memory://") &&
+            (input.body.mode === "read" || input.body.mode === "grep")
+              ? path.slice("memory://".length)
+              : undefined;
+          const documentBody = memoryPath
+            ? { ...input.body, path: memoryPath }
+            : input.body;
           if (
             input.body.mode === "search" ||
             (typeof path === "string" && path.startsWith("owner://"))
@@ -1697,7 +1738,7 @@ export class Coordinator {
           }
           return this.projectGitMemoryController.executeDocument(
             input.projectId,
-            input.body,
+            documentBody,
             input.stage,
           );
         },
@@ -1748,8 +1789,6 @@ export class Coordinator {
         }),
       listArtifacts: (projectId, ownerId, workerName, archived) =>
         this.listArtifacts(projectId, ownerId, workerName, archived),
-      readArtifact: (projectId, ownerId, reference) =>
-        this.readArtifact(projectId, ownerId, reference),
       assertProjectLifecycleAllowsMcp: (projectId, activeTurnId) =>
         this.assertProjectLifecycleAllowsMcp(projectId, activeTurnId),
       beginProjectOperation: (projectId) =>
@@ -2419,8 +2458,6 @@ export class Coordinator {
           modelChoice,
           effortChoice,
         ),
-      acquireWorkerCreationLock: (projectId) =>
-        this.artifactStorageLock.acquireWorkerCreation(projectId),
       allocateWorkerName: (projectId, ownerId) => {
         const project = findProjectById(this.state.projects, projectId);
         if (!project) {
@@ -2571,10 +2608,6 @@ export class Coordinator {
               entry.id === projectId
                 ? {
                     ...entry,
-                    artifactStorage: lockArtifactStorage(
-                      entry,
-                      worker.createdAt,
-                    ),
                     workers: [...(entry.workers ?? []), worker],
                   }
                 : entry,
@@ -2600,15 +2633,9 @@ export class Coordinator {
           return undefined;
         }
         const currentOwner = findAgentById(currentProject, ownerId);
-        const persistedProject = this.persistedState.projects.find(
-          (entry) => entry.id === projectId,
-        );
         const nextProject = upsertConversation(
           {
             ...currentProject,
-            artifactStorage:
-              persistedProject?.artifactStorage ??
-              currentProject.artifactStorage,
             workers: [...(currentProject.workers ?? []), worker],
             agents: [
               ...currentProject.agents,
@@ -4869,6 +4896,28 @@ export class Coordinator {
     };
   }
 
+  createTerminalSession(): TerminalSessionId {
+    return this.terminalSessionManager.createSession();
+  }
+
+  attachTerminalSession(
+    sessionId: TerminalSessionId,
+    listener: (message: TerminalServerMessage) => void,
+  ): () => void {
+    return this.terminalSessionManager.attach(sessionId, listener);
+  }
+
+  handleTerminalClientMessage(
+    sessionId: TerminalSessionId,
+    message: TerminalClientMessage,
+  ): void {
+    this.terminalSessionManager.handleClientMessage(sessionId, message);
+  }
+
+  closeTerminalSession(sessionId: TerminalSessionId): void {
+    this.terminalSessionManager.closeSession(sessionId);
+  }
+
   snapshot(): BrowserState {
     return this.state;
   }
@@ -5761,6 +5810,11 @@ export class Coordinator {
     const cleanupErrors: unknown[] = [];
     try {
       try {
+        this.terminalSessionManager.dispose();
+      } catch (error) {
+        cleanupErrors.push(error);
+      }
+      try {
         appServer?.stop();
       } catch (error) {
         cleanupErrors.push(error);
@@ -5828,6 +5882,16 @@ export class Coordinator {
       }
       throw error;
     }
+    if (this.shuttingDown) {
+      return;
+    }
+
+    await migrateLegacyArtifacts(
+      persistedState.projects,
+      getOwnerFlowDataDir(),
+      (projectId, ownerId) =>
+        this.temporaryDocumentStore.ownerRoot(projectId, ownerId),
+    );
     if (this.shuttingDown) {
       return;
     }
@@ -7229,17 +7293,6 @@ export class Coordinator {
     );
   }
 
-  getProjectArtifactStorage(projectId: string): ArtifactStorageConfig {
-    this.assertRuntimeAcceptingRequests();
-    const project = this.persistedState.projects.find(
-      (entry) => entry.id === projectId,
-    );
-    if (!project) {
-      throw new ArtifactProjectNotFoundError();
-    }
-    return artifactStorageConfigForProject(project);
-  }
-
   async getProjectGitBranches(
     projectId: string,
   ): Promise<ProjectGitBranchesResponse> {
@@ -8167,75 +8220,6 @@ export class Coordinator {
     } finally {
       releaseStageOrdering();
       this.finishProjectOperation(operation);
-    }
-  }
-
-  async setProjectArtifactStorageMode(
-    projectId: string,
-    mode: ArtifactStorageMode,
-  ): Promise<Project> {
-    this.assertRuntimeAcceptingRequests();
-    if (mode !== "app-data" && mode !== "project-local") {
-      throw new Error("Artifact storage mode is invalid");
-    }
-
-    const releaseLock =
-      await this.artifactStorageLock.acquireConfiguration(projectId);
-    const operation = this.beginProjectOperation(projectId);
-    try {
-      this.assertProjectLifecycleAllowsMutation(projectId);
-      const persistedProject = this.persistedState.projects.find(
-        (entry) => entry.id === projectId,
-      );
-      const currentProject = findProjectById(this.state.projects, projectId);
-      if (!persistedProject || !currentProject) {
-        throw new ArtifactProjectNotFoundError();
-      }
-
-      const currentConfig = artifactStorageConfigForProject(persistedProject);
-      if (currentConfig.lockedAt !== undefined) {
-        throw new Error(
-          "Artifact storage mode is locked after Worker creation",
-        );
-      }
-      if (currentConfig.mode === mode) {
-        return currentProject;
-      }
-
-      if (mode === "project-local") {
-        await ensureOwnerFlowLocalExclude(persistedProject.repoRoot);
-      }
-
-      const nextConfig: ArtifactStorageConfig = { mode };
-      await this.persistStateUpdate((state) => ({
-        ...state,
-        projects: state.projects.map((project) =>
-          project.id === projectId
-            ? { ...project, artifactStorage: nextConfig }
-            : project,
-        ),
-      }));
-
-      const latestProject =
-        findProjectById(this.state.projects, projectId) ?? currentProject;
-      const nextProject = {
-        ...latestProject,
-        artifactStorage: nextConfig,
-      };
-      this.state = {
-        ...this.state,
-        projects: updateProject(
-          this.state.projects,
-          projectId,
-          () => nextProject,
-        ),
-        revision: this.nextRevision(),
-      };
-      this.emitProject(projectId);
-      return nextProject;
-    } finally {
-      this.finishProjectOperation(operation);
-      releaseLock();
     }
   }
 

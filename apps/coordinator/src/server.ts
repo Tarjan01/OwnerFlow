@@ -11,6 +11,8 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import { TLSSocket } from "node:tls";
+import { WebSocket, WebSocketServer } from "ws";
 import type {
   ActionResponseRequest,
   ActionResponseResult,
@@ -90,12 +92,13 @@ import type {
   WorkerPresetRecord,
   WorkerPresetResetRequest,
   WorkerPresetUpdateRequest,
-  ArtifactStorageMode,
-  ArtifactStorageConfigResponse,
   ArtifactListResponse,
   ArtifactReadResponse,
   OwnerTodoOperationResult,
   UpdateOwnerTodoRequest,
+  CreateTerminalResponse,
+  TerminalClientMessage,
+  TerminalSessionId,
 } from "@ownerflow/shared";
 import {
   isProjectDevelopmentStage,
@@ -132,6 +135,7 @@ import {
   WorkerPresetNotFoundError,
   WorkerPresetValidationError,
 } from "./worker/presetCatalog";
+import { TerminalSessionNotFoundError } from "./terminal/sessionManager";
 
 export interface CoordinatorServerOptions extends CoordinatorOptions {
   host?: string;
@@ -449,22 +453,6 @@ function parseAutomaticCommandApprovalRequest(
     };
   }
   throw new RequestValidationError("Unsupported command approval mode");
-}
-
-function parseArtifactStorageModeRequest(value: unknown): ArtifactStorageMode {
-  if (!isRecord(value)) {
-    throw new RequestValidationError("Request body must be an object");
-  }
-  for (const key of Object.keys(value)) {
-    if (key !== "mode") {
-      throw new RequestValidationError("Unknown artifact config field: " + key);
-    }
-  }
-  const mode = value.mode;
-  if (mode !== "app-data" && mode !== "project-local") {
-    throw new RequestValidationError("mode must be app-data or project-local");
-  }
-  return mode;
 }
 
 function parseProjectDevelopmentStageRequest(
@@ -1449,6 +1437,81 @@ function parseMcpAuthorization(request: IncomingMessage): string {
   return match[1];
 }
 
+function hasSameOrigin(request: IncomingMessage): boolean {
+  const originHeader = request.headers.origin;
+  const requestHostHeader = request.headers.host;
+  if (!originHeader || !requestHostHeader) return false;
+
+  let origin: URL;
+  let requestHost: string;
+  try {
+    origin = new URL(originHeader);
+    requestHost = new URL("http://" + requestHostHeader).host;
+  } catch {
+    return false;
+  }
+
+  if (
+    origin.origin !== originHeader ||
+    (origin.protocol !== "http:" && origin.protocol !== "https:") ||
+    origin.host !== requestHost
+  ) {
+    return false;
+  }
+
+  const fetchSite = request.headers["sec-fetch-site"];
+  if (fetchSite !== undefined) return fetchSite === "same-origin";
+
+  const socketProtocol =
+    request.socket instanceof TLSSocket ? "https:" : "http:";
+  return origin.protocol === socketProtocol;
+}
+
+function parseTerminalClientMessage(value: unknown): TerminalClientMessage {
+  if (!isRecord(value) || typeof value.type !== "string") {
+    throw new RequestValidationError("Invalid terminal message");
+  }
+  if (value.type === "input" && typeof value.data === "string") {
+    return { type: "input", data: value.data };
+  }
+  if (
+    value.type === "resize" &&
+    typeof value.cols === "number" &&
+    Number.isSafeInteger(value.cols) &&
+    value.cols > 0 &&
+    typeof value.rows === "number" &&
+    Number.isSafeInteger(value.rows) &&
+    value.rows > 0
+  ) {
+    return {
+      type: "resize",
+      cols: value.cols,
+      rows: value.rows,
+    };
+  }
+  if (value.type === "close") return { type: "close" };
+  throw new RequestValidationError("Invalid terminal message");
+}
+
+function rejectWebSocketUpgrade(
+  socket: import("node:stream").Duplex,
+  status: 400 | 403 | 404,
+  message: string,
+): void {
+  const statusText =
+    status === 400 ? "Bad Request" : status === 403 ? "Forbidden" : "Not Found";
+  socket.end(
+    "HTTP/1.1 " +
+      status +
+      " " +
+      statusText +
+      "\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: " +
+      Buffer.byteLength(message) +
+      "\r\n\r\n" +
+      message,
+  );
+}
+
 export async function createCoordinatorServer(
   options: CoordinatorServerOptions = {},
 ): Promise<CoordinatorServerHandle> {
@@ -1456,10 +1519,43 @@ export async function createCoordinatorServer(
   const stateEtagRuntimeIdentity = randomUUID();
 
   const clients = new Map<string, SseClient>();
+  const terminalWebSocketServer = new WebSocketServer({ noServer: true });
+  const terminalClientsBySession = new Map<TerminalSessionId, Set<WebSocket>>();
   const server = createServer(async (request, response) => {
     const requestId = randomUUID();
     try {
       const url = new URL(request.url ?? "/", "http://127.0.0.1");
+
+      if (request.method === "POST" && url.pathname === "/api/terminals") {
+        parseNoQuery(url);
+        if (!hasSameOrigin(request)) {
+          errorResponse(response, 403, "Terminal requests require same origin");
+          return;
+        }
+        const result: CreateTerminalResponse = {
+          sessionId: runtime.createTerminalSession(),
+        };
+        jsonResponse(response, 201, result);
+        return;
+      }
+
+      const terminalCloseMatch = url.pathname.match(
+        /^\/api\/terminals\/([^/]+)\/close$/,
+      );
+      if (request.method === "POST" && terminalCloseMatch) {
+        parseNoQuery(url);
+        if (!hasSameOrigin(request)) {
+          errorResponse(response, 403, "Terminal requests require same origin");
+          return;
+        }
+        const sessionId = decodeURIComponent(terminalCloseMatch[1] ?? "");
+        runtime.closeTerminalSession(sessionId);
+        for (const client of terminalClientsBySession.get(sessionId) ?? []) {
+          client.close(1000, "session closed");
+        }
+        jsonResponse(response, 200, { closed: true });
+        return;
+      }
 
       if (request.method === "POST" && url.pathname === "/api/internal/mcp") {
         parseNoQuery(url);
@@ -1671,9 +1767,6 @@ export async function createCoordinatorServer(
         return;
       }
 
-      const artifactConfigMatch = url.pathname.match(
-        /^\/api\/projects\/([^/]+)\/artifacts\/config$/,
-      );
       const developmentStageMatch = url.pathname.match(
         /^\/api\/projects\/([^/]+)\/development-stage$/,
       );
@@ -1810,29 +1903,6 @@ export async function createCoordinatorServer(
         jsonResponse(response, 200, result);
         return;
       }
-      if (artifactConfigMatch) {
-        parseNoQuery(url);
-        await runtime.start();
-        const projectId = decodeURIComponent(artifactConfigMatch[1] ?? "");
-        if (request.method === "GET") {
-          const body: ArtifactStorageConfigResponse =
-            runtime.getProjectArtifactStorage(projectId);
-          jsonResponse(response, 200, body);
-          return;
-        }
-        if (request.method === "PUT") {
-          const mode = parseArtifactStorageModeRequest(
-            await readJsonBody(request),
-          );
-          const project = await runtime.setProjectArtifactStorageMode(
-            projectId,
-            mode,
-          );
-          jsonResponse(response, 200, project.artifactStorage);
-          return;
-        }
-      }
-
       const artifactReadMatch = url.pathname.match(
         /^\/api\/projects\/([^/]+)\/artifacts\/read$/,
       );
@@ -2890,6 +2960,93 @@ export async function createCoordinatorServer(
     }
   });
 
+  server.on("upgrade", (request, socket, head) => {
+    let url: URL;
+    try {
+      url = new URL(request.url ?? "/", "http://127.0.0.1");
+    } catch {
+      rejectWebSocketUpgrade(socket, 400, "Invalid WebSocket request");
+      return;
+    }
+
+    const terminalMatch = url.pathname.match(/^\/api\/terminals\/([^/]+)$/);
+    if (request.method !== "GET" || !terminalMatch || url.search) {
+      rejectWebSocketUpgrade(socket, 404, "Not found");
+      return;
+    }
+    if (!hasSameOrigin(request)) {
+      rejectWebSocketUpgrade(
+        socket,
+        403,
+        "Terminal requests require same origin",
+      );
+      return;
+    }
+
+    let sessionId: TerminalSessionId;
+    try {
+      sessionId = decodeURIComponent(terminalMatch[1] ?? "");
+    } catch {
+      rejectWebSocketUpgrade(socket, 400, "Invalid terminal session ID");
+      return;
+    }
+
+    terminalWebSocketServer.handleUpgrade(request, socket, head, (client) => {
+      const sessionClients =
+        terminalClientsBySession.get(sessionId) ?? new Set<WebSocket>();
+      terminalClientsBySession.set(sessionId, sessionClients);
+      sessionClients.add(client);
+      let detach: () => void = () => {};
+      let detached = false;
+      const cleanup = () => {
+        if (detached) return;
+        detached = true;
+        detach();
+        sessionClients.delete(client);
+        if (sessionClients.size === 0) {
+          terminalClientsBySession.delete(sessionId);
+        }
+      };
+      client.on("close", cleanup);
+
+      try {
+        detach = runtime.attachTerminalSession(sessionId, (message) => {
+          if (client.readyState !== WebSocket.OPEN) return;
+          client.send(JSON.stringify(message));
+          if (message.type === "exit") {
+            client.close(1000, "process exited");
+          }
+        });
+      } catch (error) {
+        cleanup();
+        client.close(
+          error instanceof TerminalSessionNotFoundError ? 4404 : 1011,
+          "Terminal session unavailable",
+        );
+        return;
+      }
+
+      client.on("message", (data) => {
+        let message: TerminalClientMessage;
+        try {
+          message = parseTerminalClientMessage(JSON.parse(data.toString()));
+          runtime.handleTerminalClientMessage(sessionId, message);
+        } catch (error) {
+          client.close(
+            error instanceof TerminalSessionNotFoundError ? 4404 : 1008,
+            error instanceof TerminalSessionNotFoundError
+              ? "Terminal session unavailable"
+              : "Invalid terminal message",
+          );
+          return;
+        }
+        if (message.type === "close") {
+          client.close(1000, "session closed");
+        }
+      });
+    });
+  });
+
   const host = options.host ?? "127.0.0.1";
   const port =
     options.port ?? parsePort(process.env.OWNERFLOW_COORDINATOR_PORT, 8787);
@@ -2920,10 +3077,17 @@ export async function createCoordinatorServer(
     url: "http://" + host + ":" + boundPort,
     close: async () => {
       closePromise ??= (async () => {
+        const webSocketsClosed = new Promise<void>((resolvePromise) =>
+          terminalWebSocketServer.close(() => resolvePromise()),
+        );
+        for (const client of terminalWebSocketServer.clients) {
+          client.terminate();
+        }
         const serverClosed = new Promise<void>((resolvePromise) =>
           server.close(() => resolvePromise()),
         );
         await runtime.shutdown();
+        await webSocketsClosed;
         await serverClosed;
       })();
       await closePromise;

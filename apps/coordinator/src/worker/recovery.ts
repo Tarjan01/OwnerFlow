@@ -9,6 +9,7 @@ import { workerPermissionForPreset } from "./permissions";
 import {
   appendWorkerTemporaryDocumentsInstruction,
   renderWorkerDeveloperInstruction,
+  replaceWorkerArtifactStagingInstruction,
 } from "../promptRegistry";
 import { getActiveTurnId } from "../app-server/threadContext";
 import type { JsonRecord } from "../support/json";
@@ -103,7 +104,10 @@ export class WorkerRecoveryController {
       ].join(String.fromCharCode(10));
       const developerInstructions = worker.developerContext
         ? appendWorkerTemporaryDocumentsInstruction(
-            worker.developerContext.developerInstructions,
+            replaceWorkerArtifactStagingInstruction(
+              worker.developerContext.developerInstructions,
+              stagingPath,
+            ),
             temporaryDocumentsPath,
           )
         : renderWorkerDeveloperInstruction({

@@ -44,8 +44,8 @@ affects new threads.
 ## MCP visibility
 
 Owner threads receive `memory_list`, `memory_commit`, `document`,
-`document_create`, `message_queue`, Worker management tools, and Artifact read
-tools. Worker threads receive `memory_list`, `document`, `artifact_submit`, and
+`document_create`, `message_queue`, Worker management tools, and `artifact_list`.
+Artifact content is read with `document` and an `artifact://` reference. Worker threads receive `memory_list`, `document`, `artifact_submit`, and
 `worker_notify_owner`; `document` is limited to Project Memory `read` and
 `grep` modes for Workers. Temporary and unknown MCP kinds receive no OwnerFlow
 tools. The Coordinator checks the authenticated thread binding before calls.

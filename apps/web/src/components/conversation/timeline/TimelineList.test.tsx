@@ -165,6 +165,43 @@ describe("TimelineList pagination", () => {
     expect(screen.getByText("Timeline message 256")).toBeInTheDocument();
   }, 10_000);
 
+  test("does not duplicate a failed local send already present in the loaded page", () => {
+    const failedMessage: Message = {
+      ...messages(1)[0]!,
+      id: "failed-local-send",
+      authorKind: "user",
+      authorLabel: "User",
+      deliveryStatus: "failed",
+      dispatchMode: "steer",
+      clientUserMessageId: "failed-local-send",
+    };
+    const page = {
+      revision: 1,
+      page: 0,
+      pageCount: 1,
+      items: [failedMessage],
+    };
+
+    render(
+      <TimelineList
+        items={[failedMessage]}
+        onRespondAction={async () => {}}
+        serverPagingEnabled
+        serverPage={{
+          page,
+          pageIndex: 0,
+          itemIds: [failedMessage.id],
+          localSendOverlayIds: [failedMessage.id],
+          loading: false,
+        }}
+      />,
+    );
+
+    expect(
+      screen.getAllByRole("article", { name: "User message" }),
+    ).toHaveLength(1);
+  });
+
   test("preserves relative scroll progress when new history arrives away from the bottom", () => {
     const initialItems = messages(1);
     const serverPage = {
@@ -1227,6 +1264,10 @@ describe("TimelineList file change groups", () => {
     expect(screen.getByText("Timeline message 0")).toBeInTheDocument();
 
     await user.click(groups[0] as HTMLElement);
+    expect(groups[0]).toHaveAccessibleName("Collapse edited files group");
+    expect(
+      within(groups[0] as HTMLElement).queryByText("src/shared.ts"),
+    ).toBeNull();
     const firstEvent = screen.getByRole("button", {
       name: "Edited files src/shared.ts, docs/README.md",
     });

@@ -88,6 +88,16 @@ export function appendWorkerTemporaryDocumentsInstruction(
     .join("\n\n");
 }
 
+export function replaceWorkerArtifactStagingInstruction(
+  developerInstructions: string,
+  stagingPath: string,
+): string {
+  return developerInstructions.replace(
+    /^(Artifact staging directory:\r?\n)[^\r\n]*/m,
+    (_match, heading: string) => heading + stagingPath.trim(),
+  );
+}
+
 function workerTemporaryDocumentsInstruction(path: string): string {
   return [
     "Temporary document directory:",

@@ -82,11 +82,11 @@ import type {
   WorkerPresetUpdateRequest,
   ArtifactListResponse,
   ArtifactReadResponse,
-  ArtifactStorageConfigResponse,
-  ArtifactStorageMode,
   OwnerTodoOperationResult,
   ApiErrorResponse,
   UpdateOwnerTodoRequest,
+  CreateTerminalResponse,
+  TerminalSessionId,
 } from "./domain";
 import { isAbsoluteLocalPath } from "./projectImageReference";
 
@@ -183,6 +183,18 @@ export async function fetchCoordinatorState(): ApiResult<StateEnvelope> {
     undefined,
     "no-cache",
     { "x-ownerflow-timeline": "paged" },
+  );
+}
+
+export function createTerminalSession(): ApiResult<CreateTerminalResponse> {
+  return requestJson<CreateTerminalResponse>("/api/terminals");
+}
+
+export function closeTerminalSession(
+  sessionId: TerminalSessionId,
+): ApiResult<{ closed: boolean }> {
+  return requestJson<{ closed: boolean }>(
+    "/api/terminals/" + encodeURIComponent(sessionId) + "/close",
   );
 }
 
@@ -691,17 +703,6 @@ export async function fetchProjectArtifacts(
       "/artifacts" +
       (suffix ? "?" + suffix : ""),
     "Failed to load artifacts",
-  );
-}
-
-export async function updateProjectArtifactStorage(
-  projectId: string,
-  mode: ArtifactStorageMode,
-): ApiResult<ArtifactStorageConfigResponse> {
-  return requestJson<ArtifactStorageConfigResponse>(
-    "/api/projects/" + encodeURIComponent(projectId) + "/artifacts/config",
-    { mode },
-    "PUT",
   );
 }
 

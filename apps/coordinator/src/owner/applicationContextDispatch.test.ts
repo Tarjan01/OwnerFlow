@@ -2567,11 +2567,14 @@ test("Worker terminal reports include only Artifacts first submitted in that tur
   persistedState.projects[0].workers = [createPersistedWorker()];
   const setup = await harness({ persistedState });
   const staging = await new ArtifactStore().prepareStaging({
-    project: {
-      projectId: "project-a",
-      repoRoot: "/work/ownerflow",
-      storageMode: "app-data",
-    },
+    ownerRoot: join(
+      dataDir!,
+      "projects",
+      "project-a",
+      "temporary-documents",
+      "owners",
+      "owner-a",
+    ),
     ownerId: "owner-a",
     workerId: "worker-a",
     workerName: "Research Worker",
@@ -2651,6 +2654,37 @@ test("Worker terminal reports include only Artifacts first submitted in that tur
     "legacy",
     "previous",
   ]);
+
+  setup.coordinator.setMcpEndpoint("http://127.0.0.1:9999/api/internal/mcp");
+  const ownerLease = setup.internals.mcpBridgeController.createBindingLease({
+    projectId: "project-a",
+    ownerId: "owner-a",
+    agentId: "owner-a",
+    kind: "owner",
+  });
+  if (!ownerLease) throw new Error("Missing Owner MCP binding");
+  const ownerServer = getRecord(
+    getRecord(ownerLease.config.mcp_servers)?.owner,
+  );
+  const ownerToken = getString(
+    getRecord(ownerServer?.env)?.OWNERFLOW_MCP_TOKEN,
+  );
+  if (!ownerToken) throw new Error("Missing Owner MCP token");
+  ownerLease.handle.register("thread-owner-a");
+  await expect(
+    setup.coordinator.handleMcpBridgeRequest(ownerToken, {
+      operation: "document",
+      mode: "read",
+      path: "artifact://Research Worker/current",
+    }),
+  ).resolves.toMatchObject({
+    status: "succeeded",
+    operation: "document",
+    mode: "read",
+    path: "artifact://Research Worker/current",
+    content: "# Current report",
+    totalBytes: Buffer.byteLength("# Current report"),
+  });
 });
 
 test("freezes the workflow and state once, with no ordinary steer or start refresh", async () => {

@@ -13,6 +13,7 @@ export function ContentHeader({
   sampleOrigin,
   actions,
   subtitle,
+  workingDirectory,
   status,
   activeTurnStartedAt,
   runtimeError,
@@ -27,6 +28,7 @@ export function ContentHeader({
   contextLabel?: string;
   actions?: ReactNode;
   subtitle?: string;
+  workingDirectory?: string;
   status?: { label: string; tone: BadgeTone };
   activeTurnStartedAt?: string;
   runtimeError?: string;
@@ -83,12 +85,13 @@ export function ContentHeader({
           >
             {temporarySession
               ? "No repository, branch, worktree, or project resource"
-              : "Project: " +
-                project?.name +
-                " - " +
-                (project?.repoPath
-                  ? (formatPath?.(project.repoPath) ?? project.repoPath)
-                  : "")}
+              : (workingDirectory ??
+                "Project: " +
+                  project?.name +
+                  " - " +
+                  (project?.repoPath
+                    ? (formatPath?.(project.repoPath) ?? project.repoPath)
+                    : ""))}
           </p>
           {subtitle ? <p className="content-header__meta">{subtitle}</p> : null}
           {runtimeError ? (

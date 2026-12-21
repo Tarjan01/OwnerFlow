@@ -177,7 +177,8 @@ test("cold start uses the idle App Server snapshot without storing status", asyn
   const worker: PersistedWorkerV1 = {
     ...persistedWorker,
     developerContext: {
-      developerInstructions: "Historical Worker prompt",
+      developerInstructions:
+        "Historical Worker prompt\n\nArtifact staging directory:\n/legacy/artifacts/staging/worker-a",
       provenance: "thread-start",
     },
   };
@@ -237,6 +238,12 @@ test("cold start uses the idle App Server snapshot without storing status", asyn
   expect(updates[0]).not.toHaveProperty("status");
   expect(updates[0]).not.toHaveProperty("writeLeaseStatus");
   expect(resumedInstructions).toContain("Historical Worker prompt");
+  expect(resumedInstructions).toContain(
+    "Artifact staging directory:\n/data/staging/worker-a",
+  );
+  expect(resumedInstructions).not.toContain(
+    "/legacy/artifacts/staging/worker-a",
+  );
   expect(resumedInstructions).toContain("/data/temp/worker-a");
   expect(resumedInstructions).toContain("Do not commit or");
   expect(resumedInstructions).not.toContain(

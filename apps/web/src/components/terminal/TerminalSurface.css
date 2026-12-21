@@ -38,6 +38,12 @@
   font-size: 12px;
 }
 
+.terminal-surface__unavailable {
+  padding: 12px;
+  color: var(--terminal-exit);
+  font-size: 13px;
+}
+
 .terminal-surface__mobile-controls {
   display: flex;
   flex-wrap: wrap;

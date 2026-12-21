@@ -1,4 +1,5 @@
 import { useEffect, useId, useState } from "react";
+import { ChevronRight } from "lucide-react";
 import { fetchOwnerTodos, updateOwnerTodo } from "../coordinator";
 import {
   getEffortSelectOptions,
@@ -22,6 +23,7 @@ import {
   ownerWorktreePath,
 } from "../displayPath";
 import { GitStatusPanel } from "./conversation/panels/GitStatusPanel";
+import { AuxiliarySection } from "./conversation/panels/AuxiliarySection";
 
 const OWNER_TODO_STATUS_LABELS: Record<OwnerTodoStatus, string> = {
   pending: "Pending",
@@ -100,6 +102,20 @@ function OwnerTodoEditor({
         {saving ? "Saving..." : "Save"}
       </button>
       {error ? <p role="alert">{error}</p> : null}
+      {item.workers.length > 0 || item.docs.length > 0 ? (
+        <div className="owner-settings-panel__todo-references">
+          {item.workers.length > 0 ? (
+            <p>
+              <strong>Workers:</strong> {item.workers.join(", ")}
+            </p>
+          ) : null}
+          {item.docs.length > 0 ? (
+            <p>
+              <strong>Docs:</strong> {item.docs.join(", ")}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
     </li>
   );
 }
@@ -195,6 +211,12 @@ export function OwnerSettingsPanel({
       current.map((item) => (item.id === id ? { ...item, ...update } : item)),
     );
   };
+  const activeTodoItems = todoItems.filter(
+    (item) => item.status !== "completed",
+  );
+  const completedTodoItems = todoItems.filter(
+    (item) => item.status === "completed",
+  );
 
   return (
     <div className="owner-settings-panel__body context-inspector__body">
@@ -283,21 +305,37 @@ export function OwnerSettingsPanel({
           ) : null}
         </label>
       </section>
-      <section className="owner-settings-panel__todos" aria-label="To-do list">
-        <h3>To-do list</h3>
+      <AuxiliarySection
+        title="To-do list"
+        ariaLabel="To-do list"
+        className="owner-settings-panel__todos"
+      >
         {todoLoading ? <p>Loading To-do list...</p> : null}
         {todoError ? <p role="alert">{todoError}</p> : null}
         {!todoLoading && !todoError && todoItems.length === 0 ? (
           <p>No To-do items.</p>
         ) : null}
-        {todoItems.length > 0 ? (
+        {activeTodoItems.length > 0 ? (
           <ul>
-            {todoItems.map((item) => (
+            {activeTodoItems.map((item) => (
               <OwnerTodoEditor key={item.id} item={item} onSave={saveTodo} />
             ))}
           </ul>
         ) : null}
-      </section>
+        {completedTodoItems.length > 0 ? (
+          <details className="owner-settings-panel__todo-completed">
+            <summary>
+              <ChevronRight size={16} aria-hidden="true" />
+              <span>Completed ({completedTodoItems.length})</span>
+            </summary>
+            <ul>
+              {completedTodoItems.map((item) => (
+                <OwnerTodoEditor key={item.id} item={item} onSave={saveTodo} />
+              ))}
+            </ul>
+          </details>
+        ) : null}
+      </AuxiliarySection>
       <GitStatusPanel
         project={project}
         agent={agent}

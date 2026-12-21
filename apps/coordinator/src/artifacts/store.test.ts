@@ -34,30 +34,28 @@ async function createRoot(): Promise<string> {
 
 function scope(
   root: string,
-  storageMode: "app-data" | "project-local",
   workerId = "worker-1",
   workerName = "Alice",
 ): ArtifactWorkerScope {
   return {
-    project: {
-      projectId: "project-1",
-      repoRoot: join(root, "repo"),
-      storageMode,
-    },
+    ownerRoot: root,
     ownerId: "owner-1",
     workerId,
     workerName,
   };
 }
 
-async function createStore(
-  storageMode: "app-data" | "project-local" = "app-data",
-): Promise<{ root: string; store: ArtifactStore; scope: ArtifactWorkerScope }> {
+async function createStore(): Promise<{
+  root: string;
+  store: ArtifactStore;
+  scope: ArtifactWorkerScope;
+}> {
   const root = await createRoot();
+  const ownerRoot = join(root, "owners", "owner-1");
   return {
     root,
-    store: new ArtifactStore({ appDataRoot: join(root, "data") }),
-    scope: scope(root, storageMode),
+    store: new ArtifactStore(),
+    scope: scope(ownerRoot),
   };
 }
 
@@ -74,25 +72,20 @@ async function writeDraft(
 }
 
 describe("ArtifactStore", () => {
-  it.each(["app-data", "project-local"] as const)(
-    "keeps staging, submitted, and archive roots separate in %s mode",
-    async (storageMode) => {
-      const { store, scope: workerScope } = await createStore(storageMode);
-      const paths = store.paths(workerScope);
+  it("stores staging, submitted, and archive under the Owner root", async () => {
+    const { store, scope: workerScope } = await createStore();
+    const paths = store.paths(workerScope);
 
-      expect(paths.workerStagingRoot).not.toBe(paths.workerSubmittedRoot);
-      expect(paths.workerSubmittedRoot).not.toBe(paths.workerArchiveRoot);
-      expect(await store.prepareStaging(workerScope)).toBe(
-        paths.workerStagingRoot,
-      );
-      expect(await store.prepareStaging(workerScope)).toBe(
-        paths.workerStagingRoot,
-      );
-      expect(paths.root).toContain(
-        storageMode === "app-data" ? join("data", "projects") : ".ownerflow",
-      );
-    },
-  );
+    expect(paths.workerStagingRoot).not.toBe(paths.workerSubmittedRoot);
+    expect(paths.workerSubmittedRoot).not.toBe(paths.workerArchiveRoot);
+    expect(await store.prepareStaging(workerScope)).toBe(
+      paths.workerStagingRoot,
+    );
+    expect(await store.prepareStaging(workerScope)).toBe(
+      paths.workerStagingRoot,
+    );
+    expect(paths.root).toBe(join(workerScope.ownerRoot, "artifacts"));
+  });
 
   it("submits, lists, and reads a document without changing its body", async () => {
     const { store, scope: workerScope } = await createStore();
@@ -376,7 +369,7 @@ describe("ArtifactStore", () => {
     await expect(
       store.readArchived(
         {
-          project: workerScope.project,
+          ownerRoot: workerScope.ownerRoot,
           ownerId: workerScope.ownerId,
           workerName: workerScope.workerName,
         },
@@ -410,11 +403,10 @@ describe("ArtifactStore", () => {
 
   it("rejects an archive-reference collision without replacing either document", async () => {
     const root = await createRoot();
-    const store = new ArtifactStore({
-      appDataRoot: join(root, "data"),
-    });
-    const firstScope = scope(root, "app-data", "worker-1");
-    const secondScope = scope(root, "app-data", "worker-2");
+    const store = new ArtifactStore();
+    const ownerRoot = join(root, "owners", "owner-1");
+    const firstScope = scope(ownerRoot, "worker-1");
+    const secondScope = scope(ownerRoot, "worker-2");
     const first = await store.submit(
       firstScope,
       await writeDraft(store, firstScope, "report.md", "first"),
@@ -440,7 +432,7 @@ describe("ArtifactStore", () => {
     await expect(
       store.readArchived(
         {
-          project: firstScope.project,
+          ownerRoot: firstScope.ownerRoot,
           ownerId: firstScope.ownerId,
           workerName: firstScope.workerName,
         },
@@ -452,11 +444,7 @@ describe("ArtifactStore", () => {
 
   it("only removes the target Worker's staging directory", async () => {
     const { store, scope: workerScope } = await createStore();
-    const otherScope = scope(
-      workerScope.project.repoRoot,
-      "app-data",
-      "worker-2",
-    );
+    const otherScope = scope(workerScope.ownerRoot, "worker-2");
     const firstDraft = await writeDraft(store, workerScope, "draft.md", "one");
     const otherDraft = await writeDraft(store, otherScope, "draft.md", "two");
 

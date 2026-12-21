@@ -44,6 +44,14 @@ import {
 import { isUnavailableApproval, missingApprovals } from "./approvalTimeline";
 import { ProjectTabs } from "./components/ProjectTabs";
 import { Sidebar } from "./components/Sidebar";
+import { TerminalWorkspace } from "./components/terminal/TerminalWorkspace";
+import {
+  nextTerminalNumber,
+  readTerminalTabs,
+  writeTerminalTabs,
+  type TerminalTabReference,
+} from "./components/terminal/terminalTabs";
+import type { TerminalSurfaceTransport } from "./components/terminal/types";
 import { WorkerAttentionNotice } from "./components/WorkerAttentionNotice";
 import { Badge } from "./components/Badge";
 import {
@@ -54,7 +62,9 @@ import {
   closeWorker,
   closeProject,
   closeTemporarySession,
+  closeTerminalSession,
   createTemporarySession,
+  createTerminalSession,
   fetchCoordinatorState,
   fetchConversationTimeline,
   fetchOwnerDeletionWorktreeStatus,
@@ -71,7 +81,6 @@ import {
   fetchProjectArtifacts,
   uploadConversationMessageImage,
   fetchArtifact,
-  updateProjectArtifactStorage,
   importProject,
   inspectRepository,
   interruptOwner,
@@ -110,7 +119,6 @@ import {
   type ArtifactArchiveMetadata,
   type ArtifactDocumentContent,
   type ArtifactDocumentMetadata,
-  type ArtifactStorageMode,
   type ApprovalRulesSnapshot,
   type AutomaticCommandApprovalSettings,
   type GlobalApprovalRule,
@@ -1210,6 +1218,20 @@ function App({ demoMode = false }: AppProps) {
   const [coordinatorState, setCoordinatorState] = useState<BrowserState | null>(
     null,
   );
+  const [terminalTabs, setTerminalTabs] =
+    useState<TerminalTabReference[]>(readTerminalTabs);
+  const [selectedTerminalSessionId, setSelectedTerminalSessionId] = useState<
+    string | null
+  >(null);
+  const [terminalError, setTerminalError] = useState<string | null>(null);
+  const terminalNumberRef = useRef(nextTerminalNumber(terminalTabs));
+  const terminalTransportsRef = useRef(
+    new Map<string, TerminalSurfaceTransport>(),
+  );
+  const terminalTransportStatusUnsubscribersRef = useRef(
+    new Map<string, () => void>(),
+  );
+  const newlyCreatedTerminalIdsRef = useRef(new Set<string>());
   const [timelinePagesByKey, setTimelinePagesByKey] = useState<
     Record<string, StoredTimelinePageState>
   >({});
@@ -1233,6 +1255,13 @@ function App({ demoMode = false }: AppProps) {
   const coordinatorStreamUsableRef = useRef(false);
   const coordinatorStateRef = useRef(coordinatorState);
   coordinatorStateRef.current = coordinatorState;
+  useEffect(() => {
+    try {
+      writeTerminalTabs(terminalTabs);
+    } catch {
+      setTerminalError("Terminal tabs could not be saved in this browser");
+    }
+  }, [terminalTabs]);
   const [notificationPermission, setNotificationPermission] =
     useState<BrowserNotificationPermission>(readBrowserNotificationPermission);
   const [coordinatorError, setCoordinatorError] = useState<string | null>(null);
@@ -1395,10 +1424,6 @@ function App({ demoMode = false }: AppProps) {
   >(null);
   const [deleteOwnerPending, setDeleteOwnerPending] = useState(false);
   const [closeWorkerPending, setCloseWorkerPending] = useState(false);
-  const [artifactStoragePending, setArtifactStoragePending] = useState(false);
-  const [artifactStorageError, setArtifactStorageError] = useState<
-    string | null
-  >(null);
   const [
     developmentStagePendingByProjectId,
     setDevelopmentStagePendingByProjectId,
@@ -3463,8 +3488,108 @@ function App({ demoMode = false }: AppProps) {
     );
   };
 
+  const removeTerminalTab = useCallback((sessionId: string) => {
+    newlyCreatedTerminalIdsRef.current.delete(sessionId);
+    terminalTransportStatusUnsubscribersRef.current.get(sessionId)?.();
+    terminalTransportStatusUnsubscribersRef.current.delete(sessionId);
+    terminalTransportsRef.current.delete(sessionId);
+    setTerminalTabs((current) =>
+      current.filter((terminal) => terminal.sessionId !== sessionId),
+    );
+    setSelectedTerminalSessionId((current) =>
+      current === sessionId ? null : current,
+    );
+  }, []);
+
+  const handleOpenNewTerminal = useCallback(async () => {
+    setTerminalError(null);
+    const title = "Terminal " + terminalNumberRef.current;
+    terminalNumberRef.current += 1;
+    try {
+      const result = await createTerminalSession();
+      newlyCreatedTerminalIdsRef.current.add(result.sessionId);
+      setTerminalTabs((current) => [
+        ...current,
+        { sessionId: result.sessionId, title },
+      ]);
+      setSelectedTerminalSessionId(result.sessionId);
+      setMobileScreen("content");
+    } catch (error) {
+      setTerminalError(
+        error instanceof Error ? error.message : "Terminal could not be opened",
+      );
+    }
+  }, []);
+
+  const handleCloseTerminal = useCallback(
+    async (sessionId: string) => {
+      const closedOverSocket =
+        terminalTransportsRef.current.get(sessionId)?.closeSession() ?? false;
+      try {
+        await closeTerminalSession(sessionId);
+      } catch (error) {
+        if (!closedOverSocket) {
+          setTerminalError(
+            error instanceof Error
+              ? error.message
+              : "Terminal could not be closed",
+          );
+          return;
+        }
+      }
+      removeTerminalTab(sessionId);
+    },
+    [removeTerminalTab],
+  );
+
+  const handleTerminalUnavailable = useCallback(
+    (sessionId: string) => {
+      if (!newlyCreatedTerminalIdsRef.current.has(sessionId)) return;
+      void closeTerminalSession(sessionId)
+        .then(() => removeTerminalTab(sessionId))
+        .catch((error: unknown) => {
+          newlyCreatedTerminalIdsRef.current.delete(sessionId);
+          setTerminalError(
+            error instanceof Error
+              ? error.message
+              : "Terminal session cleanup failed",
+          );
+        });
+    },
+    [removeTerminalTab],
+  );
+
+  const registerTerminalTransport = useCallback(
+    (sessionId: string, transport: TerminalSurfaceTransport) => {
+      terminalTransportStatusUnsubscribersRef.current.get(sessionId)?.();
+      terminalTransportStatusUnsubscribersRef.current.set(
+        sessionId,
+        transport.subscribeStatus((status) => {
+          if (status === "connected") {
+            newlyCreatedTerminalIdsRef.current.delete(sessionId);
+          }
+        }),
+      );
+      terminalTransportsRef.current.set(sessionId, transport);
+    },
+    [],
+  );
+
+  const unregisterTerminalTransport = useCallback((sessionId: string) => {
+    terminalTransportStatusUnsubscribersRef.current.get(sessionId)?.();
+    terminalTransportStatusUnsubscribersRef.current.delete(sessionId);
+    terminalTransportsRef.current.delete(sessionId);
+  }, []);
+
+  const selectTerminalTab = useCallback((sessionId: string) => {
+    setTerminalError(null);
+    setSelectedTerminalSessionId(sessionId);
+    setMobileScreen("content");
+  }, []);
+
   const selectProject = (projectId: string) => {
     hasUserSelectedProject.current = true;
+    setSelectedTerminalSessionId(null);
     setContextInspectorTarget(null);
     setSelectedProjectId(projectId);
     setSelectedView("project");
@@ -3474,6 +3599,7 @@ function App({ demoMode = false }: AppProps) {
 
   const selectTemporarySession = (sessionId: string) => {
     hasUserSelectedProject.current = true;
+    setSelectedTerminalSessionId(null);
     setContextInspectorTarget(null);
     setSelectedTemporarySessionId(sessionId);
     setSelectedView("temporary");
@@ -3484,6 +3610,7 @@ function App({ demoMode = false }: AppProps) {
     if (selectedView !== "settings") {
       settingsReturnState.current = { view: selectedView, mobileScreen };
     }
+    setSelectedTerminalSessionId(null);
     setContextInspectorTarget(null);
     setSelectedView("settings");
     setMobileScreen("content");
@@ -3514,6 +3641,7 @@ function App({ demoMode = false }: AppProps) {
     });
     setSelectedProjectId(projectId);
     dispatch({ type: "setActiveProject", projectId });
+    setSelectedTerminalSessionId(null);
     setContextInspectorTarget(null);
     setSelectedTemporarySessionId(null);
     setSelectedArtifact(null);
@@ -3536,6 +3664,7 @@ function App({ demoMode = false }: AppProps) {
     if (!diffReviewTarget) {
       return;
     }
+    setSelectedTerminalSessionId(null);
     setContextInspectorTarget(null);
     setSelectedView("diff-review");
     setMobileScreen("content");
@@ -3575,6 +3704,7 @@ function App({ demoMode = false }: AppProps) {
         : current,
     );
     setSelectedTemporarySessionId(result.session.id);
+    setSelectedTerminalSessionId(null);
     setContextInspectorTarget(null);
     setSelectedView("temporary");
     setMobileScreen("content");
@@ -3647,6 +3777,7 @@ function App({ demoMode = false }: AppProps) {
     );
     setContextInspectorTarget(null);
     setSelectedTemporarySessionId(result.session.id);
+    setSelectedTerminalSessionId(null);
     setSelectedView("temporary");
     setMobileScreen("content");
   };
@@ -3695,6 +3826,7 @@ function App({ demoMode = false }: AppProps) {
   };
 
   notificationNavigationRef.current = (notice) => {
+    setSelectedTerminalSessionId(null);
     setContextInspectorTarget(null);
     setMobileScreen("content");
     if (notice.projectId) {
@@ -3972,6 +4104,7 @@ function App({ demoMode = false }: AppProps) {
   }) => {
     const result = await importProject(request);
     hasUserSelectedProject.current = true;
+    setSelectedTerminalSessionId(null);
     setContextInspectorTarget(null);
     setSelectedProjectId(result.project.id);
     setSelectedView("project");
@@ -4742,38 +4875,6 @@ function App({ demoMode = false }: AppProps) {
     }
   };
 
-  const handleArtifactStorageModeChange = async (mode: ArtifactStorageMode) => {
-    if (!activeProject || activeProject.origin !== "live") {
-      return;
-    }
-    setArtifactStoragePending(true);
-    setArtifactStorageError(null);
-    try {
-      const config = await updateProjectArtifactStorage(activeProject.id, mode);
-      setCoordinatorState((current) =>
-        current
-          ? {
-              ...current,
-              projects: current.projects.map((project) =>
-                project.id === activeProject.id
-                  ? { ...project, artifactStorage: config }
-                  : project,
-              ),
-            }
-          : current,
-      );
-    } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : "Artifact storage update failed";
-      setArtifactStorageError(message);
-      throw error;
-    } finally {
-      setArtifactStoragePending(false);
-    }
-  };
-
   const handleDevelopmentStageChange = async (
     developmentStage: ProjectDevelopmentStage | null,
   ) => {
@@ -4914,10 +5015,11 @@ function App({ demoMode = false }: AppProps) {
 
   const runtimeBadgeTone = bannerTone(runtime, coordinatorError);
   const runtimeLabel = liveBannerLabel(runtime, coordinatorError);
-  const activeTabId =
-    selectedView === "diff-review" ||
-    (selectedView === "settings" &&
-      settingsReturnState.current?.view === "diff-review")
+  const activeTabId = selectedTerminalSessionId
+    ? `terminal:${selectedTerminalSessionId}`
+    : selectedView === "diff-review" ||
+        (selectedView === "settings" &&
+          settingsReturnState.current?.view === "diff-review")
       ? "diff-review"
       : selectedView === "temporary" ||
           (selectedView === "settings" &&
@@ -5056,12 +5158,25 @@ function App({ demoMode = false }: AppProps) {
         onCloseTemporarySession={(sessionId) => {
           void handleCloseTemporarySession(sessionId);
         }}
+        terminals={terminalTabs}
+        onSelectTerminal={selectTerminalTab}
+        onCloseTerminal={(sessionId) => {
+          void handleCloseTerminal(sessionId);
+        }}
         onOpenTemporarySession={() => setTemporarySessionDialogOpen(true)}
         onOpenResumeTemporarySession={() =>
           setResumeTemporarySessionDialogOpen(true)
         }
-        onOpenNewTerminal={() => undefined}
+        onOpenNewTerminal={() => {
+          void handleOpenNewTerminal();
+        }}
       />
+
+      {terminalError ? (
+        <div className="terminal-error" role="alert">
+          {terminalError}
+        </div>
+      ) : null}
 
       <WorkerAttentionNotice
         projects={projects}
@@ -5073,7 +5188,9 @@ function App({ demoMode = false }: AppProps) {
         style={workspaceStyle}
         data-mobile-screen={mobileScreen}
         data-viewport-mode={mobileViewport ? "mobile" : "desktop"}
-        data-selected-view={selectedView}
+        data-selected-view={
+          selectedTerminalSessionId ? "terminal" : selectedView
+        }
         data-has-sidebar={hasSidebar}
         data-has-memory-preview={hasMemoryPreview}
         data-has-resource-preview={hasResourcePreview}
@@ -5141,9 +5258,6 @@ function App({ demoMode = false }: AppProps) {
             onSelectArtifact={(artifact) =>
               selectArtifact(activeProject.id, artifact)
             }
-            onStorageModeChange={handleArtifactStorageModeChange}
-            storageModePending={artifactStoragePending}
-            storageModeError={artifactStorageError ?? undefined}
             developmentStagePending={
               developmentStagePendingByProjectId[activeProject.id] === true
             }
@@ -5241,6 +5355,7 @@ function App({ demoMode = false }: AppProps) {
             }
             conversation={activeConversation}
             timelinePage={activeTimelinePage}
+            modelCatalog={liveModelCatalog}
             onRequestTimelinePage={requestActiveTimelinePage}
             onOpenImageReference={
               selectedView === "project" ? openProjectImageReference : undefined
@@ -5557,6 +5672,13 @@ function App({ demoMode = false }: AppProps) {
             }}
           />
         ) : null}
+        <TerminalWorkspace
+          tabs={terminalTabs}
+          activeSessionId={selectedTerminalSessionId}
+          onTransportReady={registerTerminalTransport}
+          onTransportDisposed={unregisterTerminalTransport}
+          onUnavailable={handleTerminalUnavailable}
+        />
       </div>
 
       <OpenRepositoryDialog

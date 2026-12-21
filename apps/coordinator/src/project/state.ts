@@ -9,7 +9,6 @@ import {
   type TimelineItem,
 } from "@ownerflow/shared";
 import { createWorker, createWorkerAgent } from "../worker/state";
-import { artifactStorageConfigForProject } from "../artifacts/config";
 
 export function updateProject(
   projects: Array<Project>,
@@ -204,7 +203,6 @@ export function createLiveProject(
     workers: [],
     ownerRequests: [],
     retainedWorktrees: [],
-    artifactStorage: { mode: "app-data" },
     ...(defaultBranch ? { defaultBranch } : {}),
     gitCommonDir,
     ...(baseCommit === null
@@ -278,7 +276,6 @@ export function createLiveProjectSkeleton(
     retainedWorktrees: (project.retainedWorktrees ?? []).map((worktree) => ({
       ...worktree,
     })),
-    artifactStorage: artifactStorageConfigForProject(project),
   };
 }
 

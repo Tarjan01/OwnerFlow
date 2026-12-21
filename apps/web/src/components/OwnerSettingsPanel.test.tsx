@@ -88,15 +88,15 @@ const items = [
     id: 1,
     title: "Plan the work",
     status: "pending" as const,
-    workers: [],
-    docs: [],
+    workers: ["worker-alpha"],
+    docs: ["docs/implementation-plan.md"],
   },
   {
     id: 2,
     title: "Completed work",
     status: "completed" as const,
-    workers: [],
-    docs: [],
+    workers: ["worker-beta"],
+    docs: ["docs/completed-work.md"],
   },
 ];
 
@@ -114,7 +114,7 @@ beforeEach(() => {
   });
 });
 
-test("shows model, effort, all To-dos, then Git status and keeps the update actions", async () => {
+test("keeps To-dos collapsible and shows completed items and references on demand", async () => {
   const onChangeOwnerModel = vi.fn();
   const onOpenDiffReview = vi.fn();
   const user = userEvent.setup();
@@ -131,19 +131,45 @@ test("shows model, effort, all To-dos, then Git status and keeps the update acti
 
   const modelSelect = screen.getByRole("combobox", { name: "Model" });
   const effortSelect = screen.getByRole("combobox", { name: "Effort" });
-  const todoHeading = await screen.findByRole("heading", {
+  const todoSection = await screen.findByRole("region", {
     name: "To-do list",
   });
   const gitStatus = screen.getByRole("region", { name: "Changes" });
+  expect(modelSelect).toHaveClass("text-field");
+  expect(effortSelect).toHaveClass("text-field");
   expect(
-    modelSelect.compareDocumentPosition(todoHeading) &
+    modelSelect.compareDocumentPosition(todoSection) &
       Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy();
   expect(
-    todoHeading.compareDocumentPosition(gitStatus) &
+    todoSection.compareDocumentPosition(gitStatus) &
       Node.DOCUMENT_POSITION_FOLLOWING,
   ).toBeTruthy();
+  const todoDetails = todoSection.querySelector("details");
+  expect(todoDetails).not.toHaveAttribute("open");
+  await user.click(within(todoSection).getByText("To-do list"));
+  const todoTitle = screen.getByLabelText("To-do title 1");
+  const todoStatus = screen.getByLabelText("To-do status 1");
+  expect(todoTitle).toHaveClass("text-field");
+  expect(todoStatus).toHaveClass("text-field");
+  expect(todoTitle).toHaveValue("Plan the work");
+  const activeReferences = screen
+    .getByText("worker-alpha")
+    .closest(".owner-settings-panel__todo-references");
+  expect(activeReferences).toHaveTextContent("Workers: worker-alpha");
+  expect(activeReferences).toHaveTextContent(
+    "Docs: docs/implementation-plan.md",
+  );
+  const completedSummary = within(todoSection).getByText("Completed (1)");
+  const completedDetails = completedSummary.closest("details");
+  expect(completedDetails).not.toHaveAttribute("open");
+  await user.click(completedSummary);
   expect(screen.getByLabelText("To-do title 2")).toHaveValue("Completed work");
+  const completedReferences = screen
+    .getByText("worker-beta")
+    .closest(".owner-settings-panel__todo-references");
+  expect(completedReferences).toHaveTextContent("Workers: worker-beta");
+  expect(completedReferences).toHaveTextContent("Docs: docs/completed-work.md");
 
   await user.selectOptions(effortSelect, "high");
   expect(onChangeOwnerModel).toHaveBeenCalledWith("gpt-5", "high");

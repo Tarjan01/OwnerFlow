@@ -13,7 +13,6 @@ import type {
 } from "./domain";
 import type {
   ArtifactDocumentMetadata,
-  ArtifactStorageConfig,
   ArtifactArchiveMetadata,
 } from "./artifacts";
 
@@ -215,7 +214,6 @@ export interface PersistedProjectV1 {
   workers?: Array<PersistedWorkerV1>;
   retainedWorktrees?: Array<PersistedRetainedWorktreeV1>;
   compactionMarkers?: Array<PersistedCompactionMarkerV1>;
-  artifactStorage?: ArtifactStorageConfig;
   artifactArchives?: Array<ArtifactArchiveMetadata>;
 }
 

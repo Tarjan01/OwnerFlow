@@ -140,6 +140,23 @@ describe("layout panel behavior", () => {
     expect(screen.queryByText("Frontend Owner preset")).not.toBeInTheDocument();
   });
 
+  test("renders directory, model, and effort in one meta element", () => {
+    const { container } = render(
+      <ContentHeader
+        title="Frontend Owner"
+        showBackButton={false}
+        onBack={() => undefined}
+        workingDirectory="@owner/ · GPT-5 · high"
+      />,
+    );
+    const metadata = container.querySelectorAll<HTMLElement>(
+      ".content-header__meta",
+    );
+
+    expect(metadata).toHaveLength(1);
+    expect(metadata.item(0)).toHaveTextContent("@owner/ · GPT-5 · high");
+  });
+
   test("collapses Project Memory and Agents from their section headers", async () => {
     const project = {
       id: "project-layout",

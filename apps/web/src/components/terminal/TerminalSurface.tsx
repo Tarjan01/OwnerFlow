@@ -41,12 +41,14 @@ export interface TerminalSurfaceProps {
 export function TerminalSurface({ transport }: TerminalSurfaceProps) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const [exitStatus, setExitStatus] = useState<string>();
+  const [transportStatus, setTransportStatus] = useState(transport.status);
 
   useEffect(() => {
     const viewport = viewportRef.current;
     if (!viewport) return;
 
     setExitStatus(undefined);
+    setTransportStatus(transport.status);
     const appearance: { current: ResolvedAppearance } = {
       current:
         document.documentElement.dataset.theme === "dark" ? "dark" : "light",
@@ -85,6 +87,7 @@ export function TerminalSurface({ transport }: TerminalSurfaceProps) {
         setExitStatus(exitDescription(message));
       }
     });
+    const unsubscribeStatus = transport.subscribeStatus(setTransportStatus);
     const fitAndResize = () => {
       fitAddon.fit();
       transport.send({
@@ -102,6 +105,7 @@ export function TerminalSurface({ transport }: TerminalSurfaceProps) {
       resizeObserver.disconnect();
       themeObserver.disconnect();
       unsubscribe();
+      unsubscribeStatus();
       inputSubscription.dispose();
       terminal.dispose();
     };
@@ -121,6 +125,11 @@ export function TerminalSurface({ transport }: TerminalSurfaceProps) {
       {exitStatus ? (
         <div className="terminal-surface__exit" role="status">
           {exitStatus}
+        </div>
+      ) : null}
+      {transportStatus === "unavailable" ? (
+        <div className="terminal-surface__unavailable" role="status">
+          Terminal session unavailable
         </div>
       ) : null}
       <div

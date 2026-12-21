@@ -364,7 +364,6 @@ test("explicit async-question input reaches Owner, Worker, and Temporary start a
   const project = state.projects[0]!;
   project.repoRoot = repoRoot;
   project.gitCommonDir = join(repoRoot, ".git");
-  project.artifactStorage = { mode: "project-local" };
   project.owners[0]!.worktreePath = repoRoot;
   project.workers = [
     {

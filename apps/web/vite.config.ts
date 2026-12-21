@@ -19,6 +19,7 @@ export default defineConfig({
     proxy: {
       "/api": {
         target: "http://127.0.0.1:" + coordinatorPort,
+        ws: true,
         configure(proxy) {
           proxy.on("proxyRes", (upstream, request, response) => {
             if (request.url?.split("?")[0] === "/api/events") {

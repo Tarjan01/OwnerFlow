@@ -99,6 +99,7 @@ export function ContentPane({
   document,
   documentLoading,
   conversation,
+  modelCatalog,
   timelinePage,
   onRequestTimelinePage,
   asyncChoiceStates,
@@ -215,6 +216,7 @@ export function ContentPane({
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}
           agent={agent}
+          modelCatalog={modelCatalog}
           liveSendPhase={liveSendPhase}
           showBackButton={showBackButton}
           onBack={onBack}
@@ -237,6 +239,7 @@ export function ContentPane({
           onOpenDocumentReference={onOpenDocumentReference}
           onOpenMermaidDiagram={onOpenMermaidDiagram}
           formatPath={formatPath}
+          worktreePath={worktreePath}
         />
       ) : (
         <EmptyState

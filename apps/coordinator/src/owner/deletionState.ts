@@ -127,6 +127,9 @@ export function persistedStateAfterOwnerDetach(
             workers: (project.workers ?? []).filter(
               (worker) => worker.ownerId !== ownerId,
             ),
+            artifactArchives: (project.artifactArchives ?? []).filter(
+              (archive) => archive.ownerId !== ownerId,
+            ),
             ...(retainedWorktree
               ? {
                   retainedWorktrees: [

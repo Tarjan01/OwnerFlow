@@ -116,6 +116,15 @@ function deliveryStatusMeta(message: Message): {
     case "queued":
       return { label: "Queued", tone: "queued" };
     case "sent":
+      if (message.kind !== "message") {
+        return null;
+      }
+      if (message.authorKind === "user") {
+        return { label: "Sent", tone: "status" };
+      }
+      if (message.authorKind === "owner" || message.authorKind === "worker") {
+        return { label: "Received", tone: "status" };
+      }
       return null;
     case "uncertain":
       return { label: "Delivery uncertain", tone: "failed" };

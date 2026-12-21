@@ -557,7 +557,6 @@ export class McpServerSession {
               name === "worker_list" ||
               name === "worker_preset_list" ||
               name === "artifact_list" ||
-              name === "artifact_read" ||
               name === "message_queue",
             destructiveHint:
               name === "document" ||

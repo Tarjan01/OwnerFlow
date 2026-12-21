@@ -121,8 +121,8 @@ shared or persistent logs without reviewing the resulting data.
   then closes it.
   The shared close flow archives submitted documents, removes drafts and the
   Worker thread, revokes its binding, removes its staging directory, and keeps
-  the source worktree and branch unchanged. Project Artifact settings choose
-  `app-data` or `project-local` storage before the first Worker is created.
+  the source worktree and branch unchanged. Artifacts are stored under the
+  Owner's private data root alongside its other persistent documents.
 - Closing a live project waits for active Owner and Worker turns, unsubscribes
   their live App Server threads, and then persists the project as closed.
   Reopening the same canonical repository resumes retained Owner and Worker
@@ -175,7 +175,8 @@ shared or persistent logs without reviewing the resulting data.
 - Ordinary live Owner threads receive a Coordinator-owned `owner`
   MCP server with `memory_list`, `memory_commit`, `document`, and
   `document_create`. The unified `document` tool routes `owner://` to private
-  Owner documents and `FlowMemory/...`/`AGENTS.md` to Project Memory; Workers
+  Owner documents, `memory://FlowMemory/...`/`AGENTS.md` to Project Memory, and
+  `artifact://<reference>` to Owner-only Artifact reads; Workers
   can use only Project Memory read and grep modes. Reads support a default
   100-line range, full reads, or explicit 1–100 line ranges. Modify uses
   start/end line markers; file deletion checks a prefix and requires Action

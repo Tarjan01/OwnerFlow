@@ -7,13 +7,13 @@ describe("display paths", () => {
       worktreePath: "/home/user/OwnerFlow/worktrees/owner-a",
       homeDirectory: "/home/user",
     };
-    expect(formatDisplayPath(context.worktreePath, context)).toBe("@/");
+    expect(formatDisplayPath(context.worktreePath, context)).toBe("@a/");
     expect(
       formatDisplayPath(
         context.worktreePath + "/apps/web/src/App.tsx",
         context,
       ),
-    ).toBe("@/apps/web/src/App.tsx");
+    ).toBe("@a/apps/web/src/App.tsx");
     expect(
       formatDisplayPath(
         "/home/user/OwnerFlow/worktrees/owner-ab/file.ts",
@@ -44,7 +44,7 @@ describe("display paths", () => {
         worktreePath: "C:/Users/Owner/repo",
         homeDirectory: "C:/Users/Owner",
       }),
-    ).toBe("@/src/main.ts");
+    ).toBe("@repo/src/main.ts");
     expect(
       formatDisplayPath("D:/repo/main.ts", {
         worktreePath: "C:/Users/Owner/repo",
@@ -121,7 +121,7 @@ describe("display paths", () => {
         worktreePath: ownerWorktreePath(project, worker),
         homeDirectory: "/home/user",
       }),
-    ).toBe("@/src/main.ts");
+    ).toBe("@a/src/main.ts");
     expect(
       formatDisplayPath("/work/owner-b/src/main.ts", {
         worktreePath: ownerWorktreePath(project, worker),
@@ -147,5 +147,21 @@ describe("display paths", () => {
     );
     expect(formatDisplayPath("", context)).toBe("");
     expect(formatDisplayPath(undefined, context)).toBe("");
+  });
+
+  test("formats Owner working-directory roots as source or short worktree references", () => {
+    expect(
+      formatDisplayPath("/workspace/source", {
+        repositoryPath: "/workspace/source",
+        worktreePath: "/workspace/source",
+      }),
+    ).toBe("./");
+    expect(
+      formatDisplayPath("/workspace/worktrees/owner-abc123", {
+        repositoryPath: "/workspace/source",
+        worktreePath: "/workspace/worktrees/owner-abc123",
+        worktreeId: "abc123",
+      }),
+    ).toBe("@abc123/");
   });
 });

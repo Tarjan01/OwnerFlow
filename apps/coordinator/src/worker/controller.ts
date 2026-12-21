@@ -123,7 +123,6 @@ export interface WorkerControllerHost {
     modelChoice: string,
     effortChoice: string,
   ): { model: string; effort: string };
-  acquireWorkerCreationLock(projectId: string): Promise<() => void>;
   allocateWorkerName(
     projectId: string,
     ownerId: string,
@@ -406,8 +405,6 @@ export class WorkerController {
         this.host.createPendingWorkerPresetDraft(input),
       resolveWorkerSettings: (owner, modelChoice, effortChoice) =>
         this.host.resolveWorkerSettings(owner, modelChoice, effortChoice),
-      acquireWorkerCreationLock: (projectId) =>
-        this.host.acquireWorkerCreationLock(projectId),
       allocateWorkerName: (projectId, ownerId) =>
         this.host.allocateWorkerName(projectId, ownerId),
       prepareWorkerArtifactStaging: (

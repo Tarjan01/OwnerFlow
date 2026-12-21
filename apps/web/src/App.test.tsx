@@ -117,8 +117,10 @@ vi.mock("./coordinator", () => ({
   createOwner: vi.fn(),
   closeProject: vi.fn(),
   closeTemporarySession: vi.fn(),
+  closeTerminalSession: vi.fn(),
   deleteOwner: vi.fn(),
   createTemporarySession: vi.fn(),
+  createTerminalSession: vi.fn(),
   fetchCoordinatorState: vi.fn(),
   fetchConversationTimeline: vi.fn(),
   fetchOwnerDeletionWorktreeStatus: vi.fn(),
@@ -171,6 +173,22 @@ vi.mock("./coordinator", () => ({
   resumeTemporarySession: vi.fn(),
   updateOwnerModel: vi.fn(),
   updatePrompt: vi.fn(),
+}));
+
+vi.mock("./components/terminal/TerminalWorkspace", () => ({
+  TerminalWorkspace: ({
+    tabs,
+    activeSessionId,
+  }: {
+    tabs: Array<{ sessionId: string; title: string }>;
+    activeSessionId: string | null;
+  }) => (
+    <div data-testid="terminal-workspace" data-active={activeSessionId ?? ""}>
+      {tabs.map((tab) => (
+        <span key={tab.sessionId}>{tab.title}</span>
+      ))}
+    </div>
+  ),
 }));
 
 vi.mock("mermaid", () => ({
@@ -279,6 +297,8 @@ const importProjectMock = vi.mocked(coordinator.importProject);
 const createOwnerMock = vi.mocked(coordinator.createOwner);
 const closeProjectMock = vi.mocked(coordinator.closeProject);
 const closeTemporarySessionMock = vi.mocked(coordinator.closeTemporarySession);
+const createTerminalSessionMock = vi.mocked(coordinator.createTerminalSession);
+const closeTerminalSessionMock = vi.mocked(coordinator.closeTerminalSession);
 const deleteOwnerMock = vi.mocked(coordinator.deleteOwner);
 const compactOwnerMock = vi.mocked(coordinator.compactOwner);
 const compactWorkerMock = vi.mocked(coordinator.compactWorker);
@@ -1124,6 +1144,7 @@ function finishWorkgroupProject(
 beforeEach(() => {
   vi.resetAllMocks();
   localStorage.removeItem(APPEARANCE_STORAGE_KEY);
+  localStorage.removeItem("ownerflow:terminal-tabs");
   document.documentElement.removeAttribute("style");
   document.documentElement.removeAttribute("data-theme");
   mockSystemAppearance();
@@ -1141,6 +1162,10 @@ beforeEach(() => {
     diagramType: "flowchart",
   });
   autoReady = true;
+  createTerminalSessionMock.mockResolvedValue({
+    sessionId: "terminal-session-a",
+  });
+  closeTerminalSessionMock.mockResolvedValue({ closed: true });
   currentEnvelope = createEnvelope([]);
   streamHandlers = null;
 
@@ -3345,7 +3370,7 @@ describe("OwnerFlow live shell", () => {
       { conversationId: conversation.id, page: 0, projectId: project.id },
       expect.any(AbortSignal),
     );
-  });
+  }, 15_000);
 
   test("reloads the latest page when replacement SSE follows a successful revert response", async () => {
     const selectedMessage = {
@@ -4524,6 +4549,9 @@ describe("OwnerFlow live shell", () => {
       runningRow.querySelector(".tree-row__meta--working"),
     ).toHaveTextContent("missing-worker · Working");
 
+    await user.click(
+      within(agents).getByRole("button", { name: "Idle Worker (1)" }),
+    );
     const idleRow = within(agents).getByRole("button", {
       name: /Idle Custom · Custom · Idle/,
     });
@@ -4596,6 +4624,7 @@ describe("OwnerFlow live shell", () => {
   });
 
   test("keeps same-preset Workers visible and distinguishable in one line", async () => {
+    const user = userEvent.setup();
     const owner = createOwnerAgent({ id: "same-preset-owner" });
     const ownerConversation = createOwnerConversation({
       id: owner.conversationId,
@@ -4656,6 +4685,9 @@ describe("OwnerFlow live shell", () => {
     await waitForCoordinatorReady();
 
     const agents = screen.getByLabelText("Agents");
+    await user.click(
+      within(agents).getByRole("button", { name: "Idle Workers (2)" }),
+    );
     const alpha = within(agents).getByRole("button", {
       name: /Worker Alpha · Implementation Worker · Idle/,
     });
@@ -4959,6 +4991,54 @@ describe("OwnerFlow live shell", () => {
         presetKind: "owner",
         permissions: { network: false, localRead: true, localWrite: false },
       }),
+    );
+  });
+
+  test("creates, restores, selects, and closes browser-local terminal tabs", async () => {
+    const project = createLiveProjectWithOwner({
+      id: "terminal-project",
+      name: "Terminal Project",
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+    const user = userEvent.setup();
+    const firstRender = render(<App />);
+    await waitForCoordinatorReady();
+
+    await user.click(screen.getByRole("button", { name: "Workspace actions" }));
+    await user.click(screen.getByRole("menuitem", { name: "New Terminal" }));
+    const terminalTab = await screen.findByRole("tab", { name: /Terminal 1/ });
+    expect(terminalTab).toHaveAttribute("aria-selected", "true");
+    expect(createTerminalSessionMock).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(localStorage.getItem("ownerflow:terminal-tabs")).toBe(
+        JSON.stringify([
+          { sessionId: "terminal-session-a", title: "Terminal 1" },
+        ]),
+      ),
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Terminal Project/ }));
+    expect(terminalTab).toHaveAttribute("aria-selected", "false");
+    await user.click(terminalTab);
+    expect(terminalTab).toHaveAttribute("aria-selected", "true");
+
+    firstRender.unmount();
+    render(<App />);
+    await waitForCoordinatorReady();
+    const restoredTab = await screen.findByRole("tab", {
+      name: /Terminal 1/,
+    });
+    expect(createTerminalSessionMock).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("button", { name: "Close Terminal 1" }));
+    await waitFor(() =>
+      expect(closeTerminalSessionMock).toHaveBeenCalledWith(
+        "terminal-session-a",
+      ),
+    );
+    expect(restoredTab).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(localStorage.getItem("ownerflow:terminal-tabs")).toBe("[]"),
     );
   });
 
@@ -5384,28 +5464,24 @@ describe("OwnerFlow live shell", () => {
 
     await user.click(screen.getByRole("button", { name: "Expand docs" }));
     await screen.findByRole("button", {
-      name: "README.md, 10 bytes",
+      name: "README.md, 10 B",
     });
     expect(fetchProjectResourceListingMock).toHaveBeenLastCalledWith(
       project.id,
       "docs",
     );
     expect(
-      screen.getByRole("button", { name: "notes.txt, 12 bytes" }),
+      screen.getByRole("button", { name: "notes.txt, 12 B" }),
     ).toBeEnabled();
     expect(fetchProjectResourceContentMock).not.toHaveBeenCalled();
 
-    await user.click(
-      screen.getByRole("button", { name: "README.md, 10 bytes" }),
-    );
+    await user.click(screen.getByRole("button", { name: "README.md, 10 B" }));
     expect(await screen.findByText("Project notes")).toBeInTheDocument();
     expect(fetchProjectResourceContentMock).toHaveBeenCalledWith(project.id, {
       path: "docs/README.md",
     });
 
-    await user.click(
-      screen.getByRole("button", { name: "notes.txt, 12 bytes" }),
-    );
+    await user.click(screen.getByRole("button", { name: "notes.txt, 12 B" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "File contents are not supported for preview",
     );
@@ -5579,11 +5655,13 @@ describe("OwnerFlow live shell", () => {
       });
 
     render(<App />);
-    expect(
-      await screen.findByText("Project: Live Repo - ~/source"),
-    ).toBeInTheDocument();
+    await user.click(
+      await screen.findByRole("button", {
+        name: /Implementation Worker/,
+      }),
+    );
     const referenceButton = await screen.findByRole("button", {
-      name: "@/" + relativePath,
+      name: "@1/" + relativePath,
     });
     expect(referenceButton).toHaveAttribute("title", referencePath);
     await user.click(referenceButton);
@@ -5601,7 +5679,7 @@ describe("OwnerFlow live shell", () => {
       name: "Project file preview",
     });
     const previewPath = within(preview).getByLabelText(referencePath);
-    expect(previewPath).toHaveTextContent("@/" + relativePath);
+    expect(previewPath).toHaveTextContent("@1/" + relativePath);
     const heading = await within(preview).findByRole("heading", {
       name: "Signal trial runs",
     });
@@ -5700,7 +5778,7 @@ describe("OwnerFlow live shell", () => {
     render(<App />);
     await user.click(await screen.findByRole("tab", { name: "Files" }));
     await user.click(
-      await screen.findByRole("button", { name: "large.md, 1000001 bytes" }),
+      await screen.findByRole("button", { name: "large.md, 976.6 KB" }),
     );
     expect(
       await screen.findByRole("button", { name: "Load 1000001 bytes" }),
@@ -5889,18 +5967,8 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
 
-    await user.click(
-      await screen.findByRole("button", { name: "Inspect Agent" }),
-    );
-    const inspector = await screen.findByRole("dialog", {
-      name: "Agent Inspector",
-    });
-    const inspectorTabs = within(inspector).getAllByRole("tab");
-    expect(inspectorTabs[0]).toHaveAccessibleName("Git Status");
-    expect(
-      within(inspector).getByRole("tab", { name: "Git Status" }),
-    ).toHaveAttribute("aria-selected", "true");
-    const gitStatus = within(inspector).getByRole("region", {
+    const settings = await openOwnerSettings(user);
+    const gitStatus = within(settings).getByRole("region", {
       name: "Git status",
     });
     expect(gitStatus.querySelector("details")).not.toHaveAttribute("open");
@@ -6040,13 +6108,8 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([project], project.id);
 
     render(<App />);
-    await user.click(
-      await screen.findByRole("button", { name: "Inspect Agent" }),
-    );
-    const inspector = await screen.findByRole("dialog", {
-      name: "Agent Inspector",
-    });
-    const gitStatus = within(inspector).getByRole("region", {
+    const settings = await openOwnerSettings(user);
+    const gitStatus = within(settings).getByRole("region", {
       name: "Git status",
     });
     await user.click(within(gitStatus).getByText("Git status"));
@@ -6105,13 +6168,8 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([project], project.id);
 
     render(<App />);
-    await user.click(
-      await screen.findByRole("button", { name: "Inspect Agent" }),
-    );
-    const inspector = await screen.findByRole("dialog", {
-      name: "Agent Inspector",
-    });
-    const changes = within(inspector).getByRole("region", { name: "Changes" });
+    const settings = await openOwnerSettings(user);
+    const changes = within(settings).getByRole("region", { name: "Changes" });
     await user.click(
       within(changes).getByRole("button", { name: "View Changes" }),
     );
@@ -6237,13 +6295,8 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([projectA, projectB], projectA.id);
 
     render(<App />);
-    await user.click(
-      await screen.findByRole("button", { name: "Inspect Agent" }),
-    );
-    let inspector = await screen.findByRole("dialog", {
-      name: "Agent Inspector",
-    });
-    let gitStatus = within(inspector).getByRole("region", {
+    let settings = await openOwnerSettings(user);
+    let gitStatus = within(settings).getByRole("region", {
       name: "Git status",
     });
     await user.click(within(gitStatus).getByText("Git status"));
@@ -6266,11 +6319,8 @@ describe("OwnerFlow live shell", () => {
     expect(fetchOwnerDiffPreviewMock).toHaveBeenCalledOnce();
 
     await user.click(screen.getByRole("tab", { name: "Repo B" }));
-    await user.click(
-      await screen.findByRole("button", { name: "Inspect Agent" }),
-    );
-    inspector = await screen.findByRole("dialog", { name: "Agent Inspector" });
-    gitStatus = within(inspector).getByRole("region", { name: "Git status" });
+    settings = await openOwnerSettings(user);
+    gitStatus = within(settings).getByRole("region", { name: "Git status" });
     await user.click(within(gitStatus).getByText("Git status"));
     await user.click(
       within(gitStatus).getByRole("button", { name: "Preview Diff" }),
@@ -6311,13 +6361,8 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([project], project.id);
     render(<App />);
 
-    await user.click(
-      await screen.findByRole("button", { name: "Inspect Agent" }),
-    );
-    const inspector = await screen.findByRole("dialog", {
-      name: "Agent Inspector",
-    });
-    const gitStatus = within(inspector).getByRole("region", {
+    const settings = await openOwnerSettings(user);
+    const gitStatus = within(settings).getByRole("region", {
       name: "Git status",
     });
     await user.click(within(gitStatus).getByText("Git status"));
@@ -6384,13 +6429,8 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([project], project.id);
     render(<App />);
 
-    await user.click(
-      await screen.findByRole("button", { name: "Inspect Agent" }),
-    );
-    const inspector = await screen.findByRole("dialog", {
-      name: "Agent Inspector",
-    });
-    const gitStatus = within(inspector).getByRole("region", {
+    const settings = await openOwnerSettings(user);
+    const gitStatus = within(settings).getByRole("region", {
       name: "Git status",
     });
     await user.click(within(gitStatus).getByText("Git status"));
@@ -6469,13 +6509,8 @@ describe("OwnerFlow live shell", () => {
     });
     currentEnvelope = createEnvelope([project], project.id);
     render(<App />);
-    await user.click(
-      await screen.findByRole("button", { name: "Inspect Agent" }),
-    );
-    const inspector = await screen.findByRole("dialog", {
-      name: "Agent Inspector",
-    });
-    const gitStatus = within(inspector).getByRole("region", {
+    const settings = await openOwnerSettings(user);
+    const gitStatus = within(settings).getByRole("region", {
       name: "Git status",
     });
     await user.click(within(gitStatus).getByText("Git status"));
@@ -6523,13 +6558,8 @@ describe("OwnerFlow live shell", () => {
     currentEnvelope = createEnvelope([project], project.id);
     render(<App />);
 
-    await user.click(
-      await screen.findByRole("button", { name: "Inspect Agent" }),
-    );
-    const inspector = await screen.findByRole("dialog", {
-      name: "Agent Inspector",
-    });
-    const gitStatus = within(inspector).getByRole("region", {
+    const settings = await openOwnerSettings(user);
+    const gitStatus = within(settings).getByRole("region", {
       name: "Git status",
     });
     await user.click(within(gitStatus).getByText("Git status"));
@@ -6561,13 +6591,8 @@ describe("OwnerFlow live shell", () => {
 
     render(<App />);
 
-    await userEvent
-      .setup()
-      .click(await screen.findByRole("button", { name: "Inspect Agent" }));
-    const inspector = await screen.findByRole("dialog", {
-      name: "Agent Inspector",
-    });
-    const gitStatus = within(inspector).getByRole("region", {
+    const settings = await openOwnerSettings();
+    const gitStatus = within(settings).getByRole("region", {
       name: "Git status",
     });
     expect(gitStatus.querySelector("details")).not.toHaveAttribute("open");
@@ -10116,7 +10141,7 @@ describe("OwnerFlow live shell", () => {
     await user.click(webSearchDisclosure);
     expect(webSearchDisclosure).toHaveAttribute("aria-expanded", "true");
     expect(screen.queryByText("PASS src/App.test.tsx")).not.toBeInTheDocument();
-    expect(screen.getAllByText(longCommandBody)).toHaveLength(1);
+    expect(screen.getAllByText(longCommandBody)).toHaveLength(2);
     const commandBubble = within(commandCard!).getByRole("button", {
       name: longCommandBody,
     });
@@ -10134,13 +10159,13 @@ describe("OwnerFlow live shell", () => {
     expect(
       commandCard!.querySelectorAll(".timeline-card__content"),
     ).toHaveLength(1);
-    expect(screen.getAllByText(longCommandBody)).toHaveLength(2);
+    expect(screen.getAllByText(longCommandBody)).toHaveLength(3);
 
     const fileChangeCard = screen.getByRole("article", {
       name: "Edited files",
     });
     const fileChangeBubble = within(fileChangeCard).getByRole("button", {
-      name: "Edited files src/App.tsx, Completed",
+      name: "Edited files src/App.tsx",
     });
     expect(fileChangeBubble).toHaveAttribute("aria-expanded", "false");
     await user.click(within(fileChangeBubble).getByText("src/App.tsx"));

@@ -44,8 +44,6 @@ import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentContent,
   ArtifactDocumentMetadata,
-  ArtifactStorageConfig,
-  ArtifactStorageMode,
 } from "./artifacts";
 
 export type JsonValue =
@@ -450,12 +448,6 @@ export interface CreateWorkerRequest {
   workspaceAccess?: WorkerWorkspaceAccess;
   modelContextWindow?: number;
   modelAutoCompactTokenLimit?: number;
-}
-
-export interface ArtifactStorageConfigResponse extends ArtifactStorageConfig {}
-
-export interface ArtifactStorageConfigRequest {
-  mode: ArtifactStorageMode;
 }
 
 export interface ArtifactListResponse {

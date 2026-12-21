@@ -513,7 +513,6 @@ export class ProjectLifecycleController {
         importedAt,
         trust: "trusted",
         owners: [],
-        artifactStorage: { mode: "app-data" },
       };
       await this.host.commitImportedProject({
         project,

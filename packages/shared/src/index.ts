@@ -7,3 +7,4 @@ export * from "./persisted";
 export * from "./mcp";
 export * from "./artifacts";
 export * from "./commandSummary";
+export * from "./terminal";

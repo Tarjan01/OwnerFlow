@@ -1,9 +1,7 @@
-import { getOwnerFlowDataDir } from "../storage/persistence";
 import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentContent,
   ArtifactDocumentMetadata,
-  ArtifactStorageMode,
 } from "@ownerflow/shared";
 import {
   WORKER_ARTIFACT_MAX_BYTES,
@@ -28,21 +26,15 @@ import {
   unlink,
 } from "node:fs/promises";
 
-interface ArtifactProjectScope {
-  projectId: string;
-  repoRoot: string;
-  storageMode: ArtifactStorageMode;
-}
-
 export interface ArtifactWorkerScope {
-  project: ArtifactProjectScope;
+  ownerRoot: string;
   ownerId: string;
   workerId: string;
   workerName: string;
 }
 
 export interface ArtifactArchiveScope {
-  project: ArtifactProjectScope;
+  ownerRoot: string;
   ownerId: string;
   workerName: string;
 }
@@ -86,10 +78,6 @@ export interface ArtifactArchiveOptions {
 export interface ArtifactArchiveResult {
   metadata: ArtifactArchiveMetadata[];
   archiveAt: string;
-}
-
-export interface ArtifactStoreOptions {
-  appDataRoot?: string;
 }
 
 function isFileSystemError(
@@ -220,15 +208,8 @@ async function decodeMarkdown(
   return { markdown, byteSize: bytes.byteLength };
 }
 
-function artifactPaths(
-  project: ArtifactProjectScope,
-  appDataRoot = getOwnerFlowDataDir(),
-): ArtifactStorePaths {
-  assertSafeSegment(project.projectId, "Project ID");
-  const root =
-    project.storageMode === "app-data"
-      ? resolve(appDataRoot, "projects", project.projectId, "artifacts")
-      : resolve(project.repoRoot, ".ownerflow", "artifacts");
+function artifactPaths(ownerRoot: string): ArtifactStorePaths {
+  const root = resolve(ownerRoot, "artifacts");
   const stagingRoot = join(root, "staging");
   const submittedRoot = join(root, "submitted");
   const archiveRoot = join(root, "archive");
@@ -243,14 +224,11 @@ function artifactPaths(
   };
 }
 
-function workerArtifactPaths(
-  scope: ArtifactWorkerScope,
-  appDataRoot = getOwnerFlowDataDir(),
-): ArtifactStorePaths {
+function workerArtifactPaths(scope: ArtifactWorkerScope): ArtifactStorePaths {
   assertSafeSegment(scope.workerId, "Worker ID");
   assertSafeSegment(scope.ownerId, "Owner ID");
   assertSafeSegment(scope.workerName, "Worker name");
-  const paths = artifactPaths(scope.project, appDataRoot);
+  const paths = artifactPaths(scope.ownerRoot);
   return {
     ...paths,
     workerStagingRoot: join(paths.stagingRoot, scope.workerId),
@@ -259,13 +237,10 @@ function workerArtifactPaths(
   };
 }
 
-function workerArchivePaths(
-  scope: ArtifactArchiveScope,
-  appDataRoot = getOwnerFlowDataDir(),
-): ArtifactStorePaths {
+function workerArchivePaths(scope: ArtifactArchiveScope): ArtifactStorePaths {
   assertSafeSegment(scope.ownerId, "Owner ID");
   assertSafeSegment(scope.workerName, "Worker name");
-  const paths = artifactPaths(scope.project, appDataRoot);
+  const paths = artifactPaths(scope.ownerRoot);
   return {
     ...paths,
     workerArchiveRoot: join(paths.archiveRoot, scope.ownerId, scope.workerName),
@@ -273,14 +248,8 @@ function workerArchivePaths(
 }
 
 export class ArtifactStore {
-  private readonly appDataRoot: string;
-
-  constructor(options: ArtifactStoreOptions = {}) {
-    this.appDataRoot = options.appDataRoot ?? getOwnerFlowDataDir();
-  }
-
   paths(scope: ArtifactWorkerScope): ArtifactStorePaths {
-    return workerArtifactPaths(scope, this.appDataRoot);
+    return workerArtifactPaths(scope);
   }
 
   async prepareStaging(scope: ArtifactWorkerScope): Promise<string> {
@@ -391,7 +360,7 @@ export class ArtifactStore {
         entry.ownerId === scope.ownerId &&
         entry.workerName === scope.workerName,
     );
-    const paths = workerArchivePaths(scope, this.appDataRoot);
+    const paths = workerArchivePaths(scope);
     for (const entry of workerMetadata) {
       await this.assertArchiveMetadata(paths, entry);
     }
@@ -442,7 +411,7 @@ export class ArtifactStore {
     ) {
       throw new Error("Artifact reference was not found");
     }
-    const paths = workerArchivePaths(scope, this.appDataRoot);
+    const paths = workerArchivePaths(scope);
     const filePath = join(
       paths.workerArchiveRoot,
       archiveFileName(metadata.documentName, metadata.archivedAt),

@@ -15,10 +15,7 @@ import {
 import type { OwnerTodoOperationResult } from "../todo/store";
 import { MCP_SERVER_NAME, McpServerSession } from "../mcpServer";
 import { getRecord, getString } from "../support/json";
-import {
-  ArtifactReferenceAmbiguityError,
-  ArtifactReferenceCollisionError,
-} from "../artifacts/store";
+import { ArtifactReferenceCollisionError } from "../artifacts/store";
 
 function createWorkerProject(): Project {
   return {
@@ -124,7 +121,6 @@ function createHost(project?: Project): McpBridgeControllerHost {
     notifyOwnerFromWorker: vi.fn(unused),
     submitArtifact: vi.fn(unused),
     listArtifacts: vi.fn(unused),
-    readArtifact: vi.fn(unused),
     assertProjectLifecycleAllowsMcp: () => {},
     beginProjectOperation: (projectId) => ({
       projectId,
@@ -1694,14 +1690,11 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
     }
   });
 
-  test("returns concise Artifact reference failures through MCP tools", async () => {
+  test("returns concise Artifact collision failures through artifact_submit", async () => {
     const project = createWorkerProject();
     const host = createHost(project);
     vi.mocked(host.submitArtifact).mockRejectedValue(
       new ArtifactReferenceCollisionError(),
-    );
-    vi.mocked(host.readArtifact).mockRejectedValue(
-      new ArtifactReferenceAmbiguityError(),
     );
     const controller = new McpBridgeController(
       host,
@@ -1748,45 +1741,6 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
     expect(submitResult?.isError).toBe(true);
     expect(JSON.stringify(submitResult)).not.toContain("/private/staging");
     expect(JSON.stringify(submitResult)).not.toContain("worker-a");
-
-    const ownerToken = registerOwnerToken(controller);
-    const ownerWrites: Array<Record<string, unknown>> = [];
-    const ownerSession = new McpServerSession({
-      endpoint: "http://127.0.0.1:9999/api/internal/mcp",
-      token: ownerToken,
-      write: (message) => ownerWrites.push(message),
-      fetchImpl: async (_input, init) => {
-        const request = JSON.parse(String(init?.body)) as Record<
-          string,
-          unknown
-        >;
-        const result = await controller.handleBridgeRequest(
-          ownerToken,
-          request,
-        );
-        return new Response(JSON.stringify(result), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
-      },
-    });
-    await ownerSession.handleLine(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: 7,
-        method: "tools/call",
-        params: {
-          name: "artifact_read",
-          arguments: { reference: "Alice/report_261027100001" },
-        },
-      }),
-    );
-    const readResult = getRecord(ownerWrites[0]?.result);
-    expect(getRecord(readResult?.structuredContent)).toStrictEqual({
-      accepted: false,
-      error: "Artifact reference is ambiguous",
-    });
-    expect(readResult?.isError).toBe(true);
   });
 
   test("returns empty history and useful inaccessible-thread errors", async () => {
@@ -2565,6 +2519,14 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
     await expect(
       controller.handleBridgeRequest(token, { operation: "commit" }),
     ).rejects.toBeInstanceOf(McpUnauthorizedError);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "document",
+        mode: "read",
+        path: "artifact://Alice/report",
+      }),
+    ).rejects.toBeInstanceOf(McpUnauthorizedError);
   });
 
   test("keeps Project Memory document read available to Workers", async () => {
@@ -2628,6 +2590,18 @@ cd UniversalAuctionHouse_CLI && git status --short --branch && git diff --stat &
         pattern: "match",
       }),
     ).resolves.toEqual(grepResult);
+
+    vi.mocked(host.documents.execute).mockResolvedValueOnce({
+      ...readResult,
+      path: "memory://FlowMemory/notes.md",
+    });
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "document",
+        mode: "read",
+        path: "memory://FlowMemory/notes.md",
+      }),
+    ).resolves.toMatchObject({ path: "memory://FlowMemory/notes.md" });
   });
 
   test("routes marker-based document modify only through Owner access", async () => {

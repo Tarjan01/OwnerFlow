@@ -3426,9 +3426,14 @@ p {
 }
 
 .owner-settings-panel__body {
+  --font-size-control: 0.84rem;
   display: grid;
   align-content: start;
   gap: 14px;
+}
+
+.owner-settings-panel__body .text-field {
+  font-size: var(--font-size-control);
 }
 
 .owner-settings-panel__models {
@@ -3442,7 +3447,7 @@ p {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  color: var(--muted);
+  color: var(--text-muted);
   font-size: 0.84rem;
 }
 
@@ -3457,18 +3462,18 @@ p {
 }
 
 .owner-settings-panel__todos {
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
+  min-width: 0;
 }
 
-.owner-settings-panel__todos h3 {
-  margin: 0 0 10px;
-  font-size: 0.92rem;
+.owner-settings-panel__todos .auxiliary-section__body {
+  display: grid;
+  gap: 8px;
+  padding: 0 12px 12px;
 }
 
-.owner-settings-panel__todos > p {
+.owner-settings-panel__todos .auxiliary-section__body > p {
   margin: 8px 0;
-  color: var(--muted);
+  color: var(--text-muted);
   font-size: 0.82rem;
 }
 
@@ -3478,6 +3483,29 @@ p {
   margin: 0;
   padding: 0;
   list-style: none;
+}
+
+.owner-settings-panel__todo-completed {
+  min-width: 0;
+  border-top: 1px solid var(--border);
+}
+
+.owner-settings-panel__todos .owner-settings-panel__todo-completed > summary {
+  min-height: 30px;
+  padding: 4px 0;
+  justify-content: flex-start;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.owner-settings-panel__todo-completed > summary svg {
+  flex: none;
+  transition: transform 120ms ease;
+}
+
+.owner-settings-panel__todo-completed[open] > summary svg {
+  transform: rotate(90deg);
 }
 
 .owner-settings-panel__todo-item {
@@ -3493,12 +3521,12 @@ p {
 }
 
 .owner-settings-panel__todo-item label {
-  color: var(--muted);
+  color: var(--text-muted);
   font-size: 0.77rem;
 }
 
-.owner-settings-panel__todo-item button,
-.owner-settings-panel__todo-item p {
+.owner-settings-panel__todo-item > button,
+.owner-settings-panel__todo-item > p {
   grid-column: 2;
   justify-self: start;
   margin: 0;
@@ -3507,6 +3535,25 @@ p {
 .owner-settings-panel__todo-item p {
   color: var(--danger);
   font-size: 0.77rem;
+}
+
+.owner-settings-panel__todo-references {
+  grid-column: 1 / -1;
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 0.77rem;
+  overflow-wrap: anywhere;
+}
+
+.owner-settings-panel__todo-references p {
+  margin: 0;
+}
+
+.owner-settings-panel__todo-references strong {
+  color: var(--text);
+  font-weight: 600;
 }
 
 @media (max-width: 520px) {

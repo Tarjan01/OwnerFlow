@@ -13,11 +13,13 @@ import type {
   Conversation,
   ConversationTokenUsageSample,
   Message,
+  ModelCatalogState,
   Project,
   TemporarySession,
 } from "../../domain";
 import type { CommandApprovalAction } from "./actions/types";
 import { ConversationPane } from "./ConversationPane";
+import { formatDisplayPath } from "../../displayPath";
 
 type ConversationPaneProps = Parameters<typeof ConversationPane>[0];
 
@@ -132,6 +134,235 @@ function liveOwnerPaneOverrides(
 }
 
 describe("ConversationPane Working duration", () => {
+  test.each([
+    {
+      name: "source checkout",
+      worktreePath: "/workspace/live-project",
+      worktreeId: undefined,
+      expected: "./",
+    },
+    {
+      name: "Owner worktree root",
+      worktreePath: "/workspace/worktrees/owner-abc123",
+      worktreeId: "abc123",
+      expected: "@abc123/",
+    },
+  ])("shows the Owner $name working-directory reference", (item) => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-cwd-conversation",
+      kind: "owner",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "owner-abc123",
+      kind: "owner",
+      name: "CWD Owner",
+      prompt: "Owner prompt",
+      status: "Idle",
+      origin: "live",
+      conversationId: conversation.id,
+      worktreePath: item.worktreePath,
+    };
+    const overrides = liveOwnerPaneOverrides(conversation, agent);
+    const repositoryPath = "/workspace/live-project";
+
+    renderPane(conversation, {
+      ...overrides,
+      worktreePath: item.worktreePath,
+      formatPath: (path) =>
+        formatDisplayPath(path, {
+          repositoryPath,
+          worktreePath: item.worktreePath,
+          worktreeId: item.worktreeId,
+        }),
+    });
+
+    expect(
+      screen.getByText(`${item.expected} · No model · No effort`),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Project: Live Project/)).not.toBeInTheDocument();
+  });
+
+  test("shows the Owner directory, model catalog label, and effort in one meta line", () => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-model-conversation",
+      kind: "owner",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "owner-abc123",
+      kind: "owner",
+      name: "CWD Owner",
+      prompt: "Owner prompt",
+      model: "provider-model-id",
+      effort: "high",
+      status: "Idle",
+      origin: "live",
+      conversationId: conversation.id,
+    };
+    const modelCatalog: ModelCatalogState = {
+      status: "ready",
+      models: [
+        {
+          id: "provider-model-id",
+          model: "provider-model-id",
+          displayName: "Friendly Model Name",
+          description: "Owner model",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "medium",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "high", description: "Detailed" },
+          ],
+        },
+      ],
+    };
+    const { container } = renderPane(conversation, {
+      ...liveOwnerPaneOverrides(conversation, agent),
+      modelCatalog,
+      formatPath: () => "@abc123/",
+    });
+    const metadata = container.querySelectorAll<HTMLElement>(
+      ".content-header__meta",
+    );
+
+    expect(metadata).toHaveLength(1);
+    expect(metadata.item(0)).toHaveTextContent(
+      "@abc123/ · Friendly Model Name · high",
+    );
+  });
+
+  test("keeps existing no model and no effort labels for an unconfigured Owner", () => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-unconfigured-model-conversation",
+      kind: "owner",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "owner-abc123",
+      kind: "owner",
+      name: "CWD Owner",
+      prompt: "Owner prompt",
+      status: "Idle",
+      origin: "live",
+      conversationId: conversation.id,
+    };
+    const { container } = renderPane(conversation, {
+      ...liveOwnerPaneOverrides(conversation, agent),
+      formatPath: () => "@abc123/",
+    });
+    const metadata = container.querySelectorAll<HTMLElement>(
+      ".content-header__meta",
+    );
+
+    expect(metadata).toHaveLength(1);
+    expect(metadata.item(0)).toHaveTextContent(
+      "@abc123/ · No model · No effort",
+    );
+  });
+
+  test("uses the catalog default effort when the Owner has no saved effort", () => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-default-effort-conversation",
+      kind: "owner",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "owner-abc123",
+      kind: "owner",
+      name: "CWD Owner",
+      prompt: "Owner prompt",
+      model: "provider-model-id",
+      status: "Idle",
+      origin: "live",
+      conversationId: conversation.id,
+    };
+    const modelCatalog: ModelCatalogState = {
+      status: "ready",
+      models: [
+        {
+          id: "provider-model-id",
+          model: "provider-model-id",
+          displayName: "Friendly Model Name",
+          description: "Owner model",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "medium",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "medium", description: "Balanced" },
+          ],
+        },
+      ],
+    };
+    const { container } = renderPane(conversation, {
+      ...liveOwnerPaneOverrides(conversation, agent),
+      modelCatalog,
+      formatPath: () => "@abc123/",
+    });
+    const metadata = container.querySelectorAll<HTMLElement>(
+      ".content-header__meta",
+    );
+
+    expect(metadata).toHaveLength(1);
+    expect(metadata.item(0)).toHaveTextContent(
+      "@abc123/ · Friendly Model Name · medium",
+    );
+  });
+
+  test("does not add Owner model metadata to a group conversation header", () => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "owner-group-conversation",
+      kind: "group",
+      origin: "live",
+      participantLabels: ["User", "Owner"],
+    };
+    const agent: Agent = {
+      id: "owner-abc123",
+      kind: "owner",
+      name: "CWD Owner",
+      prompt: "Owner prompt",
+      model: "provider-model-id",
+      effort: "high",
+      status: "Idle",
+      origin: "live",
+      conversationId: conversation.id,
+    };
+    const modelCatalog: ModelCatalogState = {
+      status: "ready",
+      models: [
+        {
+          id: "provider-model-id",
+          model: "provider-model-id",
+          displayName: "Friendly Model Name",
+          description: "Owner model",
+          hidden: false,
+          isDefault: true,
+          defaultReasoningEffort: "high",
+          supportedReasoningEfforts: [
+            { reasoningEffort: "high", description: "Detailed" },
+          ],
+        },
+      ],
+    };
+    const { container } = renderPane(conversation, {
+      ...liveOwnerPaneOverrides(conversation, agent),
+      modelCatalog,
+      formatPath: () => "@abc123/",
+    });
+    const metadata = container.querySelectorAll<HTMLElement>(
+      ".content-header__meta",
+    );
+
+    expect(metadata).toHaveLength(2);
+    expect(metadata.item(0)).toHaveTextContent("@abc123/");
+    expect(metadata.item(1)).toHaveTextContent("Participants: User, Owner");
+  });
+
   test("opens Owner settings from the header gear", async () => {
     const conversation: Conversation = {
       ...buildSession().conversation,
@@ -847,7 +1078,7 @@ describe("ConversationPane dispatch controls", () => {
     },
   );
 
-  test("submits active turns with the clicked mode and keyboard Queue", async () => {
+  test("submits active turns with the clicked mode and bare Enter", async () => {
     const user = userEvent.setup();
     const session = { ...buildSession(), status: "Running" as const };
     const onSendMessage = vi.fn(() => undefined);
@@ -883,16 +1114,19 @@ describe("ConversationPane dispatch controls", () => {
     await user.click(screen.getByRole("textbox", { name: "Message" }));
     const previousSendCount = onSendMessage.mock.calls.length;
     await user.keyboard("{Enter}");
-    expect(onSendMessage).toHaveBeenCalledTimes(previousSendCount);
-    await user.keyboard("{Control>}{Enter}{/Control}");
+    expect(onSendMessage).toHaveBeenCalledTimes(previousSendCount + 1);
     expect(onSendMessage).toHaveBeenLastCalledWith({
       body: "Active message",
       clientUserMessageId: "active-client",
       dispatchMode: "queue",
     });
+    const textarea = screen.getByRole("textbox", { name: "Message" });
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() => expect(textarea).toHaveValue("Active message\n"));
+    expect(onSendMessage).toHaveBeenCalledTimes(previousSendCount + 1);
   });
 
-  test("shows idle Send and uses Ctrl+Enter for keyboard submit", async () => {
+  test("shows idle Send and uses bare Enter for keyboard submit", async () => {
     const user = userEvent.setup();
     const onSendMessage = vi.fn(() => undefined);
 
@@ -914,13 +1148,50 @@ describe("ConversationPane dispatch controls", () => {
     ).not.toBeInTheDocument();
     await user.click(screen.getByRole("textbox", { name: "Message" }));
     await user.keyboard("{Enter}");
-    expect(onSendMessage).not.toHaveBeenCalled();
-    await user.keyboard("{Control>}{Enter}{/Control}");
     expect(onSendMessage).toHaveBeenCalledWith({
       body: "Idle message",
       clientUserMessageId: "idle-client",
       dispatchMode: "queue",
     });
+    const previousSendCount = onSendMessage.mock.calls.length;
+    const textarea = screen.getByRole("textbox", { name: "Message" });
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() => expect(textarea).toHaveValue("Idle message\n"));
+    expect(onSendMessage).toHaveBeenCalledTimes(previousSendCount);
+  });
+
+  test("inserts Ctrl+Enter at the caret, replaces a selection, and ignores IME Enter", async () => {
+    const onSendMessage = vi.fn(() => undefined);
+    const onDraftChange = vi.fn();
+
+    renderPane(buildSession().conversation, {
+      draftState: {
+        draft: "one two",
+        clientUserMessageId: "caret-client",
+        dispatchMode: "queue",
+      },
+      onSendMessage,
+      onDraftChange,
+    });
+
+    const textarea = screen.getByRole("textbox", { name: "Message" });
+    (textarea as HTMLTextAreaElement).setSelectionRange(4, 7);
+    fireEvent.keyDown(textarea, { key: "Enter", ctrlKey: true });
+    await waitFor(() => expect(textarea).toHaveValue("one \n"));
+    expect(onDraftChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ draft: "one \n" }),
+    );
+    expect((textarea as HTMLTextAreaElement).selectionStart).toBe(5);
+    expect((textarea as HTMLTextAreaElement).selectionEnd).toBe(5);
+    expect(onSendMessage).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(textarea, {
+      key: "Enter",
+      keyCode: 229,
+      isComposing: true,
+    });
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(textarea).toHaveValue("one \n");
   });
 
   test("disables active Queue and Steer buttons while context is compacting", () => {

@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -36,6 +36,29 @@ describe("persistence", () => {
     await expect(readPersistedState()).resolves.toEqual(
       createEmptyPersistedState(),
     );
+  });
+
+  test("removes the retired Artifact storage field from persisted state", async () => {
+    await writeFile(
+      getStateFilePath(),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          {
+            id: "project-a",
+            artifactStorage: { mode: "project-local", lockedAt: "2026-12-01" },
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    await expect(readPersistedState()).resolves.toEqual({
+      version: 1,
+      projects: [{ id: "project-a" }],
+    });
+    const saved = JSON.parse(await readFile(getStateFilePath(), "utf8"));
+    expect(saved.projects[0]).not.toHaveProperty("artifactStorage");
   });
 
   test("writes and reloads the persisted owner mapping without temp-file leftovers", async () => {

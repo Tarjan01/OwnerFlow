@@ -62,7 +62,6 @@ test("removes an unpersisted Worker's temporary documents after thread-start fai
     getWorkerPreset: vi.fn(async () => preset),
     createPendingWorkerPresetDraft: vi.fn(async () => ({}) as never),
     resolveWorkerSettings: vi.fn(() => ({ model: "gpt-5", effort: "medium" })),
-    acquireWorkerCreationLock: vi.fn(async () => vi.fn()),
     allocateWorkerName: vi.fn(() => ({ name: "Worker", release: vi.fn() })),
     prepareWorkerArtifactStaging: vi.fn(async () => "/data/staging/worker-a"),
     removeWorkerArtifactStaging: vi.fn(async () => undefined),

@@ -2,7 +2,6 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
-  FileText,
   Folder,
   FolderOpen,
   MessageSquare,
@@ -14,7 +13,6 @@ import { PROJECT_DEVELOPMENT_STAGES } from "../domain";
 import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentMetadata,
-  ArtifactStorageMode,
   PromptCatalogSnapshot,
   ProjectDevelopmentStage,
   ProjectResourceFileEntry,
@@ -25,6 +23,7 @@ import {
   fetchProjectResourceListing,
 } from "../coordinator";
 import { ProjectWorktreeSettings } from "./ProjectWorktreeSettings";
+import { DocumentListItem } from "./DocumentListItem";
 import { getPresetLabel } from "../agentCatalog";
 import {
   getOwnerAgents,
@@ -50,9 +49,6 @@ interface SidebarProps {
   onSelectArtifact: (
     artifact: ArtifactDocumentMetadata | ArtifactArchiveMetadata,
   ) => void;
-  onStorageModeChange?: (mode: ArtifactStorageMode) => Promise<void> | void;
-  storageModePending?: boolean;
-  storageModeError?: string;
   developmentStagePending?: boolean;
   developmentStageError?: string;
   onDevelopmentStageChange?: (
@@ -133,20 +129,13 @@ function MemoryTree({
         const isSelected = node.id === selectedDocumentId;
 
         return (
-          <div key={node.id} className="tree-row" style={padding}>
-            <button
-              type="button"
-              className="tree-row__button"
-              data-selected={isSelected}
-              aria-current={isSelected ? "true" : undefined}
-              onClick={() => onSelectDocument(node.id)}
-            >
-              <FileText size={16} />
-              <span className="tree-row__label typography-large">
-                {node.name}
-              </span>
-            </button>
-          </div>
+          <DocumentListItem
+            key={node.id}
+            name={node.name}
+            depth={depth}
+            selected={isSelected}
+            onSelect={() => onSelectDocument(node.id)}
+          />
         );
       })}
     </>
@@ -261,29 +250,16 @@ function ProjectResourceTree({
         const formattedSize = formatFileSize(entry.sizeBytes);
 
         return (
-          <div key={entry.path} className="tree-row" style={padding}>
-            <button
-              type="button"
-              className="tree-row__button tree-row__button--resource"
-              data-selected={selectedResourcePath === entry.path}
-              aria-current={
-                selectedResourcePath === entry.path ? "true" : undefined
-              }
-              aria-label={`${entry.name}, ${formattedSize}`}
-              title={`${entry.name} · ${formattedSize}`}
-              onClick={() => onSelectResource(entry)}
-            >
-              <FileText size={16} />
-              <span className="tree-row__content">
-                <span className="tree-row__label typography-large">
-                  {entry.name}
-                </span>
-                <span className="tree-row__meta typography-small">
-                  {formattedSize}
-                </span>
-              </span>
-            </button>
-          </div>
+          <DocumentListItem
+            key={entry.path}
+            name={entry.name}
+            meta={formattedSize}
+            depth={depth}
+            selected={selectedResourcePath === entry.path}
+            ariaLabel={`${entry.name}, ${formattedSize}`}
+            title={`${entry.name} · ${formattedSize}`}
+            onSelect={() => onSelectResource(entry)}
+          />
         );
       })}
     </>
@@ -449,30 +425,14 @@ function ArtifactRow({
     : artifact.submittedAt;
 
   return (
-    <div
-      className="tree-row"
-      style={{ paddingInlineStart: `${12 + depth * 16}px` }}
-    >
-      <button
-        type="button"
-        className="tree-row__button"
-        data-selected={selected}
-        aria-current={selected ? "true" : undefined}
-        onClick={onSelect}
-      >
-        <FileText size={16} />
-        <span className="tree-row__content">
-          <span
-            className={`tree-row__label ${isArchive ? "typography-medium" : "typography-large"}`}
-          >
-            {artifact.documentName}
-          </span>
-          <span className="tree-row__meta typography-small">
-            {formatFileSize(artifact.byteSize)} · {timestamp}
-          </span>
-        </span>
-      </button>
-    </div>
+    <DocumentListItem
+      name={artifact.documentName}
+      meta={`${formatFileSize(artifact.byteSize)} · ${timestamp}`}
+      depth={depth}
+      selected={selected}
+      labelClassName={isArchive ? "typography-medium" : "typography-large"}
+      onSelect={onSelect}
+    />
   );
 }
 
@@ -491,9 +451,6 @@ export function Sidebar({
   artifactError,
   selectedArtifactKey,
   onSelectArtifact,
-  onStorageModeChange,
-  storageModePending = false,
-  storageModeError,
   developmentStagePending = false,
   developmentStageError,
   onDevelopmentStageChange,
@@ -1123,55 +1080,6 @@ export function Sidebar({
           </details>
         </section>
       ) : null}
-      <section className="sidebar-section">
-        <details className="sidebar-details">
-          <summary className="section-header">
-            <h2>Artifact storage</h2>
-          </summary>
-          <div className="section-body" aria-label="Artifact storage settings">
-            <label className="sidebar-setting">
-              <span className="tree-row__meta typography-small">
-                Storage location
-              </span>
-              <select
-                className="text-field"
-                value={project.artifactStorage?.mode ?? "app-data"}
-                disabled={
-                  !onStorageModeChange ||
-                  storageModePending ||
-                  Boolean(project.artifactStorage?.lockedAt)
-                }
-                onChange={(event) =>
-                  void onStorageModeChange?.(
-                    event.target.value as ArtifactStorageMode,
-                  )
-                }
-              >
-                <option value="app-data">Application data</option>
-                <option value="project-local">Project-local data</option>
-              </select>
-            </label>
-            <p className="sidebar-empty">
-              {project.artifactStorage?.mode === "project-local"
-                ? "Artifacts stay in the project-local OwnerFlow data directory."
-                : "Artifacts stay in the application data directory."}
-            </p>
-            {project.artifactStorage?.lockedAt ? (
-              <p className="sidebar-empty">
-                Storage location is locked after the first Worker is created.
-              </p>
-            ) : null}
-            {storageModePending ? (
-              <p className="sidebar-empty">Saving storage location...</p>
-            ) : null}
-            {storageModeError ? (
-              <p className="sidebar-empty" role="alert">
-                {storageModeError}
-              </p>
-            ) : null}
-          </div>
-        </details>
-      </section>
     </aside>
   );
 }

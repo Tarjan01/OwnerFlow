@@ -708,8 +708,9 @@ describe("DiagnosticsPanel", () => {
       screen.getByRole("dialog", { name: "Owner Settings" }),
     ).toBeInTheDocument();
     expect(
-      await screen.findByRole("heading", { name: "Settings Owner" }),
-    ).toBeInTheDocument();
+      screen.queryByRole("heading", { name: "Settings Owner" }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Settings Project")).not.toBeInTheDocument();
     expect(await screen.findByLabelText("To-do title 1")).toHaveValue(
       "Review task",
     );

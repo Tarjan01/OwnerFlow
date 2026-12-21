@@ -59,7 +59,24 @@ export async function readPersistedState(): Promise<PersistedStateV1> {
       return createEmptyPersistedState();
     }
 
-    for (const project of parsed.projects) {
+    let hadLegacyArtifactStorage = false;
+    const projects = parsed.projects.map((project) => {
+      const legacyProject = project as PersistedStateV1["projects"][number] & {
+        artifactStorage?: unknown;
+      };
+      if (
+        Object.prototype.hasOwnProperty.call(legacyProject, "artifactStorage")
+      ) {
+        hadLegacyArtifactStorage = true;
+        const cleanProject = { ...legacyProject };
+        delete cleanProject.artifactStorage;
+        return cleanProject;
+      }
+      return project;
+    });
+    const state = hadLegacyArtifactStorage ? { ...parsed, projects } : parsed;
+
+    for (const project of state.projects) {
       if (
         project.developmentStage !== undefined &&
         project.developmentStage !== null &&
@@ -87,7 +104,11 @@ export async function readPersistedState(): Promise<PersistedStateV1> {
       }
     }
 
-    return parsed;
+    if (hadLegacyArtifactStorage) {
+      await writePersistedState(state);
+    }
+
+    return state;
   } catch (error) {
     if (
       typeof error === "object" &&

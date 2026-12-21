@@ -132,10 +132,10 @@ This document records the current Worker behavior in OwnerFlow.
   Submitted documents remain visible under the archived Worker name.
 - If a delivered report's active Artifact reference no longer resolves after
   close, use `artifact_list({ archived: true })` and read the returned
-  `archiveReference` with `artifact_read`.
+  `archiveReference` with `document({ mode: "read", path: "artifact://<archiveReference>" })`. Active references use the listed `workerName/documentName` pair.
 - The project tree renders `Owner -> Worker -> Artifact`. Artifact bodies load
-  lazily in the existing document preview. Project Artifact storage can use
-  `app-data` or `project-local` mode.
+  lazily in the existing document preview. Artifact files live under each
+  Owner's private data root.
 
 ## Current limits
 

@@ -18,6 +18,9 @@ interface ProjectTabsProps {
   onOpenRepository: () => void;
   onSelectTemporarySession?: (sessionId: string) => void;
   onCloseTemporarySession?: (sessionId: string) => void;
+  terminals?: Array<{ sessionId: string; title: string }>;
+  onSelectTerminal?: (sessionId: string) => void;
+  onCloseTerminal?: (sessionId: string) => void;
   onOpenTemporarySession?: () => void;
   onOpenResumeTemporarySession?: () => void;
   onOpenNewTerminal?: () => void;
@@ -25,7 +28,7 @@ interface ProjectTabsProps {
 
 interface WorkspaceTab {
   key: string;
-  kind: "project" | "temporary" | "diff-review";
+  kind: "project" | "temporary" | "terminal" | "diff-review";
   label: string;
   selected: boolean;
   content: ReactNode;
@@ -112,6 +115,9 @@ export function ProjectTabs({
   onOpenRepository,
   onSelectTemporarySession,
   onCloseTemporarySession,
+  terminals = [],
+  onSelectTerminal,
+  onCloseTerminal,
   onOpenTemporarySession,
   onOpenResumeTemporarySession,
   onOpenNewTerminal,
@@ -179,6 +185,24 @@ export function ProjectTabs({
           onClick: () => onCloseTemporarySession?.(session.id),
         },
       })),
+    ...terminals.map((terminal) => ({
+      key: `terminal:${terminal.sessionId}`,
+      kind: "terminal" as const,
+      label: terminal.title,
+      selected: `terminal:${terminal.sessionId}` === activeTabId,
+      content: (
+        <>
+          <span className="project-tab__label">{terminal.title}</span>
+          <Badge label="Terminal" tone="status" />
+        </>
+      ),
+      onSelect: () => onSelectTerminal?.(terminal.sessionId),
+      close: {
+        label: `Close ${terminal.title}`,
+        title: `Close ${terminal.title}`,
+        onClick: () => onCloseTerminal?.(terminal.sessionId),
+      },
+    })),
     ...(diffReviewOpen
       ? [
           {

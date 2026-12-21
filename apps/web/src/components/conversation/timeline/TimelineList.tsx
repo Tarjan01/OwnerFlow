@@ -346,7 +346,10 @@ function TimelineFileChangeGroup({
         type="button"
         className="timeline-file-change-group__toggle"
         aria-label={
-          "Edited files" + (accessibleSummary ? ": " + accessibleSummary : "")
+          expanded
+            ? "Collapse edited files group"
+            : "Edited files" +
+              (accessibleSummary ? ": " + accessibleSummary : "")
         }
         aria-expanded={expanded}
         aria-controls={detailsId}
@@ -354,7 +357,7 @@ function TimelineFileChangeGroup({
       >
         <span className="timeline-file-change-group__summary">
           <span className="timeline-activity-bubble__title">Edited files</span>
-          {paths.length > 0 ? (
+          {!expanded && paths.length > 0 ? (
             <span className="timeline-file-change-group__paths">
               {paths.map(({ path, count }) => (
                 <ModifiedFilePath
@@ -625,7 +628,8 @@ export function TimelineList({
   const historyItems = serverPagingEnabled
     ? [
         ...timelineHistoryItems(items).filter(
-          (item) => !isUnavailableApproval(item),
+          (item) =>
+            !isUnavailableApproval(item) && !localSendOverlayIds.has(item.id),
         ),
         ...items.filter((item) => localSendOverlayIds.has(item.id)),
       ]

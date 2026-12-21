@@ -6,6 +6,7 @@ import type {
   Agent,
   ArtifactArchiveMetadata,
   ArtifactDocumentMetadata,
+  MemoryDocument,
   Project,
 } from "../domain";
 import * as coordinator from "../coordinator";
@@ -254,6 +255,68 @@ describe("Sidebar agent working status", () => {
 });
 
 describe("Sidebar artifact disclosures", () => {
+  test("shares the compact document row for Project Memory and Files", async () => {
+    installLayoutStyles();
+    const user = userEvent.setup();
+    vi.spyOn(coordinator, "fetchProjectGitBranches").mockResolvedValue({
+      branches: [],
+      defaultBranch: null,
+    });
+    vi.spyOn(coordinator, "fetchProjectResourceListing").mockResolvedValue({
+      path: "",
+      entries: [
+        {
+          kind: "file",
+          name: "resource.bin",
+          path: "resource.bin",
+          sizeBytes: 1536,
+        },
+      ],
+    });
+    const memoryDocument: MemoryDocument = {
+      id: "memory-guide",
+      type: "document",
+      name: "guide.md",
+      title: "Guide",
+      origin: "live",
+    };
+    const project = {
+      ...projectWithAgents([]),
+      origin: "live" as const,
+      memory: [memoryDocument],
+    };
+
+    render(
+      <Sidebar
+        project={project}
+        onToggleFolder={() => undefined}
+        onSelectDocument={() => undefined}
+        onSelectConversation={() => undefined}
+        onOpenAddOwner={() => undefined}
+        onSelectArtifact={() => undefined}
+      />,
+    );
+
+    const memoryRow = within(screen.getByLabelText("Project memory")).getByRole(
+      "button",
+      { name: "guide.md" },
+    );
+    expect(memoryRow.querySelector(".tree-row__label")).toHaveClass(
+      "typography-medium",
+    );
+
+    await user.click(screen.getByRole("tab", { name: "Files" }));
+    const fileRow = await screen.findByRole("button", {
+      name: "resource.bin, 1.5 KB",
+    });
+    expect(fileRow.querySelector(".tree-row__label")).toHaveClass(
+      "typography-medium",
+    );
+    expect(fileRow.querySelector(".tree-row__meta")).toHaveTextContent(
+      "1.5 KB",
+    );
+  });
+
   test("keeps Worker selection separate from its trailing artifact disclosure", async () => {
     const user = userEvent.setup();
     const owner = makeAgent("owner", "owner-1", "Owner One", "Idle");
@@ -541,7 +604,7 @@ describe("Sidebar vertical space", () => {
     );
     const { container, rerender } = render(renderSidebar("desktop"));
     const sidebar = within(container).getByLabelText("Project navigation");
-    const [memorySection, agentsSection, settingsSection, storageSection] =
+    const [memorySection, agentsSection, settingsSection] =
       sidebar.querySelectorAll<HTMLElement>(".sidebar-section");
     const expectExpandedFlex = (section: HTMLElement) => {
       const style = getComputedStyle(section);
@@ -559,7 +622,6 @@ describe("Sidebar vertical space", () => {
     expectExpandedFlex(memorySection);
     expectExpandedFlex(agentsSection);
     expectCollapsedRow(settingsSection);
-    expectCollapsedRow(storageSection);
 
     const resourceTabs = sidebar.querySelector<HTMLElement>(
       ".sidebar-resource-tabs",
@@ -595,23 +657,10 @@ describe("Sidebar vertical space", () => {
     expect(getComputedStyle(settingsBody).flexGrow).toBe("1");
     expect(getComputedStyle(settingsBody).overflow).toBe("auto");
 
-    const storageDetails = within(sidebar)
-      .getByText("Artifact storage")
-      .closest("details") as HTMLDetailsElement;
-    const storageBody = within(storageDetails).getByLabelText(
-      "Artifact storage settings",
-    );
-    await user.click(within(storageDetails).getByText("Artifact storage"));
-    expect(storageDetails).toHaveAttribute("open");
-    expectExpandedFlex(storageSection);
-    expect(getComputedStyle(storageBody).flexGrow).toBe("1");
-    expect(getComputedStyle(storageBody).overflow).toBe("auto");
-
     rerender(renderSidebar("mobile"));
     expectExpandedFlex(memorySection);
     expectExpandedFlex(agentsSection);
     expectExpandedFlex(settingsSection);
-    expectExpandedFlex(storageSection);
 
     await user.click(
       within(sidebar).getByRole("button", { name: "Collapse Agents" }),

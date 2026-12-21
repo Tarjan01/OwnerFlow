@@ -70,7 +70,6 @@ export interface WorkerCreationControllerHost {
     modelChoice: string,
     effortChoice: string,
   ): { model: string; effort: string };
-  acquireWorkerCreationLock(projectId: string): Promise<() => void>;
   allocateWorkerName(
     projectId: string,
     ownerId: string,
@@ -621,16 +620,11 @@ export class WorkerCreationController {
       name: nameReservation.name,
     };
 
-    let releaseCreationLock: (() => void) | undefined;
-    let handedOffCreationLock = false;
     let stagingPath: string | undefined;
     let workerId: string | undefined;
     let projectOperation: ProjectOperationHandle | undefined;
     try {
       this.host.assertProjectLifecycleAllowsMutation(project.id);
-      releaseCreationLock = await this.host.acquireWorkerCreationLock(
-        project.id,
-      );
       const model = normalizedRequest.model;
       const effort = normalizedRequest.effort;
       const profilePrompt = normalizedRequest.systemPrompt;
@@ -681,7 +675,6 @@ export class WorkerCreationController {
       let workerPersisted = false;
       let initialMessageDispatchCompleted = false;
 
-      handedOffCreationLock = true;
       void (async (): Promise<void> => {
         lease = await this.host.acquireWorkerCreationTransport(
           projectId,
@@ -917,7 +910,6 @@ export class WorkerCreationController {
           deferred.reject(new Error(visibleMessage));
         })
         .finally(() => {
-          releaseCreationLock?.();
           nameReservation.release();
           this.pendingWorkerCreationsById.delete(pendingKey);
           if (projectOperation) {
@@ -978,9 +970,6 @@ export class WorkerCreationController {
       }
       throw error;
     } finally {
-      if (!handedOffCreationLock) {
-        releaseCreationLock?.();
-      }
       if (!this.pendingWorkerCreationsById.has(pendingKey)) {
         nameReservation.release();
       }

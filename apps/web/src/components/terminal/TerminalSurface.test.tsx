@@ -2,7 +2,11 @@ import { readFileSync } from "node:fs";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { TerminalSurface } from "./TerminalSurface";
-import type { TerminalServerMessage, TerminalSurfaceTransport } from "./types";
+import type {
+  TerminalServerMessage,
+  TerminalSurfaceTransport,
+  TerminalTransportStatus,
+} from "./types";
 import { invertHslLightness } from "../../appearance";
 
 interface MockTerminal {
@@ -71,11 +75,20 @@ vi.mock("@xterm/addon-fit", () => ({
 
 function createTransport() {
   const listeners = new Set<(message: TerminalServerMessage) => void>();
+  const statusListeners = new Set<(status: TerminalTransportStatus) => void>();
   const send = vi.fn();
   const unsubscribe = vi.fn();
+  const closeSession = vi.fn(() => true);
+  const dispose = vi.fn();
+  let status: TerminalTransportStatus = "connecting";
   const transport: TerminalSurfaceTransport = {
     sessionId: "terminal-session-a",
+    get status() {
+      return status;
+    },
     send,
+    closeSession,
+    dispose,
     subscribe: vi.fn((listener) => {
       listeners.add(listener);
       return () => {
@@ -83,12 +96,23 @@ function createTransport() {
         unsubscribe();
       };
     }),
+    subscribeStatus: vi.fn((listener) => {
+      statusListeners.add(listener);
+      listener(status);
+      return () => statusListeners.delete(listener);
+    }),
   };
 
   return {
     transport,
     send,
     unsubscribe,
+    closeSession,
+    dispose,
+    setStatus(nextStatus: TerminalTransportStatus) {
+      status = nextStatus;
+      for (const listener of statusListeners) listener(status);
+    },
     emit(message: TerminalServerMessage) {
       for (const listener of listeners) listener(message);
     },
@@ -183,6 +207,17 @@ test("opens xterm, sends input and resize, and renders output and exit", () => {
 
   xtermMocks.resizeCallback?.();
   expect(xtermMocks.fitCalls).toBe(2);
+});
+
+test("shows an attached session as unavailable when its Coordinator session is stale", () => {
+  const { transport, setStatus } = createTransport();
+  render(<TerminalSurface transport={transport} />);
+
+  act(() => setStatus("unavailable"));
+
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Terminal session unavailable",
+  );
 });
 
 test("mobile arrow and Ctrl shortcuts send terminal input bytes", () => {

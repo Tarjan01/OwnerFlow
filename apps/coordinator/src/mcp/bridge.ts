@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type {
   ArtifactArchiveMetadata,
-  ArtifactDocumentContent,
   ArtifactDocumentMetadata,
   CloseWorkerRequest,
   CloseWorkerResponse,
@@ -28,10 +27,7 @@ import {
   formatAppServerError,
   redactAppServerErrorText,
 } from "../app-server/client";
-import {
-  ArtifactReferenceAmbiguityError,
-  ArtifactReferenceCollisionError,
-} from "../artifacts/store";
+import { ArtifactReferenceCollisionError } from "../artifacts/store";
 import { getMcpServerLaunchSpec, MCP_SERVER_NAME } from "../mcpServer";
 import type { MemoryOperationResult } from "../memory/store";
 import type {
@@ -219,11 +215,6 @@ export interface McpBridgeControllerHost {
     workerName: string | undefined,
     archived: boolean,
   ): Promise<Array<ArtifactDocumentMetadata | ArtifactArchiveMetadata>>;
-  readArtifact(
-    projectId: string,
-    ownerId: string,
-    reference: string,
-  ): Promise<ArtifactDocumentContent>;
   assertProjectLifecycleAllowsMcp(
     projectId: string,
     activeTurnId: string | undefined,
@@ -242,8 +233,7 @@ type McpWorkerOperation =
   | "worker_interrupt"
   | "worker_close"
   | "worker_notify_owner";
-type McpArtifactOperation =
-  "artifact_submit" | "artifact_list" | "artifact_read";
+type McpArtifactOperation = "artifact_submit" | "artifact_list";
 
 const WORKER_MCP_TEXT_LIMIT = 100;
 
@@ -714,9 +704,14 @@ export class McpBridgeController {
     const operation = body.operation;
     const documentMode = body.mode;
     const documentPath = body.path;
+    const projectMemoryPath =
+      typeof documentPath === "string" && documentPath.startsWith("memory://")
+        ? documentPath.slice("memory://".length)
+        : documentPath;
     const isProjectMemoryDocumentPath =
-      typeof documentPath === "string" &&
-      (documentPath === "AGENTS.md" || documentPath.startsWith("FlowMemory/"));
+      typeof projectMemoryPath === "string" &&
+      (projectMemoryPath === "AGENTS.md" ||
+        projectMemoryPath.startsWith("FlowMemory/"));
     const isWorkerDocumentRead =
       operation === "document" &&
       isProjectMemoryDocumentPath &&
@@ -724,9 +719,7 @@ export class McpBridgeController {
     const isWorkerMemoryRead = operation === "list" || isWorkerDocumentRead;
     const isWorkerToOwnerOperation = operation === "worker_notify_owner";
     const isArtifactOperation =
-      operation === "artifact_submit" ||
-      operation === "artifact_list" ||
-      operation === "artifact_read";
+      operation === "artifact_submit" || operation === "artifact_list";
     if (
       isWorkerToOwnerOperation &&
       (binding.kind !== "worker" ||
@@ -1011,11 +1004,7 @@ export class McpBridgeController {
   private isArtifactOperation(
     operation: unknown,
   ): operation is McpArtifactOperation {
-    return (
-      operation === "artifact_submit" ||
-      operation === "artifact_list" ||
-      operation === "artifact_read"
-    );
+    return operation === "artifact_submit" || operation === "artifact_list";
   }
 
   private async handleArtifactOperation(
@@ -1082,28 +1071,7 @@ export class McpBridgeController {
         artifacts: artifacts.map(publicArtifactMetadata),
       };
     }
-    const reference = getString(body.reference)?.trim();
-    if (!reference) {
-      return { accepted: false, error: "artifact_read requires reference" };
-    }
-    let content: ArtifactDocumentContent;
-    try {
-      content = await this.host.readArtifact(
-        project.id,
-        binding.ownerId,
-        reference,
-      );
-    } catch (error) {
-      if (error instanceof ArtifactReferenceAmbiguityError) {
-        return { accepted: false, error: error.message };
-      }
-      throw error;
-    }
-    return {
-      accepted: true,
-      ...content,
-      metadata: publicArtifactMetadata(content.metadata),
-    };
+    throw new Error("Unknown Artifact operation");
   }
 
   private async handleWorkerOperation(

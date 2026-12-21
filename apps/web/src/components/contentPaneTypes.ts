@@ -5,6 +5,7 @@ import type {
   ConversationTimelinePage,
   Conversation,
   MemoryDocument,
+  ModelCatalogState,
   Message,
   MessageImageAttachmentReference,
   Project,
@@ -69,6 +70,7 @@ export interface ContentPaneProps {
     anchor?: TimelinePageAnchor,
   ) => void;
   asyncChoiceStates?: Record<string, AsyncChoiceQuestionViewState>;
+  modelCatalog?: ModelCatalogState;
   onChangeAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
   onDraftAsyncChoiceAnswer?: (questionId: string, answer: string) => void;
   onSubmitAsyncChoice?: (

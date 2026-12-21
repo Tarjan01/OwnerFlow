@@ -10,7 +10,7 @@ apps/coordinator/src/
 ├── index.ts, server.ts, cli.ts  # process, HTTP/SSE, and CLI entry points
 ├── coordinator.ts               # composition, shared state, and API facade
 ├── app-server/                  # Codex transport, config, protocol, snapshots, and failure projection
-├── artifacts/                   # Worker Artifact storage and configuration
+├── artifacts/                   # Owner-scoped Artifact storage and migration
 ├── diagnostics/                 # Coordinator logs and diagnostics
 ├── git/                         # repository and worktree operations
 ├── mcp/                         # MCP bridge and server identity
@@ -34,8 +34,8 @@ typed host interfaces to access the operations they need. Unit tests live next
 to their implementations;
 cross-domain Coordinator, HTTP, MCP, and smoke tests live at the source root.
 
-`artifacts/service.ts` owns Artifact operations and `artifacts/storageLock.ts`
-coordinates Worker creation with Artifact configuration changes. Model and
+`artifacts/service.ts` owns Artifact operations and `artifacts/migration.ts`
+migrates files from the two legacy Artifact roots before Worker recovery. Model and
 effort selection lives in `settings/modelSelection.ts`; Worker close state
 projections live in `worker/closeState.ts`. The Coordinator serializes their
 persisted state updates.

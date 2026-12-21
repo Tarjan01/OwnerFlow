@@ -547,16 +547,6 @@ export function ContextInspector({
           <span className="memory-preview__eyebrow">
             {settingsMode ? "Owner Settings" : "Agent Inspector"}
           </span>
-          <h2>
-            {settingsMode
-              ? (agent?.name ?? "Owner")
-              : (context.data?.target.displayName ?? agent?.name ?? "Agent")}
-          </h2>
-          <p>
-            {settingsMode
-              ? (project?.name ?? "Project")
-              : (target.threadId ?? "Not started")}
-          </p>
         </div>
         <button
           type="button"

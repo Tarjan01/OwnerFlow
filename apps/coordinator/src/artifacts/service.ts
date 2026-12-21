@@ -29,6 +29,7 @@ export class ArtifactNotFoundError extends Error {
 
 export interface ArtifactServiceHost {
   getProject(projectId: string): Project | undefined;
+  getOwnerRoot(projectId: string, ownerId: string): string;
   getArchives(projectId: string): readonly ArtifactArchiveMetadata[];
   persistSubmittedArtifact(
     projectId: string,
@@ -38,17 +39,13 @@ export interface ArtifactServiceHost {
 }
 
 function workerScope(
-  project: Project,
+  ownerRoot: string,
   ownerId: string,
   workerId: string,
   workerName: string,
 ): ArtifactWorkerScope {
   return {
-    project: {
-      projectId: project.id,
-      repoRoot: project.repoPath,
-      storageMode: project.artifactStorage?.mode ?? "app-data",
-    },
+    ownerRoot,
     ownerId,
     workerId,
     workerName,
@@ -56,16 +53,12 @@ function workerScope(
 }
 
 function archiveScope(
-  project: Project,
+  ownerRoot: string,
   ownerId: string,
   workerName: string,
 ): ArtifactArchiveScope {
   return {
-    project: {
-      projectId: project.id,
-      repoRoot: project.repoPath,
-      storageMode: project.artifactStorage?.mode ?? "app-data",
-    },
+    ownerRoot,
     ownerId,
     workerName,
   };
@@ -101,7 +94,12 @@ export class ArtifactService {
       (agent) => agent.kind === "worker" && agent.id === workerId,
     )?.activeTurnId;
     return this.store.submit(
-      workerScope(project, ownerId, workerId, workerName),
+      workerScope(
+        this.host.getOwnerRoot(projectId, ownerId),
+        ownerId,
+        workerId,
+        workerName,
+      ),
       path,
       {
         existingArtifacts: worker.artifacts,
@@ -130,7 +128,12 @@ export class ArtifactService {
           continue;
         entries.push(
           ...(await this.store.list(
-            workerScope(project, worker.ownerId, worker.id, worker.name),
+            workerScope(
+              this.host.getOwnerRoot(projectId, worker.ownerId),
+              worker.ownerId,
+              worker.id,
+              worker.name,
+            ),
             worker.artifacts ?? [],
           )),
         );
@@ -149,7 +152,11 @@ export class ArtifactService {
         continue;
       entries.push(
         ...(await this.store.listArchived(
-          archiveScope(project, archive.ownerId, archive.workerName),
+          archiveScope(
+            this.host.getOwnerRoot(projectId, archive.ownerId),
+            archive.ownerId,
+            archive.workerName,
+          ),
           [archive],
         )),
       );
@@ -197,7 +204,11 @@ export class ArtifactService {
     const archive = matchingArchives[0];
     if (archive) {
       return this.store.readArchived(
-        archiveScope(project, archive.ownerId, archive.workerName),
+        archiveScope(
+          this.host.getOwnerRoot(projectId, archive.ownerId),
+          archive.ownerId,
+          archive.workerName,
+        ),
         reference,
         archive,
       );
@@ -205,7 +216,12 @@ export class ArtifactService {
     const worker = matchingWorkers[0];
     if (worker) {
       return this.store.read(
-        workerScope(project, worker.ownerId, worker.id, worker.name),
+        workerScope(
+          this.host.getOwnerRoot(projectId, worker.ownerId),
+          worker.ownerId,
+          worker.id,
+          worker.name,
+        ),
         reference,
         worker.artifacts ?? [],
       );
@@ -226,7 +242,12 @@ export class ArtifactService {
     if (!project || !worker)
       throw new Error("Worker artifact scope is unavailable");
     const metadata = await this.store.list(
-      workerScope(project, ownerId, workerId, worker.name),
+      workerScope(
+        this.host.getOwnerRoot(projectId, ownerId),
+        ownerId,
+        workerId,
+        worker.name,
+      ),
       (worker.artifacts ?? []).filter(
         (artifact) => artifact.submittedTurnId === turnId,
       ),
@@ -245,7 +266,12 @@ export class ArtifactService {
     const project = this.host.getProject(projectId);
     if (!project) throw new Error("Project not found");
     return this.store.prepareStaging(
-      workerScope(project, ownerId, workerId, workerName),
+      workerScope(
+        this.host.getOwnerRoot(projectId, ownerId),
+        ownerId,
+        workerId,
+        workerName,
+      ),
     );
   }
 
@@ -258,7 +284,12 @@ export class ArtifactService {
     const project = this.host.getProject(projectId);
     if (!project) return;
     await this.store.removeStaging(
-      workerScope(project, ownerId, workerId, workerName),
+      workerScope(
+        this.host.getOwnerRoot(projectId, ownerId),
+        ownerId,
+        workerId,
+        workerName,
+      ),
     );
   }
 
@@ -278,7 +309,12 @@ export class ArtifactService {
     );
     if (!worker) throw new Error("Worker artifact scope is unavailable");
     const result = await this.store.archive(
-      workerScope(project, input.ownerId, input.workerId, input.workerName),
+      workerScope(
+        this.host.getOwnerRoot(input.projectId, input.ownerId),
+        input.ownerId,
+        input.workerId,
+        input.workerName,
+      ),
       worker.artifacts ?? [],
       input.archiveAt,
       { existingMetadata: this.host.getArchives(input.projectId) },
@@ -291,7 +327,12 @@ export class ArtifactService {
     worker: Pick<Worker, "ownerId" | "id" | "name">,
   ): string {
     return this.store.paths(
-      workerScope(project, worker.ownerId, worker.id, worker.name),
+      workerScope(
+        this.host.getOwnerRoot(project.id, worker.ownerId),
+        worker.ownerId,
+        worker.id,
+        worker.name,
+      ),
     ).workerStagingRoot;
   }
 }

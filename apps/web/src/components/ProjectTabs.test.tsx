@@ -45,6 +45,9 @@ function props(
     onOpenResumeTemporarySession: vi.fn(),
     onSelectTemporarySession: vi.fn(),
     onCloseTemporarySession: vi.fn(),
+    terminals: [],
+    onSelectTerminal: vi.fn(),
+    onCloseTerminal: vi.fn(),
     onOpenNewTerminal: vi.fn(),
     ...overrides,
   };
@@ -80,6 +83,21 @@ function firePointerEvent(
   Object.defineProperty(event, "timeStamp", { value: timeStamp });
   fireEvent(target, event);
 }
+
+test("selects and closes terminal workspace tabs", async () => {
+  const userProps = props({
+    terminals: [{ sessionId: "terminal-session-a", title: "Terminal 1" }],
+    activeTabId: "project-a",
+  });
+  const user = userEvent.setup();
+  render(<ProjectTabs {...userProps} />);
+
+  await user.click(screen.getByRole("tab", { name: /Terminal 1/ }));
+  expect(userProps.onSelectTerminal).toHaveBeenCalledWith("terminal-session-a");
+
+  await user.click(screen.getByRole("button", { name: "Close Terminal 1" }));
+  expect(userProps.onCloseTerminal).toHaveBeenCalledWith("terminal-session-a");
+});
 
 afterEach(() => {
   vi.restoreAllMocks();

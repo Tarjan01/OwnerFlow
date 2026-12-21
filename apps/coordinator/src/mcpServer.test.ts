@@ -669,6 +669,8 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
   const tools =
     (writes[1]?.result as { tools?: Array<Record<string, unknown>> }).tools ??
     [];
+  expect(tools.map((tool) => tool.name)).toContain("artifact_list");
+  expect(tools.map((tool) => tool.name)).not.toContain("artifact_read");
   const createWorkerTool = tools.find((tool) => tool.name === "create_worker");
   expect(
     (
@@ -841,6 +843,79 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
       message: "worker_send argument dispatchMode must be one of: queue, steer",
     },
   });
+});
+
+test("returns Artifact reads through the document URI result", async () => {
+  const writes: Array<Record<string, unknown>> = [];
+  const requests: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => writes.push(message),
+    fetchImpl: async (_input, init) => {
+      requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return response({
+        status: "succeeded",
+        operation: "document",
+        mode: "read",
+        path: "artifact://Alice/report",
+        content: "# Report\n",
+        totalBytes: 9,
+      });
+    },
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "document",
+        arguments: { mode: "read", path: "artifact://Alice/report" },
+      },
+    }),
+  );
+
+  expect(requests).toEqual([
+    {
+      operation: "document",
+      mode: "read",
+      path: "artifact://Alice/report",
+      stage: "execute",
+    },
+  ]);
+  expect(writes[0]).toMatchObject({
+    id: 1,
+    result: {
+      isError: false,
+      content: [{ type: "text", text: "# Report\n" }],
+      structuredContent: {
+        path: "artifact://Alice/report",
+        content: "# Report\n",
+        totalBytes: 9,
+      },
+    },
+  });
+});
+
+test("Owner tool catalog keeps artifact_list and removes artifact_read", async () => {
+  const writes: Array<Record<string, unknown>> = [];
+  const session = new McpServerSession({
+    endpoint: "http://127.0.0.1/internal",
+    token: "test-token",
+    write: (message) => writes.push(message),
+  });
+
+  await session.handleLine(
+    JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  );
+
+  const tools =
+    (writes[0]?.result as { tools?: Array<{ name: string }> }).tools ?? [];
+  const names = tools.map((tool) => tool.name);
+  expect(names).toContain("artifact_list");
+  expect(names).not.toContain("artifact_read");
 });
 
 test("forwards Worker tool arguments and the MCP request id", async () => {
