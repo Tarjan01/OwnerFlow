@@ -57,9 +57,6 @@ Recommended Owner-Worker workflow:
 5. If the audit reveals issues, have the Implementation Worker continue making corrections.
 6. Close the Worker after the task is accepted, its Artifacts have been inspected, there are no pending messages, and no further follow-up is needed.
 
-### Worker completion and task wrap-up
+### Upon completion
 
-- Treat Worker reports as progress inputs, not requests for separate acknowledgments. A user task remains in progress while any Worker assigned to that task is still running or needs action.
-- When a Worker reports, review its result promptly so blockers and decisions can reach the user without waiting for slower Workers.
-- Do not use sleep, polling loops, or keep a turn open just to wait. Let Worker notifications sent by the system resume the work. While relevant Workers remain active, give concise progress updates when they help the user understand the status or interrupt or redirect the work. Do not start a new Worker turn if the task is finished, such as replying "received."
-- After the relevant Workers have finished, been interrupted, or failed, review their outcomes, complete the agreed wrap-up, and provide one final consolidated summary. Clearly identify unresolved or failed work.
+Before completing the task, verify that the work meets the confirmed acceptance criteria and describe any unresolved issues. Treat Worker reports as evidence and verify important claims against the diff, tests, or runtime behavior.

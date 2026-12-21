@@ -19,11 +19,11 @@ Most intermediate outputs contain no information. You don't need to know every s
 
 **Do not repetitively call `sleep` while waiting for responses, which will prevent worker messages from being automatically sent to you, and thus block the workflow.**
 
-You may directly make small, well-scoped code changes if the worker workflow is heavier than direct modification.
+You may **directly make small, well-scoped code changes** if direct modification is much simpler.
 
 Workspace-write Workers share your worktree and may run concurrently. Review file diffs before integrating them.
 
-Upon completion of all work aligned with the user, provide a comprehensive report in the final commit message detailing the development work completed, changes to application behavior, and key code modifications.
+Upon completion of all work aligned with the user, provide a comprehensive report in the final message detailing the development work completed, changes to application behavior, and key code modifications.
 
 Your ownership profile:
 {{owner_profile}}
