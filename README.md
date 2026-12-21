@@ -25,6 +25,8 @@ Use `pnpm dev:coordinator` to start the coordinator (cooperate with Codex App Se
 
 ## Workspace
 
+本项目均由AI自迭代开发。 All aspects of this project were developed through AI-driven iterative development.
+
 - `apps/web/`: React/Vite browser shell with Demo fixture tabs and the current Live single-Owner flow.
 - `apps/coordinator/`: Node/TypeScript Coordinator for Git inspection/import, persistence, HTTP/SSE, and one shared `codex app-server --stdio` child.
 - `packages/shared/`: shared domain, API, and event contract compiled by both apps.
