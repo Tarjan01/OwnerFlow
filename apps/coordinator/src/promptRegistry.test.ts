@@ -135,6 +135,12 @@ describe("prompt registry", () => {
     expect(descriptions.create_worker).toContain("message");
   });
 
+  test("describes Owner sender roles in Worker details", () => {
+    expect(readMcpToolDescriptions().worker_read).toContain(
+      "Owner messages use the Owner's display name as `role`",
+    );
+  });
+
   test("registers unified document prompts and explicit Memory commit", () => {
     const descriptions = readMcpToolDescriptions();
     expect(descriptions.document).toContain("pipeline");

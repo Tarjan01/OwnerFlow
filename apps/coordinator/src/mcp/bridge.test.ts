@@ -960,6 +960,50 @@ describe("McpBridgeController", () => {
     expect(host.readThread).toHaveBeenCalledTimes(4);
   });
 
+  test("worker_read returns Owner names as roles without repeating the prefix", async () => {
+    const project = createWorkerProject();
+    const worker = project.workers?.[0];
+    if (!worker) {
+      throw new Error("Worker fixture is missing");
+    }
+    const host = createHost(project);
+    vi.mocked(host.readThread).mockResolvedValue({
+      thread: {
+        turns: [
+          {
+            items: [
+              {
+                type: "userMessage",
+                content: [
+                  {
+                    type: "text",
+                    text: "Owner Owner A: Please inspect this change.",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    const controller = new McpBridgeController(
+      host,
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "worker_read",
+        mode: "detail",
+        name: worker.name,
+      }),
+    ).resolves.toStrictEqual({
+      accepted: true,
+      messages: [{ role: "Owner A", text: "Please inspect this change." }],
+    });
+  });
+
   test("returns a compact latest-turn summary by default and preserves queued messages", async () => {
     const project = createWorkerProject();
     const worker = project.workers?.[0];

@@ -544,7 +544,7 @@ export interface WorkerReadRequest {
 }
 
 export interface WorkerReadMessage {
-  role: "input" | "worker";
+  role: string;
   text: string;
 }
 

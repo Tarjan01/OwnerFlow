@@ -15,6 +15,7 @@ import type {
   SendMessageResponse,
   SteerQueuedMessageAuthor,
   WorkerInterruptResponse,
+  WorkerReadMessage,
   WorkerPreset,
   WorkerPresetSummary,
 } from "@ownerflow/shared";
@@ -237,11 +238,6 @@ type McpArtifactOperation = "artifact_submit" | "artifact_list";
 
 const WORKER_MCP_TEXT_LIMIT = 100;
 
-interface WorkerReadMessage {
-  role: "input" | "worker";
-  text: string;
-}
-
 function clipMcpText(value: string, limit: number): string {
   const codePoints = Array.from(value);
   return codePoints.length > limit
@@ -324,6 +320,19 @@ function incompleteWorkerHistory(detail: string): never {
   throw new Error("Worker history is incomplete: " + detail);
 }
 
+function workerInputMessage(
+  text: string,
+  ownerName?: string,
+): WorkerReadMessage {
+  if (ownerName) {
+    const prefix = "Owner " + ownerName + ": ";
+    if (text.startsWith(prefix)) {
+      return { role: ownerName, text: text.slice(prefix.length) };
+    }
+  }
+  return { role: "input", text };
+}
+
 interface WorkerOutput {
   turnId: string;
   itemId: string | number;
@@ -335,6 +344,7 @@ function readWorkerHistory(
   response: unknown,
   limit: number,
   mode: "summary" | "detail",
+  ownerName?: string,
 ) {
   const responseRecord = getJsonObject(response);
   const thread = getJsonObject(responseRecord?.thread);
@@ -395,7 +405,7 @@ function readWorkerHistory(
           }
         }
         if (mode === "detail" && textParts.length > 0) {
-          messages.push({ role: "input", text: textParts.join("") });
+          messages.push(workerInputMessage(textParts.join(""), ownerName));
         }
       } else if (item.type === "agentMessage") {
         const text = getString(item.text);
@@ -1283,6 +1293,9 @@ export class McpBridgeController {
           await this.host.readThread(worker.threadId),
           Math.min(20, limit),
           mode,
+          project.agents.find(
+            (agent) => agent.kind === "owner" && agent.id === binding.ownerId,
+          )?.name,
         );
         const queued = await this.host.takeQueuedWorkerMessages(
           project.id,
