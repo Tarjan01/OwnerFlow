@@ -342,7 +342,7 @@ export function OwnerSettingsPanel({
         </label>
       </section>
       <AuxiliarySection
-        title="To-do list"
+        title={`To-do (${activeTodoItems.length})`}
         ariaLabel="To-do list"
         className="owner-settings-panel__todos"
       >

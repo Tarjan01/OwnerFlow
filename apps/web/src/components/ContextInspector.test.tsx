@@ -103,6 +103,7 @@ describe("ContextInspector", () => {
     fetchOwnerContextMock
       .mockReturnValueOnce(new Promise((resolve) => (resolveA = resolve)))
       .mockReturnValueOnce(new Promise((resolve) => (resolveB = resolve)));
+    const user = userEvent.setup();
     const { rerender } = render(
       <ContextInspector
         target={{ kind: "owner", id: "A", threadId: "thread-A" }}
@@ -123,10 +124,17 @@ describe("ContextInspector", () => {
       resolveB(context("B"));
       await Promise.resolve();
     });
-    await waitFor(() =>
-      expect(screen.getAllByText("B").length).toBeGreaterThan(0),
+    const developerSection = await screen.findByRole("button", {
+      name: "Developer instruction, Available",
+    });
+    await user.click(developerSection);
+    const instruction = screen.getByRole("button", { name: "Instruction" });
+    await user.click(instruction);
+    await user.click(
+      within(instruction.closest(".inspector-record")!).getByText("Show value"),
     );
-    expect(screen.queryAllByText("A")).toHaveLength(0);
+    expect(screen.getByText("B")).toBeInTheDocument();
+    expect(screen.queryByText("A")).not.toBeInTheDocument();
   });
 
   test("keeps history loading in Context and clears it on target change", async () => {
@@ -164,7 +172,7 @@ describe("ContextInspector", () => {
     expect(screen.queryAllByText(/turns/)).toHaveLength(0);
   });
 
-  test("renders exact values with source, role, and temporal labels", async () => {
+  test("shows nine collapsed context categories and independently expands records", async () => {
     const response = context("Owner A");
     response.profilePrompt = {
       status: "available",
@@ -216,52 +224,132 @@ describe("ContextInspector", () => {
     fetchOwnerContextMock.mockResolvedValue(response);
     const user = userEvent.setup();
 
-    render(
+    const { container } = render(
       <ContextInspector
         target={{ kind: "owner", id: "owner-a", threadId: "thread-a" }}
         onClose={() => undefined}
       />,
     );
+    await screen.findByRole("button", {
+      name: "Developer instruction, Available",
+    });
+    const categoryButtons = container.querySelectorAll(
+      ".context-inspector__sections > .inspector-section > .inspector-section__heading > .inspector-disclosure__toggle",
+    );
     expect(
-      await screen.findByText(
-        /OwnerFlow persisted · developer-instruction · Historical exact/,
-      ),
-    ).toBeInTheDocument();
+      container.querySelectorAll(".context-inspector__sections h3"),
+    ).toHaveLength(9);
     expect(
-      screen.getByText(
-        /OwnerFlow persisted · profile-prompt · Historical exact/,
+      Array.from(categoryButtons, (button) =>
+        button.getAttribute("aria-label"),
       ),
-    ).toBeInTheDocument();
-    expect(
-      screen.getAllByText(
-        /OwnerFlow runtime · runtime-setting · Current\/effective/,
+    ).toEqual([
+      "Developer instruction, Available",
+      "Profile prompt, Available",
+      "OwnerFlow application context, Available",
+      "OwnerFlow inputs, Available",
+      "Project Memory, Empty",
+      "Skills, Empty",
+      "MCP servers and tools, Empty",
+      "Effective configuration, Empty",
+      "Provider-managed instructions, Unavailable",
+    ]);
+    for (const button of categoryButtons) {
+      expect(button).toHaveAttribute("aria-expanded", "false");
+      expect(button.querySelector("div")).toBeNull();
+    }
+    expect(screen.queryByText("/data/temp/worker-1")).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Developer instruction, Available",
+      }),
+    );
+    const developerRecord = screen.getByRole("button", { name: "Instruction" });
+    await user.click(developerRecord);
+    await user.click(
+      within(developerRecord.closest(".inspector-record")!).getByText(
+        "Show value",
       ),
-    ).toHaveLength(2);
+    );
+    expect(screen.getByText("Owner A")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "Profile prompt, Available" }),
+    );
+    const profileRecord = screen.getByRole("button", {
+      name: "Resolved profile prompt",
+    });
+    await user.click(profileRecord);
+    await user.click(
+      within(profileRecord.closest(".inspector-record")!).getByText(
+        "Show value",
+      ),
+    );
+    expect(screen.getByText("Exact profile text")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", { name: "OwnerFlow inputs, Available" }),
+    );
+    const stagingPath = screen.getByRole("button", {
+      name: "Artifact staging path",
+    });
+    const temporaryPath = screen.getByRole("button", {
+      name: "Temporary documents path",
+    });
+    expect(stagingPath).toHaveAttribute("aria-expanded", "false");
+    expect(temporaryPath).toHaveAttribute("aria-expanded", "false");
+    await user.click(temporaryPath);
+    expect(temporaryPath).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("/data/temp/worker-1")).toBeInTheDocument();
     expect(
-      screen.getByText(
-        /OwnerFlow persisted · application-context · Historical exact/,
-      ),
-    ).toBeInTheDocument();
+      screen.queryByText("/data/staging/worker-1"),
+    ).not.toBeInTheDocument();
+    await user.click(stagingPath);
+    expect(stagingPath).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("/data/staging/worker-1")).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "OwnerFlow application context, Available",
+      }),
+    );
+    const appContextRecord = screen.getByRole("button", {
+      name: "OwnerFlow application context",
+    });
+    await user.click(appContextRecord);
     expect(
       screen.getByText(
         /Accepted means App Server acceptance, not model consumption/,
       ),
     ).toBeInTheDocument();
-    await user.click(screen.getAllByText("Show value")[0]);
-    expect(screen.getAllByText("Owner A").length).toBeGreaterThan(0);
-    await user.click(screen.getAllByText("Show value")[1]);
-    expect(screen.getByText("Exact profile text")).toBeInTheDocument();
-    await user.click(screen.getAllByText("Show value")[2]);
+    await user.click(
+      within(appContextRecord.closest(".inspector-record")!).getByText(
+        "Show value",
+      ),
+    );
     expect(
       screen.getByText(/Worker: Researcher \[Running\]/),
     ).toBeInTheDocument();
+    expect(screen.queryByText(/OwnerFlow persisted ·/)).not.toBeInTheDocument();
     expect(
-      screen.getByRole("heading", {
-        name: "Provider-managed instructions",
+      screen.queryByText(/OwnerFlow application context · application-context/),
+    ).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Provider-managed instructions, Unavailable",
       }),
-    ).toBeInTheDocument();
-    expect(screen.getAllByText("Unavailable").length).toBeGreaterThan(0);
+    );
+    expect(
+      screen.queryByText("Provider-managed base/system instructions"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Codex App Server does not expose this exact text."),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Provider-managed instruction text is unavailable."),
+    ).not.toBeInTheDocument();
   });
 
   test("refreshes context explicitly and replaces the snapshot", async () => {
@@ -281,7 +369,17 @@ describe("ContextInspector", () => {
     );
     await waitFor(() => expect(fetchOwnerContextMock).toHaveBeenCalledTimes(2));
     expect(fetchOwnerContextMock).toHaveBeenLastCalledWith("owner-a", true);
-    expect(screen.getAllByText("Refreshed").length).toBeGreaterThan(0);
+    await user.click(
+      screen.getByRole("button", {
+        name: "Developer instruction, Available",
+      }),
+    );
+    const instruction = screen.getByRole("button", { name: "Instruction" });
+    await user.click(instruction);
+    await user.click(
+      within(instruction.closest(".inspector-record")!).getByText("Show value"),
+    );
+    expect(screen.getByText("Refreshed")).toBeInTheDocument();
   });
 
   test("retries a failed history load without changing the timeline", async () => {
@@ -456,7 +554,13 @@ describe("ContextInspector", () => {
         onPreviewMemory={onPreviewMemory}
       />,
     );
-    await user.click(await screen.findByRole("button", { name: "Preview" }));
+    await user.click(
+      await screen.findByRole("button", {
+        name: "Project Memory, Available",
+      }),
+    );
+    await user.click(screen.getByRole("button", { name: "AGENTS.md" }));
+    await user.click(screen.getByRole("button", { name: "Preview" }));
     expect(onPreviewMemory).toHaveBeenCalledWith("memory-agents");
   });
 });
@@ -595,6 +699,36 @@ describe("DiagnosticsPanel", () => {
       expect(screen.getAllByText(/new-filter-event/).length).toBeGreaterThan(0),
     );
     expect(screen.queryByText(/old-filter-event/)).not.toBeInTheDocument();
+  });
+
+  test("uses the shared collapsed bubble disclosure without changing diagnostic details", async () => {
+    const response = diagnostics("context-event");
+    response.records[0] = {
+      ...response.records[0]!,
+      projectId: "project-a",
+      ownerId: "owner-a",
+    };
+    fetchDiagnosticsMock.mockResolvedValue(response);
+    const user = userEvent.setup();
+    render(<DiagnosticsPanel />);
+
+    const record = await screen.findByRole("button", {
+      name: /runtime \/ context-event/,
+    });
+    expect(record).toHaveClass("inspector-disclosure__toggle");
+    expect(record).toHaveClass("timeline-activity-bubble");
+    expect(record).toHaveAttribute("aria-expanded", "false");
+    expect(record.querySelector("div")).toBeNull();
+    expect(screen.queryByText("project-a · owner-a")).not.toBeInTheDocument();
+
+    await user.click(record);
+    expect(record).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("project-a · owner-a")).toBeInTheDocument();
+    const details = screen.getByText("Details").closest("details")!;
+    expect(details).not.toHaveAttribute("open");
+    await user.click(screen.getByText("Details"));
+    expect(details).toHaveAttribute("open");
+    expect(details.querySelector("pre")).toHaveTextContent("context-event");
   });
 
   test("keeps the moved Git status out of the Agent Inspector", async () => {

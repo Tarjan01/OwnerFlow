@@ -110,7 +110,16 @@ export type ProjectResourceContentResult =
       kind: "confirmation-required";
       confirmation: ProjectResourceConfirmationRequiredResponse;
     }
-  | { kind: "content"; blob: Blob };
+  | { kind: "content"; blob: Blob; modifiedAt?: string };
+
+function responseModifiedAt(response: Response): string | undefined {
+  const header = response.headers.get("last-modified");
+  if (!header) return undefined;
+  const timestamp = new Date(header);
+  return Number.isNaN(timestamp.getTime())
+    ? undefined
+    : timestamp.toISOString();
+}
 
 async function parseJsonResponse<T>(
   response: Response,
@@ -403,7 +412,11 @@ export async function fetchProjectResourceContent(
         (await response.json()) as ProjectResourceConfirmationRequiredResponse,
     };
   }
-  return { kind: "content", blob: await response.blob() };
+  return {
+    kind: "content",
+    blob: await response.blob(),
+    modifiedAt: responseModifiedAt(response),
+  };
 }
 
 export async function fetchProjectTextReferenceContent(
@@ -432,7 +445,11 @@ export async function fetchProjectTextReferenceContent(
         (await response.json()) as ProjectResourceConfirmationRequiredResponse,
     };
   }
-  return { kind: "content", blob: await response.blob() };
+  return {
+    kind: "content",
+    blob: await response.blob(),
+    modifiedAt: responseModifiedAt(response),
+  };
 }
 
 export async function fetchOwnerContext(

@@ -301,7 +301,7 @@ describe("Sidebar artifact disclosures", () => {
       "button",
       { name: "guide.md" },
     );
-    expect(memoryRow.querySelector(".tree-row__label")).toHaveClass(
+    expect(memoryRow.querySelector(".document-list-item__label")).toHaveClass(
       "typography-medium",
     );
 
@@ -309,12 +309,12 @@ describe("Sidebar artifact disclosures", () => {
     const fileRow = await screen.findByRole("button", {
       name: "resource.bin, 1.5 KB",
     });
-    expect(fileRow.querySelector(".tree-row__label")).toHaveClass(
+    expect(fileRow.querySelector(".document-list-item__label")).toHaveClass(
       "typography-medium",
     );
-    expect(fileRow.querySelector(".tree-row__meta")).toHaveTextContent(
-      "1.5 KB",
-    );
+    expect(
+      fileRow.querySelector(".document-list-item__meta"),
+    ).toHaveTextContent("1.5 KB");
   });
 
   test("keeps Worker selection separate from its trailing artifact disclosure", async () => {
@@ -442,29 +442,18 @@ describe("Sidebar artifact disclosures", () => {
     const documentName = within(agents).getByText("archive.md");
     expect(documentName).toBeVisible();
     expect(documentName).toHaveClass("typography-medium");
-    expect(getComputedStyle(documentName).fontSize).toBe(
-      getComputedStyle(
-        documentName
-          .closest(".tree-row__content")!
-          .querySelector(".tree-row__meta")!,
-      ).fontSize,
-    );
-    expect(getComputedStyle(documentName).color).toBe(
-      "var(--typography-medium-text)",
-    );
+    const archiveRow = documentName
+      .closest(".tree-row")!
+      .querySelector(".document-list-item")!;
+    expect(
+      archiveRow.querySelector(".document-list-item__meta"),
+    ).toHaveTextContent("999 B");
+    expect(archiveRow).not.toHaveTextContent(archiveTime);
     expect(
       getComputedStyle(document.documentElement).getPropertyValue(
         "--typography-medium-text",
       ),
     ).toBe("#000000");
-    const date = new Date(archiveTime);
-    const twoDigits = (value: number) => String(value).padStart(2, "0");
-    const localTime = `${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())} ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`;
-    expect(
-      documentName
-        .closest(".tree-row__content")!
-        .querySelector(".tree-row__meta")?.textContent,
-    ).toBe(`999 B · ${localTime}`);
     expect(within(agents).getByText("notes.md")).toHaveClass(
       "typography-medium",
     );
@@ -529,8 +518,11 @@ describe("Sidebar artifact disclosures", () => {
       ["gigabyte.bin", "1 GB"],
     ]) {
       const label = within(agents).getByText(documentName);
+      const fileRow = label
+        .closest(".tree-row")
+        ?.querySelector(".document-list-item");
       expect(
-        label.closest(".tree-row__content")?.querySelector(".tree-row__meta"),
+        fileRow?.querySelector(".document-list-item__meta"),
       ).toHaveTextContent(expectedSize);
     }
   });

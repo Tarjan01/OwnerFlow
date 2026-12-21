@@ -147,7 +147,8 @@ test("keeps To-dos collapsible and shows completed items and references on deman
   ).toBeTruthy();
   const todoDetails = todoSection.querySelector("details");
   expect(todoDetails).not.toHaveAttribute("open");
-  await user.click(within(todoSection).getByText("To-do list"));
+  expect(within(todoSection).getByText("To-do (1)")).toBeInTheDocument();
+  await user.click(within(todoSection).getByText("To-do (1)"));
   const todoTitle = screen.getByLabelText("To-do title 1");
   const activeTodo = todoTitle.closest("li")!;
   const todoId = within(activeTodo).getByText("To-do 1");
@@ -284,7 +285,7 @@ test("opens supported To-do document references and keeps unsupported refs visib
   const todoSection = await screen.findByRole("region", {
     name: "To-do list",
   });
-  await user.click(within(todoSection).getByText("To-do list"));
+  await user.click(within(todoSection).getByText("To-do (1)"));
   const todo = screen.getByLabelText("To-do title 3").closest("li")!;
   const docs = within(todo).getByText("Docs (3)").closest("details")!;
   expect(docs).not.toHaveAttribute("open");
@@ -304,6 +305,67 @@ test("opens supported To-do document references and keeps unsupported refs visib
     path: "/repo/docs/guide.md",
     lineNumber: 12,
   });
+});
+
+test("counts pending and in-progress To-dos and shows zero when all are complete", async () => {
+  fetchOwnerTodosMock.mockResolvedValueOnce({
+    status: "succeeded",
+    operation: "todo_list",
+    items: [
+      { id: 1, title: "Pending", status: "pending", workers: [], docs: [] },
+      {
+        id: 2,
+        title: "In progress",
+        status: "in_progress",
+        workers: [],
+        docs: [],
+      },
+      {
+        id: 3,
+        title: "Completed",
+        status: "completed",
+        workers: [],
+        docs: [],
+      },
+    ],
+  });
+  const { unmount } = render(
+    <OwnerSettingsPanel
+      project={project}
+      agent={agent}
+      modelCatalog={modelCatalog}
+      canChangeModel
+      onChangeOwnerModel={() => undefined}
+    />,
+  );
+  const todoSection = await screen.findByRole("region", {
+    name: "To-do list",
+  });
+  expect(within(todoSection).getByText("To-do (2)")).toBeInTheDocument();
+  unmount();
+
+  fetchOwnerTodosMock.mockResolvedValueOnce({
+    status: "succeeded",
+    operation: "todo_list",
+    items: [
+      { id: 4, title: "Done", status: "completed", workers: [], docs: [] },
+    ],
+  });
+  render(
+    <OwnerSettingsPanel
+      project={project}
+      agent={agent}
+      modelCatalog={modelCatalog}
+      canChangeModel
+      onChangeOwnerModel={() => undefined}
+    />,
+  );
+  const completedOnlySection = await screen.findByRole("region", {
+    name: "To-do list",
+  });
+  expect(
+    within(completedOnlySection).getByText("To-do (0)"),
+  ).toBeInTheDocument();
 });
 
 test("reloads To-dos when the selected project changes for the same Owner ID", async () => {

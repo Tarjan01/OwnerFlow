@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
@@ -57,6 +57,7 @@ describe("project resource listing", () => {
       name: "notes.md",
       path: "notes.md",
       sizeBytes: Buffer.byteLength("# Notes\n"),
+      modifiedAt: (await stat(join(root, "notes.md"))).mtime.toISOString(),
     });
 
     const nested = await listProjectResources(root, "nested");
@@ -78,12 +79,15 @@ describe("project resource listing", () => {
     const listing = await listProjectResources(root);
     expect(listing.entries).toHaveLength(files.length);
     expect(listing.entries).toEqual(
-      files.map((name) => ({
-        kind: "file",
-        name,
-        path: name,
-        sizeBytes: 5,
-      })),
+      await Promise.all(
+        files.map(async (name) => ({
+          kind: "file",
+          name,
+          path: name,
+          sizeBytes: 5,
+          modifiedAt: (await stat(join(root, name))).mtime.toISOString(),
+        })),
+      ),
     );
   });
 
@@ -128,6 +132,7 @@ describe("project resource content reads", () => {
         path: "readme.md",
         sizeBytes: markdown.length,
         mediaType: "text/markdown",
+        modifiedAt: (await stat(join(root, "readme.md"))).mtime.toISOString(),
       },
     });
     if (markdownResult.kind === "content") {
@@ -251,6 +256,9 @@ describe("project resource content reads", () => {
         confirmationRequired: true,
         path: "over-limit.png",
         sizeBytes: threshold + 1,
+        modifiedAt: (
+          await stat(join(root, "over-limit.png"))
+        ).mtime.toISOString(),
       },
     });
 

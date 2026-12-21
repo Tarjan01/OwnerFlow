@@ -397,6 +397,7 @@ export interface ProjectResourceFileEntry {
   name: string;
   path: string;
   sizeBytes: number;
+  modifiedAt?: string;
 }
 
 export type ProjectResourceEntry =
@@ -416,12 +417,14 @@ export interface ProjectResourceConfirmationRequiredResponse {
   confirmationRequired: true;
   path: string;
   sizeBytes: number;
+  modifiedAt: string;
 }
 
 export interface ProjectResourceContentMetadata {
   path: string;
   sizeBytes: number;
   mediaType: string;
+  modifiedAt: string;
 }
 
 export interface CreateOwnerRequest {

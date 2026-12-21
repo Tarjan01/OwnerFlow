@@ -317,6 +317,7 @@ describe("Coordinator HTTP client", () => {
       confirmationRequired: true as const,
       path: "/tmp/notes for review.md",
       sizeBytes: 1_000_001,
+      modifiedAt: "2026-12-22T10:11:12.000Z",
     };
     const fetchMock = vi.fn().mockResolvedValue({
       ok: true,

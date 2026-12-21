@@ -39,11 +39,17 @@ test("returns confirmation JSON or the original Blob for content reads", async (
         confirmationRequired: true,
         path: "large.md",
         sizeBytes: 1_000_001,
+        modifiedAt: "2026-12-22T10:11:12.000Z",
       }),
     })
     .mockResolvedValueOnce({
       ok: true,
-      headers: { get: () => "text/markdown" },
+      headers: {
+        get: (name: string) =>
+          name === "last-modified"
+            ? "Tue, 22 Dec 2026 10:11:12 GMT"
+            : "text/markdown",
+      },
       blob: async () => blob,
     });
   vi.stubGlobal("fetch", fetchMock);
@@ -56,6 +62,7 @@ test("returns confirmation JSON or the original Blob for content reads", async (
       confirmationRequired: true,
       path: "large.md",
       sizeBytes: 1_000_001,
+      modifiedAt: "2026-12-22T10:11:12.000Z",
     },
   });
   await expect(
@@ -63,7 +70,11 @@ test("returns confirmation JSON or the original Blob for content reads", async (
       path: "large.md",
       confirmedSizeBytes: 1_000_001,
     }),
-  ).resolves.toEqual({ kind: "content", blob });
+  ).resolves.toEqual({
+    kind: "content",
+    blob,
+    modifiedAt: "2026-12-22T10:11:12.000Z",
+  });
   expect(fetchMock).toHaveBeenLastCalledWith(
     "/api/projects/project-1/resources/content?path=large.md&confirmedSizeBytes=1000001",
     { headers: { "x-ownerflow-activity-details": "lazy" } },

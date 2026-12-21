@@ -172,11 +172,7 @@ import {
 } from "./appearance";
 import type { AppearancePreference } from "./appearance";
 import type { ProjectDocumentReference } from "./projectDocumentReference";
-import {
-  formatDisplayPath,
-  ownerWorktreeDisplayId,
-  ownerWorktreePath,
-} from "./displayPath";
+import { ownerWorktreePath } from "./displayPath";
 
 type MobileScreen = "navigation" | "content";
 
@@ -1361,7 +1357,6 @@ function App({ demoMode = false }: AppProps) {
     projectId: string;
     resource: ProjectResourceFileEntry;
     mode: ProjectResourcePreviewMode;
-    worktreePath?: string;
     lineTarget?: { line: number };
     mermaidSource?: string;
     confirmedSizeBytes?: number;
@@ -1371,6 +1366,7 @@ function App({ demoMode = false }: AppProps) {
       string,
       {
         blob?: Blob;
+        modifiedAt?: string;
         confirmation?: ProjectResourceConfirmationRequiredResponse;
         error?: string;
       }
@@ -2166,7 +2162,7 @@ function App({ demoMode = false }: AppProps) {
           ...current,
           [cacheKey]:
             result.kind === "content"
-              ? { blob: result.blob }
+              ? { blob: result.blob, modifiedAt: result.modifiedAt }
               : { confirmation: result.confirmation },
         }));
       })
@@ -4047,9 +4043,6 @@ function App({ demoMode = false }: AppProps) {
       projectId,
       resource,
       mode: options.mode ?? "project",
-      ...(projectId === activeProject?.id && selectedConversationWorktreePath
-        ? { worktreePath: selectedConversationWorktreePath }
-        : {}),
       ...(options.sourceLine === undefined
         ? {}
         : { lineTarget: { line: options.sourceLine } }),
@@ -5569,22 +5562,12 @@ function App({ demoMode = false }: AppProps) {
             key={selectedResourceCacheKey}
             resource={selectedResource.resource}
             blob={selectedResourceContent?.blob}
+            modifiedAt={selectedResourceContent?.modifiedAt}
             confirmation={selectedResourceContent?.confirmation}
             error={selectedResourceContent?.error}
             loading={resourceContentLoadingKey === selectedResourceCacheKey}
             lineTarget={selectedResource.lineTarget}
             mermaidSource={selectedResource.mermaidSource}
-            formatPath={(path) =>
-              formatDisplayPath(path, {
-                repositoryPath: activeProject?.repoPath,
-                worktreePath: selectedResource.worktreePath,
-                worktreeId: ownerWorktreeDisplayId(
-                  activeProject,
-                  selectedAgent,
-                ),
-                homeDirectory: coordinatorState?.homeDirectory,
-              })
-            }
             onConfirmLoad={(sizeBytes) => {
               if (!selectedResourceCacheKey) return;
               setResourceContentCache((current) => {

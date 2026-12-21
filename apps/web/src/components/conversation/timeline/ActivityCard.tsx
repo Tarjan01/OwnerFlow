@@ -1,10 +1,4 @@
-import {
-  ChevronDown,
-  ChevronRight,
-  ChevronUp,
-  FileCode2,
-  FileText,
-} from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronUp } from "lucide-react";
 import {
   useEffect,
   useId,
@@ -20,6 +14,7 @@ import { displayCommand } from "../commandDisplay";
 import { Badge, type BadgeTone } from "../../Badge";
 import { TimelineCardFrame } from "../TimelineCardFrame";
 import type { FormatPath } from "../../../displayPath";
+import { FileTypeIcon } from "../../fileDisplay";
 import "./ActivityCard.css";
 
 const ACTIVITY_DETAILS_CLICK_DELAY_MS = 500;
@@ -36,24 +31,16 @@ export function fileChangePaths(activity: ActivityItem): string[] {
 export function ModifiedFilePath({
   path,
   formatPath,
-  count,
 }: {
   path: string;
   formatPath?: FormatPath;
-  count?: number;
 }) {
-  const codeFile = /\.(?:cjs|js|jsx|mjs|py|ts|tsx)$/i.test(path);
-  const Icon = codeFile ? FileCode2 : FileText;
-
   return (
     <span className="timeline-file-path" title={path}>
-      <Icon size={14} aria-hidden="true" />
+      <FileTypeIcon path={path} size={14} />
       <span className="timeline-file-path__label">
         {formatPath?.(path) ?? path}
       </span>
-      {count && count > 1 ? (
-        <span className="timeline-file-path__count">*{count}</span>
-      ) : null}
     </span>
   );
 }
@@ -363,9 +350,11 @@ function McpActivityDetails({ detail }: { detail: string }) {
 function ActivityDetails({
   activity,
   formatPath,
+  showFilePaths = true,
 }: {
   activity: ActivityItem;
   formatPath?: FormatPath;
+  showFilePaths?: boolean;
 }) {
   const [loaded, setLoaded] = useState<{
     url?: string;
@@ -420,7 +409,8 @@ function ActivityDetails({
           </button>
         </div>
       ) : null}
-      {activity.activityType === "fileChange" &&
+      {showFilePaths &&
+      activity.activityType === "fileChange" &&
       fileChangePaths(activity).length > 0 ? (
         <ul className="timeline-card__path-list">
           {fileChangePaths(activity).map((path, index) => (
@@ -550,10 +540,12 @@ function ExpandableActivityCard({
   activity,
   formatPath,
   showTitle = true,
+  showFilePaths = true,
 }: {
   activity: ActivityItem;
   formatPath?: FormatPath;
   showTitle?: boolean;
+  showFilePaths?: boolean;
 }) {
   const statusMeta = activityStatusMeta(activity.status);
   const isCommand = activity.activityType === "command";
@@ -740,7 +732,11 @@ function ExpandableActivityCard({
                   {preview}
                 </pre>
               ) : null}
-              <ActivityDetails activity={activity} formatPath={formatPath} />
+              <ActivityDetails
+                activity={activity}
+                formatPath={formatPath}
+                showFilePaths={showFilePaths}
+              />
             </>
           ) : null}
         </div>
@@ -752,9 +748,11 @@ function ExpandableActivityCard({
 function StandardActivityCard({
   activity,
   formatPath,
+  showFilePaths = true,
 }: {
   activity: ActivityItem;
   formatPath?: FormatPath;
+  showFilePaths?: boolean;
 }) {
   const badge = activityStatusMeta(activity.status);
   const [expanded, setExpanded] = useState(false);
@@ -797,7 +795,11 @@ function StandardActivityCard({
       {collapsible ? (
         <div id={detailsId} hidden={!expanded}>
           {expanded ? (
-            <ActivityDetails activity={activity} formatPath={formatPath} />
+            <ActivityDetails
+              activity={activity}
+              formatPath={formatPath}
+              showFilePaths={showFilePaths}
+            />
           ) : null}
         </div>
       ) : (
@@ -811,10 +813,12 @@ export function ActivityCard({
   activity,
   formatPath,
   showTitle,
+  showFilePaths,
 }: {
   activity: ActivityItem;
   formatPath?: FormatPath;
   showTitle?: boolean;
+  showFilePaths?: boolean;
 }) {
   return activity.activityType === "command" ||
     activity.activityType === "fileChange" ||
@@ -823,8 +827,13 @@ export function ActivityCard({
       activity={activity}
       formatPath={formatPath}
       showTitle={showTitle}
+      showFilePaths={showFilePaths}
     />
   ) : (
-    <StandardActivityCard activity={activity} formatPath={formatPath} />
+    <StandardActivityCard
+      activity={activity}
+      formatPath={formatPath}
+      showFilePaths={showFilePaths}
+    />
   );
 }

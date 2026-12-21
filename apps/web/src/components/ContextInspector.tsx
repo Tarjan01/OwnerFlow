@@ -1,5 +1,6 @@
-import { RefreshCw, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ChevronDown, ChevronUp, RefreshCw, X } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import {
   fetchDiagnostics,
   fetchOwnerContext,
@@ -83,29 +84,63 @@ function errorMessage(error: unknown, fallback: string): string {
   return error instanceof Error ? error.message : fallback;
 }
 
-function displaySource(source: ContextRecord["source"]): string {
-  return {
-    "ownerflow-persisted": "OwnerFlow persisted",
-    "ownerflow-runtime": "OwnerFlow runtime",
-    "source-repository": "Source repository",
-    "codex-app-server": "Codex App Server",
-    "provider-managed": "Provider managed",
-  }[source];
-}
-
-function displayTemporal(scope: ContextRecord["temporalScope"]): string {
-  return {
-    "historical-exact": "Historical exact",
-    "current-effective": "Current/effective",
-    inherited: "Inherited",
-    unavailable: "Unavailable",
-  }[scope];
-}
-
 function recordText(record: ContextRecord): string {
   return typeof record.value === "string"
     ? record.value
     : JSON.stringify(record.value, null, 2);
+}
+
+function InspectorDisclosure({
+  summary,
+  ariaLabel,
+  className,
+  heading = false,
+  children,
+}: {
+  summary: ReactNode;
+  ariaLabel: string;
+  className: string;
+  heading?: boolean;
+  children: ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
+  const toggle = (
+    <button
+      type="button"
+      className="inspector-disclosure__toggle timeline-activity-bubble"
+      aria-label={ariaLabel}
+      aria-expanded={expanded}
+      aria-controls={detailsId}
+      onClick={() => setExpanded((current) => !current)}
+    >
+      <span className="timeline-activity-bubble__summary">
+        <span className="inspector-disclosure__summary">{summary}</span>
+        {expanded ? (
+          <ChevronUp size={16} aria-hidden="true" />
+        ) : (
+          <ChevronDown size={16} aria-hidden="true" />
+        )}
+      </span>
+    </button>
+  );
+
+  return (
+    <div className={className}>
+      {heading ? (
+        <h3 className="inspector-section__heading">{toggle}</h3>
+      ) : (
+        toggle
+      )}
+      <div
+        id={detailsId}
+        className="inspector-disclosure__content"
+        hidden={!expanded}
+      >
+        {expanded ? children : null}
+      </div>
+    </div>
+  );
 }
 
 function ContextSectionView({
@@ -117,67 +152,77 @@ function ContextSectionView({
   section: ContextSection;
   onPreviewMemory?: (documentId: string) => void;
 }) {
+  const providerManaged = title === "Provider-managed instructions";
+  const statusLabel = section.status[0].toUpperCase() + section.status.slice(1);
+
   return (
-    <section className="inspector-section">
-      <header className="inspector-section__header">
-        <h3>{title}</h3>
-        <Badge
-          label={section.status[0].toUpperCase() + section.status.slice(1)}
-          tone={section.status === "error" ? "failed" : "status"}
-        />
-      </header>
-      {section.message ? (
-        <p className="inspector-section__message">{section.message}</p>
-      ) : null}
-      {section.records.map((record, index) => {
-        const text = recordText(record);
-        const documentId =
-          record.role === "project-instruction" &&
-          typeof record.value === "object" &&
-          record.value !== null &&
-          !Array.isArray(record.value) &&
-          typeof record.value.id === "string"
-            ? record.value.id
-            : undefined;
-        return (
-          <div
-            className="inspector-record"
-            key={record.label + "-" + String(index)}
-          >
-            <div className="inspector-record__heading">
-              <strong>{record.label}</strong>
-              {documentId && onPreviewMemory ? (
-                <button
-                  type="button"
-                  className="text-button"
-                  onClick={() => onPreviewMemory(documentId)}
+    <InspectorDisclosure
+      className="inspector-section"
+      ariaLabel={`${title}, ${statusLabel}`}
+      heading
+      summary={
+        <span className="inspector-section__summary">
+          <span className="inspector-section__title">{title}</span>
+          <Badge
+            label={statusLabel}
+            tone={section.status === "error" ? "failed" : "status"}
+          />
+        </span>
+      }
+    >
+      <div className="inspector-section__content">
+        {!providerManaged && section.message ? (
+          <p className="inspector-section__message">{section.message}</p>
+        ) : null}
+        {!providerManaged
+          ? section.records.map((record, index) => {
+              const text = recordText(record);
+              const documentId =
+                record.role === "project-instruction" &&
+                typeof record.value === "object" &&
+                record.value !== null &&
+                !Array.isArray(record.value) &&
+                typeof record.value.id === "string"
+                  ? record.value.id
+                  : undefined;
+              return (
+                <InspectorDisclosure
+                  className="inspector-record"
+                  key={record.label + "-" + String(index)}
+                  ariaLabel={record.label}
+                  summary={<strong>{record.label}</strong>}
                 >
-                  Preview
-                </button>
-              ) : null}
-            </div>
-            <p className="inspector-record__meta">
-              {displaySource(record.source)} · {record.role} ·{" "}
-              {displayTemporal(record.temporalScope)}
-            </p>
-            {record.detail ? <p>{record.detail}</p> : null}
-            {record.value !== undefined ? (
-              record.role === "developer-instruction" ||
-              record.role === "profile-prompt" ||
-              record.role === "application-context" ||
-              typeof record.value === "object" ? (
-                <details>
-                  <summary>Show value</summary>
-                  <pre>{text}</pre>
-                </details>
-              ) : (
-                <p className="inspector-record__value">{text}</p>
-              )
-            ) : null}
-          </div>
-        );
-      })}
-    </section>
+                  <div className="inspector-record__content">
+                    {record.detail ? <p>{record.detail}</p> : null}
+                    {documentId && onPreviewMemory ? (
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => onPreviewMemory(documentId)}
+                      >
+                        Preview
+                      </button>
+                    ) : null}
+                    {record.value !== undefined ? (
+                      record.role === "developer-instruction" ||
+                      record.role === "profile-prompt" ||
+                      record.role === "application-context" ||
+                      typeof record.value === "object" ? (
+                        <details>
+                          <summary>Show value</summary>
+                          <pre>{text}</pre>
+                        </details>
+                      ) : (
+                        <p className="inspector-record__value">{text}</p>
+                      )
+                    ) : null}
+                  </div>
+                </InspectorDisclosure>
+              );
+            })
+          : null}
+      </div>
+    </InspectorDisclosure>
   );
 }
 
@@ -342,30 +387,39 @@ export function DiagnosticsPanel({
             <ol className="diagnostics-list">
               {state.data.records.map((record, index) => (
                 <li key={record.timestamp + record.event + String(index)}>
-                  <div className="diagnostics-record__heading">
-                    <time>{record.timestamp}</time>
-                    <Badge
-                      label={record.severity}
-                      tone={record.severity === "error" ? "failed" : "status"}
-                    />
-                  </div>
-                  <strong>
-                    {record.component} / {record.event}
-                  </strong>
-                  <p className="inspector-record__meta">
-                    {[
-                      record.projectId,
-                      record.ownerId,
-                      record.sessionId,
-                      record.threadId,
-                    ]
-                      .filter(Boolean)
-                      .join(" · ") || "No target correlation"}
-                  </p>
-                  <details>
-                    <summary>Details</summary>
-                    <pre>{JSON.stringify(record, null, 2)}</pre>
-                  </details>
+                  <InspectorDisclosure
+                    className="diagnostics-list__record"
+                    ariaLabel={`${record.timestamp}, ${record.severity}, ${record.component} / ${record.event}`}
+                    summary={
+                      <span className="diagnostics-record__summary">
+                        <time>{record.timestamp}</time>
+                        <Badge
+                          label={record.severity}
+                          tone={
+                            record.severity === "error" ? "failed" : "status"
+                          }
+                        />
+                        <strong>
+                          {record.component} / {record.event}
+                        </strong>
+                      </span>
+                    }
+                  >
+                    <p className="inspector-record__meta">
+                      {[
+                        record.projectId,
+                        record.ownerId,
+                        record.sessionId,
+                        record.threadId,
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || "No target correlation"}
+                    </p>
+                    <details>
+                      <summary>Details</summary>
+                      <pre>{JSON.stringify(record, null, 2)}</pre>
+                    </details>
+                  </InspectorDisclosure>
                 </li>
               ))}
             </ol>
@@ -668,14 +722,16 @@ export function ContextInspector({
                 {context.loading && !context.data ? (
                   <p>Loading context...</p>
                 ) : null}
-                {sections.map(([title, section]) => (
-                  <ContextSectionView
-                    key={title}
-                    title={title}
-                    section={section}
-                    onPreviewMemory={onPreviewMemory}
-                  />
-                ))}
+                <div className="context-inspector__sections">
+                  {sections.map(([title, section]) => (
+                    <ContextSectionView
+                      key={title}
+                      title={title}
+                      section={section}
+                      onPreviewMemory={onPreviewMemory}
+                    />
+                  ))}
+                </div>
               </>
             ) : (
               <DiagnosticsPanel filters={diagnosticsFilters} />

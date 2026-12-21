@@ -329,16 +329,14 @@ function TimelineFileChangeGroup({
 }) {
   const [expanded, setExpanded] = useState(false);
   const detailsId = useId();
-  const pathCounts = new Map<string, number>();
-  for (const activity of activities) {
-    for (const path of fileChangePaths(activity)) {
-      pathCounts.set(path, (pathCounts.get(path) ?? 0) + 1);
-    }
-  }
-  const paths = Array.from(pathCounts, ([path, count]) => ({ path, count }));
-  const accessibleSummary = paths
-    .map(({ path, count }) => path + (count > 1 ? "*" + count : ""))
-    .join(", ");
+  const fileRows = activities.flatMap((activity) =>
+    fileChangePaths(activity).map((path, pathIndex) => ({
+      activity,
+      path,
+      pathIndex,
+    })),
+  );
+  const accessibleSummary = fileRows.map(({ path }) => path).join(", ");
 
   return (
     <article className="timeline-card timeline-card--activity timeline-card--expandable timeline-file-change-group">
@@ -357,13 +355,12 @@ function TimelineFileChangeGroup({
       >
         <span className="timeline-file-change-group__summary">
           <span className="timeline-activity-bubble__title">Edited files</span>
-          {!expanded && paths.length > 0 ? (
+          {!expanded && fileRows.length > 0 ? (
             <span className="timeline-file-change-group__paths">
-              {paths.map(({ path, count }) => (
+              {fileRows.map(({ activity, path, pathIndex }) => (
                 <ModifiedFilePath
-                  key={path}
+                  key={`${activity.id}-${pathIndex}`}
                   path={path}
-                  count={count}
                   formatPath={formatPath}
                 />
               ))}
@@ -382,12 +379,13 @@ function TimelineFileChangeGroup({
         hidden={!expanded}
       >
         {expanded
-          ? activities.map((activity) => (
+          ? fileRows.map(({ activity, path, pathIndex }) => (
               <ActivityCard
-                key={activity.id}
-                activity={activity}
+                key={`${activity.id}-${pathIndex}`}
+                activity={{ ...activity, body: path, paths: [path] }}
                 formatPath={formatPath}
                 showTitle={false}
+                showFilePaths={false}
               />
             ))
           : null}

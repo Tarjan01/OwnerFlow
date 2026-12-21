@@ -1219,11 +1219,11 @@ describe("TimelineList inline images", () => {
 });
 
 describe("TimelineList file change groups", () => {
-  test("groups only consecutive file changes and expands each original event", async () => {
+  test("groups consecutive file changes and expands every path occurrence", async () => {
     const user = userEvent.setup();
     const first = fileChangeActivity(
       "file-change-1",
-      ["src/shared.ts", "docs/README.md"],
+      ["src/shared.ts", "src/shared.ts", "docs/README.md"],
       "@@ -1 +1 @@\n-before\n+after",
     );
     const second = fileChangeActivity("file-change-2", [
@@ -1255,9 +1255,11 @@ describe("TimelineList file change groups", () => {
     );
     expect(groups).toHaveLength(2);
     expect(groups[0]).toHaveAccessibleName(
-      "Edited files: src/shared.ts*2, docs/README.md, src/task.py",
+      "Edited files: src/shared.ts, src/shared.ts, docs/README.md, src/shared.ts, src/task.py",
     );
-    expect(groups[1]).toHaveAccessibleName("Edited files: src/other.js*2");
+    expect(groups[1]).toHaveAccessibleName(
+      "Edited files: src/other.js, src/other.js",
+    );
     expect(
       screen.getByRole("button", { name: "Edited files docs/solo.md" }),
     ).toBeInTheDocument();
@@ -1274,26 +1276,39 @@ describe("TimelineList file change groups", () => {
     expect(
       expandedEvents.querySelectorAll(".timeline-activity-bubble__title"),
     ).toHaveLength(0);
-    expect(within(expandedEvents).getAllByRole("button")).toHaveLength(2);
-    const firstEvent = screen.getByRole("button", {
-      name: "Edited files src/shared.ts, docs/README.md",
-    });
-    const secondEvent = screen.getByRole("button", {
-      name: "Edited files src/shared.ts, src/task.py",
-    });
-    expect(firstEvent).toHaveAttribute("aria-expanded", "false");
-    expect(secondEvent).toHaveAttribute("aria-expanded", "false");
+    const pathControls = within(expandedEvents).getAllByRole("button");
+    expect(pathControls).toHaveLength(5);
+    expect(
+      pathControls.map((control) => control.getAttribute("aria-label")),
+    ).toEqual([
+      "Edited files src/shared.ts",
+      "Edited files src/shared.ts",
+      "Edited files docs/README.md",
+      "Edited files src/shared.ts",
+      "Edited files src/task.py",
+    ]);
+    for (const control of pathControls) {
+      expect(control).toHaveAttribute("aria-expanded", "false");
+      expect(
+        control
+          .closest(".timeline-activity-bubble")
+          ?.querySelector(".timeline-card__path-list"),
+      ).toBeNull();
+    }
 
-    await user.click(firstEvent);
-    expect(firstEvent).toHaveAttribute("aria-expanded", "true");
+    await user.click(pathControls[0]!);
+    expect(pathControls[0]).toHaveAttribute("aria-expanded", "true");
     expect(
       container.querySelector(".timeline-card__diff-line--deletion"),
     ).toHaveTextContent("-before");
     expect(
       container.querySelector(".timeline-card__diff-line--addition"),
     ).toHaveTextContent("+after");
-    await user.click(secondEvent);
-    expect(secondEvent).toHaveAttribute("aria-expanded", "true");
-    expect(firstEvent).toHaveAttribute("aria-expanded", "true");
+    await user.click(pathControls[1]!);
+    expect(pathControls[1]).toHaveAttribute("aria-expanded", "true");
+    expect(pathControls[0]).toHaveAttribute("aria-expanded", "true");
+    expect(pathControls[2]).toHaveAttribute("aria-expanded", "false");
+    await user.click(pathControls[3]!);
+    expect(pathControls[3]).toHaveAttribute("aria-expanded", "true");
   });
 });

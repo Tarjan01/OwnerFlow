@@ -119,6 +119,7 @@ test("shows exact confirmation size and sends it when accepted", () => {
         confirmationRequired: true,
         path: "large.md",
         sizeBytes: 1_000_001,
+        modifiedAt: new Date(2026, 11, 22, 10, 11, 12).toISOString(),
       }}
       onConfirmLoad={onConfirmLoad}
       onClose={vi.fn()}
@@ -129,6 +130,7 @@ test("shows exact confirmation size and sends it when accepted", () => {
   expect(screen.getByRole("alertdialog")).toHaveTextContent(
     "This file is 1000001 bytes",
   );
+  expect(screen.getByText("976.6 KB · 26-12-22 10:11:12")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Load 1000001 bytes" }));
   expect(onConfirmLoad).toHaveBeenCalledWith(1_000_001);
 });
@@ -154,23 +156,23 @@ test("renders text/plain bytes verbatim in a preformatted element", async () => 
   expect(screen.getByRole("dialog").querySelector("pre b")).toBeNull();
 });
 
-test("shortens the preview path while keeping its absolute value available", async () => {
+test("shows the Coordinator modification time without showing the resource path", () => {
   const absolutePath = "/work/owner-a/docs/guide.md";
+  const modifiedAt = new Date(2026, 11, 22, 10, 11, 12).toISOString();
   render(
     <ProjectResourcePreview
       resource={{ ...resource, name: "guide.md", path: absolutePath }}
       blob={new Blob(["# Guide"], { type: "text/markdown" })}
+      modifiedAt={modifiedAt}
       loading={false}
-      formatPath={(path) => path.replace("/work/owner-a", "@")}
       onConfirmLoad={vi.fn()}
       onClose={vi.fn()}
       onRetry={vi.fn()}
     />,
   );
 
-  const displayedPath = await screen.findByText("@/docs/guide.md");
-  expect(displayedPath).toHaveAttribute("aria-label", absolutePath);
-  expect(displayedPath).toHaveAttribute("title", absolutePath);
+  expect(screen.getByText("7 B · 26-12-22 10:11:12")).toBeInTheDocument();
+  expect(screen.queryByText(absolutePath)).not.toBeInTheDocument();
 });
 
 test("shows FileReader errors instead of remaining in the loading state", async () => {

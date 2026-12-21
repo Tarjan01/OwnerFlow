@@ -1704,6 +1704,7 @@ export async function createCoordinatorServer(
         response.writeHead(200, {
           "content-type": result.metadata.mediaType,
           "content-length": String(result.bytes.byteLength),
+          "last-modified": new Date(result.metadata.modifiedAt).toUTCString(),
         });
         response.end(result.bytes);
         return;

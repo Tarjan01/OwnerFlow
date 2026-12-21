@@ -1,5 +1,4 @@
-import type { ReactNode } from "react";
-import { FileText } from "lucide-react";
+import { FileTypeIcon } from "./fileDisplay";
 
 export function DocumentListItem({
   name,
@@ -9,16 +8,14 @@ export function DocumentListItem({
   onSelect,
   ariaLabel,
   title,
-  labelClassName = "typography-medium",
 }: {
   name: string;
-  meta?: ReactNode;
+  meta?: string;
   depth: number;
   selected?: boolean;
   onSelect: () => void;
   ariaLabel?: string;
   title?: string;
-  labelClassName?: string;
 }) {
   return (
     <div
@@ -27,19 +24,20 @@ export function DocumentListItem({
     >
       <button
         type="button"
-        className="tree-row__button"
+        className="tree-row__button document-list-item"
+        data-document-row="true"
         data-selected={selected}
         aria-current={selected ? "true" : undefined}
-        aria-label={ariaLabel}
-        title={title}
+        aria-label={ariaLabel ?? (meta ? `${name}, ${meta}` : name)}
+        title={title ?? name}
         onClick={onSelect}
       >
-        <FileText size={16} />
-        <span className="tree-row__content">
-          <span className={`tree-row__label ${labelClassName}`}>{name}</span>
-          {meta !== undefined ? (
-            <span className="tree-row__meta typography-small">{meta}</span>
-          ) : null}
+        <FileTypeIcon path={name} />
+        <span className="document-list-item__label typography-medium">
+          {name}
+        </span>
+        <span className="document-list-item__meta typography-small">
+          {meta}
         </span>
       </button>
     </div>

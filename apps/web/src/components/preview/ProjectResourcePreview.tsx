@@ -6,7 +6,7 @@ import type {
 } from "../../domain";
 import { MarkdownContent } from "../MarkdownContent";
 import { PanelHost } from "./PanelHost";
-import type { FormatPath } from "../../displayPath";
+import { formatFileSize } from "../fileDisplay";
 
 function withHighlightedLine(text: string, sourceLine?: number) {
   if (sourceLine === undefined) return text;
@@ -31,12 +31,12 @@ function withHighlightedLine(text: string, sourceLine?: number) {
 export function ProjectResourcePreview({
   resource,
   blob,
+  modifiedAt,
   loading,
   error,
   confirmation,
   lineTarget,
   mermaidSource,
-  formatPath,
   onConfirmLoad,
   onClose,
   onRetry,
@@ -50,12 +50,12 @@ export function ProjectResourcePreview({
 }: {
   resource: ProjectResourceFileEntry;
   blob?: Blob;
+  modifiedAt?: string;
   loading: boolean;
   error?: string;
   confirmation?: ProjectResourceConfirmationRequiredResponse;
   lineTarget?: { line: number };
   mermaidSource?: string;
-  formatPath?: FormatPath;
   onConfirmLoad: (sizeBytes: number) => void;
   onClose: () => void;
   onRetry: () => void;
@@ -84,6 +84,15 @@ export function ProjectResourcePreview({
   const isMarkdown = blob?.type === "text/markdown";
   const isPlainText = blob?.type === "text/plain";
   const sizeIsUnknown = resource.sizeBytes === 0 && !blob && !confirmation;
+  const displayedSize =
+    confirmation?.sizeBytes ?? blob?.size ?? resource.sizeBytes;
+  const effectiveModifiedAt =
+    modifiedAt ?? confirmation?.modifiedAt ?? resource.modifiedAt;
+  const modifiedAtLabel = effectiveModifiedAt
+    ? formatModifiedAt(effectiveModifiedAt)
+    : loading
+      ? "Loading modification time..."
+      : "Modification time unavailable";
 
   useEffect(() => {
     if (!blob || !blob.type.startsWith("image/")) {
@@ -195,20 +204,15 @@ export function ProjectResourcePreview({
           <h2>{resource.name}</h2>
           {mermaidSource === undefined ? (
             <>
-              <p
-                className="memory-preview__path"
-                title={resource.path}
-                aria-label={resource.path}
-              >
-                {formatPath?.(resource.path) ?? resource.path}
-              </p>
-              <span className="tree-row__meta">
+              <p className="project-resource-preview__metadata">
                 {sizeIsUnknown
                   ? loading
                     ? "Checking size..."
                     : "Size unavailable"
-                  : `${confirmation?.sizeBytes ?? blob?.size ?? resource.sizeBytes} bytes`}
-              </span>
+                  : formatFileSize(displayedSize)}
+                {" · "}
+                {modifiedAtLabel}
+              </p>
             </>
           ) : null}
         </div>
@@ -319,4 +323,11 @@ export function ProjectResourcePreview({
       </div>
     </PanelHost>
   );
+}
+
+function formatModifiedAt(timestamp: string): string {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return "Modification time unavailable";
+  const twoDigits = (value: number) => String(value).padStart(2, "0");
+  return `${twoDigits(date.getFullYear() % 100)}-${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())} ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}:${twoDigits(date.getSeconds())}`;
 }

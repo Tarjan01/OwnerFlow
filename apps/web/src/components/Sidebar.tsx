@@ -24,6 +24,7 @@ import {
 } from "../coordinator";
 import { ProjectWorktreeSettings } from "./ProjectWorktreeSettings";
 import { DocumentListItem } from "./DocumentListItem";
+import { formatFileSize } from "./fileDisplay";
 import { getPresetLabel } from "../agentCatalog";
 import {
   getOwnerAgents,
@@ -378,36 +379,6 @@ function workerDisplayPriority(project: Project, worker: Agent): number {
   return 2;
 }
 
-const FILE_SIZE_UNITS = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
-
-function formatFileSize(byteSize: number): string {
-  let value = byteSize;
-  let unitIndex = 0;
-
-  while (value >= 1024 && unitIndex < FILE_SIZE_UNITS.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-  }
-
-  let roundedValue = Math.round(value * 10) / 10;
-  if (roundedValue >= 1000 && unitIndex < FILE_SIZE_UNITS.length - 1) {
-    value /= 1024;
-    unitIndex += 1;
-    roundedValue = Math.round(value * 10) / 10;
-  }
-
-  const formattedValue = Number.isInteger(roundedValue)
-    ? String(roundedValue)
-    : roundedValue.toFixed(1);
-  return `${formattedValue} ${FILE_SIZE_UNITS[unitIndex]}`;
-}
-
-function formatArchivedAt(timestamp: string): string {
-  const date = new Date(timestamp);
-  const twoDigits = (value: number) => String(value).padStart(2, "0");
-  return `${twoDigits(date.getMonth() + 1)}-${twoDigits(date.getDate())} ${twoDigits(date.getHours())}:${twoDigits(date.getMinutes())}`;
-}
-
 function ArtifactRow({
   artifact,
   depth,
@@ -419,18 +390,12 @@ function ArtifactRow({
   selected: boolean;
   onSelect: () => void;
 }) {
-  const isArchive = "archiveReference" in artifact;
-  const timestamp = isArchive
-    ? formatArchivedAt(artifact.archivedAt)
-    : artifact.submittedAt;
-
   return (
     <DocumentListItem
       name={artifact.documentName}
-      meta={`${formatFileSize(artifact.byteSize)} · ${timestamp}`}
+      meta={formatFileSize(artifact.byteSize)}
       depth={depth}
       selected={selected}
-      labelClassName={isArchive ? "typography-medium" : "typography-large"}
       onSelect={onSelect}
     />
   );

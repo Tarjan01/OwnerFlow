@@ -430,6 +430,7 @@ export async function listProjectResources(
       name: dirent.name,
       path,
       sizeBytes: stats.size,
+      modifiedAt: stats.mtime.toISOString(),
     };
     entries.push(entry);
   }
@@ -557,6 +558,7 @@ async function readPreviewFile(
         confirmationRequired: true,
         path: resolved.relativePath,
         sizeBytes: stats.size,
+        modifiedAt: stats.mtime.toISOString(),
       },
     };
   }
@@ -648,6 +650,7 @@ async function readPreviewFile(
       path: resolved.relativePath,
       sizeBytes: stats.size,
       mediaType: mediaTypeForBytes(bytes),
+      modifiedAt: stats.mtime.toISOString(),
     };
 
     return {

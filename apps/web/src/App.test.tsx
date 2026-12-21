@@ -5536,7 +5536,11 @@ describe("OwnerFlow live shell", () => {
       type: "text/markdown",
     });
     fetchProjectResourceContentMock
-      .mockResolvedValueOnce({ kind: "content", blob: markdown })
+      .mockResolvedValueOnce({
+        kind: "content",
+        blob: markdown,
+        modifiedAt: new Date(2026, 11, 22, 10, 11, 12).toISOString(),
+      })
       .mockRejectedValueOnce(
         new Error("File contents are not supported for preview"),
       );
@@ -5564,6 +5568,7 @@ describe("OwnerFlow live shell", () => {
 
     await user.click(screen.getByRole("button", { name: "README.md, 10 B" }));
     expect(await screen.findByText("Project notes")).toBeInTheDocument();
+    expect(screen.getByText("16 B · 26-12-22 10:11:12")).toBeInTheDocument();
     expect(fetchProjectResourceContentMock).toHaveBeenCalledWith(project.id, {
       path: "docs/README.md",
     });
@@ -5648,7 +5653,7 @@ describe("OwnerFlow live shell", () => {
     }
   });
 
-  test("shortens an absolute document link using the owning worktree and opens the original file", async () => {
+  test("opens the original file for an absolute document link without showing the path in preview", async () => {
     const user = userEvent.setup();
     const scrollIntoView = vi.fn();
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
@@ -5732,6 +5737,7 @@ describe("OwnerFlow live shell", () => {
           confirmationRequired: true,
           path: referencePath,
           sizeBytes: 1_000_001,
+          modifiedAt: new Date(2026, 11, 22, 10, 11, 12).toISOString(),
         },
       })
       .mockResolvedValueOnce({
@@ -5739,6 +5745,7 @@ describe("OwnerFlow live shell", () => {
         blob: new Blob(["\n".repeat(8) + "# Signal trial runs"], {
           type: "text/markdown",
         }),
+        modifiedAt: new Date(2026, 11, 22, 10, 11, 12).toISOString(),
       });
 
     render(<App />);
@@ -5759,14 +5766,19 @@ describe("OwnerFlow live shell", () => {
         { path: referencePath },
       ),
     );
-    await user.click(
-      await screen.findByRole("button", { name: "Load 1000001 bytes" }),
-    );
     const preview = await screen.findByRole("dialog", {
       name: "Project file preview",
     });
-    const previewPath = within(preview).getByLabelText(referencePath);
-    expect(previewPath).toHaveTextContent("@1/" + relativePath);
+    expect(
+      within(preview).getByText("976.6 KB · 26-12-22 10:11:12"),
+    ).toBeInTheDocument();
+    await user.click(
+      await screen.findByRole("button", { name: "Load 1000001 bytes" }),
+    );
+    expect(
+      await within(preview).findByText("27 B · 26-12-22 10:11:12"),
+    ).toBeInTheDocument();
+    expect(within(preview).queryByText(referencePath)).not.toBeInTheDocument();
     const heading = await within(preview).findByRole("heading", {
       name: "Signal trial runs",
     });
@@ -5847,6 +5859,7 @@ describe("OwnerFlow live shell", () => {
           confirmationRequired: true,
           path: "large.md",
           sizeBytes: 1_000_001,
+          modifiedAt: "2026-12-22T10:11:12.000Z",
         },
       })
       .mockResolvedValueOnce({
@@ -5855,11 +5868,13 @@ describe("OwnerFlow live shell", () => {
           confirmationRequired: true,
           path: "large.md",
           sizeBytes: 1_000_002,
+          modifiedAt: "2026-12-22T10:11:13.000Z",
         },
       })
       .mockResolvedValueOnce({
         kind: "content",
         blob: new Blob(["Confirmed contents."], { type: "text/plain" }),
+        modifiedAt: "2026-12-22T10:11:14.000Z",
       });
 
     render(<App />);

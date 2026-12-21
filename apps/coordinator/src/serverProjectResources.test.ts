@@ -1,5 +1,5 @@
 import { request as requestHttp } from "node:http";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { Agent, BrowserState, Project } from "@ownerflow/shared";
@@ -143,6 +143,10 @@ test("lists one level and returns exact raw byte headers", async () => {
   expect(content.status).toBe(200);
   expect(content.headers["content-type"]).toBe("text/markdown");
   expect(content.headers["content-length"]).toBe(String(content.body.length));
+  const modifiedAt = (await stat(join(root!, "README.md"))).mtimeMs;
+  expect(Date.parse(content.headers["last-modified"] as string)).toBe(
+    Math.floor(modifiedAt / 1_000) * 1_000,
+  );
   expect(content.body.toString("utf8")).toBe("# Source\n");
 
   for (const [path, text] of [
@@ -223,6 +227,7 @@ test("returns the shared confirmation DTO for oversized files", async () => {
     confirmationRequired: true,
     path: "large.md",
     sizeBytes: 1_000_001,
+    modifiedAt: (await stat(join(root!, "large.md"))).mtime.toISOString(),
   });
 });
 
@@ -259,6 +264,7 @@ test("previews local images outside the project and confirms larger images", asy
     confirmationRequired: true,
     path: imagePath,
     sizeBytes: largePng.length,
+    modifiedAt: (await stat(imagePath)).mtime.toISOString(),
   });
   const confirmed = await requestBytes(
     imageUrl + "&confirmedSizeBytes=" + largePng.length,
@@ -340,6 +346,7 @@ test("reads text only from the project and its active Owner roots", async () => 
       confirmationRequired: true,
       path: largePath,
       sizeBytes: 1_000_001,
+      modifiedAt: (await stat(largePath)).mtime.toISOString(),
     });
 
     const confirmed = await requestBytes(
@@ -362,6 +369,7 @@ test("reads text only from the project and its active Owner roots", async () => 
         path: temporaryPath,
         sizeBytes: Buffer.byteLength(temporaryText),
         mediaType: "text/markdown",
+        modifiedAt: (await stat(temporaryPath)).mtime.toISOString(),
       });
       expect(temporaryResult.bytes.toString("utf8")).toBe(temporaryText);
       expect(temporaryResult.bytes.byteLength).toBe(

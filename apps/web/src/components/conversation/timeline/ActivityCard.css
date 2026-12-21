@@ -72,10 +72,6 @@
   overflow-wrap: anywhere;
 }
 
-.timeline-file-path__count {
-  flex: none;
-}
-
 .timeline-activity-bubble__summary > svg {
   flex: none;
 }
