@@ -5,4 +5,4 @@
 - Existing files with metadata from both legacy app-data and project-local roots migrate to the matching Owner root. Legacy files without an Owner mapping are deleted.
 - Artifact storage mode settings, fields, and API are removed.
 - Owner Artifact reads use `document` read mode with `artifact://<existing artifact reference>`. `artifact_read` is removed while `artifact_list` and `artifact_submit` remain.
-- `document` read recognizes `owner://`, `memory://`, and `artifact://`. Worker document permissions remain limited to Project Memory read and grep.
+- `document` read recognizes `owner://`, `memory://`, and `artifact://`. For `document` and `document_create`, `memory://` denotes the repository's `FlowMemory/` directory. For example, `memory://design/notes.md` resolves to `FlowMemory/design/notes.md`. Use `AGENTS.md` directly for read-only access. Workers may only read or grep Project Memory.
