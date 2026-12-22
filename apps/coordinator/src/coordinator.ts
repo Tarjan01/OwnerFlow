@@ -153,11 +153,13 @@ import {
   writePersistedState,
 } from "./storage/persistence";
 import { migrateLegacyArtifacts } from "./artifacts/migration";
+import type { DocumentOperationResult } from "./document/types";
 import { projectMemoryDocumentPath } from "./memory/store";
 import { TemporaryDocumentStore } from "./storage/temporaryDocuments";
 import { TerminalSessionManager } from "./terminal/sessionManager";
 import { OwnerFileStore } from "./storage/ownerFiles";
 import { OwnerTodoStore } from "./todo/store";
+import { textLineRanges } from "./support/textLines";
 import { getPromptCatalog, writePrompt } from "./promptCatalog";
 import { resolveTemporarySessionPrompt } from "./promptRegistry";
 import { WorkerPresetCatalog } from "./worker/presetCatalog";
@@ -486,6 +488,21 @@ function automaticMcpFormConfirmationContent(
     return undefined;
   }
   return { [name]: true };
+}
+
+function formatDocumentContentWithLineNumbers(
+  content: string,
+  startLine: number,
+): string {
+  return textLineRanges(content)
+    .map(
+      (range, index) =>
+        String(startLine + index) +
+        " | " +
+        content.slice(range.start, range.contentEnd) +
+        content.slice(range.contentEnd, range.end),
+    )
+    .join("");
 }
 
 interface PendingMessageRecord {
@@ -1691,6 +1708,7 @@ export class Coordinator {
       documents: {
         execute: async (input) => {
           const path = input.body.path;
+          let result: DocumentOperationResult;
           if (
             input.body.mode === "read" &&
             typeof path === "string" &&
@@ -1702,7 +1720,7 @@ export class Coordinator {
                 input.ownerId,
                 path.slice("artifact://".length),
               );
-              return {
+              result = {
                 status: "succeeded",
                 operation: "document",
                 mode: "read",
@@ -1711,7 +1729,7 @@ export class Coordinator {
                 totalBytes: artifact.metadata.byteSize,
               };
             } catch (error) {
-              return {
+              result = {
                 status: "failed",
                 operation: "document",
                 mode: "read",
@@ -1722,26 +1740,41 @@ export class Coordinator {
                     : "Artifact could not be read",
               };
             }
+          } else {
+            const memoryPath =
+              typeof path === "string" && path.startsWith("memory://")
+                ? projectMemoryDocumentPath(path)
+                : undefined;
+            const documentBody =
+              memoryPath !== undefined
+                ? { ...input.body, path: memoryPath }
+                : input.body;
+            if (
+              input.body.mode === "search" ||
+              (typeof path === "string" && path.startsWith("owner://"))
+            ) {
+              result = await this.ownerFileStore.executeDocument(input);
+            } else {
+              result = await this.projectGitMemoryController.executeDocument(
+                input.projectId,
+                documentBody,
+                input.stage,
+              );
+            }
           }
-          const memoryPath =
-            typeof path === "string" && path.startsWith("memory://")
-              ? projectMemoryDocumentPath(path)
-              : undefined;
-          const documentBody =
-            memoryPath !== undefined
-              ? { ...input.body, path: memoryPath }
-              : input.body;
-          if (
-            input.body.mode === "search" ||
-            (typeof path === "string" && path.startsWith("owner://"))
-          ) {
-            return this.ownerFileStore.executeDocument(input);
-          }
-          return this.projectGitMemoryController.executeDocument(
-            input.projectId,
-            documentBody,
-            input.stage,
-          );
+          return input.body.mode === "read" &&
+            input.body.lineNumbers === true &&
+            result.status === "succeeded" &&
+            result.mode === "read" &&
+            typeof result.content === "string"
+            ? {
+                ...result,
+                content: formatDocumentContentWithLineNumbers(
+                  result.content,
+                  result.startLine ?? 1,
+                ),
+              }
+            : result;
         },
         create: (input) => {
           const path = input.body.path;
@@ -9772,7 +9805,11 @@ export class Coordinator {
     }
     const activeAction = this.findPendingActionForOwner(ownerId);
     if (activeAction) {
-      throw new Error("Resolve the pending action before sending a message");
+      throw new Error(
+        owner.kind === "worker"
+          ? "Please wait for the user to resolve the pending action; this Worker cannot be operated until then."
+          : "Resolve the pending action before sending a message",
+      );
     }
     const pendingCompaction =
       this.compactionController.hasPendingForOwner(ownerId) ||

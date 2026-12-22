@@ -280,7 +280,7 @@ function workerDocumentDescription(ownerDescription: string): string {
 function validateDocumentArguments(args: Record<string, unknown>): void {
   const mode = args.mode;
   const allowedByMode: Record<string, string[]> = {
-    read: ["mode", "path", "full", "startLine", "lineCount"],
+    read: ["mode", "path", "full", "startLine", "lineCount", "lineNumbers"],
     modify: [
       "mode",
       "path",
@@ -656,6 +656,9 @@ export class McpServerSession {
         ? { endSuffix: args.endSuffix }
         : {}),
       ...(typeof args.full === "boolean" ? { full: args.full } : {}),
+      ...(typeof args.lineNumbers === "boolean"
+        ? { lineNumbers: args.lineNumbers }
+        : {}),
       ...(typeof args.pattern === "string" ? { pattern: args.pattern } : {}),
       ...(typeof args.script === "string" ? { script: args.script } : {}),
       ...(typeof args.inPlace === "boolean" ? { inPlace: args.inPlace } : {}),

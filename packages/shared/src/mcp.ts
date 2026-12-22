@@ -279,6 +279,11 @@ export const OWNER_TOOL_SCHEMAS: Record<OwnerToolName, McpToolInputSchema> = {
         description:
           "Read accepts 1–100 lines; delete removes this many lines, truncated at EOF.",
       },
+      lineNumbers: {
+        ...booleanProperty(),
+        description:
+          "Prefix each returned read line with its absolute 1-based line number.",
+      },
       confirmPrefix: {
         ...stringProperty(),
         description:

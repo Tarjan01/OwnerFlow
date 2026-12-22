@@ -346,6 +346,7 @@ test("publishes the unified document schema and forwards bounded reads", async (
       multipleOf: 1,
     },
     full: { type: "boolean" },
+    lineNumbers: { type: "boolean" },
     stages: { type: "array", minItems: 2 },
   });
   expect(tools.map((tool) => tool.name)).toContain("document_create");
@@ -363,6 +364,7 @@ test("publishes the unified document schema and forwards bounded reads", async (
           path: "FlowMemory/note.md",
           startLine: 2,
           lineCount: 1,
+          lineNumbers: true,
         },
       },
     }),
@@ -374,6 +376,7 @@ test("publishes the unified document schema and forwards bounded reads", async (
     path: "FlowMemory/note.md",
     startLine: 2,
     lineCount: 1,
+    lineNumbers: true,
   });
   expect(writes.at(-1)).toMatchObject({
     id: 2,
@@ -421,6 +424,27 @@ test("publishes the unified document schema and forwards bounded reads", async (
   expect(writes.at(-1)).toMatchObject({
     id: 4,
     error: { message: "document read lineCount must be at most 100" },
+  });
+
+  await session.handleLine(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: {
+        name: "document",
+        arguments: {
+          mode: "grep",
+          path: "FlowMemory/note.md",
+          pattern: "line",
+          lineNumbers: true,
+        },
+      },
+    }),
+  );
+  expect(writes.at(-1)).toMatchObject({
+    id: 5,
+    error: { message: "document grep does not accept lineNumbers" },
   });
   expect(requests).toHaveLength(2);
 });

@@ -1,4 +1,4 @@
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type {
@@ -2140,7 +2140,9 @@ test("real router actions block only their owning Owner or Worker conversation",
       clientUserMessageId: "worker-a-blocked-by-own-approval",
       body: "Worker A is blocked by its own approval",
     }),
-  ).rejects.toThrow("Resolve the pending action before sending a message");
+  ).rejects.toThrow(
+    "Please wait for the user to resolve the pending action; this Worker cannot be operated until then.",
+  );
 
   const workerBResult = await setup.coordinator.sendMessage("worker-b", {
     clientUserMessageId: "worker-b-independent-of-other-approvals",
@@ -2161,7 +2163,9 @@ test("real router actions block only their owning Owner or Worker conversation",
       clientUserMessageId: "worker-a-still-blocked-while-responding",
       body: "A responding approval remains blocking",
     }),
-  ).rejects.toThrow("Resolve the pending action before sending a message");
+  ).rejects.toThrow(
+    "Please wait for the user to resolve the pending action; this Worker cannot be operated until then.",
+  );
   await setup.coordinator.respondAction("owner-approval", {
     actionKind: "item/commandExecution/requestApproval",
     response: { decision: "accept" },
@@ -2658,6 +2662,17 @@ test("Worker terminal reports include only Artifacts first submitted in that tur
   ]);
 
   setup.coordinator.setMcpEndpoint("http://127.0.0.1:9999/api/internal/mcp");
+  setup.internals.state.projects[0].repoPath = dataDir!;
+  await mkdir(join(dataDir!, "FlowMemory"), { recursive: true });
+  const lineNumberedText = "one\ntwo\nthree\n";
+  await writeFile(
+    join(dataDir!, "FlowMemory", "line-numbered.md"),
+    lineNumberedText,
+  );
+  const ownerDirectory = await new TemporaryDocumentStore(
+    dataDir!,
+  ).prepareOwnerDirectory("project-a", "owner-a");
+  await writeFile(join(ownerDirectory, "line-numbered.md"), lineNumberedText);
   const ownerLease = setup.internals.mcpBridgeController.createBindingLease({
     projectId: "project-a",
     ownerId: "owner-a",
@@ -2685,6 +2700,59 @@ test("Worker terminal reports include only Artifacts first submitted in that tur
     mode: "read",
     path: "artifact://Research Worker/current",
     content: "# Current report",
+    totalBytes: Buffer.byteLength("# Current report"),
+  });
+  await expect(
+    setup.coordinator.handleMcpBridgeRequest(ownerToken, {
+      operation: "document",
+      mode: "read",
+      path: "owner://line-numbered.md",
+      startLine: 2,
+      lineCount: 1,
+      lineNumbers: true,
+    }),
+  ).resolves.toMatchObject({
+    status: "succeeded",
+    path: "owner://line-numbered.md",
+    content: "2 | two\n",
+    startLine: 2,
+    lineCount: 1,
+    totalLines: 3,
+    totalBytes: Buffer.byteLength(lineNumberedText),
+    nextStartLine: 3,
+    truncated: true,
+  });
+  await expect(
+    setup.coordinator.handleMcpBridgeRequest(ownerToken, {
+      operation: "document",
+      mode: "read",
+      path: "memory://line-numbered.md",
+      startLine: 2,
+      lineCount: 1,
+      lineNumbers: true,
+    }),
+  ).resolves.toMatchObject({
+    status: "succeeded",
+    path: "FlowMemory/line-numbered.md",
+    content: "2 | two\n",
+    startLine: 2,
+    lineCount: 1,
+    totalLines: 3,
+    totalBytes: Buffer.byteLength(lineNumberedText),
+    nextStartLine: 3,
+    truncated: true,
+  });
+  await expect(
+    setup.coordinator.handleMcpBridgeRequest(ownerToken, {
+      operation: "document",
+      mode: "read",
+      path: "artifact://Research Worker/current",
+      lineNumbers: true,
+    }),
+  ).resolves.toMatchObject({
+    status: "succeeded",
+    path: "artifact://Research Worker/current",
+    content: "1 | # Current report",
     totalBytes: Buffer.byteLength("# Current report"),
   });
 });
