@@ -46,7 +46,8 @@ describe("prompt catalog", () => {
     expect(ids).toContain("mcp-tool:worker_preset_list");
     expect(ids).not.toContain("mcp-tool:worker_preset_read");
     expect(ids).not.toContain("mcp-tool:memory_read");
-    expect(catalog.ownerPresets).toHaveLength(3);
+    expect(catalog.ownerPresets).toHaveLength(4);
+    expect(catalog.ownerPresets[3]?.prompt).toContain("competing hypotheses");
     expect(catalog.workerPresets).toHaveLength(5);
     expect(catalog.ownerPresets[0]?.prompt).toBe(
       readPrompt("owner-profile:frontend-owner"),

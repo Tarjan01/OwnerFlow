@@ -13,7 +13,11 @@ describe("agent preset catalog", () => {
       "Frontend Owner",
       "Backend Owner",
       "AI Owner",
+      "Investigate Owner",
     ]);
+    expect(getPresetById("owner", "investigate-owner")?.prompt).toContain(
+      "competing hypotheses",
+    );
     expect(workerPresetCatalog.map((preset) => preset.name)).toEqual([
       "Implementation Worker",
       "Research Worker",

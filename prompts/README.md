@@ -17,7 +17,8 @@ prompts/
 │   └── owners/
 │       ├── ai-owner.md
 │       ├── backend-owner.md
-│       └── frontend-owner.md
+│       ├── frontend-owner.md
+│       └── investigate-owner.md
 ├── seeds/
 │   └── workers/
 │       ├── experiment-worker.md

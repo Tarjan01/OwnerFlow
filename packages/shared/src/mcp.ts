@@ -66,6 +66,10 @@ export const OWNER_PRESET_CATALOG = [
     id: "ai-owner",
     name: "AI Owner",
   },
+  {
+    id: "investigate-owner",
+    name: "Investigate Owner",
+  },
 ] as const;
 
 export type OwnerPresetId = (typeof OWNER_PRESET_CATALOG)[number]["id"];
