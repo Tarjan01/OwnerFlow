@@ -1,6 +1,7 @@
 import aiOwnerPrompt from "../../../prompts/profiles/owners/ai-owner.md?raw";
 import backendOwnerPrompt from "../../../prompts/profiles/owners/backend-owner.md?raw";
 import frontendOwnerPrompt from "../../../prompts/profiles/owners/frontend-owner.md?raw";
+import investigateOwnerPrompt from "../../../prompts/profiles/owners/investigate-owner.md?raw";
 import codebaseExplorerWorkerPrompt from "../../../prompts/seeds/workers/codebase-explorer-worker.md?raw";
 import experimentWorkerPrompt from "../../../prompts/seeds/workers/experiment-worker.md?raw";
 import implementationWorkerPrompt from "../../../prompts/seeds/workers/implementation-worker.md?raw";
@@ -19,6 +20,7 @@ const ownerPrompts = {
   "frontend-owner": frontendOwnerPrompt,
   "backend-owner": backendOwnerPrompt,
   "ai-owner": aiOwnerPrompt,
+  "investigate-owner": investigateOwnerPrompt,
 } as const;
 
 export const ownerPresetCatalog = OWNER_PRESET_CATALOG.map((preset) =>
