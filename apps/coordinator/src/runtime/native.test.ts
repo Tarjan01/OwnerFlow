@@ -72,3 +72,54 @@ test("abort while streaming and resume interrupted history", async () => {
     await rm(root, { recursive: true, force: true });
   }
 });
+test("summarizes prior turns and records immutable requests", async () => {
+  const root = await mkdtemp(join(tmpdir(), "native-summary-"));
+  vi.stubEnv("OWNERFLOW_DATA_DIR", root);
+  const runtime = new NativeRuntime(
+    {
+      onNotification: vi.fn(),
+      onRequest: vi.fn(),
+      onExit: vi.fn(),
+      onProtocolError: vi.fn(),
+    },
+    { OWNERFLOW_BASE_URL: "http://localhost:8888", OWNERFLOW_MODEL: "test" },
+  );
+  const generate = vi
+    .spyOn(ResponsesProvider.prototype, "generate")
+    .mockImplementation(async (request) => ({
+      text: request.tools.length ? "answer" : "summary fact",
+      calls: [],
+      usage: { input_tokens: 22 },
+    }));
+  try {
+    await runtime.initialize();
+    const { thread } = await runtime.request<{ thread: { id: string } }>(
+      "thread/start",
+      { cwd: root, sandbox: "read-only" },
+    );
+    const threadId = thread.id;
+    for (const text of ["first", "", "next"]) {
+      await runtime.request(text ? "turn/start" : "thread/compact/start", {
+        threadId,
+        input: [{ type: "text", text }],
+      });
+      await runtime.waitForExit();
+    }
+    expect(generate).toHaveBeenCalledTimes(3);
+    expect(generate.mock.calls[2][0].input[0].content).toContain(
+      "summary fact",
+    );
+    const result = await runtime.request<{
+      thread: { snapshots: { request: { input: unknown[] } }[] };
+    }>("thread/read", { threadId });
+    expect(result.thread.snapshots[0].request.input).toEqual([
+      { role: "user", content: "first" },
+    ]);
+    expect(result.thread.snapshots[1]).toMatchObject({
+      source: { kind: "summary" },
+      usage: { input_tokens: 22 },
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

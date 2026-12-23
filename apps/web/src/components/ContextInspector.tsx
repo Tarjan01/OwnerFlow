@@ -1,3 +1,4 @@
+import { NativeContext } from "./NativeContext";
 import { ChevronDown, ChevronUp, RefreshCw, X } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import type { ReactNode } from "react";
@@ -682,6 +683,18 @@ export function ContextInspector({
                   {history.data ? (
                     <>
                       <p>Thread: {history.data.threadId ?? "Not started"}</p>
+                      <NativeContext
+                        key={history.data.threadId}
+                        data={history.data.data}
+                      />
+                      <button
+                        type="button"
+                        className="command-button"
+                        disabled={history.loading}
+                        onClick={() => void loadHistory()}
+                      >
+                        Refresh history
+                      </button>
                       <Badge
                         label={history.data.status}
                         tone={

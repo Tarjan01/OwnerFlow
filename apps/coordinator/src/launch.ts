@@ -81,7 +81,24 @@ async function chat(env: ReturnType<typeof loadConfig>) {
           if (turn?.status === "interrupted") console.error("\n已中断");
         }
       },
-      onRequest() {},
+      onRequest(event) {
+        const params = getRecord(event.params);
+        const id = String(event.id);
+        if (!process.stdin.isTTY) {
+          void runtime.reject(id);
+          return;
+        }
+        lines.question(
+          String(params?.command) + "\n允许本次操作？[y/N] ",
+          (answer) => {
+            void runtime
+              .respond(id, {
+                decision: answer.trim() === "y" ? "accept" : "decline",
+              })
+              .catch(() => {});
+          },
+        );
+      },
       onProtocolError: console.error,
       onExit() {},
     },
@@ -92,7 +109,7 @@ async function chat(env: ReturnType<typeof loadConfig>) {
     "thread/start",
     {
       cwd: process.cwd(),
-      sandbox: "read-only",
+      sandbox: "workspace-write",
       developerInstructions:
         "You are OwnerFlow CLI. Help the user in the current workspace.",
     },
@@ -123,13 +140,21 @@ async function chat(env: ReturnType<typeof loadConfig>) {
     for await (const raw of lines) {
       const text = raw.trim();
       if (text === "/exit" || text === "/quit") break;
-      if (text) {
+      if (text === "/context") {
+        const info = await runtime.request<{
+          thread: { snapshots?: unknown[] };
+        }>("thread/read", { threadId: thread.id });
+        console.log(JSON.stringify(info.thread.snapshots ?? [], null, 2));
+      } else if (text) {
         busy = true;
         streamed = false;
-        await runtime.request("turn/start", {
-          threadId: thread.id,
-          input: [{ type: "text", text }],
-        });
+        await runtime.request(
+          text === "/compact" ? "thread/compact/start" : "turn/start",
+          {
+            threadId: thread.id,
+            input: [{ type: "text", text }],
+          },
+        );
         await runtime.waitForExit();
         busy = false;
       }
@@ -154,7 +179,7 @@ export async function launch(
     throw new Error("用法 ownerflow [web]");
   if (["-h", "--help"].includes(args[0])) {
     console.log(
-      "ownerflow       当前目录只读对话\nownerflow web   启动 Web 与 Coordinator\n~/.ownerflow/config 和 auth.json",
+      "ownerflow       当前目录对话\nownerflow web   启动 Web 与 Coordinator\n~/.ownerflow/config 和 auth.json",
     );
     return;
   }

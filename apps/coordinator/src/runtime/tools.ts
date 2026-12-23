@@ -1,3 +1,4 @@
+import { editFile, shell, shellAvailable } from "./execution";
 import { constants } from "node:fs";
 import { open, realpath, readdir, writeFile } from "node:fs/promises";
 import {
@@ -82,6 +83,7 @@ export async function workspaceRead(cwd: string, path: string, list = false) {
 export class NativeTools {
   private session?: McpServerSession;
   private staging?: string;
+  readonly writable: boolean;
   readonly definitions: JsonRecord[] = [
     schema(
       "read_file",
@@ -97,6 +99,30 @@ export class NativeTools {
   ) {
     const servers = getRecord(getRecord(params.config)?.mcp_servers);
     const env = getRecord(getRecord(servers?.[MCP_SERVER_NAME])?.env);
+    this.writable =
+      env?.OWNERFLOW_MCP_KIND === "worker"
+        ? Array.isArray(params.runtimeWorkspaceRoots) &&
+          params.runtimeWorkspaceRoots.includes(cwd)
+        : env?.OWNERFLOW_MCP_KIND === "owner"
+          ? params.sandbox !== "read-only"
+          : params.sandbox === "workspace-write";
+    if (shellAvailable)
+      this.definitions.push(
+        schema(
+          "shell",
+          "Run /bin/sh in workspace. Offline, 30 seconds. " +
+            (this.writable ? "Workspace writes allowed." : "Read only."),
+          ["command"],
+        ),
+      );
+    if (this.writable)
+      this.definitions.push(
+        schema(
+          "edit_file",
+          "Replace unique exact expected text or create a new file with empty expected. Relative paths.",
+          ["path", "expected", "replacement"],
+        ),
+      );
     if (!env) return;
     const kind = env.OWNERFLOW_MCP_KIND;
     const endpoint = getString(env.OWNERFLOW_MCP_ENDPOINT);
@@ -136,8 +162,8 @@ export class NativeTools {
         this.definitions.push(
           schema(
             tool.name,
-            "Start a read-only research worker. An automatic report will arrive later. Finish your turn after delegation.",
-            ["task", "message"],
+            "Start a Worker. Set access to read-only or workspace-write. An automatic report will arrive later. Finish your turn after delegation.",
+            ["task", "message", "access"],
           ),
         );
       else
@@ -150,20 +176,34 @@ export class NativeTools {
         });
     }
   }
-  async invoke(name: string, args: JsonRecord, id: string) {
+  async invoke(
+    name: string,
+    args: JsonRecord,
+    id: string,
+    signal: AbortSignal,
+  ) {
     if (!this.definitions.some((tool) => tool.name === name))
       throw new Error("Tool unavailable");
     if (name === "list_files" || name === "read_file")
       return workspaceRead(this.cwd, String(args.path), name === "list_files");
+    if (name === "shell" && typeof args.command === "string")
+      return shell(this.cwd, args.command, this.writable, signal);
+    if (name === "edit_file" && this.writable) return editFile(this.cwd, args);
     if (!this.session) throw new Error("Missing binding");
     if (name === "create_worker") {
       args = {
         task: args.task,
         message: args.message,
-        custom: "Native Research",
+        custom:
+          args.access === "workspace-write"
+            ? "Native Developer"
+            : "Native Research",
         model: this.models.at(-1),
         effort: "medium",
-        workspaceAccess: "read-only",
+        workspaceAccess:
+          this.writable && args.access === "workspace-write"
+            ? "workspace-write"
+            : "read-only",
         system_prompt:
           "Inspect requested files with read_file and list_files. Use artifact_submit with markdown for requested reports. Return a short finding.",
       };
