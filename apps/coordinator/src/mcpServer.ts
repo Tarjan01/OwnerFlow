@@ -557,7 +557,7 @@ export class McpServerSession {
     this.pending.clear();
   }
 
-  private async handleRequest(
+  async handleRequest(
     method: string,
     params: unknown,
     requestId?: string | number,

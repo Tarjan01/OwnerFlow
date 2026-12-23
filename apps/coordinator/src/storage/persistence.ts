@@ -11,18 +11,22 @@ export function getOwnerFlowDataDir(): string {
   if (process.env.OWNERFLOW_DATA_DIR?.trim()) {
     return process.env.OWNERFLOW_DATA_DIR.trim();
   }
+  const name =
+    process.env.OWNERFLOW_RUNTIME === "native"
+      ? "OwnerFlowNative"
+      : "OwnerFlow";
 
   if (process.platform === "win32") {
-    return join(process.env.LOCALAPPDATA ?? homedir(), "OwnerFlow");
+    return join(process.env.LOCALAPPDATA ?? homedir(), name);
   }
 
   if (process.platform === "darwin") {
-    return join(homedir(), "Library", "Application Support", "OwnerFlow");
+    return join(homedir(), "Library", "Application Support", name);
   }
 
   return join(
     process.env.XDG_DATA_HOME ?? join(homedir(), ".local", "share"),
-    "OwnerFlow",
+    name,
   );
 }
 

@@ -124,6 +124,7 @@ import {
   type AppServerHandlers,
 } from "./app-server/client";
 import { getConfigProjects } from "./app-server/config";
+import { NativeRuntime } from "./runtime/native";
 import {
   GitError,
   inspectManagedWorktree,
@@ -825,12 +826,14 @@ export class Coordinator {
     this.createAppServer =
       options.createAppServer ??
       ((handlers: AppServerHandlers) =>
-        new AppServerClient(handlers, {
-          env: options.appServerEnv,
-          traceRawProtocol:
-            (options.appServerEnv ?? process.env)
-              .OWNERFLOW_APP_SERVER_RAW_TRACE === "1",
-        }));
+        (options.appServerEnv ?? process.env).OWNERFLOW_RUNTIME === "native"
+          ? new NativeRuntime(handlers, options.appServerEnv ?? process.env)
+          : new AppServerClient(handlers, {
+              env: options.appServerEnv,
+              traceRawProtocol:
+                (options.appServerEnv ?? process.env)
+                  .OWNERFLOW_APP_SERVER_RAW_TRACE === "1",
+            }));
     this.settingsService = new SettingsService({
       isAppServerAvailable: () => this.appServer !== null,
       appServerUnavailableMessage: (fallback) =>

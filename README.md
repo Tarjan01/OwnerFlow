@@ -12,9 +12,16 @@ In iterative software development, users need to repeatedly consider product dec
 
 ## Run
 
-`pnpm install`
-Use `pnpm dev:web` to build and start the frontend in port 5173.
-Use `pnpm dev:coordinator` to start the coordinator (cooperate with Codex App Server) in port 8787.
+安装依赖后运行 `pnpm ownerflow` 在当前目录进行只读对话，输入 `/exit` 退出。运行 `pnpm ownerflow web` 同时启动 Coordinator 和 Web，按 Ctrl+C 一起退出。也可将仓库的 `ownerflow.mjs` 链接到 PATH 中的 `ownerflow`，在任意目录使用 `ownerflow` 或 `ownerflow web`。
+
+首次启动自动创建两个 JSON 文件。可用 `OWNERFLOW_HOME` 更换配置目录。
+
+- `~/.ownerflow/config` 保存模型和接口，例如 `{"model":"gpt-5","worker_model":"gpt-5-mini","base_url":"https://api.openai.com/v1"}`。省略 worker_model 时沿用主模型。
+- `~/.ownerflow/auth.json` 保存 `{"OPENAI_API_KEY":"你的 API Key"}`，新文件权限为 0600。
+
+统一入口默认使用 Native。终端直接运行单会话，Web 提供项目和 Worker 协作。两者都需要支持 Responses 流式工具调用的服务。仅在可信目录运行，根 AGENTS.md、对话和工具读取的内容会发送给配置的服务。历史明文保存在 OwnerFlowNative 数据目录。当前模型工具只支持读取和部分协作功能。
+
+高级用法可用 OWNERFLOW_MODEL、OWNERFLOW_WORKER_MODEL、OWNERFLOW_BASE_URL 和 OWNERFLOW_API_KEY 覆盖配置。覆盖服务地址时请同时提供对应密钥。原有 dev:coordinator 和 dev:web 仍可单独调试。真实协作测试可设置上述模型、接口、密钥及 OWNERFLOW_RUNTIME=native 后运行 `pnpm --filter @ownerflow/coordinator native:smoke`，会产生 API 费用。
 
 ## Current limits
 

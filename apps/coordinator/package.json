@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
+    "native:smoke": "tsx src/runtime/smoke.ts",
     "dev": "tsx watch src/index.ts",
     "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js --sourcemap && esbuild src/mcp.ts --bundle --platform=node --format=esm --outfile=dist/mcp.js --sourcemap",
     "check": "tsc -p tsconfig.json --noEmit",

@@ -1,9 +1,14 @@
 {
   "name": "ownerflow",
   "private": true,
+  "bin": {
+    "ownerflow": "./ownerflow.mjs"
+  },
   "version": "0.0.0",
   "scripts": {
-    "dev": "pnpm -r --parallel dev",
+    "dev": "node ownerflow.mjs",
+    "ownerflow": "node ownerflow.mjs",
+    "start": "node ownerflow.mjs",
     "dev:web": "pnpm --filter @ownerflow/web dev",
     "dev:coordinator": "pnpm --filter @ownerflow/coordinator dev",
     "start:web": "pnpm --filter @ownerflow/web start",
