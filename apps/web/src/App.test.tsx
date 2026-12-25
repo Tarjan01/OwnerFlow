@@ -377,6 +377,7 @@ function createOwnerAgent(overrides: Partial<Agent> = {}): Agent {
       "/tmp/ownerflow/projects/project-live-1/worktrees/owner-1",
     threadId: overrides.threadId ?? "thread-1",
     activeTurnId: overrides.activeTurnId,
+    appendableTurnId: overrides.appendableTurnId,
     runtimeError: overrides.runtimeError,
     worktreeOrigin: overrides.worktreeOrigin,
     parentOwnerId: overrides.parentOwnerId,
@@ -402,6 +403,7 @@ function createWorkerAgent(overrides: Partial<Agent> = {}): Agent {
       "/tmp/ownerflow/projects/project-live-1/worktrees/owner-1",
     threadId: overrides.threadId ?? "thread-worker-1",
     activeTurnId: overrides.activeTurnId,
+    appendableTurnId: overrides.appendableTurnId,
     runtimeError: overrides.runtimeError,
     worktreeOrigin: overrides.worktreeOrigin,
     parentOwnerId: overrides.parentOwnerId ?? "owner-1",
@@ -808,6 +810,7 @@ function createInspection(
   return {
     repoPath: overrides.repoPath ?? "/tmp/input/live-repo",
     canonicalRoot: overrides.canonicalRoot ?? "/canonical/live-repo",
+    trustBackend: overrides.trustBackend ?? "app-server",
     commonDir: overrides.commonDir ?? "/canonical/live-repo/.git",
     currentBranch:
       overrides.currentBranch === undefined ? "main" : overrides.currentBranch,
@@ -10091,6 +10094,626 @@ describe("OwnerFlow live shell", () => {
     });
 
     expect(composer).toHaveValue("Message B");
+  });
+
+  test("allows an append draft while the first Owner request is pending and settles each ID independently", async () => {
+    const user = userEvent.setup();
+    const owner = createOwnerAgent({
+      status: "Running",
+      activeTurnId: "append-turn-1",
+      appendableTurnId: "append-turn-1",
+    });
+    const project = createLiveProjectWithOwner({ owner });
+    const firstSend = createDeferred<{
+      accepted: boolean;
+      turnId?: string;
+      clientUserMessageId: string;
+      error?: string;
+    }>();
+    const appendSend = createDeferred<{
+      accepted: boolean;
+      turnId?: string;
+      clientUserMessageId: string;
+      outcome?: "queued" | "accepted";
+    }>();
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockImplementation(async (_ownerId, request) =>
+      request.appendToTurnId ? appendSend.promise : firstSend.promise,
+    );
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "Initial text");
+    await user.click(screen.getByRole("button", { name: "Queue" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+    const firstRequest = sendMessageMock.mock.calls[0]?.[1];
+    expect(firstRequest).toMatchObject({
+      body: "Initial text",
+      dispatchMode: "queue",
+    });
+    expect(firstRequest).not.toHaveProperty("appendToTurnId");
+
+    await user.clear(composer);
+    await user.type(composer, "Follow-up text");
+    const appendButton = screen.getByRole("button", { name: "Append next" });
+    expect(appendButton).toBeEnabled();
+    await user.dblClick(appendButton);
+
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("button", { name: "Queue" })).toBeDisabled();
+    expect(composer).toHaveValue("");
+    const appendRequest = sendMessageMock.mock.calls[1]?.[1];
+    expect(appendRequest).toMatchObject({
+      body: "Follow-up text",
+      dispatchMode: "queue",
+      appendToTurnId: "append-turn-1",
+    });
+    expect(appendRequest?.clientUserMessageId).not.toBe(
+      firstRequest?.clientUserMessageId,
+    );
+
+    await act(async () => {
+      firstSend.resolve({
+        accepted: false,
+        clientUserMessageId: firstRequest!.clientUserMessageId,
+        error: "First request rejected",
+      });
+      await Promise.resolve();
+    });
+    expect(composer).toHaveValue("");
+
+    await act(async () => {
+      appendSend.resolve({
+        accepted: true,
+        clientUserMessageId: appendRequest!.clientUserMessageId,
+        outcome: "queued",
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(composer).toHaveValue(""));
+    expect(sendMessageMock).toHaveBeenCalledTimes(2);
+  });
+
+  test("typing after turn appendability sends only the new text", async () => {
+    const user = userEvent.setup();
+    const owner = createOwnerAgent({ status: "Idle" });
+    const project = createLiveProjectWithOwner({ owner });
+    const firstSend = createDeferred<{
+      accepted: boolean;
+      turnId?: string;
+      clientUserMessageId: string;
+      error?: string;
+    }>();
+    const appendSend = createDeferred<{
+      accepted: boolean;
+      clientUserMessageId: string;
+      outcome?: "queued" | "accepted";
+    }>();
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockImplementation(async (_ownerId, request) =>
+      request.appendToTurnId ? appendSend.promise : firstSend.promise,
+    );
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "First prompt.");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+    const firstRequest = sendMessageMock.mock.calls[0]?.[1];
+    expect(firstRequest?.body).toBe("First prompt.");
+
+    const appendableOwner = {
+      ...owner,
+      status: "Running" as const,
+      activeTurnId: "append-turn-first",
+      appendableTurnId: "append-turn-first",
+    };
+    await emitEvent({
+      revision: 2,
+      type: "turn.updated",
+      projectId: project.id,
+      conversationId: owner.conversationId,
+      agent: appendableOwner,
+      items: [],
+      removedItemIds: [],
+    });
+
+    const appendButton = screen.getByRole("button", { name: "Append next" });
+    await user.type(composer, "Follow-up.");
+    await user.click(appendButton);
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
+    expect(composer).toHaveValue("");
+
+    const appendRequest = sendMessageMock.mock.calls[1]?.[1];
+    expect(appendRequest).toMatchObject({
+      body: "Follow-up.",
+      dispatchMode: "queue",
+      appendToTurnId: "append-turn-first",
+    });
+    expect(appendRequest?.clientUserMessageId).not.toBe(
+      firstRequest?.clientUserMessageId,
+    );
+    await user.type(composer, "Another draft.");
+
+    await act(async () => {
+      firstSend.resolve({
+        accepted: true,
+        turnId: "append-turn-first",
+        clientUserMessageId: firstRequest!.clientUserMessageId,
+      });
+      await Promise.resolve();
+    });
+    expect(composer).toHaveValue("Another draft.");
+    await act(async () => {
+      appendSend.resolve({
+        accepted: true,
+        clientUserMessageId: appendRequest!.clientUserMessageId,
+        outcome: "queued",
+      });
+      await Promise.resolve();
+    });
+    expect(composer).toHaveValue("Another draft.");
+  });
+
+  test("Append stays disabled when no new draft text was entered", async () => {
+    const user = userEvent.setup();
+    const owner = createOwnerAgent({ status: "Idle" });
+    const project = createLiveProjectWithOwner({ owner });
+    const firstSend = createDeferred<{
+      accepted: boolean;
+      clientUserMessageId: string;
+    }>();
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockImplementation(async () => firstSend.promise);
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "First prompt.");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+    await emitEvent({
+      revision: 2,
+      type: "turn.updated",
+      projectId: project.id,
+      conversationId: owner.conversationId,
+      agent: {
+        ...owner,
+        status: "Running",
+        activeTurnId: "append-turn-empty",
+        appendableTurnId: "append-turn-empty",
+      },
+      items: [],
+      removedItemIds: [],
+    });
+
+    expect(composer).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Append next" })).toBeDisabled();
+    expect(sendMessageMock).toHaveBeenCalledTimes(1);
+  });
+
+  test("a late first-send error does not overwrite the separate follow-up draft", async () => {
+    const user = userEvent.setup();
+    const owner = createOwnerAgent({ status: "Idle" });
+    const project = createLiveProjectWithOwner({ owner });
+    const firstSend = createDeferred<{
+      accepted: boolean;
+      clientUserMessageId: string;
+      error?: string;
+    }>();
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockImplementation(async () => firstSend.promise);
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "First prompt.");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+    const firstRequest = sendMessageMock.mock.calls[0]?.[1];
+    const appendableOwner = {
+      ...owner,
+      status: "Running" as const,
+      activeTurnId: "append-turn-error",
+      appendableTurnId: "append-turn-error",
+    };
+    await emitEvent({
+      revision: 2,
+      type: "turn.updated",
+      projectId: project.id,
+      conversationId: owner.conversationId,
+      agent: appendableOwner,
+      items: [],
+      removedItemIds: [],
+    });
+    await user.type(composer, "Follow-up.");
+
+    await act(async () => {
+      firstSend.resolve({
+        accepted: false,
+        clientUserMessageId: firstRequest!.clientUserMessageId,
+        error: "First prompt rejected",
+      });
+      await Promise.resolve();
+    });
+    expect(composer).toHaveValue("Follow-up.");
+  });
+
+  test("a failed first request restores its original snapshot when no new text was entered", async () => {
+    const user = userEvent.setup();
+    const owner = createOwnerAgent({ status: "Idle" });
+    const project = createLiveProjectWithOwner({ owner });
+    const firstSend = createDeferred<{
+      accepted: boolean;
+      clientUserMessageId: string;
+      error?: string;
+    }>();
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockImplementationOnce(async () => firstSend.promise);
+    sendMessageMock.mockImplementationOnce(async (_ownerId, request) => ({
+      accepted: true,
+      clientUserMessageId: request.clientUserMessageId,
+    }));
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "Keep this first prompt.");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+    const firstClientId =
+      sendMessageMock.mock.calls[0]?.[1]?.clientUserMessageId;
+    const appendableOwner = {
+      ...owner,
+      status: "Running" as const,
+      activeTurnId: "append-turn-failure",
+      appendableTurnId: "append-turn-failure",
+    };
+    await emitEvent({
+      revision: 2,
+      type: "turn.updated",
+      projectId: project.id,
+      conversationId: owner.conversationId,
+      agent: appendableOwner,
+      items: [],
+      removedItemIds: [],
+    });
+    expect(composer).toHaveValue("");
+
+    await act(async () => {
+      firstSend.resolve({
+        accepted: false,
+        clientUserMessageId: firstClientId!,
+        error: "First prompt rejected",
+      });
+      await Promise.resolve();
+    });
+    expect(composer).toHaveValue("Keep this first prompt.");
+    await user.click(screen.getByRole("button", { name: "Queue" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
+    expect(sendMessageMock.mock.calls[1]?.[1]).toMatchObject({
+      body: "Keep this first prompt.",
+      clientUserMessageId: firstClientId,
+      dispatchMode: "queue",
+    });
+    expect(sendMessageMock.mock.calls[1]?.[1]).not.toHaveProperty(
+      "appendToTurnId",
+    );
+  });
+
+  test("retains a separated Agent draft when appendability arrives in another project", async () => {
+    const user = userEvent.setup();
+    const ownerAConversation = createOwnerConversation({
+      id: "append-session-a-conversation",
+      title: "Append Session A",
+      agentId: "append-session-a-owner",
+    });
+    const ownerA = createOwnerAgent({
+      id: "append-session-a-owner",
+      name: ownerAConversation.title,
+      conversationId: ownerAConversation.id,
+    });
+    const projectA = createLiveProjectWithOwner({
+      id: "append-session-a-project",
+      name: "Append Session A Repo",
+      owner: ownerA,
+      conversation: ownerAConversation,
+    });
+    const ownerBConversation = createOwnerConversation({
+      id: "append-session-b-conversation",
+      title: "Append Session B",
+      agentId: "append-session-b-owner",
+    });
+    const ownerB = createOwnerAgent({
+      id: "append-session-b-owner",
+      name: ownerBConversation.title,
+      conversationId: ownerBConversation.id,
+    });
+    const projectB = createLiveProjectWithOwner({
+      id: "append-session-b-project",
+      name: "Append Session B Repo",
+      owner: ownerB,
+      conversation: ownerBConversation,
+    });
+    const firstSend = createDeferred<{
+      accepted: boolean;
+      clientUserMessageId: string;
+      turnId?: string;
+    }>();
+    currentEnvelope = createEnvelope([projectA, projectB], projectA.id);
+    sendMessageMock.mockImplementation(async (ownerId, request) =>
+      ownerId === ownerA.id && request.appendToTurnId
+        ? {
+            accepted: true,
+            clientUserMessageId: request.clientUserMessageId,
+            outcome: "queued",
+          }
+        : firstSend.promise,
+    );
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Append Session A Repo/ });
+    const composerA = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composerA, "A first prompt.");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+    const firstRequest = sendMessageMock.mock.calls[0]?.[1];
+
+    await user.click(
+      screen.getByRole("tab", { name: /Append Session B Repo/ }),
+    );
+    const composerB = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composerB, "B draft remains here.");
+    await emitEvent({
+      revision: 2,
+      type: "turn.updated",
+      projectId: projectA.id,
+      conversationId: ownerA.conversationId,
+      agent: {
+        ...ownerA,
+        status: "Running",
+        activeTurnId: "append-session-a-turn",
+        appendableTurnId: "append-session-a-turn",
+      },
+      items: [],
+      removedItemIds: [],
+    });
+
+    await user.click(
+      screen.getByRole("tab", { name: /Append Session A Repo/ }),
+    );
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue("");
+    const append = screen.getByRole("button", { name: "Append next" });
+    expect(append).toBeDisabled();
+    await user.type(
+      screen.getByRole("textbox", { name: "Message" }),
+      "A follow-up.",
+    );
+    await user.click(append);
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
+    expect(sendMessageMock.mock.calls[1]?.[1]).toMatchObject({
+      body: "A follow-up.",
+      appendToTurnId: "append-session-a-turn",
+      dispatchMode: "queue",
+    });
+    expect(sendMessageMock.mock.calls[1]?.[1]?.clientUserMessageId).not.toBe(
+      firstRequest?.clientUserMessageId,
+    );
+
+    await user.click(
+      screen.getByRole("tab", { name: /Append Session B Repo/ }),
+    );
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "B draft remains here.",
+    );
+    await act(async () => {
+      firstSend.resolve({
+        accepted: true,
+        clientUserMessageId: firstRequest!.clientUserMessageId,
+        turnId: "append-session-a-turn",
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "B draft remains here.",
+    );
+  });
+
+  test("separates text typed before the appendability event without prefix inference", async () => {
+    const user = userEvent.setup();
+    const owner = createOwnerAgent({ status: "Idle" });
+    const project = createLiveProjectWithOwner({ owner });
+    const firstSend = createDeferred<{
+      accepted: boolean;
+      clientUserMessageId: string;
+    }>();
+    currentEnvelope = createEnvelope([project], project.id);
+    sendMessageMock.mockImplementation(async (_ownerId, request) =>
+      request.appendToTurnId
+        ? {
+            accepted: true,
+            clientUserMessageId: request.clientUserMessageId,
+            outcome: "queued",
+          }
+        : firstSend.promise,
+    );
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "Original prompt.");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+    await user.type(composer, "Follow-up typed before event.");
+    expect(composer).toHaveValue("Follow-up typed before event.");
+
+    await emitEvent({
+      revision: 2,
+      type: "turn.updated",
+      projectId: project.id,
+      conversationId: owner.conversationId,
+      agent: {
+        ...owner,
+        status: "Running",
+        activeTurnId: "append-before-event-turn",
+        appendableTurnId: "append-before-event-turn",
+      },
+      items: [],
+      removedItemIds: [],
+    });
+    await user.click(screen.getByRole("button", { name: "Append next" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(2));
+    expect(sendMessageMock.mock.calls[1]?.[1]).toMatchObject({
+      body: "Follow-up typed before event.",
+      appendToTurnId: "append-before-event-turn",
+      dispatchMode: "queue",
+    });
+  });
+
+  test("a late first-send failure preserves an edited draft across project switches", async () => {
+    const user = userEvent.setup();
+    const ownerAConversation = createOwnerConversation({
+      id: "late-failure-a-conversation",
+      title: "Late Failure A",
+      agentId: "late-failure-a-owner",
+    });
+    const ownerA = createOwnerAgent({
+      id: "late-failure-a-owner",
+      name: ownerAConversation.title,
+      conversationId: ownerAConversation.id,
+    });
+    const projectA = createLiveProjectWithOwner({
+      id: "late-failure-a-project",
+      name: "Late Failure A Repo",
+      owner: ownerA,
+      conversation: ownerAConversation,
+    });
+    const ownerBConversation = createOwnerConversation({
+      id: "late-failure-b-conversation",
+      title: "Late Failure B",
+      agentId: "late-failure-b-owner",
+    });
+    const ownerB = createOwnerAgent({
+      id: "late-failure-b-owner",
+      name: ownerBConversation.title,
+      conversationId: ownerBConversation.id,
+    });
+    const projectB = createLiveProjectWithOwner({
+      id: "late-failure-b-project",
+      name: "Late Failure B Repo",
+      owner: ownerB,
+      conversation: ownerBConversation,
+    });
+    const firstSend = createDeferred<{
+      accepted: boolean;
+      clientUserMessageId: string;
+      error?: string;
+    }>();
+    currentEnvelope = createEnvelope([projectA, projectB], projectA.id);
+    sendMessageMock.mockImplementationOnce(async () => firstSend.promise);
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Late Failure A Repo/ });
+    await user.type(
+      screen.getByRole("textbox", { name: "Message" }),
+      "A first.",
+    );
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(sendMessageMock).toHaveBeenCalledTimes(1));
+
+    await user.click(screen.getByRole("tab", { name: /Late Failure B Repo/ }));
+    const composerB = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composerB, "B draft is independent.");
+    await user.click(screen.getByRole("tab", { name: /Late Failure A Repo/ }));
+    const composerA = screen.getByRole("textbox", { name: "Message" });
+    expect(composerA).toHaveValue("");
+    await user.type(composerA, "A newer draft.");
+    await user.click(screen.getByRole("tab", { name: /Late Failure B Repo/ }));
+
+    await act(async () => {
+      firstSend.resolve({
+        accepted: false,
+        clientUserMessageId:
+          sendMessageMock.mock.calls[0]?.[1]?.clientUserMessageId ?? "missing",
+        error: "Late first request rejected",
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "B draft is independent.",
+    );
+    await user.click(screen.getByRole("tab", { name: /Late Failure A Repo/ }));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "A newer draft.",
+    );
+    await user.click(screen.getByRole("tab", { name: /Late Failure B Repo/ }));
+    expect(screen.getByRole("textbox", { name: "Message" })).toHaveValue(
+      "B draft is independent.",
+    );
+  });
+
+  test("routes an appended Worker draft with its current turn ID", async () => {
+    const user = userEvent.setup();
+    const ownerConversation = createOwnerConversation({
+      id: "append-worker-owner-conversation",
+      agentId: "append-worker-owner",
+      title: "Append Worker Owner",
+    });
+    const owner = createOwnerAgent({
+      id: "append-worker-owner",
+      conversationId: ownerConversation.id,
+      name: ownerConversation.title,
+    });
+    const workerConversation: Conversation = {
+      id: "append-worker-conversation",
+      kind: "worker",
+      title: "Append Worker",
+      origin: "live",
+      agentId: "append-worker",
+      messages: [],
+      timelineItems: [],
+    };
+    const worker = createWorkerAgent({
+      id: "append-worker",
+      name: workerConversation.title,
+      conversationId: workerConversation.id,
+      status: "Running",
+      activeTurnId: "worker-append-turn",
+      appendableTurnId: "worker-append-turn",
+      parentOwnerId: owner.id,
+    });
+    const project = createLiveProjectWithOwner({
+      owner,
+      agents: [owner, worker],
+      conversations: [ownerConversation, workerConversation],
+      selection: {
+        kind: "conversation",
+        conversationId: workerConversation.id,
+      },
+    });
+    currentEnvelope = createEnvelope([project], project.id);
+
+    render(<App />);
+    await screen.findByRole("tab", { name: /Live Repo/ });
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    await user.type(composer, "Worker follow-up");
+    await user.click(screen.getByRole("button", { name: "Append next" }));
+
+    await waitFor(() =>
+      expect(sendWorkerMessageMock).toHaveBeenCalledExactlyOnceWith(
+        worker.id,
+        expect.objectContaining({
+          body: "Worker follow-up",
+          dispatchMode: "queue",
+          appendToTurnId: "worker-append-turn",
+          clientUserMessageId: expect.any(String),
+        }),
+      ),
+    );
+    expect(sendMessageMock).not.toHaveBeenCalled();
   });
 
   test("shows only the newest reasoning item until later activity arrives", async () => {

@@ -156,27 +156,33 @@ export class ContextService {
           : target.session.threadId;
     const temporaryDraft =
       target.kind === "temporary-session" && !target.session.threadId;
+    const protocolSession =
+      (target.kind === "owner" && target.owner.runtimeKind === "protocol") ||
+      (target.kind === "worker" && target.worker.runtimeKind === "protocol");
     let skills: SystemSettingsSkillsSection;
     let mcpServers: SystemSettingsMcpSection;
     let effectiveConfig: SystemSettingsConfigSection;
-    if (temporaryDraft) {
+    if (temporaryDraft || protocolSession) {
       skills = {
         status: "unavailable",
         items: [],
-        message:
-          "Skills are unavailable until the first message starts the session.",
+        message: protocolSession
+          ? "Skills are unavailable for Protocol sessions in this MVP slice."
+          : "Skills are unavailable until the first message starts the session.",
       };
       mcpServers = {
         status: "unavailable",
         items: [],
-        message:
-          "MCP servers are unavailable until the first message starts the session.",
+        message: protocolSession
+          ? "External MCP tools are not available for Protocol sessions in this MVP slice."
+          : "MCP servers are unavailable until the first message starts the session.",
       };
       effectiveConfig = {
         status: "unavailable",
         items: [],
-        message:
-          "Effective provider configuration is unavailable until the first message starts the session.",
+        message: protocolSession
+          ? "Effective provider configuration is unavailable for Protocol sessions in this MVP slice."
+          : "Effective provider configuration is unavailable until the first message starts the session.",
       };
     } else {
       ({ skills, mcpServers, effectiveConfig } =

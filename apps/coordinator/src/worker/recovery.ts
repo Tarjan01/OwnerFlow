@@ -1,4 +1,5 @@
 import type { Agent, Project } from "@ownerflow/shared";
+import { validateProtocolCompactionTokenLimit } from "@ownerflow/agent-protocol";
 import { formatAppServerError } from "../app-server/client";
 import type {
   ProjectOperationHandle,
@@ -40,6 +41,10 @@ export interface WorkerRecoveryControllerHost {
     projectId: string,
     ownerId: string,
     workerId: string,
+    runtime: Pick<
+      import("@ownerflow/shared").PersistedWorkerV1,
+      "runtimeKind" | "protocolRef" | "model"
+    >,
   ): Promise<WorkerRecoveryTransportLease>;
   updateWorkerRuntime(
     projectId: string,
@@ -68,6 +73,7 @@ export class WorkerRecoveryController {
     worker: import("@ownerflow/shared").PersistedWorkerV1,
     options: WorkerResumeOptions = {},
   ): Promise<void> {
+    validateProtocolCompactionTokenLimit(worker.modelAutoCompactTokenLimit);
     const project = this.host.getProject(projectId);
     const owner = this.host.getOwner(projectId, worker.ownerId);
     if (!project || !owner?.worktreePath) return;
@@ -81,10 +87,14 @@ export class WorkerRecoveryController {
         projectId,
         worker.ownerId,
         worker.id,
+        worker,
       );
       if (this.host.isShuttingDown()) return;
-      lease.discardExistingMcpBinding();
-      binding = lease.prepareMcpBinding();
+      const runtimeKind = lease.runtimeKind ?? "app-server";
+      if (runtimeKind === "app-server") {
+        lease.discardExistingMcpBinding();
+        binding = lease.prepareMcpBinding();
+      }
 
       const stagingPath = await this.host.prepareWorkerArtifactStaging(
         projectId,
@@ -147,6 +157,8 @@ export class WorkerRecoveryController {
 
       await this.host.updateWorkerRuntime(projectId, worker.id, {
         threadId: worker.threadId,
+        runtimeKind,
+        ...(response.protocolRef ? { protocolRef: response.protocolRef } : {}),
         ...(worker.developerContext
           ? {}
           : {
@@ -161,14 +173,30 @@ export class WorkerRecoveryController {
         return;
       }
       binding?.register(worker.threadId);
-      this.host.applyWorkerThreadSnapshot(
-        projectId,
-        worker.id,
-        response.thread,
-        false,
-      );
+      if (runtimeKind === "app-server") {
+        this.host.applyWorkerThreadSnapshot(
+          projectId,
+          worker.id,
+          response.thread,
+          false,
+        );
+      } else {
+        this.host.applyWorkerThreadSnapshot(
+          projectId,
+          worker.id,
+          { id: worker.threadId, turns: [] },
+          false,
+        );
+        await this.host.updateWorkerRuntime(projectId, worker.id, {
+          status: "Idle",
+          runtimeError: null,
+        });
+      }
 
-      const activeTurnId = getActiveTurnId(response.thread);
+      const activeTurnId =
+        runtimeKind === "app-server"
+          ? getActiveTurnId(response.thread)
+          : undefined;
       if (activeTurnId && options.coldStart) {
         await this.host.interruptWorkerOperation(worker.id);
         await this.host.waitForWorkerTurnTerminal(

@@ -8,7 +8,7 @@ import type {
   PersistedRetainedWorktreeV1,
   PersistedWorkerV1,
   Project,
-  RepositoryInspectionResponse,
+  RepositoryInspectionDetails,
 } from "@ownerflow/shared";
 import { AppServerRequestError } from "../app-server/client";
 import type { CoordinatorLogRecord } from "../diagnostics/logger";
@@ -71,7 +71,7 @@ export interface OwnerDeletionControllerHost {
     repoRoot: string;
     gitCommonDir: string;
     worktreePath: string;
-  }): Promise<RepositoryInspectionResponse>;
+  }): Promise<RepositoryInspectionDetails>;
   removeManagedWorktree(input: {
     repoRoot: string;
     gitCommonDir: string;

@@ -81,6 +81,7 @@ describe("persistence", () => {
               name: "Frontend Owner",
               prompt: "Keep the UI concise and truthful.",
               presetId: "frontend-owner",
+              modelAutoCompactTokenLimit: 320_000,
               branch: "owner/frontend-owner-1234",
               worktreePath: "/tmp/ownerflow/worktrees/owner-1",
               threadId: "thread-1",
@@ -176,6 +177,54 @@ describe("persistence", () => {
 
     await expect(readPersistedState()).rejects.toThrow(
       "Persisted Worker modelContextWindow must be a positive integer",
+    );
+  });
+
+  test("rejects over-limit Owner and Worker soft limits before state is restored", async () => {
+    await writeFile(
+      getStateFilePath(),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          {
+            id: "project-a",
+            owners: [],
+            workers: [
+              {
+                id: "worker-a",
+                modelAutoCompactTokenLimit: 1_000_001,
+              },
+            ],
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    await expect(readPersistedState()).rejects.toThrow(
+      "Persisted Worker modelAutoCompactTokenLimit must be an integer from 1 to 1000000",
+    );
+
+    await writeFile(
+      getStateFilePath(),
+      JSON.stringify({
+        version: 1,
+        projects: [
+          {
+            id: "project-owner-a",
+            owners: [
+              {
+                id: "owner-a",
+                modelAutoCompactTokenLimit: 1_000_001,
+              },
+            ],
+          },
+        ],
+      }),
+      "utf8",
+    );
+    await expect(readPersistedState()).rejects.toThrow(
+      "Persisted Owner modelAutoCompactTokenLimit must be an integer from 1 to 1000000",
     );
   });
 

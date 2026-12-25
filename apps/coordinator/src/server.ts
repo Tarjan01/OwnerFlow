@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { gzipSync } from "node:zlib";
+import { validateProtocolCompactionTokenLimit } from "@ownerflow/agent-protocol";
 import {
   findActivityDetail,
   projectConversationTimelinePage,
@@ -150,6 +151,16 @@ export interface CoordinatorServerHandle {
   close: () => Promise<void>;
 }
 
+async function startForProjectRepositoryAccess(
+  runtime: Coordinator,
+): Promise<void> {
+  await runtime.start();
+  const runtimeState = runtime.snapshot().runtime;
+  if (runtimeState.status === "recovery-failed") {
+    throw new Error(runtimeState.message);
+  }
+}
+
 interface SseClient {
   id: string;
   response: ServerResponse;
@@ -197,6 +208,24 @@ function parseOptionalPositiveInteger(
     throw new RequestValidationError(field + " must be a positive integer");
   }
   return value;
+}
+
+function parseOptionalCompactionTokenLimit(
+  record: Record<string, unknown>,
+): number | undefined {
+  const value = parseOptionalPositiveInteger(
+    record,
+    "modelAutoCompactTokenLimit",
+  );
+  try {
+    return validateProtocolCompactionTokenLimit(value);
+  } catch (error) {
+    throw new RequestValidationError(
+      error instanceof Error
+        ? error.message
+        : "Invalid modelAutoCompactTokenLimit",
+    );
+  }
 }
 
 function parsePositiveSafeInteger(value: string, field: string): number {
@@ -784,6 +813,7 @@ function parseCreateOwnerRequest(value: unknown): CreateOwnerRequest {
   if (effort !== undefined && (typeof effort !== "string" || !effort.trim())) {
     throw new RequestValidationError("effort must be a non-empty string");
   }
+  const modelAutoCompactTokenLimit = parseOptionalCompactionTokenLimit(value);
   const worktree = value.worktree;
   if (!isRecord(worktree)) {
     throw new RequestValidationError("worktree must be an object");
@@ -809,6 +839,9 @@ function parseCreateOwnerRequest(value: unknown): CreateOwnerRequest {
     clientCreateOwnerId: requireNonEmptyString(value, "clientCreateOwnerId"),
     model: requireNonEmptyString(value, "model"),
     ...(effort === undefined ? {} : { effort }),
+    ...(modelAutoCompactTokenLimit === undefined
+      ? {}
+      : { modelAutoCompactTokenLimit }),
     ...(presetId === undefined ? {} : { presetId }),
     name: requireNonEmptyString(value, "name"),
     prompt: requireNonEmptyString(value, "prompt"),
@@ -833,10 +866,7 @@ function parseWorkerPresetFields(value: unknown): WorkerPresetFields {
     value,
     "modelContextWindow",
   );
-  const modelAutoCompactTokenLimit = parseOptionalPositiveInteger(
-    value,
-    "modelAutoCompactTokenLimit",
-  );
+  const modelAutoCompactTokenLimit = parseOptionalCompactionTokenLimit(value);
   const ownerDescription = value.ownerDescription;
   if (
     ownerDescription !== undefined &&
@@ -956,6 +986,10 @@ function parseSendMessageRequest(value: unknown): SendMessageRequest {
   ) {
     throw new RequestValidationError("dispatchMode must be queue or steer");
   }
+  const appendToTurnId =
+    value.appendToTurnId === undefined
+      ? undefined
+      : requireNonEmptyString(value, "appendToTurnId");
   const inputKind = value.inputKind;
   if (inputKind !== undefined && inputKind !== "codex-async-question-reply") {
     throw new RequestValidationError(
@@ -971,6 +1005,7 @@ function parseSendMessageRequest(value: unknown): SendMessageRequest {
     ...(inlineImages ? { inlineImages } : {}),
     ...(inputKind === undefined ? {} : { inputKind }),
     ...(dispatchMode === undefined ? {} : { dispatchMode }),
+    ...(appendToTurnId === undefined ? {} : { appendToTurnId }),
   };
 }
 
@@ -2329,6 +2364,7 @@ export async function createCoordinatorServer(
         request.method === "POST" &&
         url.pathname === "/api/repositories/inspect"
       ) {
+        await startForProjectRepositoryAccess(runtime);
         const body = (await readJsonBody(
           request,
         )) as RepositoryInspectionRequest;
@@ -2341,6 +2377,7 @@ export async function createCoordinatorServer(
         request.method === "POST" &&
         url.pathname === "/api/projects/import"
       ) {
+        await startForProjectRepositoryAccess(runtime);
         const body = (await readJsonBody(request)) as ImportProjectRequest;
         const result = await runtime.importProject(body);
         jsonResponse(response, 200, result as ImportProjectResponse);

@@ -68,4 +68,62 @@ test("source checkout is an explicit Owner creation choice", async () => {
       worktree: { kind: "source" },
     }),
   );
+  expect(onAddOwner.mock.calls[0]?.[0]).not.toHaveProperty(
+    "modelAutoCompactTokenLimit",
+  );
+});
+
+test("Owner creation sends only an explicitly entered auto-compact limit", async () => {
+  const user = userEvent.setup();
+  const onAddOwner = vi.fn().mockResolvedValue(undefined);
+  render(
+    <AddOwnerDialog
+      open
+      liveMode
+      project={project}
+      modelCatalog={modelCatalog}
+      onClose={() => undefined}
+      onAddOwner={onAddOwner}
+    />,
+  );
+  const limit = await screen.findByRole("spinbutton", {
+    name: "Auto-compact soft limit (tokens)",
+  });
+  expect(limit).toHaveAttribute("max", "1000000");
+  expect(limit).toHaveValue(null);
+  await user.type(limit, "320000");
+  await user.click(screen.getByRole("button", { name: "Add Owner" }));
+
+  expect(onAddOwner).toHaveBeenCalledWith(
+    expect.objectContaining({ modelAutoCompactTokenLimit: 320000 }),
+  );
+});
+
+test("Owner creation rejects an auto-compact limit above the shared upper boundary", async () => {
+  const user = userEvent.setup();
+  const onAddOwner = vi.fn().mockResolvedValue(undefined);
+  render(
+    <AddOwnerDialog
+      open
+      liveMode
+      project={project}
+      modelCatalog={modelCatalog}
+      onClose={() => undefined}
+      onAddOwner={onAddOwner}
+    />,
+  );
+  await user.type(
+    await screen.findByRole("spinbutton", {
+      name: "Auto-compact soft limit (tokens)",
+    }),
+    "1000001",
+  );
+  await user.click(screen.getByRole("button", { name: "Add Owner" }));
+
+  expect(onAddOwner).not.toHaveBeenCalled();
+  expect(
+    screen.getByText(
+      "Auto-compact limit must be an integer from 1 to 1,000,000.",
+    ),
+  ).toBeVisible();
 });

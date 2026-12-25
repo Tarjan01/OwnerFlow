@@ -34,6 +34,7 @@ type SettingsRequestMethod =
 export interface SettingsServiceHost {
   isAppServerAvailable(): boolean;
   appServerUnavailableMessage(fallback?: string): string;
+  loadNativeModelCatalog?(): ModelCatalogState;
   requestAppServer(
     method: SettingsRequestMethod,
     params: unknown,
@@ -557,6 +558,9 @@ export class SettingsService {
   constructor(private readonly host: SettingsServiceHost) {}
 
   async loadModelCatalog(): Promise<ModelCatalogState> {
+    if (this.host.loadNativeModelCatalog) {
+      return this.host.loadNativeModelCatalog();
+    }
     const response = await this.host.requestAppServer("model/list", {});
     return normalizeModelCatalog(response);
   }

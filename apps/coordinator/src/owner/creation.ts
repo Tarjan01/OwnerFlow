@@ -6,6 +6,8 @@ import type {
   PersistedProjectV1,
   Project,
 } from "@ownerflow/shared";
+import type { ProtocolSessionRefV1 } from "@ownerflow/agent-protocol";
+import { validateProtocolCompactionTokenLimit } from "@ownerflow/agent-protocol";
 import { formatAppServerError } from "../app-server/client";
 import type { CoordinatorLogRecord } from "../diagnostics/logger";
 import type { ProjectOperationHandle } from "../project/lifecycle";
@@ -18,16 +20,18 @@ import {
   inspectRepository,
   removeManagedWorktree,
 } from "../git/repository";
+import { renderOwnerDeveloperInstruction } from "../promptRegistry";
 import { clipText, type JsonRecord } from "../support/json";
-import {
-  EMPTY_BASE_INSTRUCTIONS,
-  type StartedThreadResponse,
-} from "../app-server/protocol";
+import { protocolLogicalThreadId } from "../protocol/runtime";
 import { sameCreateOwnerRequest, shortId } from "../support/identity";
 import { slugify } from "../support/paths";
 import { mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { getOwnerFlowDataDir } from "../storage/persistence";
+import {
+  EMPTY_BASE_INSTRUCTIONS,
+  type StartedThreadResponse,
+} from "../app-server/protocol";
 
 export interface OwnerCreationAppServerLease {
   writeWorktreeTrust(worktreePath: string): Promise<void>;
@@ -49,6 +53,7 @@ interface OwnerCreationMcpBindingLease {
 }
 
 export interface OwnerCreationControllerHost {
+  runtimeKind: "app-server" | "protocol";
   getProject(projectId: string): Project | undefined;
   getPersistedProject(
     projectId: string,
@@ -69,6 +74,9 @@ export interface OwnerCreationControllerHost {
         | "presetId"
         | "name"
         | "prompt"
+        | "model"
+        | "effort"
+        | "modelAutoCompactTokenLimit"
         | "worktreePath"
         | "worktreeOrigin"
         | "sourceBaselineHead"
@@ -90,6 +98,10 @@ export interface OwnerCreationControllerHost {
     projectId: string,
     ownerId: string,
   ): OwnerCreationMcpBindingLease | undefined;
+  createProtocolSession(
+    model: string,
+  ): Promise<ProtocolSessionRefV1> | ProtocolSessionRefV1;
+  discardProtocolSession(ref: ProtocolSessionRefV1): void;
 
   persistCreatedOwner(input: {
     projectId: string;
@@ -139,10 +151,7 @@ export class OwnerCreationController {
     request: CreateOwnerRequest,
     context: { requestId?: string } = {},
   ): Promise<CreateOwnerResponse> {
-    request = {
-      ...request,
-      ...this.host.resolveCreateOwnerSettings(request.model, request.effort),
-    };
+    validateProtocolCompactionTokenLimit(request.modelAutoCompactTokenLimit);
     const pendingKey = pendingOwnerCreationKey(
       projectId,
       request.clientCreateOwnerId,
@@ -161,11 +170,13 @@ export class OwnerCreationController {
       }
       const existingRequest: CreateOwnerRequest = {
         clientCreateOwnerId: existingPersisted.clientCreateOwnerId,
-        model: existingOwner.model ?? "",
-        effort: this.host.resolveOwnerEffort(existingOwner),
+        model: existingPersisted.model ?? existingOwner.model ?? "",
+        effort: existingPersisted.effort,
         presetId: existingPersisted.presetId,
         name: existingPersisted.name,
         prompt: existingPersisted.prompt,
+        modelAutoCompactTokenLimit:
+          existingPersisted.modelAutoCompactTokenLimit,
         worktree:
           existingPersisted.worktreeOrigin === "source"
             ? { kind: "source" }
@@ -176,7 +187,14 @@ export class OwnerCreationController {
                 }
               : { kind: "new" },
       };
-      if (!sameCreateOwnerRequest(existingRequest, request)) {
+      const replayRequest: CreateOwnerRequest = {
+        ...request,
+        effort: request.effort ?? existingRequest.effort,
+        modelAutoCompactTokenLimit:
+          request.modelAutoCompactTokenLimit ??
+          existingRequest.modelAutoCompactTokenLimit,
+      };
+      if (!sameCreateOwnerRequest(existingRequest, replayRequest)) {
         throw new Error("clientCreateOwnerId conflicts with an existing Owner");
       }
 
@@ -185,6 +203,11 @@ export class OwnerCreationController {
         owner: existingOwner,
       };
     }
+
+    request = {
+      ...request,
+      ...this.host.resolveCreateOwnerSettings(request.model, request.effort),
+    };
 
     const pendingCreation = this.pendingOwnerCreationsById.get(pendingKey);
     if (pendingCreation) {
@@ -257,8 +280,10 @@ export class OwnerCreationController {
     });
     const projectOperation = this.host.beginProjectOperation(projectId);
     let appServer: OwnerCreationAppServerLease | undefined;
-    let createdThreadId: string | undefined;
     let mcpBindingLease: OwnerCreationMcpBindingLease | undefined;
+    let protocolRef: ProtocolSessionRefV1 | undefined;
+    let createdThreadId: string | undefined;
+    let threadRecord: JsonRecord | undefined;
     let createdWorktree = false;
     let createdWorktreePath: string | undefined;
     let sourceBaselineHead: string | null | undefined;
@@ -273,7 +298,9 @@ export class OwnerCreationController {
 
     void (async (): Promise<void> => {
       this.host.assertProjectLifecycleAllowsMutation(projectId);
-      appServer = await this.host.acquireAppServer();
+      if (this.host.runtimeKind === "app-server") {
+        appServer = await this.host.acquireAppServer();
+      }
       const ownerId = "owner-" + shortId();
       let branch = "owner/" + slugify(request.name) + "-" + shortId();
       let worktreePath = join(
@@ -286,7 +313,6 @@ export class OwnerCreationController {
       let worktreeOrigin: PersistedOwnerV1["worktreeOrigin"] = "created";
       createdWorktreePath = worktreePath;
       let releaseSourceMutation: (() => void) | undefined;
-      let threadStart: StartedThreadResponse;
       try {
         if (request.worktree.kind === "source") {
           releaseSourceMutation =
@@ -357,29 +383,54 @@ export class OwnerCreationController {
           createdWorktree = true;
         }
 
+        this.host.assertProjectLifecycleAllowsMutation(projectId);
+      } finally {
+        releaseSourceMutation?.();
+      }
+      let threadId: string;
+      if (appServer) {
         await appServer.writeWorktreeTrust(worktreePath);
         if (
           (await appServer.readWorktreeTrustLevel(worktreePath)) !== "trusted"
         ) {
           throw new Error("Worktree trust verification failed");
         }
-
+        const ownerPrompt = renderOwnerDeveloperInstruction({
+          ownerName: request.name,
+          resolvedProfilePrompt: request.prompt,
+        });
         this.host.assertProjectLifecycleAllowsMutation(projectId);
         mcpBindingLease = this.host.createOwnerMcpBinding(projectId, ownerId);
-        threadStart = await appServer.startThread({
+        const threadConfig = {
+          ...(mcpBindingLease?.config ?? {}),
+          ...(request.modelAutoCompactTokenLimit === undefined
+            ? {}
+            : {
+                model_auto_compact_token_limit:
+                  request.modelAutoCompactTokenLimit,
+              }),
+        };
+        const threadStart = await appServer.startThread({
           cwd: worktreePath,
           baseInstructions: EMPTY_BASE_INSTRUCTIONS,
-          developerInstructions: "",
+          developerInstructions: ownerPrompt,
           model: request.model,
-          ...(mcpBindingLease ? { config: mcpBindingLease.config } : {}),
+          ...(Object.keys(threadConfig).length > 0
+            ? { config: threadConfig }
+            : {}),
         });
-      } finally {
-        releaseSourceMutation?.();
+        threadRecord = threadStart.thread;
+        threadId = threadStart.threadId;
+        createdThreadId = threadId;
+        mcpBindingLease?.register(threadId);
+      } else {
+        protocolRef = await this.host.createProtocolSession(request.model);
+        createdThreadId = protocolLogicalThreadId(protocolRef);
+        threadId = createdThreadId;
+        if (!protocolRef || !threadId) {
+          throw new Error("Protocol session was not created");
+        }
       }
-      const threadRecord = threadStart.thread;
-      const threadId = threadStart.threadId;
-      createdThreadId = threadId;
-      mcpBindingLease?.register(threadId);
 
       const owner: PersistedOwnerV1 = {
         id: ownerId,
@@ -389,6 +440,13 @@ export class OwnerCreationController {
         presetId: request.presetId,
         model: request.model,
         effort: request.effort,
+        runtimeKind: appServer ? "app-server" : "protocol",
+        ...(protocolRef ? { protocolRef } : {}),
+        ...(request.modelAutoCompactTokenLimit === undefined
+          ? {}
+          : {
+              modelAutoCompactTokenLimit: request.modelAutoCompactTokenLimit,
+            }),
         branch,
         worktreePath,
         threadId,
@@ -439,6 +497,24 @@ export class OwnerCreationController {
       .catch(async (error) => {
         const visibleMessage = formatAppServerError(error);
         mcpBindingLease?.discard();
+        if (!ownerPersisted && protocolRef) {
+          try {
+            this.host.discardProtocolSession(protocolRef);
+          } catch (cleanupError) {
+            await this.host.log({
+              severity: "error",
+              component: "runtime",
+              event: "owner.create.thread.cleanup.failed",
+              requestId: context.requestId,
+              projectId,
+              detail: clipText(
+                cleanupError instanceof Error
+                  ? cleanupError.message
+                  : "Failed to discard unpersisted Protocol session",
+              ),
+            });
+          }
+        }
         if (!ownerPersisted && appServer && createdThreadId) {
           try {
             await appServer.unsubscribeThread(createdThreadId);

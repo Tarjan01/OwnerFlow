@@ -216,6 +216,8 @@ function TokenUsageMeter({
 function ConversationComposer({
   conversation,
   activeTurnId,
+  appendableTurnId,
+  appendBlocked,
   draftState,
   onDraftChange,
   onClearDraftIfCurrent,
@@ -236,6 +238,8 @@ function ConversationComposer({
 }: {
   conversation: Conversation;
   activeTurnId?: string;
+  appendableTurnId?: string;
+  appendBlocked: boolean;
   draftState?: ContentPaneProps["draftState"];
   onDraftChange?: ContentPaneProps["onDraftChange"];
   onClearDraftIfCurrent?: ContentPaneProps["onClearDraftIfCurrent"];
@@ -419,7 +423,10 @@ function ConversationComposer({
     );
   };
 
-  const createDraftSubmission = (dispatchMode: "queue" | "steer") => {
+  const createDraftSubmission = (
+    dispatchMode: "queue" | "steer",
+    appendToTurnId?: string,
+  ) => {
     const submittedDraft = draftRef.current;
     const submittedClientUserMessageId = clientUserMessageIdRef.current;
     const body = submittedDraft.trim();
@@ -432,6 +439,7 @@ function ConversationComposer({
             body,
             clientUserMessageId: submittedClientUserMessageId,
             dispatchMode,
+            ...(appendToTurnId ? { appendToTurnId } : {}),
             ...(inlineImages.length ? { inlineImages } : {}),
           }
         : undefined,
@@ -472,8 +480,20 @@ function ConversationComposer({
         }
       }
     } catch {
-      // Keep the draft and client id so the same delivery can be retried.
+      // Keep the current draft; App owns the submitted snapshot and recovery.
     }
+  };
+
+  const appendDraft = () => {
+    if (
+      !appendableTurnId ||
+      appendBlocked ||
+      !draftRef.current.trim() ||
+      inlineImageDraftsRef.current.length > 0
+    ) {
+      return;
+    }
+    void sendDraftSubmission(createDraftSubmission("queue", appendableTurnId));
   };
 
   const steerAllQueuedMessages = async () => {
@@ -655,6 +675,20 @@ function ConversationComposer({
           ) : null}
         </div>
         <div className="composer__actions">
+          {appendableTurnId ? (
+            <button
+              type="button"
+              className="command-button command-button--primary"
+              aria-describedby="composer-append-note"
+              disabled={
+                appendBlocked || !draft.trim() || inlineImageDrafts.length > 0
+              }
+              title="Send with the next model request, or queue if no request follows."
+              onClick={appendDraft}
+            >
+              Append next
+            </button>
+          ) : null}
           <DispatchActionButtons
             showWorkingIndicator={showWorkingIndicator}
             buttonType="submit"
@@ -666,6 +700,12 @@ function ConversationComposer({
           />
         </div>
       </div>
+      {appendableTurnId ? (
+        <p id="composer-append-note" className="composer__append-note">
+          Append sends text with the next model request; if no request follows,
+          it is queued normally.
+        </p>
+      ) : null}
     </form>
   );
 }
@@ -1104,6 +1144,19 @@ export function ConversationPane({
           key={"composer-" + conversation.id}
           conversation={conversation}
           activeTurnId={activeTurnId}
+          appendableTurnId={
+            temporarySession ? undefined : agent?.appendableTurnId
+          }
+          appendBlocked={Boolean(
+            temporarySession ||
+            projectClosePending ||
+            revertVerificationPending ||
+            compactPending ||
+            blockingAction ||
+            agent?.status === "Interrupting" ||
+            agent?.status === "Recovery failed" ||
+            (agent?.status === "Error" && agent.activeTurnId !== undefined),
+          )}
           draftState={draftState}
           onDraftChange={onDraftChange}
           onClearDraftIfCurrent={onClearDraftIfCurrent}

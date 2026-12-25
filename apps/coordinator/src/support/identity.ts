@@ -48,6 +48,7 @@ export function sameCreateOwnerRequest(
     left.clientCreateOwnerId === right.clientCreateOwnerId &&
     left.model === right.model &&
     left.effort === right.effort &&
+    left.modelAutoCompactTokenLimit === right.modelAutoCompactTokenLimit &&
     left.presetId === right.presetId &&
     left.name === right.name &&
     left.prompt === right.prompt &&

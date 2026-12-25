@@ -12,8 +12,10 @@ import type {
   Project,
 } from "@ownerflow/shared";
 import { afterEach, expect, test, vi } from "vitest";
+import type { ProtocolFetch } from "@ownerflow/agent-protocol";
 import type { AppServerTransport } from "./coordinator";
 import { createCoordinatorServer } from "./server";
+import type { ProjectTrustStore } from "./project/lifecycle";
 
 class GitWorkflowTransport implements AppServerTransport {
   readonly deletedThreads: string[] = [];
@@ -796,7 +798,7 @@ test("source sync route retains conflicts, refreshes status, and merges back aft
   expect(transport.startedTurns).toHaveLength(4);
 }, 15_000);
 
-test("source Owner uses the dirty project checkout and can only be deleted with keep", async () => {
+test("native source Protocol Owner preserves the checkout and rejects unsupported deletion", async () => {
   tempRoot = await mkdtemp(join(tmpdir(), "ownerflow-source-checkout-http-"));
   vi.stubEnv("OWNERFLOW_DATA_DIR", join(tempRoot, "data"));
   repoRoot = join(tempRoot, "repo");
@@ -819,10 +821,34 @@ test("source Owner uses the dirty project checkout and can only be deleted with 
   );
 
   const transport = new GitWorkflowTransport();
+  const protocolFetch = vi.fn<ProtocolFetch>();
+  const trustedRoots = new Set<string>();
+  const nativeTrustStore: ProjectTrustStore = {
+    isTrustedRoot: async (root) => trustedRoots.has(root),
+    trustRoot: async (root) => {
+      trustedRoots.add(root);
+    },
+  };
   server = await createCoordinatorServer({
     host: "127.0.0.1",
     port: 0,
-    createAppServer: () => transport,
+    runtimeKind: "protocol",
+    protocolEnv: {
+      OPENAI_API_KEY: "synthetic-owner-create-key",
+      OWNERFLOW_MODEL_CAPABILITIES: JSON.stringify({
+        "gpt-5": {
+          contextWindowTokens: 128_000,
+          outputReserveTokens: 8_000,
+          supportedReasoningEfforts: ["medium"],
+          defaultReasoningEffort: "medium",
+        },
+      }),
+    },
+    protocolFetch,
+    createAppServer: () => {
+      throw new Error("Native runtime must not create App Server");
+    },
+    nativeTrustStore,
     persistedStateReader: async () => ({ version: 1, projects: [] }),
     persistedStateWriter: async () => undefined,
   });
@@ -855,6 +881,13 @@ test("source Owner uses the dirty project checkout and can only be deleted with 
     baseCommit: baselineHead,
   };
   installProject(server.runtime, project, persistedProject);
+  await server.runtime.importProject({
+    repoPath: repoRoot,
+    projectName: project.name,
+    canonicalRoot: repoRoot,
+    expectedHead: baselineHead,
+    confirmTrust: true,
+  });
 
   const created = await requestJson(
     server.url + "/api/projects/" + project.id + "/owners",
@@ -872,9 +905,24 @@ test("source Owner uses the dirty project checkout and can only be deleted with 
     worktreeOrigin: "source",
     worktreePath: repoRoot,
   });
-  expect(transport.startedThreads).toEqual([
-    { cwd: repoRoot, threadId: created.body.owner.threadId },
-  ]);
+  expect(transport.startedThreads).toEqual([]);
+  expect(protocolFetch).not.toHaveBeenCalled();
+  const invalidWorkerPreset = await requestJson(
+    server.url + "/api/worker-presets",
+    "POST",
+    {
+      name: "Over-limit Worker Preset",
+      model: "gpt-5",
+      effort: "medium",
+      prompt: "Worker prompt",
+      workspaceAccess: "read-only",
+      modelAutoCompactTokenLimit: 1_000_001,
+    },
+  );
+  expect(invalidWorkerPreset.status).toBe(400);
+  expect(JSON.stringify(invalidWorkerPreset.body)).toContain(
+    "modelAutoCompactTokenLimit must be an integer from 1 to 1000000",
+  );
   expect(
     git(["worktree", "list", "--porcelain"])
       .split("\n")
@@ -912,11 +960,8 @@ test("source Owner uses the dirty project checkout and can only be deleted with 
     worktreeOrigin: "source",
     worktreePath: repoRoot,
   });
-  expect(transport.startedThreads).toHaveLength(2);
-  expect(transport.startedThreads[1]).toMatchObject({
-    cwd: repoRoot,
-    threadId: secondCreated.body.owner.threadId,
-  });
+  expect(transport.startedThreads).toEqual([]);
+  expect(protocolFetch).not.toHaveBeenCalled();
   const liveState = server.runtime as unknown as {
     persistedState: PersistedStateV1;
   };
@@ -924,10 +969,14 @@ test("source Owner uses the dirty project checkout and can only be deleted with 
     expect.arrayContaining([
       expect.objectContaining({
         id: created.body.owner.id,
+        runtimeKind: "protocol",
+        protocolRef: expect.objectContaining({ provider: "openai-responses" }),
         sourceBaselineHead: baselineHead,
       }),
       expect.objectContaining({
         id: secondCreated.body.owner.id,
+        runtimeKind: "protocol",
+        protocolRef: expect.objectContaining({ provider: "openai-responses" }),
         sourceBaselineHead: secondBaselineHead,
       }),
     ]),
@@ -1011,6 +1060,12 @@ test("source Owner uses the dirty project checkout and can only be deleted with 
   const sourceIndexPath = join(repoRoot, ".git", "index");
   const sourceIndexBeforeDelete = await readFile(sourceIndexPath);
   const headBeforeDelete = git(["rev-parse", "HEAD"]);
+  const preexistingUntrackedPath = join(repoRoot, "preexisting-untracked.txt");
+  const untrackedAfterPath = join(repoRoot, "untracked-after.txt");
+  const preexistingUntrackedBeforeDelete = await readFile(
+    preexistingUntrackedPath,
+  );
+  const untrackedAfterBeforeDelete = await readFile(untrackedAfterPath);
   const rejectedRemove = await requestJson(
     server.url + "/api/owners/" + created.body.owner.id + "/delete",
     "POST",
@@ -1020,7 +1075,12 @@ test("source Owner uses the dirty project checkout and can only be deleted with 
       confirmRemoval: true,
     },
   );
-  expect(rejectedRemove.status).toBe(409);
+  expect(rejectedRemove).toMatchObject({
+    status: 409,
+    body: {
+      detail: "The project checkout cannot be removed",
+    },
+  });
   expect(transport.deletedThreads).toEqual([]);
   expect(git(["rev-parse", "HEAD"])).toBe(headBeforeDelete);
   expect(git(["status", "--porcelain"])).toBe(statusBeforeDelete);
@@ -1034,14 +1094,12 @@ test("source Owner uses the dirty project checkout and can only be deleted with 
     },
   );
   expect(kept).toMatchObject({
-    status: 200,
+    status: 500,
     body: {
-      accepted: true,
-      worktreeMode: "keep",
-      worktreeRemoved: false,
+      detail: "Protocol Owner/Worker deletion is unsupported in this MVP slice",
     },
   });
-  expect(transport.deletedThreads).toEqual([created.body.owner.threadId]);
+  expect(transport.deletedThreads).toEqual([]);
   const keptSecond = await requestJson(
     server.url + "/api/owners/" + secondCreated.body.owner.id + "/delete",
     "POST",
@@ -1050,19 +1108,30 @@ test("source Owner uses the dirty project checkout and can only be deleted with 
       worktreeMode: "keep",
     },
   );
-  expect(keptSecond.status).toBe(200);
-  expect(transport.deletedThreads).toEqual([
-    created.body.owner.threadId,
-    secondCreated.body.owner.threadId,
-  ]);
+  expect(keptSecond).toMatchObject({
+    status: 500,
+    body: {
+      detail: "Protocol Owner/Worker deletion is unsupported in this MVP slice",
+    },
+  });
+  expect(transport.deletedThreads).toEqual([]);
+  expect(protocolFetch).not.toHaveBeenCalled();
+  expect(
+    git(["worktree", "list", "--porcelain"])
+      .split("\n")
+      .filter((line) => line.startsWith("worktree ")),
+  ).toEqual(["worktree " + repoRoot]);
   expect(await readFile(sourceIndexPath)).toEqual(sourceIndexBeforeDelete);
-  expect(server.runtime.snapshot().projects[0]?.agents).toEqual([]);
+  expect(server.runtime.snapshot().projects[0]?.agents).toHaveLength(2);
   expect(
     server.runtime.snapshot().projects[0]?.retainedWorktrees ?? [],
   ).toEqual([]);
   expect(git(["rev-parse", "HEAD"])).toBe(headBeforeDelete);
   expect(git(["status", "--porcelain"])).toBe(statusBeforeDelete);
-  expect(await readFile(join(repoRoot, "untracked-after.txt"), "utf8")).toBe(
-    "after create untracked\n",
+  expect(await readFile(preexistingUntrackedPath)).toEqual(
+    preexistingUntrackedBeforeDelete,
+  );
+  expect(await readFile(untrackedAfterPath)).toEqual(
+    untrackedAfterBeforeDelete,
   );
 });

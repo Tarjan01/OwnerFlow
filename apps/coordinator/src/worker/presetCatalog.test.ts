@@ -29,6 +29,74 @@ async function createCatalog(): Promise<WorkerPresetCatalog> {
 }
 
 describe("WorkerPresetCatalog owner descriptions", () => {
+  test("rejects over-limit preset, pending draft, and restored catalog overrides", async () => {
+    const catalog = await createCatalog();
+    const presetInput = {
+      name: "Bounded Worker",
+      model: "fixture-model",
+      effort: "medium",
+      prompt: "Work on the task",
+      workspaceAccess: "read-only" as const,
+      modelAutoCompactTokenLimit: 1_000_001,
+    };
+    await expect(catalog.create(presetInput)).rejects.toThrow(
+      "modelAutoCompactTokenLimit must be an integer from 1 to 1000000",
+    );
+
+    const created = await catalog.create({
+      ...presetInput,
+      modelAutoCompactTokenLimit: 900_000,
+    });
+    await expect(
+      catalog.update("Bounded Worker", created.updatedAt, presetInput),
+    ).rejects.toThrow(
+      "modelAutoCompactTokenLimit must be an integer from 1 to 1000000",
+    );
+
+    await expect(
+      catalog.createPendingDraft({
+        id: "over-limit-draft-field",
+        fields: { ...presetInput, modelAutoCompactTokenLimit: undefined },
+        request: {
+          task: "Implement",
+          message: "Start",
+          modelChoice: "fixture-model",
+          effortChoice: "medium",
+          systemPrompt: "Worker prompt",
+          workspaceAccess: "read-only",
+          modelAutoCompactTokenLimit: 1_000_001,
+        },
+      }),
+    ).rejects.toThrow(
+      "modelAutoCompactTokenLimit must be an integer from 1 to 1000000",
+    );
+
+    await writeFile(
+      join(dataDir!, "worker-presets.json"),
+      JSON.stringify({
+        version: 1,
+        presets: [
+          {
+            recordId: "restored-over-limit",
+            name: "Restored Worker",
+            model: "fixture-model",
+            effort: "medium",
+            prompt: "Prompt",
+            workspaceAccess: "read-only",
+            modelAutoCompactTokenLimit: 1_000_001,
+            origin: "custom",
+            createdAt: "2026-10-24T10:00:00.000Z",
+            updatedAt: "2026-10-24T10:00:00.000Z",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    await expect(catalog.get("Restored Worker")).rejects.toThrow(
+      "Worker preset catalog has an invalid modelAutoCompactTokenLimit",
+    );
+  });
+
   test("shipped Worker presets have concise owner descriptions", async () => {
     const seeds = await readWorkerPresetSeeds("2026-10-24T10:00:00.000Z");
 

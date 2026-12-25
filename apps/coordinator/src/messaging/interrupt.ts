@@ -36,7 +36,6 @@ export class AgentInterruptController {
     agentId: string,
     context: { requestId?: string } = {},
   ): Promise<InterruptOwnerResponse> {
-    const appServer = await this.host.acquireAppServer();
     const target = this.host.getTarget(agentId);
     if (!target) {
       throw new Error("Owner not found");
@@ -44,6 +43,7 @@ export class AgentInterruptController {
     if (!target.threadId || !target.activeTurnId) {
       return { accepted: false, error: "Owner is not running a turn" };
     }
+    const appServer = await this.host.acquireAppServer();
 
     const previousStatus = target.status;
     const turnId = target.activeTurnId;

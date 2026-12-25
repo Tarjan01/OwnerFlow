@@ -1114,6 +1114,157 @@ describe("ConversationPane inline image composer", () => {
 });
 
 describe("ConversationPane dispatch controls", () => {
+  test.each(["owner", "worker"] as const)(
+    "appends a text draft to the published turn for a %s",
+    async (kind) => {
+      const user = userEvent.setup();
+      const conversation: Conversation = {
+        ...buildSession().conversation,
+        id: `${kind}-append-conversation`,
+        kind,
+        origin: "live",
+      };
+      const agent: Agent = {
+        id: `${kind}-append-agent`,
+        kind,
+        name: kind === "owner" ? "Owner" : "Worker",
+        prompt: "",
+        status: "Running",
+        origin: "live",
+        conversationId: conversation.id,
+        activeTurnId: "append-turn-1",
+        appendableTurnId: "append-turn-1",
+      };
+      const onSendMessage = vi.fn(async () => "queued" as const);
+
+      renderPane(conversation, {
+        ...liveOwnerPaneOverrides(conversation, agent),
+        draftState: {
+          draft: "Follow up after this response",
+          clientUserMessageId: `${kind}-append-client`,
+          dispatchMode: "steer",
+        },
+        liveSendPhase: {
+          phase: "requesting",
+          clientUserMessageId: `${kind}-first-client`,
+          body: "First request still waiting",
+        },
+        onSendMessage,
+      });
+
+      const append = screen.getByRole("button", { name: "Append next" });
+      expect(append).toBeEnabled();
+      expect(append).toHaveAttribute(
+        "title",
+        "Send with the next model request, or queue if no request follows.",
+      );
+      expect(
+        screen.getByText(/Append sends text with the next model request/),
+      ).toBeInTheDocument();
+      await user.click(append);
+
+      await waitFor(() => expect(onSendMessage).toHaveBeenCalledTimes(1));
+      expect(onSendMessage).toHaveBeenCalledWith({
+        body: "Follow up after this response",
+        clientUserMessageId: `${kind}-append-client`,
+        dispatchMode: "queue",
+        appendToTurnId: "append-turn-1",
+      });
+    },
+  );
+
+  test("does not expose append without a published turn or in a temporary session", () => {
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "append-availability-conversation",
+      kind: "owner",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "append-availability-agent",
+      kind: "owner",
+      name: "Owner",
+      prompt: "",
+      status: "Running",
+      origin: "live",
+      conversationId: conversation.id,
+    };
+
+    const withoutCapability = renderPane(conversation, {
+      ...liveOwnerPaneOverrides(conversation, agent),
+      draftState: {
+        draft: "No capability",
+        clientUserMessageId: "no-capability-client",
+        dispatchMode: "queue",
+      },
+    });
+    expect(
+      screen.queryByRole("button", { name: "Append next" }),
+    ).not.toBeInTheDocument();
+
+    withoutCapability.unmount();
+    renderPane(conversation, {
+      ...liveOwnerPaneOverrides(conversation, agent),
+      agent: { ...agent, appendableTurnId: "temporary-must-not-use" },
+      temporarySession: buildSession(),
+      draftState: {
+        draft: "Temporary session draft",
+        clientUserMessageId: "temporary-draft-client",
+        dispatchMode: "queue",
+      },
+    });
+    expect(
+      screen.queryByRole("button", { name: "Append next" }),
+    ).not.toBeInTheDocument();
+  });
+
+  test("keeps image attachments on regular send and disables text-only append", async () => {
+    const user = userEvent.setup();
+    const conversation: Conversation = {
+      ...buildSession().conversation,
+      id: "append-images-conversation",
+      kind: "owner",
+      origin: "live",
+    };
+    const agent: Agent = {
+      id: "append-images-agent",
+      kind: "owner",
+      name: "Owner",
+      prompt: "",
+      status: "Running",
+      origin: "live",
+      conversationId: conversation.id,
+      appendableTurnId: "append-images-turn",
+    };
+    const onSendMessage = vi.fn(() => undefined);
+    const file = new File(["png bytes"], "append.png", { type: "image/png" });
+    const { container } = renderPane(conversation, {
+      ...liveOwnerPaneOverrides(conversation, agent),
+      draftState: {
+        draft: "Text with image",
+        clientUserMessageId: "append-image-client",
+        dispatchMode: "queue",
+      },
+      onSendMessage,
+    });
+
+    const composer = screen.getByRole("textbox", { name: "Message" });
+    (composer as HTMLTextAreaElement).setSelectionRange(
+      (composer as HTMLTextAreaElement).value.length,
+      (composer as HTMLTextAreaElement).value.length,
+    );
+    await user.click(screen.getByRole("button", { name: "Add image" }));
+    fireEvent.change(container.querySelector('input[type="file"]')!, {
+      target: { files: [file] },
+    });
+    const append = screen.getByRole("button", { name: "Append next" });
+    expect(append).toBeDisabled();
+    await user.click(append);
+    expect(onSendMessage).not.toHaveBeenCalled();
+    expect(composer).toHaveValue("Text with image[Image #1]");
+    expect(screen.getByText("1 image attached")).toBeInTheDocument();
+  });
+
   test("places the queue drawer above the token estimate and message input", () => {
     const conversation: Conversation = {
       ...buildSession().conversation,

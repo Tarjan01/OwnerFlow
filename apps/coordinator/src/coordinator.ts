@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type {
   ActionResponseRequest,
   ActionResponseResult,
@@ -15,6 +16,7 @@ import type {
   BrowserState,
   Conversation,
   ConversationTokenUsageSample,
+  ProviderTokenUsageBreakdown,
   CompactOwnerRequest,
   CompactOwnerResponse,
   CloseProjectRequest,
@@ -106,6 +108,30 @@ import type {
   TerminalSessionId,
 } from "@ownerflow/shared";
 import { isProjectDevelopmentStage, workerNameKey } from "@ownerflow/shared";
+import { workerNameReference } from "@ownerflow/shared";
+import type {
+  ProtocolEventV1,
+  ProtocolSessionRefV1,
+  ProtocolToolCallEventV1,
+  ProtocolToolResultV1,
+  ProtocolTurnInputV1,
+  ProtocolContextEntryV1,
+} from "@ownerflow/agent-protocol";
+import {
+  activeProtocolContextEntries,
+  appendProtocolContextEntries,
+  assertProtocolContextReplayable,
+  cloneProtocolContextCheckpoint,
+  createProtocolContextCheckpoint,
+  markProtocolContextCompleted,
+  materializeProtocolContextEntries,
+  planProtocolCompactionHistory,
+  protocolContextCompletedThroughCursor,
+  shouldCompactBeforeNextRequest,
+  updateProtocolContextUsageBaseline,
+  updateProtocolContextInstructions,
+  estimateProtocolTextTokens,
+} from "@ownerflow/agent-protocol";
 import type {
   PersistedCompactionMarkerV1,
   PersistedOwnerDeletionV1,
@@ -123,7 +149,6 @@ import {
   getAppServerErrorInfo,
   type AppServerHandlers,
 } from "./app-server/client";
-import { getConfigProjects } from "./app-server/config";
 import {
   GitError,
   inspectManagedWorktree,
@@ -149,6 +174,7 @@ import {
 import {
   createEmptyPersistedState,
   getOwnerFlowDataDir,
+  getOwnerFlowResearchRepositoriesDir,
   readPersistedState,
   writePersistedState,
 } from "./storage/persistence";
@@ -250,6 +276,7 @@ import {
   type ArtifactListEntry,
 } from "./artifacts/service";
 import { chooseWorkerName } from "./worker/namePool";
+import { archiveFileName } from "./artifacts/store";
 import { WorkerTerminalAttention } from "./worker/terminalAttention";
 import {
   applyWorkerRuntimeRecord,
@@ -259,10 +286,30 @@ import {
 } from "./worker/state";
 import { isOwnerTurnBusy, ownerTurnSandboxPolicy } from "./owner/state";
 import {
+  CoordinatorProtocolRuntime,
+  PROTOCOL_REF_PERSISTENCE_FAILED,
+  protocolErrorMessage,
+  protocolLogicalThreadId,
+  type CoordinatorProtocolFactory,
+} from "./protocol/runtime";
+import {
+  EXEC_COMMAND_TOOL,
+  executeExecCommand,
+  execCommandOutput,
+  resolveConfinedMemoryRoot,
+  type CommandSandboxRoot,
+  type ExecCommandContext,
+} from "./protocol/execCommand";
+import {
+  replaceProtocolPathAliases,
+  type ProtocolPathAliases,
+} from "./protocol/pathAliases";
+import {
   updateFileChangeItem,
-  parseStartedThreadResponse,
   isAccountReady,
+  parseStartedThreadResponse,
 } from "./app-server/protocol";
+import { getConfigProjects } from "./app-server/config";
 import {
   projectThreadSnapshot,
   type TerminalErrorState,
@@ -287,7 +334,11 @@ import {
   type ProjectLifecycleAppServerLease,
   type ProjectLifecycleControllerHost,
   type ProjectOperationHandle,
+  type ProjectTrustStore,
 } from "./project/lifecycle";
+import { NativeProjectTrustStore } from "./project/nativeTrust";
+import { buildNativeModelCatalog } from "./settings/nativeModelCatalog";
+import { parseProtocolModelCapabilities } from "./settings/protocolModelCapabilities";
 import {
   ProjectGitMemoryController,
   type ProjectGitMemoryControllerHost,
@@ -306,6 +357,7 @@ import {
   type MessageDispatchProjectOperation,
   type MessageDispatchTarget,
   type OwnerContextAttemptCommit,
+  type ProtocolAppendBatchClaim,
   type QueuedMessageBatchDispatch,
   type QueueReadiness,
   type QueueRetryReadiness,
@@ -316,6 +368,7 @@ import {
   renderMessageInput,
   renderSingleMessageInput,
 } from "./messaging/render";
+import { renderOwnerDeveloperInstruction } from "./promptRegistry";
 import {
   buildMessageAppServerInput,
   MessageAttachmentStore,
@@ -376,7 +429,6 @@ import {
 } from "./owner/model";
 import {
   OwnerCreationController,
-  type OwnerCreationAppServerLease,
   type OwnerCreationControllerHost,
 } from "./owner/creation";
 import {
@@ -410,6 +462,9 @@ export class ProjectResourceProjectNotFoundError extends Error {
   }
 }
 
+const PROTOCOL_REF_FAILURE_QUEUE_ERROR =
+  "Protocol session ref persistence failed; recovery is required before retrying";
+
 export interface AppServerTransport {
   initialize(params: unknown): Promise<unknown>;
   request<T = unknown>(method: string, params: unknown): Promise<T>;
@@ -424,8 +479,13 @@ export interface AppServerTransport {
 }
 
 export interface CoordinatorOptions {
+  runtimeKind?: "app-server" | "protocol";
+  nativeTrustStore?: ProjectTrustStore;
   createAppServer?: (handlers: AppServerHandlers) => AppServerTransport;
   appServerEnv?: NodeJS.ProcessEnv;
+  protocolEnv?: NodeJS.ProcessEnv;
+  createProtocol?: CoordinatorProtocolFactory;
+  protocolFetch?: import("@ownerflow/agent-protocol").ProtocolFetch;
   logger?: CoordinatorLogger;
   now?: () => Date;
   mcpEndpoint?: string;
@@ -570,6 +630,32 @@ interface RequestContext {
   queuedBatch?: QueuedMessageBatchDispatch;
 }
 
+interface ProtocolSteerRequest {
+  clientUserMessageId: string;
+  body: string;
+  promise: Promise<{ turnId: string; acceptedAt: string }>;
+  resolve: (value: { turnId: string; acceptedAt: string }) => void;
+  reject: (error: unknown) => void;
+}
+
+interface ActiveProtocolTurn {
+  projectId: string;
+  agentId: string;
+  turnId: string;
+  currentRef: { value: ProtocolSessionRefV1 };
+  requests: ProtocolSteerRequest[];
+  inFlight: ProtocolSteerRequest[];
+  appendableClientUserMessageIds: Set<string>;
+  appendInFlight: Array<{ messageId: string; text: string }>;
+  pendingAppendClaims: ProtocolAppendBatchClaim[];
+  steering: boolean;
+  acceptingSteer: boolean;
+  acceptingAppend: boolean;
+  finished: boolean;
+  wakeQueueAfterRelease: boolean;
+  terminalCompletion?: Promise<void>;
+}
+
 interface OwnerDiffReview {
   projectId: string;
   ownerId: string;
@@ -644,9 +730,14 @@ function createReadyRuntime(
 }
 
 export class Coordinator {
+  private readonly runtimeKind: "app-server" | "protocol";
+  private readonly nativeTrustStore?: ProjectTrustStore;
+  private readonly nativeTrustedProjectIds = new Set<string>();
+  private readonly protocolEnv: NodeJS.ProcessEnv;
   private readonly createAppServer: NonNullable<
     CoordinatorOptions["createAppServer"]
   >;
+  private readonly protocolRuntime: CoordinatorProtocolRuntime;
   private readonly now: () => Date;
   private readonly logger: CoordinatorLogger;
   private readonly workerPresetCatalog: WorkerPresetCatalog;
@@ -671,6 +762,9 @@ export class Coordinator {
   private readonly ownerDiffReviewsById = new Map<string, OwnerDiffReview>();
   private readonly currentOwnerDiffReviewIdByKey = new Map<string, string>();
   private readonly ownerDiffPreviewGenerationByKey = new Map<string, number>();
+  private readonly finalizedProtocolTurnKeys = new Set<string>();
+  private readonly activeProtocolTurns = new Map<string, ActiveProtocolTurn>();
+  private readonly protocolAppendTurnByClientId = new Map<string, string>();
   private readonly contextService: ContextService;
   private readonly temporarySessionController: TemporarySessionController;
   private readonly projectLifecycleController: ProjectLifecycleController;
@@ -773,6 +867,13 @@ export class Coordinator {
   >();
 
   constructor(options: CoordinatorOptions = {}) {
+    this.runtimeKind = options.runtimeKind ?? "app-server";
+    this.protocolEnv =
+      options.protocolEnv ?? options.appServerEnv ?? process.env;
+    this.nativeTrustStore =
+      this.runtimeKind === "protocol"
+        ? (options.nativeTrustStore ?? new NativeProjectTrustStore())
+        : undefined;
     this.now = options.now ?? (() => new Date());
     this.logger =
       options.logger ??
@@ -831,10 +932,18 @@ export class Coordinator {
             (options.appServerEnv ?? process.env)
               .OWNERFLOW_APP_SERVER_RAW_TRACE === "1",
         }));
+    this.protocolRuntime = new CoordinatorProtocolRuntime({
+      env: this.protocolEnv,
+      factory: options.createProtocol,
+      fetch: options.protocolFetch,
+    });
     this.settingsService = new SettingsService({
       isAppServerAvailable: () => this.appServer !== null,
       appServerUnavailableMessage: (fallback) =>
         this.appServerUnavailableMessage(fallback),
+      ...(this.runtimeKind === "protocol"
+        ? { loadNativeModelCatalog: () => this.loadNativeModelCatalog() }
+        : {}),
       requestAppServer: (method, params) => {
         const appServer = this.appServer;
         if (!appServer) {
@@ -872,6 +981,22 @@ export class Coordinator {
             ),
           )?.additionalContext,
       readThread: (threadId) => {
+        const protocolOwner = this.state.projects
+          .flatMap((project) =>
+            project.agents.map((agent) => ({ project, agent })),
+          )
+          .find(
+            ({ project, agent }) =>
+              agent.threadId === threadId &&
+              this.protocolRuntimeKind(project.id, agent.id),
+          );
+        if (protocolOwner) {
+          return Promise.reject(
+            new Error(
+              "Protocol thread history is unsupported in this MVP slice",
+            ),
+          );
+        }
         const appServer = this.appServer;
         if (!appServer) {
           return Promise.reject(
@@ -918,6 +1043,7 @@ export class Coordinator {
     );
     this.projectLifecycleController = new ProjectLifecycleController(
       this.createProjectLifecycleControllerHost(),
+      this.nativeTrustStore,
     );
     this.temporarySessionController = new TemporarySessionController(
       this.createTemporarySessionControllerHost(),
@@ -949,8 +1075,2372 @@ export class Coordinator {
     );
   }
 
+  private createProtocolSession(model: string): ProtocolSessionRefV1 {
+    return this.protocolRuntime.startSession(model);
+  }
+
+  private protocolTurnKey(projectId: string, agentId: string): string {
+    return projectId + "\u0000" + agentId;
+  }
+
+  private activeProtocolTurn(
+    projectId: string,
+    agentId: string,
+  ): ActiveProtocolTurn | undefined {
+    return this.activeProtocolTurns.get(
+      this.protocolTurnKey(projectId, agentId),
+    );
+  }
+
+  private enqueueProtocolSteer(
+    projectId: string,
+    agentId: string,
+    request: Omit<ProtocolSteerRequest, "promise" | "resolve" | "reject">,
+  ): Promise<{ turnId: string; acceptedAt: string }> {
+    const active = this.activeProtocolTurn(projectId, agentId);
+    if (!active) {
+      throw new Error("Target Protocol turn is not active");
+    }
+    if (!active.acceptingSteer) {
+      throw new Error("Target turn is not active");
+    }
+    if (!this.protocolRuntime.supportsSameTurnSteer(active.currentRef.value)) {
+      throw new Error(
+        "The current Protocol adapter does not support same-turn Steer",
+      );
+    }
+    if (
+      this.protocolRuntime.isFenced(active.currentRef.value) ||
+      this.protocolRefPersistenceFailed(
+        projectId,
+        agentId,
+        this.persistedProtocolRefOrUndefined(projectId, agentId),
+      )
+    ) {
+      throw new Error(
+        "Protocol session is fenced because its latest session ref was not persisted",
+      );
+    }
+    const duplicate = [...active.requests, ...active.inFlight].find(
+      (entry) => entry.clientUserMessageId === request.clientUserMessageId,
+    );
+    if (duplicate) {
+      if (duplicate.body !== request.body) {
+        throw new Error(
+          "clientUserMessageId conflicts with another in-flight message",
+        );
+      }
+      return duplicate.promise;
+    }
+    const deferred = createDeferredPromise<{
+      turnId: string;
+      acceptedAt: string;
+    }>();
+    active.requests.push({
+      ...request,
+      promise: deferred.promise,
+      resolve: deferred.resolve,
+      reject: deferred.reject,
+    });
+    active.steering = true;
+    this.protocolRuntime.requestSteer(active.currentRef.value);
+    return deferred.promise;
+  }
+
+  private async sendProtocolSteerMessage(input: {
+    project: Project;
+    owner: Agent;
+    conversation: Conversation;
+    request: SendMessageRequest;
+    context: RequestContext;
+    requestedDispatchMode: UserDispatchMode;
+  }): Promise<SendMessageResponse> {
+    const { project, owner, conversation, request, context } = input;
+    if (request.inlineImages?.length || request.inputKind) {
+      throw new Error(
+        "Protocol Steer input metadata is unsupported in this MVP slice",
+      );
+    }
+    this.assertProjectLifecycleAllowsMutation(project.id);
+    const steer = this.enqueueProtocolSteer(project.id, owner.id, {
+      clientUserMessageId: request.clientUserMessageId,
+      body: this.protocolRuntime.sanitizeContextText(
+        this.messageBodyForAgent(
+          request.body,
+          context.sender,
+          request.inputKind,
+        ),
+      ),
+    });
+    if (context.dispatchQueued) {
+      const accepted = await steer;
+      await this.messageDispatchController.persistAcceptedUserMessage({
+        version: 1,
+        clientUserMessageId: request.clientUserMessageId,
+        targetKind: "agent",
+        targetId: owner.id,
+        projectId: project.id,
+        body: request.body,
+        ...(context.sender ? { sender: context.sender } : {}),
+        dispatchMode: "steer",
+        requestedDispatchMode: input.requestedDispatchMode,
+        ...(context.artifactReferences
+          ? { artifactReferences: [...context.artifactReferences] }
+          : {}),
+        outcome: "accepted",
+        turnId: accepted.turnId,
+        createdAt: nowIso(this.now),
+        acceptedAt: accepted.acceptedAt,
+      });
+      return {
+        accepted: true,
+        turnId: accepted.turnId,
+        clientUserMessageId: request.clientUserMessageId,
+        dispatchMode: "steer",
+        outcome: "accepted",
+        queued: false,
+      };
+    }
+    const draft = createMessageDraft(
+      request.clientUserMessageId,
+      request.body,
+      "sending",
+      "steer",
+      "Now",
+      false,
+      context.sender,
+      request.inputKind,
+      request.inlineImages,
+    );
+    this.upsertConversationItem(project.id, conversation.id, draft);
+    this.pendingMessagesByClientId.set(request.clientUserMessageId, {
+      clientUserMessageId: request.clientUserMessageId,
+      projectId: project.id,
+      conversationId: conversation.id,
+      ownerId: owner.id,
+      body: request.body,
+      inputKind: request.inputKind,
+      dispatchMode: "steer",
+      sender: context.sender,
+      expectedTurnId: owner.activeTurnId,
+    });
+    const deferred = createDeferredPromise<SendMessageResponse>();
+    this.pendingSendOperationsById.set(request.clientUserMessageId, {
+      ownerId: owner.id,
+      clientUserMessageId: request.clientUserMessageId,
+      body: request.body,
+      inputKind: request.inputKind,
+      dispatchMode: "steer",
+      promise: deferred.promise,
+    });
+    void steer
+      .then(async (accepted) => {
+        const acceptedAt = accepted.acceptedAt;
+        this.markMessageAccepted(request.clientUserMessageId, acceptedAt);
+        await this.messageDispatchController.persistAcceptedUserMessage({
+          version: 1,
+          clientUserMessageId: request.clientUserMessageId,
+          targetKind: "agent",
+          targetId: owner.id,
+          projectId: project.id,
+          body: request.body,
+          ...(context.sender ? { sender: context.sender } : {}),
+          dispatchMode: "steer",
+          requestedDispatchMode: input.requestedDispatchMode,
+          ...(context.artifactReferences
+            ? { artifactReferences: [...context.artifactReferences] }
+            : {}),
+          outcome: "accepted",
+          turnId: accepted.turnId,
+          createdAt: nowIso(this.now),
+          acceptedAt,
+        });
+        deferred.resolve({
+          accepted: true,
+          turnId: accepted.turnId,
+          clientUserMessageId: request.clientUserMessageId,
+          dispatchMode: "steer",
+          outcome: "accepted",
+          queued: false,
+        });
+      })
+      .catch((error: unknown) => {
+        const visible = protocolErrorMessage(error);
+        if (
+          !context.dispatchQueued &&
+          error instanceof AppServerRequestError &&
+          error.requestOutcome === "uncertain"
+        ) {
+          void this.messageDispatchController
+            .persistUncertainAgentMessage({
+              project,
+              owner,
+              conversationId: conversation.id,
+              clientUserMessageId: request.clientUserMessageId,
+              body: request.body,
+              dispatchMode: "steer",
+              ...(context.sender ? { sender: context.sender } : {}),
+              error: visible,
+            })
+            .catch(() => undefined);
+        } else {
+          this.markMessageFailed(request.clientUserMessageId, visible);
+        }
+        deferred.reject(error);
+      })
+      .finally(() => {
+        this.pendingSendOperationsById.delete(request.clientUserMessageId);
+      });
+    return deferred.promise;
+  }
+
+  private resumeProtocolSession(
+    ref: ProtocolSessionRefV1,
+    model: string,
+  ): void {
+    for (const project of this.persistedState.projects) {
+      const owner = project.owners.find(
+        (entry) => entry.protocolRef?.runtimeId === ref.runtimeId,
+      );
+      const worker = project.workers?.find(
+        (entry) => entry.protocolRef?.runtimeId === ref.runtimeId,
+      );
+      const agentId = owner?.id ?? worker?.id;
+      const persistedRef = owner?.protocolRef ?? worker?.protocolRef;
+      if (
+        agentId &&
+        this.protocolRefPersistenceFailed(project.id, agentId, persistedRef)
+      ) {
+        throw new Error(
+          "Protocol session is fenced because its latest session ref was not persisted",
+        );
+      }
+    }
+    this.protocolRuntime.resumeSession(ref, model);
+  }
+
+  private isProtocolSessionCurrent(ref: ProtocolSessionRefV1): boolean {
+    if (this.shuttingDown || !this.protocolRuntime.hasSession(ref))
+      return false;
+    for (const project of this.persistedState.projects) {
+      const owner = project.owners.find(
+        (entry) => entry.protocolRef?.runtimeId === ref.runtimeId,
+      );
+      const worker = project.workers?.find(
+        (entry) => entry.protocolRef?.runtimeId === ref.runtimeId,
+      );
+      const agentId = owner?.id ?? worker?.id;
+      if (
+        agentId &&
+        this.protocolRefPersistenceFailed(
+          project.id,
+          agentId,
+          owner?.protocolRef ?? worker?.protocolRef,
+        )
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private discardProtocolSession(ref: ProtocolSessionRefV1): void {
+    this.protocolRuntime.discardSession(ref);
+  }
+
+  private protocolRuntimeKind(projectId: string, agentId: string): boolean {
+    const project = this.persistedState.projects.find(
+      (entry) => entry.id === projectId,
+    );
+    const owner = project?.owners.find((entry) => entry.id === agentId);
+    const worker = project?.workers?.find((entry) => entry.id === agentId);
+    return (owner ?? worker)?.runtimeKind === "protocol";
+  }
+
+  private protocolInstructionsForAgent(
+    projectId: string,
+    agent: Agent,
+  ): string | undefined {
+    if (agent.kind === "owner") {
+      return renderOwnerDeveloperInstruction({
+        ownerName: agent.name,
+        resolvedProfilePrompt: agent.prompt,
+      });
+    }
+    const worker = this.persistedState.projects
+      .find((project) => project.id === projectId)
+      ?.workers?.find((entry) => entry.id === agent.id);
+    const instructions = worker?.developerContext?.developerInstructions;
+    return instructions ? instructions : undefined;
+  }
+
+  private protocolProviderExtensions(
+    effort: string | undefined,
+    existing?: ProtocolTurnInputV1["providerExtensions"],
+  ): ProtocolTurnInputV1["providerExtensions"] {
+    if (!effort) return existing;
+    const existingReasoning = getRecord(existing?.reasoning) ?? {};
+    return {
+      ...(existing ?? {}),
+      reasoning: { ...existingReasoning, effort },
+    };
+  }
+
+  private persistedProtocolRef(
+    projectId: string,
+    agentId: string,
+  ): ProtocolSessionRefV1 {
+    const project = this.persistedState.projects.find(
+      (entry) => entry.id === projectId,
+    );
+    const owner = project?.owners.find((entry) => entry.id === agentId);
+    const worker = project?.workers?.find((entry) => entry.id === agentId);
+    const record = owner ?? worker;
+    if (record?.runtimeKind !== "protocol" || !record.protocolRef) {
+      throw new Error("Protocol runtime session reference is unavailable");
+    }
+    if (
+      this.protocolRefPersistenceFailed(projectId, agentId, record.protocolRef)
+    ) {
+      throw new Error(
+        "Protocol session is fenced because its latest session ref was not persisted",
+      );
+    }
+    return record.protocolRef;
+  }
+
+  private persistedProtocolRefOrUndefined(
+    projectId: string,
+    agentId: string,
+  ): ProtocolSessionRefV1 | undefined {
+    const project = this.persistedState.projects.find(
+      (entry) => entry.id === projectId,
+    );
+    return (
+      project?.owners.find((entry) => entry.id === agentId)?.protocolRef ??
+      project?.workers?.find((entry) => entry.id === agentId)?.protocolRef
+    );
+  }
+
+  private protocolContextParent(
+    parent: import("@ownerflow/agent-protocol").ProtocolContextParentV1,
+  ): ProtocolSessionRefV1["contextCheckpoint"] {
+    for (const project of this.persistedState.projects) {
+      for (const owner of project.owners) {
+        const candidate = owner.protocolRef?.contextCheckpoint;
+        if (
+          candidate?.contextId === parent.contextId &&
+          candidate.lineageId === parent.lineageId
+        ) {
+          return candidate;
+        }
+      }
+      for (const worker of project.workers ?? []) {
+        const candidate = worker.protocolRef?.contextCheckpoint;
+        if (
+          candidate?.contextId === parent.contextId &&
+          candidate.lineageId === parent.lineageId
+        ) {
+          return candidate;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private materializedProtocolEntries(
+    checkpoint: NonNullable<ProtocolSessionRefV1["contextCheckpoint"]>,
+  ): ProtocolContextEntryV1[] {
+    return materializeProtocolContextEntries(checkpoint, (parent) =>
+      this.protocolContextParent(parent),
+    );
+  }
+
+  private activeCompletedThroughCursor(
+    entries: readonly ProtocolContextEntryV1[],
+    completedThroughCursor: number | undefined,
+  ): number | undefined {
+    if (completedThroughCursor === undefined) return undefined;
+    return activeProtocolContextEntries(entries).reduce(
+      (cursor, active) =>
+        cursor +
+        (active.entry.kind === "compaction_summary"
+          ? Number(active.entry.throughCursor <= completedThroughCursor)
+          : Number(active.cursor < completedThroughCursor)),
+      0,
+    );
+  }
+
+  private protocolContextEntryEstimate(entry: ProtocolContextEntryV1): number {
+    if (
+      entry.kind === "user_message" ||
+      entry.kind === "assistant_message" ||
+      entry.kind === "reasoning_summary" ||
+      entry.kind === "compaction_summary"
+    ) {
+      return estimateProtocolTextTokens(entry.text);
+    }
+    if (entry.kind === "tool_call") {
+      return (
+        estimateProtocolTextTokens(entry.name) +
+        estimateProtocolTextTokens(
+          typeof entry.arguments === "string"
+            ? entry.arguments
+            : (JSON.stringify(entry.arguments) ?? ""),
+        )
+      );
+    }
+    if (entry.kind === "tool_output") {
+      return estimateProtocolTextTokens(entry.output);
+    }
+    return 0;
+  }
+
+  private protocolContextBudgetInput(input: {
+    ref: ProtocolSessionRefV1;
+    model: string;
+    instructions: string;
+    newInputText: string;
+  }): {
+    contextTokens: number;
+    postSampleAdditionalTokens: number;
+  } {
+    const checkpoint = input.ref.contextCheckpoint;
+    const entries = checkpoint
+      ? this.materializedProtocolEntries(checkpoint)
+      : [];
+    const activeEntries = activeProtocolContextEntries(entries);
+    const baseline = checkpoint?.usageBaseline;
+    const generation =
+      checkpoint?.cache?.generation ??
+      checkpoint?.cache?.key ??
+      input.ref.cache?.key;
+    if (
+      baseline &&
+      generation &&
+      baseline.model === input.model &&
+      baseline.cacheGeneration === generation &&
+      baseline.coveredThroughCursor <= entries.length &&
+      checkpoint?.instructions === input.instructions
+    ) {
+      return {
+        contextTokens: baseline.totalTokens,
+        postSampleAdditionalTokens:
+          estimateProtocolTextTokens(input.newInputText) +
+          activeEntries
+            .filter((active) => active.cursor >= baseline.coveredThroughCursor)
+            .reduce(
+              (total, active) =>
+                total + this.protocolContextEntryEstimate(active.entry),
+              0,
+            ),
+      };
+    }
+    return {
+      contextTokens:
+        estimateProtocolTextTokens(input.instructions) +
+        estimateProtocolTextTokens(JSON.stringify([EXEC_COMMAND_TOOL])) +
+        activeEntries.reduce(
+          (total, active) =>
+            total + this.protocolContextEntryEstimate(active.entry),
+          0,
+        ),
+      postSampleAdditionalTokens: estimateProtocolTextTokens(
+        input.newInputText,
+      ),
+    };
+  }
+
+  private async summarizeProtocolContextPrefix(input: {
+    model: string;
+    instructions: string;
+    entries: readonly ProtocolContextEntryV1[];
+  }): Promise<string> {
+    const sessionRef = this.protocolRuntime.startSession(input.model);
+    const contextEntries = input.entries.map((entry) =>
+      entry.kind === "compaction_summary"
+        ? { kind: "assistant_message" as const, text: entry.text }
+        : entry,
+    );
+    let checkpoint = createProtocolContextCheckpoint({
+      contextId: "protocol-summary-context-" + randomUUID(),
+      lineageId: "protocol-summary-lineage-" + randomUUID(),
+      instructions: input.instructions,
+      cache: {
+        ...(sessionRef.cache?.key === undefined
+          ? {}
+          : { key: sessionRef.cache.key }),
+        generation: "summary-" + randomUUID(),
+      },
+    });
+    checkpoint = appendProtocolContextEntries(checkpoint, contextEntries);
+    try {
+      const result = await this.protocolRuntime.runTurn(
+        sessionRef,
+        {
+          model: input.model,
+          tools: [],
+          contextCheckpoint: checkpoint,
+          input:
+            "Summarize the preceding conversation history. Preserve user goals, decisions, constraints, and relevant tool results. Do not invent facts.",
+        },
+        {
+          onAccepted: () => undefined,
+          onEvent: () => undefined,
+          onRef: () => undefined,
+          onTool: async () => {
+            throw new Error("Protocol context summary does not permit tools");
+          },
+          onToolResultsPrepared: () => {
+            throw new Error("Protocol context summary does not permit tools");
+          },
+        },
+      );
+      const terminal = [...result.events]
+        .reverse()
+        .find((event) => event.type === "turn_terminal");
+      if (
+        result.outcome !== "accepted" ||
+        result.error ||
+        !terminal ||
+        terminal.type !== "turn_terminal" ||
+        terminal.status !== "completed"
+      ) {
+        throw new Error(
+          "Protocol context compaction summary failed: " +
+            (result.error?.message ?? "summary request did not complete"),
+        );
+      }
+      if (result.events.some((event) => event.type === "tool_call")) {
+        throw new Error("Protocol context compaction summary attempted a tool");
+      }
+      const summary = result.events
+        .filter((event) => event.type === "text")
+        .map((event) => event.delta)
+        .join("")
+        .trim();
+      if (!summary) {
+        throw new Error("Protocol context compaction summary was empty");
+      }
+      return this.protocolRuntime.sanitizeContextText(summary);
+    } finally {
+      this.protocolRuntime.discardSession(sessionRef);
+    }
+  }
+
+  private async compactProtocolContextBeforeRequest(input: {
+    projectId: string;
+    agent: Agent;
+    ref: ProtocolSessionRefV1;
+    instructions: string;
+    newInputText: string;
+    preparedToolResults?: readonly ProtocolToolResultV1[];
+  }): Promise<ProtocolSessionRefV1 | undefined> {
+    const model = input.agent.model;
+    if (!model) throw new Error("Protocol model is not configured");
+    const capabilities = this.protocolRuntime.resolveModelCapabilities(model);
+    const softThresholdTokens = input.agent.modelAutoCompactTokenLimit;
+    if (
+      softThresholdTokens !== undefined &&
+      (!Number.isSafeInteger(softThresholdTokens) || softThresholdTokens < 1)
+    ) {
+      throw new Error("modelAutoCompactTokenLimit must be a positive integer");
+    }
+    const checkpoint = input.ref.contextCheckpoint;
+    const rawEntries = checkpoint
+      ? this.materializedProtocolEntries(checkpoint)
+      : [];
+    assertProtocolContextReplayable(rawEntries, input.preparedToolResults);
+    const budget = this.protocolContextBudgetInput({
+      ref: input.ref,
+      model,
+      instructions: input.instructions,
+      newInputText: input.newInputText,
+    });
+    if (
+      !shouldCompactBeforeNextRequest({
+        ...budget,
+        modelContextWindowTokens: capabilities.contextWindowTokens,
+        reservedTokens: capabilities.outputReserveTokens,
+        ...(softThresholdTokens === undefined ? {} : { softThresholdTokens }),
+      })
+    ) {
+      return undefined;
+    }
+    if (!checkpoint) {
+      throw new Error(
+        "Protocol context reached its compaction budget before a checkpoint was available",
+      );
+    }
+    const activeEntries = activeProtocolContextEntries(rawEntries);
+    const completedThroughCursor =
+      protocolContextCompletedThroughCursor(checkpoint);
+    const activeCompletedCursor = this.activeCompletedThroughCursor(
+      rawEntries,
+      completedThroughCursor,
+    );
+    if (activeCompletedCursor === undefined) {
+      throw new Error(
+        "Protocol context has no persisted completed-turn boundary for compaction",
+      );
+    }
+    const plan = planProtocolCompactionHistory(
+      activeEntries.map((entry) => entry.entry),
+      activeCompletedCursor,
+    );
+    if (plan.kind !== "split") {
+      throw new Error(
+        "Protocol context cannot be compacted safely: " + plan.reason,
+      );
+    }
+    const rawBoundary =
+      activeEntries[plan.summaryThroughCursor]?.cursor ?? rawEntries.length;
+    const previousSummary = [...rawEntries]
+      .reverse()
+      .find(
+        (
+          entry,
+        ): entry is Extract<
+          ProtocolContextEntryV1,
+          { kind: "compaction_summary" }
+        > => entry.kind === "compaction_summary",
+      );
+    if (previousSummary && rawBoundary <= previousSummary.throughCursor) {
+      throw new Error(
+        "Protocol context compaction has no newer safe history boundary",
+      );
+    }
+    const summary = await this.summarizeProtocolContextPrefix({
+      model,
+      instructions: input.instructions,
+      entries: activeEntries
+        .slice(0, plan.summaryThroughCursor)
+        .map((entry) => entry.entry),
+    });
+    const compacted = appendProtocolContextEntries(checkpoint, [
+      {
+        kind: "compaction_summary",
+        throughCursor: rawBoundary,
+        text: summary,
+      },
+    ]);
+    const cacheKey = randomUUID();
+    const cacheGeneration = randomUUID();
+    const nextCheckpoint = cloneProtocolContextCheckpoint({
+      ...compacted,
+      cache: {
+        ...(compacted.cache ?? {}),
+        key: cacheKey,
+        generation: cacheGeneration,
+      },
+      continuation: undefined,
+      usageBaseline: undefined,
+    });
+    const postCompactionBudget = this.protocolContextBudgetInput({
+      ref: { ...input.ref, contextCheckpoint: nextCheckpoint },
+      model,
+      instructions: input.instructions,
+      newInputText: input.newInputText,
+    });
+    if (
+      shouldCompactBeforeNextRequest({
+        ...postCompactionBudget,
+        modelContextWindowTokens: capabilities.contextWindowTokens,
+        reservedTokens: capabilities.outputReserveTokens,
+        ...(softThresholdTokens === undefined ? {} : { softThresholdTokens }),
+      })
+    ) {
+      throw new Error(
+        "Protocol context compaction summary did not reduce the active context below its budget",
+      );
+    }
+    return this.persistProtocolRef(input.projectId, input.agent.id, {
+      ...input.ref,
+      responseId: undefined,
+      continuationId: undefined,
+      cache: {
+        ...(input.ref.cache ?? {}),
+        key: cacheKey,
+      },
+      contextCheckpoint: nextCheckpoint,
+    });
+  }
+
+  private protocolCheckpointForReplay(
+    checkpoint: ProtocolSessionRefV1["contextCheckpoint"],
+  ): ProtocolSessionRefV1["contextCheckpoint"] {
+    if (!checkpoint?.parent) return checkpoint;
+    const entries = this.materializedProtocolEntries(checkpoint);
+    const completedThroughCursor =
+      protocolContextCompletedThroughCursor(checkpoint);
+    return {
+      ...checkpoint,
+      entries,
+      revisionCursors: [
+        {
+          contextRevision: checkpoint.contextRevision,
+          entryCursor: entries.length,
+          ...(completedThroughCursor === undefined
+            ? {}
+            : { completedThroughCursor }),
+        },
+      ],
+      parent: undefined,
+    };
+  }
+
+  private protocolRefPersistenceFailed(
+    projectId: string,
+    agentId: string,
+    ref?: ProtocolSessionRefV1,
+  ): boolean {
+    if (
+      ref &&
+      getString(ref.metadata?.coordinatorStatus) ===
+        PROTOCOL_REF_PERSISTENCE_FAILED
+    ) {
+      return true;
+    }
+    return (this.persistedState.queuedMessages ?? []).some(
+      (record) =>
+        record.projectId === projectId &&
+        record.targetKind === "agent" &&
+        record.targetId === agentId &&
+        record.outcomeUnknown === true &&
+        record.error === PROTOCOL_REF_FAILURE_QUEUE_ERROR,
+    );
+  }
+
+  private async fenceProtocolAgentForRefPersistenceFailure(input: {
+    projectId: string;
+    agentId: string;
+    ref: ProtocolSessionRefV1;
+    turnId: string;
+    message: string;
+    messageIds?: readonly string[];
+  }): Promise<void> {
+    this.protocolRuntime.fence(input.ref);
+    const persistedProject = this.persistedState.projects.find(
+      (entry) => entry.id === input.projectId,
+    );
+    const existingRef =
+      persistedProject?.owners.find((entry) => entry.id === input.agentId)
+        ?.protocolRef ??
+      persistedProject?.workers?.find((entry) => entry.id === input.agentId)
+        ?.protocolRef;
+    const inputCheckpoint = input.ref.contextCheckpoint;
+    const existingCheckpoint = existingRef?.contextCheckpoint;
+    const contextCheckpoint =
+      inputCheckpoint &&
+      existingCheckpoint &&
+      inputCheckpoint.contextId === existingCheckpoint.contextId &&
+      inputCheckpoint.contextRevision < existingCheckpoint.contextRevision
+        ? existingCheckpoint
+        : (inputCheckpoint ?? existingCheckpoint);
+    const failedRef = this.sanitizePersistedProtocolRef({
+      ...input.ref,
+      ...(contextCheckpoint ? { contextCheckpoint } : {}),
+      metadata: {
+        ...(input.ref.metadata ?? {}),
+        coordinatorStatus: PROTOCOL_REF_PERSISTENCE_FAILED,
+      },
+    });
+    try {
+      await this.persistStateUpdate((state) => ({
+        ...state,
+        projects: state.projects.map((project) =>
+          project.id !== input.projectId
+            ? project
+            : {
+                ...project,
+                owners: project.owners.map((owner) =>
+                  owner.id === input.agentId && owner.runtimeKind === "protocol"
+                    ? {
+                        ...owner,
+                        protocolRef: failedRef,
+                        recoveryError: input.message,
+                      }
+                    : owner,
+                ),
+                workers: (project.workers ?? []).map((worker) =>
+                  worker.id === input.agentId &&
+                  worker.runtimeKind === "protocol"
+                    ? { ...worker, protocolRef: failedRef }
+                    : worker,
+                ),
+                queuedMessages: (state.queuedMessages ?? []).map((record) =>
+                  input.messageIds?.includes(record.clientUserMessageId) &&
+                  record.projectId === input.projectId &&
+                  record.targetKind === "agent" &&
+                  record.targetId === input.agentId
+                    ? {
+                        ...record,
+                        outcomeUnknown: true,
+                        requiresRetry: undefined,
+                        error: PROTOCOL_REF_FAILURE_QUEUE_ERROR,
+                      }
+                    : record,
+                ),
+              },
+        ),
+      }));
+    } catch {
+      // Runtime fence below remains authoritative for this Coordinator process.
+      // If the state writer is unavailable, restart can only see the stale ref.
+      await this.log({
+        severity: "error",
+        component: "runtime",
+        event: "protocol.session.ref.persistence.failed",
+        projectId: input.projectId,
+        ownerId: input.agentId,
+        threadId: protocolLogicalThreadId(input.ref),
+        turnId: input.turnId,
+        detail:
+          "Protocol session was fenced in memory, but the unavailable-ref marker could not be persisted",
+      });
+      if (input.messageIds?.length) {
+        const markQueuedUnknown = (
+          state: PersistedStateV1,
+        ): PersistedStateV1 => ({
+          ...state,
+          queuedMessages: (state.queuedMessages ?? []).map((record) =>
+            input.messageIds?.includes(record.clientUserMessageId) &&
+            record.projectId === input.projectId &&
+            record.targetKind === "agent" &&
+            record.targetId === input.agentId
+              ? {
+                  ...record,
+                  outcomeUnknown: true,
+                  requiresRetry: undefined,
+                  error: PROTOCOL_REF_FAILURE_QUEUE_ERROR,
+                }
+              : record,
+          ),
+        });
+        try {
+          await this.persistStateUpdate(markQueuedUnknown);
+        } catch {
+          // Keep a best-effort in-process queue block; durable storage is still
+          // unavailable, so the restart window is reported as a residual risk.
+          this.persistedState = markQueuedUnknown(this.persistedState);
+        }
+      }
+    }
+
+    const project = findProjectById(this.state.projects, input.projectId);
+    const agent = project?.agents.find((entry) => entry.id === input.agentId);
+    if (!project || !agent) return;
+    this.state = {
+      ...this.state,
+      projects: updateProject(
+        this.state.projects,
+        input.projectId,
+        (current) => ({
+          ...current,
+          agents: current.agents.map((entry) =>
+            entry.id === input.agentId
+              ? {
+                  ...entry,
+                  status: "Recovery failed",
+                  runtimeError: input.message,
+                  activeTurnId: undefined,
+                  activeTurnStartedAt: undefined,
+                }
+              : entry,
+          ),
+          workers: current.workers?.map((worker) =>
+            worker.id === input.agentId
+              ? { ...worker, status: "Recovery failed" }
+              : worker,
+          ),
+        }),
+      ),
+      revision: this.nextRevision(),
+    };
+    this.upsertProtocolActivity(input.projectId, input.agentId, {
+      id:
+        "protocol-ref-persistence-error:" + input.agentId + ":" + input.turnId,
+      activityType: "error",
+      title: "Protocol session persistence failed",
+      body: input.message,
+      status: "failed",
+    });
+    if (input.messageIds?.length) {
+      for (const record of this.persistedState.queuedMessages ?? []) {
+        if (
+          record.projectId === input.projectId &&
+          record.targetKind === "agent" &&
+          record.targetId === input.agentId &&
+          input.messageIds.includes(record.clientUserMessageId)
+        ) {
+          this.messageDispatchController.restoreQueuedAgentMessage(
+            record,
+            PROTOCOL_REF_FAILURE_QUEUE_ERROR,
+          );
+        }
+      }
+    }
+    this.emitProject(input.projectId);
+  }
+
+  private async protocolExecutionContext(
+    projectId: string,
+    agentId: string,
+  ): Promise<ExecCommandContext> {
+    const project = findProjectById(this.state.projects, projectId);
+    const agent = project?.agents.find((entry) => entry.id === agentId);
+    if (!project || !agent) throw new Error("Protocol caller is unavailable");
+    const parentOwnerId =
+      agent.kind === "worker" ? agent.parentOwnerId : agent.id;
+    const parentOwner = project.agents.find(
+      (entry) => entry.id === parentOwnerId && entry.kind === "owner",
+    );
+    if (!parentOwner?.worktreePath) {
+      throw new Error("Protocol caller workspace is unavailable");
+    }
+
+    const roots: CommandSandboxRoot[] = [];
+    const addRoot = (path: string, access: CommandSandboxRoot["access"]) => {
+      roots.push({ path: resolve(path), access });
+    };
+    if (agent.kind === "owner") {
+      addRoot(parentOwner.worktreePath, "read-write");
+      await this.temporaryDocumentStore.prepareOwnerDirectory(
+        projectId,
+        agent.id,
+      );
+      addRoot(
+        this.temporaryDocumentStore.ownerDirectory(projectId, agent.id),
+        "read-write",
+      );
+    } else {
+      const worker = project.workers?.find((entry) => entry.id === agentId);
+      if (!worker) throw new Error("Protocol Worker is unavailable");
+      const documents =
+        await this.temporaryDocumentStore.prepareWorkerDirectory(
+          projectId,
+          parentOwner.id,
+          worker.id,
+        );
+      const staging = this.workerArtifactStagingPath(project, worker);
+      addRoot(
+        parentOwner.worktreePath,
+        worker.workspaceAccess === "workspace-write"
+          ? "read-write"
+          : "read-only",
+      );
+      addRoot(staging, "read-write");
+      addRoot(documents, "read-write");
+      if (worker.presetId === "research-worker") {
+        addRoot(getOwnerFlowResearchRepositoriesDir(), "read-write");
+      }
+    }
+
+    const memoryPath = join(project.repoPath, "FlowMemory");
+    let memoryRoot = memoryPath;
+    if (existsSync(memoryPath)) {
+      memoryRoot = await resolveConfinedMemoryRoot(
+        project.repoPath,
+        memoryPath,
+      );
+      // Mount the checked canonical target only after confinement succeeds;
+      // an external symlink target is never promoted to an allowed root.
+      addRoot(memoryRoot, "read-only");
+    }
+    const artifactReferences = new Map<string, string>();
+    const artifactsRoot = join(
+      this.temporaryDocumentStore.ownerRoot(projectId, parentOwner.id),
+      "artifacts",
+    );
+    const artifactWorkerId = agent.kind === "worker" ? agent.id : undefined;
+    if (existsSync(artifactsRoot) && artifactWorkerId === undefined) {
+      addRoot(artifactsRoot, "read-only");
+    } else if (artifactWorkerId !== undefined) {
+      const submittedRoot = join(artifactsRoot, "submitted", artifactWorkerId);
+      if (existsSync(submittedRoot)) addRoot(submittedRoot, "read-only");
+    }
+    for (const worker of project.workers ?? []) {
+      if (
+        worker.ownerId !== parentOwner.id ||
+        (artifactWorkerId !== undefined && worker.id !== artifactWorkerId)
+      ) {
+        continue;
+      }
+      for (const artifact of worker.artifacts ?? []) {
+        artifactReferences.set(
+          workerNameReference(worker.name, artifact.documentName),
+          join(artifactsRoot, "submitted", worker.id, artifact.sourceFileName),
+        );
+      }
+    }
+    const persistedProject = this.persistedState.projects.find(
+      (entry) => entry.id === projectId,
+    );
+    for (const archive of persistedProject?.artifactArchives ?? []) {
+      if (
+        archive.ownerId !== parentOwner.id ||
+        (artifactWorkerId !== undefined && archive.workerName !== agent.name)
+      ) {
+        continue;
+      }
+      artifactReferences.set(
+        archive.archiveReference,
+        join(
+          artifactsRoot,
+          "archive",
+          archive.ownerId,
+          archive.workerName,
+          archiveFileName(archive.documentName, archive.archivedAt),
+        ),
+      );
+    }
+
+    const worktrees = new Map<string, string>();
+    for (const otherOwner of project.agents) {
+      if (
+        otherOwner.kind !== "owner" ||
+        otherOwner.id !== parentOwner.id ||
+        !otherOwner.worktreePath
+      ) {
+        continue;
+      }
+      const short = otherOwner.id.slice(-8).toLowerCase();
+      worktrees.set(short, otherOwner.worktreePath);
+    }
+    const aliases: ProtocolPathAliases = {
+      ownerRoot:
+        agent.kind === "owner"
+          ? this.temporaryDocumentStore.ownerDirectory(projectId, agent.id)
+          : this.temporaryDocumentStore.workerDirectory(
+              projectId,
+              parentOwner.id,
+              agent.id,
+            ),
+      memoryRoot,
+      artifactReferences,
+      worktrees,
+    };
+    const cwd =
+      agent.kind === "owner"
+        ? parentOwner.worktreePath
+        : parentOwner.worktreePath;
+    return {
+      cwd,
+      roots,
+      replaceAliases: (command) => replaceProtocolPathAliases(command, aliases),
+    };
+  }
+
+  private async persistProtocolRef(
+    projectId: string,
+    agentId: string,
+    ref: ProtocolSessionRefV1,
+  ): Promise<ProtocolSessionRefV1> {
+    let persistedRef: ProtocolSessionRefV1 | undefined;
+    await this.persistStateUpdate((state) => ({
+      ...state,
+      projects: state.projects.map((project) => {
+        if (project.id !== projectId) return project;
+        const existingRef =
+          project.owners.find((owner) => owner.id === agentId)?.protocolRef ??
+          project.workers?.find((worker) => worker.id === agentId)?.protocolRef;
+        const existingCheckpoint = existingRef?.contextCheckpoint;
+        let contextCheckpoint = ref.contextCheckpoint ?? existingCheckpoint;
+        if (
+          existingCheckpoint &&
+          contextCheckpoint?.contextId === existingCheckpoint.contextId &&
+          contextCheckpoint.contextRevision < existingCheckpoint.contextRevision
+        ) {
+          contextCheckpoint = existingCheckpoint;
+        }
+        if (
+          existingCheckpoint &&
+          contextCheckpoint?.contextId === existingCheckpoint.contextId &&
+          contextCheckpoint.contextRevision ===
+            existingCheckpoint.contextRevision &&
+          JSON.stringify(contextCheckpoint) !==
+            JSON.stringify(existingCheckpoint)
+        ) {
+          throw new Error(
+            "Protocol context checkpoint revision conflicts with persisted history",
+          );
+        }
+        persistedRef = this.sanitizePersistedProtocolRef({
+          ...ref,
+          ...(contextCheckpoint ? { contextCheckpoint } : {}),
+        });
+        return {
+          ...project,
+          owners: project.owners.map((owner) =>
+            owner.id === agentId && owner.runtimeKind === "protocol"
+              ? { ...owner, protocolRef: persistedRef }
+              : owner,
+          ),
+          workers: (project.workers ?? []).map((worker) =>
+            worker.id === agentId && worker.runtimeKind === "protocol"
+              ? { ...worker, protocolRef: persistedRef }
+              : worker,
+          ),
+        };
+      }),
+    }));
+    if (!persistedRef)
+      throw new Error("Protocol agent ref owner is unavailable");
+    return persistedRef;
+  }
+
+  private sanitizePersistedProtocolRef(
+    ref: ProtocolSessionRefV1,
+  ): ProtocolSessionRefV1 {
+    const persistedRef: ProtocolSessionRefV1 = {
+      ...ref,
+      ...(ref.cache ? { cache: structuredClone(ref.cache) } : {}),
+      ...(ref.metadata ? { metadata: structuredClone(ref.metadata) } : {}),
+      ...(ref.contextCheckpoint
+        ? {
+            contextCheckpoint: cloneProtocolContextCheckpoint(
+              ref.contextCheckpoint,
+            ),
+          }
+        : {}),
+    };
+    if (getRecord(ref.providerState)) {
+      const providerState = { ...getRecord(ref.providerState) };
+      // The built-in Responses adapter stores its raw response under this
+      // field. Keep other opaque adapter state while excluding raw payloads.
+      delete providerState.lastResponse;
+      persistedRef.providerState = providerState;
+    }
+    return persistedRef;
+  }
+
+  private async runProtocolAgentTurn(input: {
+    projectId: string;
+    agent: Agent;
+    body: string;
+    clientUserMessageId: string;
+    dispatchMode: UserDispatchMode;
+    requestedDispatchMode?: UserDispatchMode;
+    inputKind?: PersistedQueuedMessageV1["inputKind"];
+    sender?: PersistedMessageSenderV1;
+    bodyAlreadyRendered?: boolean;
+    artifactReferences?: string[];
+    queuedBatch?: QueuedMessageBatchDispatch;
+  }): Promise<{ turnId: string; acceptedAt: string }> {
+    const { projectId, agent } = input;
+    if (input.inputKind || input.artifactReferences?.length) {
+      throw new Error(
+        "Protocol input metadata is unsupported in this MVP slice",
+      );
+    }
+    if (!agent.threadId || !agent.model) {
+      throw new Error("Protocol agent session is unavailable");
+    }
+    if (agent.activeTurnId) {
+      throw new Error("Protocol turn is already active");
+    }
+    const ref = this.persistedProtocolRef(projectId, agent.id);
+    const turnId = "protocol-turn-" + randomUUID();
+    const accepted = createDeferredPromise<{ acceptedAt: string }>();
+    let acceptedResolved = false;
+    let protocolSessionFenced = false;
+    let assistantText = "";
+    let pendingProtocolToolCalls = 0;
+    let assistantMessageId = "protocol-message:" + agent.id + ":" + turnId;
+    const startedAt = nowIso(this.now);
+    const currentRef = { value: ref };
+    let replayCheckpointOverride: ProtocolSessionRefV1["contextCheckpoint"];
+    const activeTurn: ActiveProtocolTurn = {
+      projectId,
+      agentId: agent.id,
+      turnId,
+      currentRef,
+      requests: [],
+      inFlight: [],
+      appendableClientUserMessageIds: new Set(),
+      appendInFlight: [],
+      pendingAppendClaims: [],
+      steering: false,
+      acceptingSteer: true,
+      acceptingAppend: true,
+      finished: false,
+      wakeQueueAfterRelease: false,
+    };
+    this.activeProtocolTurns.set(
+      this.protocolTurnKey(projectId, agent.id),
+      activeTurn,
+    );
+    const markAccepted = () => {
+      const acceptedAt = nowIso(this.now);
+      const firstAcceptance = !acceptedResolved;
+      if (firstAcceptance) {
+        acceptedResolved = true;
+      }
+      if (!protocolSessionFenced && firstAcceptance) {
+        this.updateOwnerStatus(agent.id, "Running", turnId);
+        if (activeTurn.acceptingAppend) {
+          this.setProtocolAppendableTurn(projectId, agent.id, turnId);
+        }
+      }
+      if (firstAcceptance) {
+        accepted.resolve({ acceptedAt });
+      }
+      if (activeTurn.inFlight.length > 0) {
+        const pending = activeTurn.inFlight.splice(0);
+        for (const request of pending) {
+          request.resolve({ turnId, acceptedAt });
+        }
+      }
+    };
+    const resolveSteers = () => {
+      if (activeTurn.inFlight.length === 0) return;
+      const acceptedAt = nowIso(this.now);
+      const pending = activeTurn.inFlight.splice(0);
+      for (const request of pending) {
+        request.resolve({ turnId, acceptedAt });
+      }
+    };
+    const emitAssistantText = () => {
+      const currentProject = findProjectById(this.state.projects, projectId);
+      const currentAgent = currentProject?.agents.find(
+        (entry) => entry.id === agent.id,
+      );
+      if (!currentProject || !currentAgent) return;
+      this.upsertConversationItem(projectId, currentAgent.conversationId, {
+        id: assistantMessageId,
+        kind: "message",
+        authorKind: "owner",
+        authorLabel:
+          currentAgent.kind === "worker"
+            ? "Worker " + currentAgent.name
+            : currentAgent.name,
+        body: assistantText,
+        createdAt: startedAt,
+        deliveryStatus: "sent",
+        turnId,
+      });
+    };
+    const startSteerGeneration = (interrupted = true) => {
+      if (interrupted && assistantText) {
+        this.updateConversationItem(
+          projectId,
+          agent.conversationId,
+          assistantMessageId,
+          (item) =>
+            item.kind === "message"
+              ? {
+                  ...item,
+                  deliveryError: "Response interrupted by same-turn Steer",
+                }
+              : item,
+        );
+      }
+      assistantText = "";
+      assistantMessageId =
+        "protocol-message:" +
+        agent.id +
+        ":" +
+        turnId +
+        ":steer-" +
+        randomUUID();
+      activeTurn.acceptingSteer = true;
+    };
+    const commandContextPromise = this.protocolExecutionContext(
+      projectId,
+      agent.id,
+    );
+    const checkpointEntriesFromEvents = (
+      events: readonly ProtocolEventV1[],
+    ): ProtocolContextEntryV1[] => {
+      const entries: ProtocolContextEntryV1[] = [];
+      let pendingKind: "assistant_message" | "reasoning_summary" | undefined;
+      let pendingResponseId: string | undefined;
+      let pendingEventSequence: number | undefined;
+      let pendingText = "";
+      const flushText = () => {
+        if (!pendingKind || !pendingText) return;
+        entries.push({
+          kind: pendingKind,
+          ...(pendingResponseId === undefined
+            ? {}
+            : { responseId: pendingResponseId }),
+          ...(pendingEventSequence === undefined
+            ? {}
+            : { eventSequence: pendingEventSequence }),
+          text: this.protocolRuntime.sanitizeContextText(pendingText),
+        });
+        pendingKind = undefined;
+        pendingResponseId = undefined;
+        pendingEventSequence = undefined;
+        pendingText = "";
+      };
+      for (const event of events) {
+        if (event.type === "text" || event.type === "reasoning") {
+          const kind =
+            event.type === "text" ? "assistant_message" : "reasoning_summary";
+          if (pendingKind !== kind || pendingResponseId !== event.responseId) {
+            flushText();
+            pendingKind = kind;
+            pendingResponseId = event.responseId;
+            pendingEventSequence = event.sequence;
+          }
+          pendingText += event.delta;
+          continue;
+        }
+        flushText();
+        if (event.type === "tool_call") {
+          entries.push({
+            kind: "tool_call",
+            ...(event.responseId === undefined
+              ? {}
+              : { responseId: event.responseId }),
+            callId: event.callId,
+            name: event.name,
+            arguments: this.protocolRuntime.sanitizeContextValue(
+              event.arguments,
+            ),
+          });
+        }
+      }
+      flushText();
+      return entries;
+    };
+    const onProtocolEvent = (event: ProtocolEventV1) => {
+      if (activeTurn.steering) return;
+      if (event.type === "text") {
+        assistantText += event.delta;
+        emitAssistantText();
+        return;
+      }
+      if (event.type === "reasoning") {
+        this.upsertProtocolActivity(projectId, agent.id, {
+          id: "protocol-reasoning:" + turnId + ":" + event.sequence,
+          activityType: "reasoning",
+          title: "Reasoning",
+          body: event.summary ?? event.delta,
+          status: "completed",
+        });
+        return;
+      }
+      if (event.type === "tool_call") {
+        pendingProtocolToolCalls += 1;
+        this.upsertProtocolActivity(projectId, agent.id, {
+          id: "protocol-tool:" + turnId + ":" + event.callId,
+          activityType: "command",
+          title: event.name,
+          body:
+            getString(getRecord(event.arguments)?.cmd) ??
+            JSON.stringify(event.arguments),
+          status: "inProgress",
+        });
+        return;
+      }
+      if (event.type === "usage") {
+        this.recordProtocolUsage(projectId, agent.id, turnId, event.usage);
+        return;
+      }
+      if (event.type === "error") {
+        return;
+      }
+      if (event.type === "turn_terminal") {
+        if (event.status !== "requires_action") {
+          activeTurn.acceptingSteer = false;
+          activeTurn.acceptingAppend = false;
+          this.setProtocolAppendableTurn(projectId, agent.id, undefined);
+        }
+        if (event.usage) {
+          this.recordProtocolUsage(projectId, agent.id, turnId, event.usage);
+        }
+      }
+    };
+
+    const persistAttempt = async () => {
+      if (!input.queuedBatch) return;
+      const first = input.queuedBatch.members[0];
+      if (!first) throw new Error("Queued Protocol message batch is empty");
+      const attempt: PersistedUserMessageAttemptV1 = {
+        version: 1,
+        wireRequestId: input.queuedBatch.wireRequestId,
+        targetKind: first.targetKind,
+        targetId: agent.id,
+        projectId,
+        conversationId: first.conversationId,
+        threadId: agent.threadId!,
+        inputText: input.body,
+        members: input.queuedBatch.members.map((member) => ({
+          clientUserMessageId: member.clientUserMessageId,
+          body: member.body,
+          ...(member.sender ? { sender: member.sender } : {}),
+          dispatchMode: member.dispatchMode,
+          ...(member.requestedDispatchMode
+            ? { requestedDispatchMode: member.requestedDispatchMode }
+            : {}),
+          createdAt: member.createdAt,
+        })),
+        createdAt: nowIso(this.now),
+      };
+      if (!(await input.queuedBatch.persistPreparedAttempt(attempt))) {
+        throw new Error("Queued Protocol message changed before dispatch");
+      }
+    };
+
+    void (async () => {
+      await persistAttempt();
+      const executionContext = await commandContextPromise;
+      const rawInstructions = this.protocolInstructionsForAgent(
+        projectId,
+        agent,
+      );
+      const instructions =
+        rawInstructions === undefined
+          ? undefined
+          : this.protocolRuntime.sanitizeContextText(rawInstructions);
+      const body = this.protocolRuntime.sanitizeContextText(
+        input.bodyAlreadyRendered
+          ? input.body
+          : this.messageBodyForAgent(input.body, input.sender, input.inputKind),
+      );
+      const effectiveInstructions =
+        instructions ?? currentRef.value.contextCheckpoint?.instructions ?? "";
+      if (
+        currentRef.value.contextCheckpoint &&
+        currentRef.value.contextCheckpoint.instructions !==
+          effectiveInstructions
+      ) {
+        const nextCheckpoint = updateProtocolContextInstructions(
+          currentRef.value.contextCheckpoint,
+          effectiveInstructions,
+        );
+        currentRef.value = await this.persistProtocolRef(projectId, agent.id, {
+          ...currentRef.value,
+          contextCheckpoint: nextCheckpoint,
+        });
+      }
+      const compactedRef = await this.compactProtocolContextBeforeRequest({
+        projectId,
+        agent,
+        ref: currentRef.value,
+        instructions: effectiveInstructions,
+        newInputText: body,
+      });
+      if (compactedRef) {
+        currentRef.value = compactedRef;
+        this.protocolRuntime.resumeSession(compactedRef, agent.model!);
+      }
+      if (activeTurn.requests.length > 0) {
+        activeTurn.inFlight.push(...activeTurn.requests.splice(0));
+        const baseCheckpoint = currentRef.value.contextCheckpoint;
+        if (!baseCheckpoint) {
+          throw new Error(
+            "Protocol Steer checkpoint is unavailable before first request",
+          );
+        }
+        const pendingUsers = [
+          { messageId: input.clientUserMessageId, text: body },
+          ...activeTurn.inFlight.map((request) => ({
+            messageId: request.clientUserMessageId,
+            text: request.body,
+          })),
+        ];
+        replayCheckpointOverride = appendProtocolContextEntries(
+          baseCheckpoint,
+          pendingUsers
+            .filter(
+              (user) =>
+                !baseCheckpoint.entries.some(
+                  (entry) =>
+                    entry.kind === "user_message" &&
+                    entry.messageId === user.messageId,
+                ),
+            )
+            .map((user) => ({ kind: "user_message" as const, ...user })),
+        );
+        currentRef.value = {
+          ...currentRef.value,
+          contextCheckpoint: replayCheckpointOverride,
+        };
+      }
+      let latest: import("./protocol/runtime").ProtocolRuntimeTurnResult;
+      while (true) {
+        if (activeTurn.requests.length > 0) {
+          activeTurn.inFlight.push(...activeTurn.requests.splice(0));
+          const base =
+            replayCheckpointOverride ?? currentRef.value.contextCheckpoint;
+          if (!base) {
+            replayCheckpointOverride = createProtocolContextCheckpoint({
+              contextId: "protocol-context-" + currentRef.value.sessionId,
+              lineageId: "protocol-lineage-" + currentRef.value.sessionId,
+              instructions: effectiveInstructions,
+              cache: {
+                ...(currentRef.value.cache?.key === undefined
+                  ? {}
+                  : { key: currentRef.value.cache.key }),
+                generation: "initial",
+              },
+            });
+          } else {
+            replayCheckpointOverride = base;
+          }
+          const checkpoint = replayCheckpointOverride!;
+          const pendingUsers = [
+            { messageId: input.clientUserMessageId, text: body },
+            ...activeTurn.inFlight.map((request) => ({
+              messageId: request.clientUserMessageId,
+              text: request.body,
+            })),
+          ];
+          replayCheckpointOverride = appendProtocolContextEntries(
+            checkpoint,
+            pendingUsers
+              .filter(
+                (user) =>
+                  !checkpoint.entries.some(
+                    (entry) =>
+                      entry.kind === "user_message" &&
+                      entry.messageId === user.messageId,
+                  ),
+              )
+              .map((user) => ({ kind: "user_message" as const, ...user })),
+          );
+          currentRef.value = {
+            ...currentRef.value,
+            contextCheckpoint: replayCheckpointOverride,
+          };
+        }
+        const contextCheckpoint =
+          replayCheckpointOverride ??
+          (this.protocolRuntime.requiresContextReplay(currentRef.value)
+            ? this.protocolCheckpointForReplay(
+                currentRef.value.contextCheckpoint,
+              )
+            : undefined);
+        const persistedEffort =
+          agent.kind === "owner"
+            ? this.findPersistedOwnerById(agent.id)?.owner.effort
+            : this.findPersistedWorkerById(agent.id)?.worker.effort;
+        const providerExtensions =
+          this.protocolProviderExtensions(persistedEffort);
+        const turnInput: ProtocolTurnInputV1 = {
+          input: replayCheckpointOverride ? [] : body,
+          ...(effectiveInstructions
+            ? { instructions: effectiveInstructions }
+            : {}),
+          model: agent.model,
+          tools: [EXEC_COMMAND_TOOL],
+          ...(providerExtensions ? { providerExtensions } : {}),
+          ...(contextCheckpoint ? { contextCheckpoint } : {}),
+        };
+        const protocolRun = this.protocolRuntime.runTurn(
+          currentRef.value,
+          turnInput,
+          {
+            onAccepted: markAccepted,
+            onEvent: onProtocolEvent,
+            onResult: async (result) => {
+              const appendClaims = activeTurn.pendingAppendClaims.splice(0);
+              const appendMessageIds = appendClaims.flatMap((claim) =>
+                claim.members.map((member) => member.clientUserMessageId),
+              );
+              if (result.outcome === "accepted") {
+                try {
+                  for (const claim of appendClaims) {
+                    await claim.accept(turnId);
+                  }
+                } finally {
+                  activeTurn.appendInFlight = [];
+                }
+              } else {
+                for (const claim of appendClaims) claim.release();
+                activeTurn.appendInFlight = [];
+                return;
+              }
+              if (result.refPersistenceError) {
+                protocolSessionFenced = true;
+                await this.fenceProtocolAgentForRefPersistenceFailure({
+                  projectId,
+                  agentId: agent.id,
+                  ref: {
+                    ...result.ref,
+                    ...(currentRef.value.contextCheckpoint
+                      ? {
+                          contextCheckpoint: currentRef.value.contextCheckpoint,
+                        }
+                      : {}),
+                  },
+                  turnId,
+                  message: result.refPersistenceError,
+                  messageIds: [
+                    ...(input.queuedBatch?.members.map(
+                      (member) => member.clientUserMessageId,
+                    ) ?? []),
+                    ...appendMessageIds,
+                  ],
+                });
+                return;
+              }
+              resolveSteers();
+              const terminal = [...result.events]
+                .reverse()
+                .find((event) => event.type === "turn_terminal");
+              if (!terminal || terminal.type !== "turn_terminal") return;
+              if (terminal.status !== "requires_action") {
+                activeTurn.acceptingSteer = false;
+                activeTurn.acceptingAppend = false;
+                this.setProtocolAppendableTurn(projectId, agent.id, undefined);
+              }
+              if (activeTurn.requests.length > 0) return;
+              if (terminal.usage) {
+                this.recordProtocolUsage(
+                  projectId,
+                  agent.id,
+                  turnId,
+                  terminal.usage,
+                );
+              }
+              if (
+                terminal.status === "requires_action" &&
+                pendingProtocolToolCalls > 0
+              ) {
+                return;
+              }
+              if (
+                terminal.status === "completed" &&
+                pendingProtocolToolCalls === 0
+              ) {
+                const checkpoint = currentRef.value.contextCheckpoint;
+                if (checkpoint) {
+                  try {
+                    const completed = markProtocolContextCompleted(
+                      checkpoint,
+                      this.materializedProtocolEntries(checkpoint).length,
+                    );
+                    currentRef.value = await this.persistProtocolRef(
+                      projectId,
+                      agent.id,
+                      {
+                        ...currentRef.value,
+                        contextCheckpoint: completed,
+                      },
+                    );
+                  } catch (error) {
+                    protocolSessionFenced = true;
+                    await this.fenceProtocolAgentForRefPersistenceFailure({
+                      projectId,
+                      agentId: agent.id,
+                      ref: currentRef.value,
+                      turnId,
+                      message:
+                        "Protocol completed-turn checkpoint persistence failed",
+                      messageIds: input.queuedBatch?.members.map(
+                        (member) => member.clientUserMessageId,
+                      ),
+                    });
+                    throw error;
+                  }
+                }
+              }
+              const status =
+                terminal.status === "completed"
+                  ? "completed"
+                  : terminal.status === "interrupted" ||
+                      terminal.status === "cancelled"
+                    ? "interrupted"
+                    : "failed";
+              this.finishProtocolAgentTurn({
+                projectId,
+                agent,
+                turnId,
+                assistantMessageId,
+                status,
+                ...(terminal.error
+                  ? { error: terminal.error.message }
+                  : result.error
+                    ? { error: result.error.message }
+                    : {}),
+                text: assistantText,
+              });
+            },
+            onRef: async (nextRef, context) => {
+              let checkpoint =
+                currentRef.value.contextCheckpoint ?? nextRef.contextCheckpoint;
+              if (!checkpoint) {
+                checkpoint = createProtocolContextCheckpoint({
+                  contextId: "protocol-context-" + nextRef.sessionId,
+                  lineageId: "protocol-lineage-" + nextRef.sessionId,
+                  instructions: instructions ?? "",
+                  cache: {
+                    ...(nextRef.cache?.key === undefined
+                      ? {}
+                      : { key: nextRef.cache.key }),
+                    generation: "initial",
+                    ...(nextRef.cache?.retention === undefined
+                      ? {}
+                      : { retention: nextRef.cache.retention }),
+                  },
+                });
+              }
+              checkpoint = updateProtocolContextInstructions(
+                checkpoint,
+                effectiveInstructions,
+              );
+              const entries: ProtocolContextEntryV1[] = [];
+              const pendingUsers = [
+                { messageId: input.clientUserMessageId, text: body },
+                ...activeTurn.inFlight.map((request) => ({
+                  messageId: request.clientUserMessageId,
+                  text: request.body,
+                })),
+                ...activeTurn.appendInFlight,
+              ];
+              for (const user of pendingUsers) {
+                if (
+                  !checkpoint.entries.some(
+                    (entry) =>
+                      entry.kind === "user_message" &&
+                      entry.messageId === user.messageId,
+                  )
+                ) {
+                  entries.push({ kind: "user_message", ...user });
+                }
+              }
+              for (const result of context?.toolResults ?? []) {
+                entries.push({
+                  kind: "tool_output_accepted",
+                  callId: result.callId,
+                });
+              }
+              entries.push(
+                ...checkpointEntriesFromEvents(context?.events ?? []),
+              );
+              checkpoint = appendProtocolContextEntries(checkpoint, entries, {
+                ...(nextRef.responseId === undefined
+                  ? {}
+                  : { responseId: nextRef.responseId }),
+                ...(nextRef.continuationId === undefined
+                  ? {}
+                  : { continuationId: nextRef.continuationId }),
+              });
+              const usage = [...(context?.events ?? [])]
+                .reverse()
+                .flatMap((event) => {
+                  if (
+                    event.type === "turn_terminal" &&
+                    event.usage?.totalTokens !== undefined
+                  ) {
+                    return [event.usage];
+                  }
+                  if (
+                    event.type === "usage" &&
+                    event.usage.totalTokens !== undefined
+                  ) {
+                    return [event.usage];
+                  }
+                  return [];
+                })[0];
+              const totalTokens = usage?.totalTokens;
+              const cacheGeneration =
+                checkpoint.cache?.generation ??
+                checkpoint.cache?.key ??
+                nextRef.cache?.key;
+              if (
+                totalTokens !== undefined &&
+                Number.isSafeInteger(totalTokens) &&
+                totalTokens >= 0 &&
+                cacheGeneration
+              ) {
+                checkpoint = updateProtocolContextUsageBaseline(checkpoint, {
+                  totalTokens,
+                  coveredThroughCursor:
+                    this.materializedProtocolEntries(checkpoint).length,
+                  model: agent.model!,
+                  cacheGeneration,
+                });
+              }
+              currentRef.value = await this.persistProtocolRef(
+                projectId,
+                agent.id,
+                {
+                  ...nextRef,
+                  contextCheckpoint: checkpoint,
+                },
+              );
+            },
+            onToolResultsPrepared: async (results) => {
+              const checkpoint = currentRef.value.contextCheckpoint;
+              if (!checkpoint) {
+                throw new Error(
+                  "Protocol context checkpoint is unavailable for tool result",
+                );
+              }
+              const entries: ProtocolContextEntryV1[] = results.map(
+                (result) => ({
+                  kind: "tool_output",
+                  callId: result.callId,
+                  ...(result.name === undefined ? {} : { name: result.name }),
+                  output: String(result.output),
+                }),
+              );
+              try {
+                const nextCheckpoint = appendProtocolContextEntries(
+                  checkpoint,
+                  entries,
+                );
+                currentRef.value = await this.persistProtocolRef(
+                  projectId,
+                  agent.id,
+                  {
+                    ...currentRef.value,
+                    contextCheckpoint: nextCheckpoint,
+                  },
+                );
+              } catch (error) {
+                protocolSessionFenced = true;
+                await this.fenceProtocolAgentForRefPersistenceFailure({
+                  projectId,
+                  agentId: agent.id,
+                  ref: currentRef.value,
+                  turnId,
+                  message: "Protocol tool result checkpoint persistence failed",
+                  messageIds: input.queuedBatch?.members.map(
+                    (member) => member.clientUserMessageId,
+                  ),
+                });
+                throw error;
+              }
+            },
+            shouldSteer: () => activeTurn.requests.length > 0,
+            getSteerInput: () => {
+              if (activeTurn.requests.length === 0) return undefined;
+              startSteerGeneration();
+              activeTurn.steering = false;
+              activeTurn.inFlight.push(...activeTurn.requests.splice(0));
+              return activeTurn.inFlight.map((request) => request.body);
+            },
+            getContinuationAppendInput: async () => {
+              if (
+                !activeTurn.acceptingAppend ||
+                activeTurn.appendableClientUserMessageIds.size === 0 ||
+                activeTurn.pendingAppendClaims.length > 0
+              ) {
+                return undefined;
+              }
+              const target = {
+                kind: "agent" as const,
+                projectId,
+                agentId: agent.id,
+              };
+              const claim =
+                await this.messageDispatchController.claimProtocolAppendBatch(
+                  target,
+                  turnId,
+                  [...activeTurn.appendableClientUserMessageIds],
+                );
+              if (!claim) return undefined;
+              const first = claim.members[0];
+              if (!first) {
+                claim.release();
+                return undefined;
+              }
+              const attempt: PersistedUserMessageAttemptV1 = {
+                version: 1,
+                wireRequestId: claim.batch.wireRequestId,
+                targetKind: first.targetKind,
+                targetId: first.targetId,
+                ...(first.projectId ? { projectId: first.projectId } : {}),
+                conversationId: first.conversationId,
+                ...(first.threadId ? { threadId: first.threadId } : {}),
+                inputText: renderMessageInput(claim.members),
+                members: claim.members.map((member) => ({
+                  clientUserMessageId: member.clientUserMessageId,
+                  body: member.body,
+                  ...(member.sender ? { sender: member.sender } : {}),
+                  dispatchMode: member.dispatchMode,
+                  ...(member.requestedDispatchMode
+                    ? { requestedDispatchMode: member.requestedDispatchMode }
+                    : {}),
+                  createdAt: member.createdAt,
+                })),
+                createdAt: nowIso(this.now),
+              };
+              try {
+                if (!(await claim.batch.persistPreparedAttempt(attempt))) {
+                  claim.release();
+                  return undefined;
+                }
+              } catch (error) {
+                claim.release();
+                throw error;
+              }
+              const appendUsers = claim.members.map((member) => ({
+                messageId: member.clientUserMessageId,
+                text: this.protocolRuntime.sanitizeContextText(
+                  this.messageBodyForAgent(
+                    member.body,
+                    member.sender,
+                    member.inputKind,
+                  ),
+                ),
+              }));
+              for (const member of claim.members) {
+                activeTurn.appendableClientUserMessageIds.delete(
+                  member.clientUserMessageId,
+                );
+                if (
+                  this.protocolAppendTurnByClientId.get(
+                    member.clientUserMessageId,
+                  ) === turnId
+                ) {
+                  this.protocolAppendTurnByClientId.delete(
+                    member.clientUserMessageId,
+                  );
+                }
+              }
+              activeTurn.appendInFlight = appendUsers;
+              activeTurn.pendingAppendClaims.push(claim);
+              return appendUsers.map((user) => user.text);
+            },
+            prepareToolContinuation: async ({
+              results: safeResults,
+              steerInput,
+              appendInput,
+            }) => {
+              try {
+                const compactedRef =
+                  await this.compactProtocolContextBeforeRequest({
+                    projectId,
+                    agent,
+                    ref: currentRef.value,
+                    instructions: effectiveInstructions,
+                    newInputText: (steerInput ?? appendInput ?? []).join("\n"),
+                    preparedToolResults: safeResults,
+                  });
+                if (!compactedRef) {
+                  if (!steerInput?.length) return undefined;
+                  const replayCheckpoint = this.protocolCheckpointForReplay(
+                    currentRef.value.contextCheckpoint,
+                  );
+                  if (!replayCheckpoint) {
+                    throw new Error(
+                      "Protocol Steer continuation checkpoint is unavailable",
+                    );
+                  }
+                  return {
+                    ...currentRef.value,
+                    responseId: undefined,
+                    continuationId: undefined,
+                    contextCheckpoint: replayCheckpoint,
+                  };
+                }
+                currentRef.value = compactedRef;
+                const replayCheckpoint = this.protocolCheckpointForReplay(
+                  compactedRef.contextCheckpoint,
+                );
+                if (!replayCheckpoint) {
+                  throw new Error(
+                    "Protocol compacted continuation checkpoint is unavailable",
+                  );
+                }
+                return {
+                  ...compactedRef,
+                  contextCheckpoint: replayCheckpoint,
+                };
+              } catch (error) {
+                protocolSessionFenced = true;
+                this.protocolRuntime.fence(currentRef.value);
+                this.finishProtocolAgentTurn({
+                  projectId,
+                  agent,
+                  turnId,
+                  assistantMessageId,
+                  status: "failed",
+                  error: protocolErrorMessage(error),
+                  text: assistantText,
+                });
+                throw error;
+              }
+            },
+            onTool: async (call: ProtocolToolCallEventV1) => {
+              try {
+                if (call.name !== "exec_command") {
+                  throw new Error("Protocol tool is unsupported: " + call.name);
+                }
+                const result = await executeExecCommand(
+                  call.arguments,
+                  executionContext,
+                );
+                const output = this.protocolRuntime.sanitizeContextText(
+                  execCommandOutput(result),
+                );
+                pendingProtocolToolCalls = Math.max(
+                  0,
+                  pendingProtocolToolCalls - 1,
+                );
+                this.upsertProtocolActivity(projectId, agent.id, {
+                  id: "protocol-tool:" + turnId + ":" + call.callId,
+                  activityType: "command",
+                  title: call.name,
+                  body: getString(getRecord(call.arguments)?.cmd),
+                  detail: output,
+                  status: result.timedOut
+                    ? "timedOut"
+                    : result.exitCode === 0
+                      ? "completed"
+                      : "failed",
+                  exitCode: result.exitCode,
+                  cwd: executionContext.cwd,
+                });
+                return {
+                  callId: call.callId,
+                  output,
+                  name: call.name,
+                };
+              } catch (error) {
+                pendingProtocolToolCalls = Math.max(
+                  0,
+                  pendingProtocolToolCalls - 1,
+                );
+                const message = this.protocolRuntime.sanitizeContextText(
+                  protocolErrorMessage(error),
+                );
+                this.upsertProtocolActivity(projectId, agent.id, {
+                  id: "protocol-tool:" + turnId + ":" + call.callId,
+                  activityType: "command",
+                  title: call.name,
+                  body: getString(getRecord(call.arguments)?.cmd),
+                  detail: message,
+                  status: "failed",
+                });
+                return {
+                  callId: call.callId,
+                  output: JSON.stringify({ error: message }),
+                  name: call.name,
+                };
+              }
+            },
+            onToolSkipped: (call: ProtocolToolCallEventV1) => {
+              pendingProtocolToolCalls = Math.max(
+                0,
+                pendingProtocolToolCalls - 1,
+              );
+              const output = JSON.stringify({
+                error:
+                  "Tool call was not executed because the turn was steered",
+              });
+              this.upsertProtocolActivity(projectId, agent.id, {
+                id: "protocol-tool:" + turnId + ":" + call.callId,
+                activityType: "command",
+                title: call.name,
+                body: getString(getRecord(call.arguments)?.cmd),
+                detail: output,
+                status: "failed",
+              });
+              return { callId: call.callId, output, name: call.name };
+            },
+          },
+        );
+        if (
+          activeTurn.acceptingAppend &&
+          this.protocolRuntime.hasActiveRun(currentRef.value)
+        ) {
+          this.setProtocolAppendableTurn(projectId, agent.id, turnId);
+        }
+        latest = await protocolRun;
+        currentRef.value = {
+          ...latest.ref,
+          ...(currentRef.value.contextCheckpoint
+            ? { contextCheckpoint: currentRef.value.contextCheckpoint }
+            : {}),
+        };
+        if (latest.steered) {
+          if (activeTurn.requests.length === 0) {
+            throw new Error(
+              "Protocol steer was requested without a queued input",
+            );
+          }
+          activeTurn.inFlight.push(...activeTurn.requests.splice(0));
+          if (latest.steeredAfterAccepted) {
+            assistantText = latest.events
+              .filter((event) => event.type === "text")
+              .map((event) => (event.type === "text" ? event.delta : ""))
+              .join("");
+            emitAssistantText();
+          }
+          startSteerGeneration(!latest.steeredAfterAccepted);
+          activeTurn.steering = false;
+          let checkpoint = currentRef.value.contextCheckpoint;
+          if (!checkpoint) {
+            checkpoint = createProtocolContextCheckpoint({
+              contextId: "protocol-context-" + currentRef.value.sessionId,
+              lineageId: "protocol-lineage-" + currentRef.value.sessionId,
+              instructions: effectiveInstructions,
+              cache: {
+                ...(currentRef.value.cache?.key === undefined
+                  ? {}
+                  : { key: currentRef.value.cache.key }),
+                generation: "initial",
+              },
+            });
+          }
+          const pendingUsers = [
+            { messageId: input.clientUserMessageId, text: body },
+            ...activeTurn.inFlight.map((request) => ({
+              messageId: request.clientUserMessageId,
+              text: request.body,
+            })),
+          ];
+          const additions = pendingUsers
+            .filter(
+              (user) =>
+                !checkpoint!.entries.some(
+                  (entry) =>
+                    entry.kind === "user_message" &&
+                    entry.messageId === user.messageId,
+                ),
+            )
+            .map((user) => ({ kind: "user_message" as const, ...user }));
+          replayCheckpointOverride = appendProtocolContextEntries(
+            checkpoint,
+            additions,
+          );
+          currentRef.value = {
+            ...currentRef.value,
+            contextCheckpoint: replayCheckpointOverride,
+          };
+          continue;
+        }
+        if (latest.outcome !== "accepted") {
+          throw new AppServerRequestError(
+            {
+              message: protocolErrorMessage(latest.error),
+              category: "protocol",
+              ...(latest.error?.status === undefined
+                ? {}
+                : { upstreamStatus: latest.error.status }),
+            },
+            latest.outcome,
+          );
+        }
+        if (!acceptedResolved) markAccepted();
+        break;
+      }
+    })()
+      .catch((error: unknown) => {
+        const visible = protocolErrorMessage(error);
+        if (!acceptedResolved) {
+          acceptedResolved = true;
+          accepted.reject(error);
+        } else if (!protocolSessionFenced) {
+          this.finishProtocolAgentTurn({
+            projectId,
+            agent,
+            turnId,
+            assistantMessageId,
+            status: "failed",
+            error: visible,
+            text: assistantText,
+          });
+        }
+        for (const request of [
+          ...activeTurn.requests.splice(0),
+          ...activeTurn.inFlight.splice(0),
+        ]) {
+          request.reject(error);
+        }
+      })
+      .finally(() => {
+        for (const claim of activeTurn.pendingAppendClaims.splice(0)) {
+          claim.release();
+        }
+        activeTurn.appendInFlight = [];
+        for (const clientUserMessageId of activeTurn.appendableClientUserMessageIds) {
+          if (
+            this.protocolAppendTurnByClientId.get(clientUserMessageId) ===
+            turnId
+          ) {
+            this.protocolAppendTurnByClientId.delete(clientUserMessageId);
+          }
+        }
+        activeTurn.appendableClientUserMessageIds.clear();
+        this.setProtocolAppendableTurn(projectId, agent.id, undefined);
+        let releasedActiveTurn = false;
+        if (
+          this.activeProtocolTurns.get(
+            this.protocolTurnKey(projectId, agent.id),
+          ) === activeTurn
+        ) {
+          this.activeProtocolTurns.delete(
+            this.protocolTurnKey(projectId, agent.id),
+          );
+          releasedActiveTurn = true;
+        }
+        if (releasedActiveTurn && activeTurn.finished) {
+          const target = {
+            kind: "agent" as const,
+            projectId,
+            agentId: agent.id,
+          };
+          void (async () => {
+            await activeTurn.terminalCompletion;
+            await this.messageDispatchController.finalizePendingAcceptedMessagesForTarget(
+              target,
+            );
+            if (activeTurn.wakeQueueAfterRelease) {
+              await this.messageDispatchController.maybeDispatchNextQueuedMessage(
+                target,
+              );
+            }
+          })().catch((error: unknown) => {
+            void this.log({
+              severity: "error",
+              component: "runtime",
+              event: "protocol.turn.queue.wake.failed",
+              projectId,
+              ownerId: agent.id,
+              turnId,
+              detail: protocolErrorMessage(error),
+            });
+          });
+        }
+      });
+
+    return accepted.promise.then(({ acceptedAt }) => ({ turnId, acceptedAt }));
+  }
+
+  private upsertProtocolActivity(
+    projectId: string,
+    agentId: string,
+    activity: Omit<ActivityItem, "kind" | "id"> & { id: string },
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    const agent = project?.agents.find((entry) => entry.id === agentId);
+    if (!agent) return;
+    this.upsertConversationItem(projectId, agent.conversationId, {
+      kind: "activity",
+      ...activity,
+    });
+  }
+
+  private recordProtocolUsage(
+    projectId: string,
+    agentId: string,
+    turnId: string,
+    usage: import("@ownerflow/agent-protocol").ProtocolUsageV1,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    const agent = project?.agents.find((entry) => entry.id === agentId);
+    if (!project || !agent?.threadId) return;
+    const last: ProviderTokenUsageBreakdown = {
+      totalTokens:
+        usage.totalTokens ??
+        (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0),
+      inputTokens: usage.inputTokens ?? 0,
+      cachedInputTokens: usage.cachedInputTokens ?? 0,
+      cacheWriteInputTokens: usage.cacheWriteInputTokens ?? 0,
+      outputTokens: usage.outputTokens ?? 0,
+      reasoningOutputTokens: usage.reasoningOutputTokens ?? 0,
+    };
+    this.recordOwnerTokenUsage(
+      {
+        projectId,
+        ownerId: agentId,
+        ownerKind: agent.kind,
+        ownerName: agent.name,
+        conversationId: agent.conversationId,
+        threadId: agent.threadId,
+        activeTurnId: turnId,
+        parentOwnerId: agent.parentOwnerId,
+        status: agent.status,
+      },
+      {
+        threadId: agent.threadId,
+        turnId,
+        tokenUsage: {
+          total: last,
+          last,
+          modelContextWindow: null,
+        },
+        receiptTime: nowIso(this.now),
+        freshness: "fresh",
+      },
+    );
+  }
+
+  private finishProtocolAgentTurn(input: {
+    projectId: string;
+    agent: Agent;
+    turnId: string;
+    assistantMessageId?: string;
+    status: "completed" | "interrupted" | "failed";
+    error?: string;
+    text: string;
+  }): void {
+    const activeTurn = this.activeProtocolTurn(input.projectId, input.agent.id);
+    if (activeTurn?.turnId === input.turnId) {
+      activeTurn.acceptingAppend = false;
+      activeTurn.finished = true;
+      activeTurn.wakeQueueAfterRelease = input.status === "completed";
+    }
+    this.setProtocolAppendableTurn(input.projectId, input.agent.id, undefined);
+    const terminalKey =
+      input.projectId + ":" + input.agent.id + ":" + input.turnId;
+    if (this.finalizedProtocolTurnKeys.has(terminalKey)) return;
+    this.finalizedProtocolTurnKeys.add(terminalKey);
+    const turn = {
+      id: input.turnId,
+      status:
+        input.status === "completed"
+          ? "completed"
+          : input.status === "interrupted"
+            ? "interrupted"
+            : "failed",
+      ...(input.error ? { error: { message: input.error } } : {}),
+      items: input.text
+        ? [
+            {
+              id:
+                input.assistantMessageId ??
+                "protocol-message:" + input.agent.id + ":" + input.turnId,
+              type: "agentMessage",
+              text: input.text,
+            },
+          ]
+        : [],
+    };
+    if (input.agent.kind === "worker") {
+      const completion = this.workerController
+        .handleWorkerTurnCompleted(
+          input.projectId,
+          input.agent.id,
+          turn,
+          input.turnId,
+        )
+        .catch((error: unknown) => {
+          void this.log({
+            severity: "error",
+            component: "runtime",
+            event: "protocol.worker.turn.terminal.failed",
+            projectId: input.projectId,
+            ownerId: input.agent.id,
+            turnId: input.turnId,
+            detail: protocolErrorMessage(error),
+          });
+        });
+      if (activeTurn?.turnId === input.turnId) {
+        activeTurn.terminalCompletion = completion;
+      }
+      return;
+    }
+    this.applyTurnSnapshot(input.projectId, input.agent.id, turn, false);
+    if (input.status === "failed" && input.error) {
+      this.setOwnerError(input.agent.id, input.error, {
+        clearActiveTurnId: true,
+      });
+    }
+  }
+
   private createOwnerCreationControllerHost(): OwnerCreationControllerHost {
     return {
+      runtimeKind: this.runtimeKind,
       getProject: (projectId) =>
         findProjectById(this.state.projects, projectId),
       getPersistedProject: (projectId) => {
@@ -980,6 +3470,7 @@ export class Coordinator {
               presetId: owner.presetId,
               name: owner.name,
               prompt: owner.prompt,
+              modelAutoCompactTokenLimit: owner.modelAutoCompactTokenLimit,
               worktreePath: owner.worktreePath,
               worktreeOrigin: owner.worktreeOrigin,
               sourceBaselineHead: owner.sourceBaselineHead,
@@ -1002,7 +3493,7 @@ export class Coordinator {
         this.beginProjectOperation(projectId),
       finishProjectOperation: (operation) =>
         this.finishProjectOperation(operation),
-      acquireAppServer: async (): Promise<OwnerCreationAppServerLease> => {
+      acquireAppServer: async () => {
         const appServer = await this.ensureAppServer();
         return {
           writeWorktreeTrust: async (worktreePath) => {
@@ -1045,6 +3536,8 @@ export class Coordinator {
             }
           : undefined;
       },
+      createProtocolSession: (model) => this.createProtocolSession(model),
+      discardProtocolSession: (ref) => this.discardProtocolSession(ref),
       persistCreatedOwner: ({ projectId, owner, adoptedWorktreePath }) =>
         this.persistStateUpdate((state) => ({
           ...state,
@@ -1129,6 +3622,11 @@ export class Coordinator {
       },
       getOwnerDeletionSnapshot: (ownerId) => {
         const project = findProjectByOwnerId(this.state.projects, ownerId);
+        if (project && this.protocolRuntimeKind(project.id, ownerId)) {
+          throw new Error(
+            "Protocol Owner/Worker deletion is unsupported in this MVP slice",
+          );
+        }
         const owner = project?.agents.find((agent) => agent.id === ownerId);
         const persistedProject = this.persistedState.projects.find(
           (entry) => entry.id === project?.id,
@@ -1300,6 +3798,9 @@ export class Coordinator {
           isCurrent: () => this.appServer === transport,
         };
       },
+      resumeProtocolSession: (ref, model) =>
+        this.resumeProtocolSession(ref, model),
+      isProtocolSessionCurrent: (ref) => this.isProtocolSessionCurrent(ref),
       createOwnerMcpBinding: (projectId, ownerId) => {
         const lease = this.mcpBridgeController.createBindingLease({
           projectId,
@@ -1365,11 +3866,25 @@ export class Coordinator {
               ...project,
               agents: project.agents.map((agent) =>
                 agent.id === ownerId
-                  ? { ...agent, branch, worktreePath, threadId }
+                  ? {
+                      ...agent,
+                      branch,
+                      worktreePath,
+                      threadId,
+                      ...(this.protocolRuntimeKind(projectId, ownerId)
+                        ? {
+                            status: "Idle" as const,
+                            activeTurnId: undefined,
+                            activeTurnStartedAt: undefined,
+                            runtimeError: undefined,
+                          }
+                        : {}),
+                    }
                   : agent,
               ),
             };
-            return currentOwner?.threadId !== threadId
+            return currentOwner?.threadId !== threadId &&
+              !this.protocolRuntimeKind(projectId, ownerId)
               ? this.clearProjectTokenUsage(
                   nextProject,
                   currentOwner?.conversationId ?? "",
@@ -1530,6 +4045,11 @@ export class Coordinator {
       getTarget: (agentId) => {
         const project = findProjectByOwnerId(this.state.projects, agentId);
         const agent = project?.agents.find((entry) => entry.id === agentId);
+        if (project && agent && this.protocolRuntimeKind(project.id, agentId)) {
+          throw new Error(
+            "Protocol interrupt is unsupported in this MVP slice",
+          );
+        }
         return project && agent
           ? {
               projectId: project.id,
@@ -1563,6 +4083,11 @@ export class Coordinator {
       getOwnerSnapshot: (ownerId) => {
         const project = findProjectByOwnerId(this.state.projects, ownerId);
         const owner = project?.agents.find((agent) => agent.id === ownerId);
+        if (project && owner && this.protocolRuntimeKind(project.id, ownerId)) {
+          throw new Error(
+            "Protocol model changes are unsupported in this MVP slice",
+          );
+        }
         return project && owner ? { project, owner } : undefined;
       },
       getPersistedOwner: (ownerId) => {
@@ -1675,6 +4200,20 @@ export class Coordinator {
         findProjectById(this.state.projects, projectId),
       sameFilesystemRoot,
       readThread: async (threadId) => {
+        const protocolOwner = this.state.projects
+          .flatMap((project) =>
+            project.agents.map((agent) => ({ project, agent })),
+          )
+          .find(
+            ({ project, agent }) =>
+              agent.threadId === threadId &&
+              this.protocolRuntimeKind(project.id, agent.id),
+          );
+        if (protocolOwner) {
+          throw new Error(
+            "Protocol thread history is unsupported in this MVP slice",
+          );
+        }
         const appServer = await this.ensureAppServer();
         return appServer.request("thread/read", {
           threadId,
@@ -2577,13 +5116,17 @@ export class Coordinator {
           projectId,
           ownerId,
           workerId,
+          this.protocolRuntimeKind(projectId, ownerId)
+            ? "protocol"
+            : "app-server",
         ),
-      acquireWorkerRecoveryTransport: (projectId, ownerId, workerId) =>
+      acquireWorkerRecoveryTransport: (projectId, ownerId, workerId, runtime) =>
         createWorkerRecoveryTransport(
           this.createWorkerTransportHost(),
           projectId,
           ownerId,
           workerId,
+          runtime,
         ),
       dispatchWorkerUserMessage: (workerId, request, context) =>
         this.sendMessage(workerId, request, context),
@@ -2747,8 +5290,44 @@ export class Coordinator {
         workerId,
         thread,
         recoveryFailed,
-      ) =>
-        this.applyThreadSnapshot(projectId, workerId, thread, recoveryFailed),
+      ) => {
+        if (this.protocolRuntimeKind(projectId, workerId)) {
+          const project = findProjectById(this.state.projects, projectId);
+          const agent = project?.agents.find((entry) => entry.id === workerId);
+          if (!project || !agent) return;
+          const patched = {
+            ...project,
+            agents: project.agents.map((entry) =>
+              entry.id === workerId
+                ? {
+                    ...entry,
+                    status: "Idle" as const,
+                    activeTurnId: undefined,
+                    activeTurnStartedAt: undefined,
+                    runtimeError: undefined,
+                  }
+                : entry,
+            ),
+            workers: project.workers?.map((entry) =>
+              entry.id === workerId
+                ? { ...entry, status: "Idle" as const }
+                : entry,
+            ),
+          };
+          this.state = {
+            ...this.state,
+            projects: updateProject(
+              this.state.projects,
+              projectId,
+              () => patched,
+            ),
+            revision: this.nextRevision(),
+          };
+          this.emitProject(projectId);
+          return;
+        }
+        this.applyThreadSnapshot(projectId, workerId, thread, recoveryFailed);
+      },
       applyWorkerTurnSnapshot: (projectId, workerId, turn, recoveryFailed) =>
         this.applyTurnSnapshot(projectId, workerId, turn, recoveryFailed),
       refreshProjectGitStatus: (projectId) =>
@@ -2818,7 +5397,13 @@ export class Coordinator {
 
     return {
       assertAcceptingRequests: () => this.assertRuntimeAcceptingRequests(),
-      assertAppServerAvailable: () => {
+      assertAppServerAvailable: (target) => {
+        if (
+          target?.kind === "agent" &&
+          this.protocolRuntimeKind(target.projectId, target.agentId)
+        ) {
+          return;
+        }
         if (!this.appServer) {
           throw new Error(this.appServerUnavailableMessage());
         }
@@ -3558,6 +6143,17 @@ export class Coordinator {
           },
         );
       },
+      canSteerActiveTurn: (target, turnId) => {
+        if (target.kind !== "agent") return false;
+        const active = this.activeProtocolTurn(
+          target.projectId,
+          target.agentId,
+        );
+        return (
+          active?.turnId === turnId &&
+          this.protocolRuntime.hasActiveRun(active.currentRef.value)
+        );
+      },
       now: this.now,
       log: (record) => this.log(record),
     };
@@ -3837,7 +6433,9 @@ export class Coordinator {
         exists: true,
         open: isProjectOpen(project),
         status: agent.status,
-        activeTurnId: agent.activeTurnId,
+        activeTurnId:
+          agent.activeTurnId ??
+          this.activeProtocolTurn(project.id, agent.id)?.turnId,
         runtimeError: agent.runtimeError,
         closePending:
           this.hasPendingProjectClose(project.id) ||
@@ -3917,6 +6515,32 @@ export class Coordinator {
             : "Temporary session is closed",
       };
     }
+    if (
+      target.kind === "temporary-session" &&
+      this.runtimeKind === "protocol"
+    ) {
+      return {
+        ready: false,
+        gate: "runtime-unavailable",
+        message: "Temporary sessions are inactive in the native runtime",
+      };
+    }
+    if (target.kind === "agent" && this.runtimeKind === "protocol") {
+      if (!this.nativeTrustedProjectIds.has(target.projectId)) {
+        return {
+          ready: false,
+          gate: "project-trust-required",
+          message: "Project trust confirmation is required before dispatch",
+        };
+      }
+      if (!this.protocolRuntimeKind(target.projectId, target.agentId)) {
+        return {
+          ready: false,
+          gate: "runtime-unavailable",
+          message: "App Server sessions are inactive in the native runtime",
+        };
+      }
+    }
     if (snapshot.closePending) {
       return {
         ready: false,
@@ -3927,6 +6551,22 @@ export class Coordinator {
               ? "Worker is closing"
               : "Project is closing"
             : "Temporary session is closing",
+      };
+    }
+    if (
+      target.kind === "agent" &&
+      this.protocolRuntimeKind(target.projectId, target.agentId) &&
+      this.protocolRefPersistenceFailed(
+        target.projectId,
+        target.agentId,
+        this.persistedProtocolRefOrUndefined(target.projectId, target.agentId),
+      )
+    ) {
+      return {
+        ready: false,
+        gate: "protocol-ref-unavailable",
+        message:
+          "Protocol session ref persistence failed; recovery is required before sending",
       };
     }
     if (snapshot.activeTurnId !== undefined) {
@@ -4006,6 +6646,21 @@ export class Coordinator {
           target.kind === "agent"
             ? "Agent not found"
             : "Temporary session not found",
+      };
+    }
+    if (
+      target.kind === "agent" &&
+      this.protocolRuntimeKind(target.projectId, target.agentId) &&
+      this.protocolRefPersistenceFailed(
+        target.projectId,
+        target.agentId,
+        this.persistedProtocolRefOrUndefined(target.projectId, target.agentId),
+      )
+    ) {
+      return {
+        ready: false,
+        message:
+          "Protocol session ref persistence failed; recovery is required before retrying",
       };
     }
     if (target.kind === "agent") {
@@ -4272,11 +6927,15 @@ export class Coordinator {
             worktreePath: owner.worktreePath,
             threadId: owner.threadId,
             model: owner.model,
+            runtimeKind: owner.runtimeKind,
+            protocolRef: owner.protocolRef,
           },
           options,
         ),
       resumeWorkerThread: (projectId, worker, options) =>
         this.workerController.resumeWorker(projectId, worker, options),
+      canResumeRuntimeKind: (runtimeKind) =>
+        this.runtimeKind !== "protocol" || runtimeKind === "protocol",
       refreshImportedProject: async (projectId) => {
         await this.projectGitMemoryController.refreshProjectMemory(projectId);
         return this.projectGitMemoryController.refreshProjectGitStatus(
@@ -5415,7 +8074,11 @@ export class Coordinator {
   }
 
   async refreshGitStatuses(): Promise<BrowserState> {
-    await this.projectGitMemoryController.refreshGitStatuses();
+    if (this.runtimeKind === "protocol") {
+      await this.refreshTrustedGitStatuses();
+    } else {
+      await this.projectGitMemoryController.refreshGitStatuses();
+    }
     return this.state;
   }
 
@@ -5423,6 +8086,12 @@ export class Coordinator {
     projectId: string,
     forceEmit = false,
   ): Promise<Project | undefined> {
+    if (
+      this.runtimeKind === "protocol" &&
+      !this.nativeTrustedProjectIds.has(projectId)
+    ) {
+      return undefined;
+    }
     return this.projectGitMemoryController.refreshProjectMemory(
       projectId,
       forceEmit,
@@ -5433,6 +8102,7 @@ export class Coordinator {
     projectId: string,
     documentId: string,
   ): Promise<ProjectMemoryDocumentResponse> {
+    this.assertProjectNativeTrust(projectId);
     return this.projectGitMemoryController.readProjectMemoryDocument(
       projectId,
       documentId,
@@ -5637,12 +8307,24 @@ export class Coordinator {
     if (!project || project.origin !== "live" || !isProjectOpen(project)) {
       throw new ProjectResourceProjectNotFoundError();
     }
+    this.assertProjectNativeTrust(projectId);
     return project;
+  }
+
+  private assertProjectNativeTrust(projectId: string): void {
+    if (
+      this.runtimeKind === "protocol" &&
+      !this.nativeTrustedProjectIds.has(projectId)
+    ) {
+      throw new Error(
+        "Project trust confirmation is required before accessing this project",
+      );
+    }
   }
 
   async refreshModelCatalog(): Promise<ModelCatalogState | undefined> {
     const appServer = this.appServer;
-    if (!appServer) {
+    if (!appServer && this.runtimeKind !== "protocol") {
       return undefined;
     }
 
@@ -5940,12 +8622,14 @@ export class Coordinator {
       return;
     }
 
-    await migrateLegacyArtifacts(
-      persistedState.projects,
-      getOwnerFlowDataDir(),
-      (projectId, ownerId) =>
-        this.temporaryDocumentStore.ownerRoot(projectId, ownerId),
-    );
+    if (this.runtimeKind === "app-server") {
+      await migrateLegacyArtifacts(
+        persistedState.projects,
+        getOwnerFlowDataDir(),
+        (projectId, ownerId) =>
+          this.temporaryDocumentStore.ownerRoot(projectId, ownerId),
+      );
+    }
     if (this.shuttingDown) {
       return;
     }
@@ -5974,6 +8658,11 @@ export class Coordinator {
     };
 
     if (this.shuttingDown) {
+      return;
+    }
+
+    if (this.runtimeKind === "protocol") {
+      await this.bootNativeRuntime();
       return;
     }
 
@@ -6091,6 +8780,68 @@ export class Coordinator {
     }
   }
 
+  private async bootNativeRuntime(): Promise<void> {
+    const modelCatalog = this.loadNativeModelCatalog();
+    let runtimeConfigurationError: string | undefined;
+    if (modelCatalog.status !== "ready") {
+      runtimeConfigurationError =
+        modelCatalog.error ?? "No native Protocol models are configured";
+    }
+
+    try {
+      this.nativeTrustedProjectIds.clear();
+      for (const project of this.persistedState.projects) {
+        if (await this.nativeTrustStore!.isTrustedRoot(project.repoRoot)) {
+          this.nativeTrustedProjectIds.add(project.id);
+        }
+      }
+    } catch (error) {
+      runtimeConfigurationError =
+        "Native project trust could not be loaded: " +
+        formatAppServerError(error);
+      this.nativeTrustedProjectIds.clear();
+    }
+
+    try {
+      await this.bootstrapPersistedProjects(
+        runtimeConfigurationError === undefined,
+      );
+    } catch {
+      return;
+    }
+    if (this.shuttingDown || this.state.runtime.status === "recovery-failed") {
+      return;
+    }
+    if (runtimeConfigurationError) {
+      this.setRuntime(
+        createRuntimeError(
+          "Native Protocol configuration is unavailable",
+          runtimeConfigurationError,
+          modelCatalog,
+        ),
+      );
+      return;
+    }
+    this.applyCatalogDefaultEfforts(modelCatalog);
+    this.setRuntime(createReadyRuntime("Native Protocol ready", modelCatalog));
+  }
+
+  private loadNativeModelCatalog(): ModelCatalogState {
+    try {
+      this.protocolRuntime.assertConfigured();
+      const capabilities = parseProtocolModelCapabilities(
+        this.protocolEnv.OWNERFLOW_MODEL_CAPABILITIES,
+      );
+      return buildNativeModelCatalog(capabilities);
+    } catch (error) {
+      return {
+        status: "error",
+        models: [],
+        error: formatAppServerError(error),
+      };
+    }
+  }
+
   private async bootstrapPersistedProjects(canResume: boolean): Promise<void> {
     this.bootstrapDispatchBlocked = true;
     const nextProjects = this.persistedState.projects
@@ -6117,7 +8868,11 @@ export class Coordinator {
         this.messageDispatchTargetsForCurrentState(),
         "recovery",
       );
-      await this.refreshGitStatuses();
+      if (this.runtimeKind === "protocol") {
+        await this.refreshTrustedGitStatuses();
+      } else {
+        await this.refreshGitStatuses();
+      }
       if (this.shuttingDown) {
         return;
       }
@@ -6137,7 +8892,11 @@ export class Coordinator {
       }
 
       for (const session of this.persistedState.temporarySessions ?? []) {
-        if (session.open !== false && session.threadId) {
+        if (
+          this.runtimeKind === "app-server" &&
+          session.open !== false &&
+          session.threadId
+        ) {
           const recoveryError =
             await this.temporarySessionController.resumePersistedSession(
               session,
@@ -6188,6 +8947,14 @@ export class Coordinator {
       } else if (bootstrapCompleted) {
         this.finishBootstrapRecovery();
       }
+    }
+  }
+
+  private async refreshTrustedGitStatuses(): Promise<void> {
+    for (const project of this.state.projects) {
+      if (!this.nativeTrustedProjectIds.has(project.id)) continue;
+      await this.projectGitMemoryController.refreshProjectMemory(project.id);
+      await this.projectGitMemoryController.refreshProjectGitStatus(project.id);
     }
   }
 
@@ -6503,13 +9270,72 @@ export class Coordinator {
     await write;
   }
 
+  private persistableProtocolFenceMarkers(
+    state: PersistedStateV1,
+  ): PersistedStateV1 {
+    let changed = false;
+    const projects = state.projects.map((project) => {
+      const owners = project.owners.map((owner) => {
+        if (
+          owner.runtimeKind !== "protocol" ||
+          !owner.protocolRef ||
+          !this.protocolRuntime.isFenced(owner.protocolRef)
+        ) {
+          return owner;
+        }
+        changed = true;
+        return {
+          ...owner,
+          protocolRef: this.sanitizePersistedProtocolRef({
+            ...owner.protocolRef,
+            metadata: {
+              ...(owner.protocolRef.metadata ?? {}),
+              coordinatorStatus: PROTOCOL_REF_PERSISTENCE_FAILED,
+            },
+          }),
+          recoveryError:
+            owner.recoveryError ??
+            "Protocol session ref persistence failed; recovery is required",
+        };
+      });
+      const workers = (project.workers ?? []).map((worker) => {
+        if (
+          worker.runtimeKind !== "protocol" ||
+          !worker.protocolRef ||
+          !this.protocolRuntime.isFenced(worker.protocolRef)
+        ) {
+          return worker;
+        }
+        changed = true;
+        return {
+          ...worker,
+          protocolRef: this.sanitizePersistedProtocolRef({
+            ...worker.protocolRef,
+            metadata: {
+              ...(worker.protocolRef.metadata ?? {}),
+              coordinatorStatus: PROTOCOL_REF_PERSISTENCE_FAILED,
+            },
+          }),
+        };
+      });
+      return {
+        ...project,
+        owners,
+        ...(project.workers === undefined ? {} : { workers }),
+      };
+    });
+    return changed ? { ...state, projects } : state;
+  }
+
   private async persistStateUpdate(
     updater: (state: PersistedStateV1) => PersistedStateV1,
     skipIfUnchanged = false,
   ): Promise<void> {
     const mutation = this.persistedMutationChain.then(async () => {
       const previousPersistedState = this.persistedState;
-      const nextPersistedState = updater(previousPersistedState);
+      const nextPersistedState = this.persistableProtocolFenceMarkers(
+        updater(previousPersistedState),
+      );
       if (
         skipIfUnchanged &&
         sameJsonValue(previousPersistedState, nextPersistedState)
@@ -6759,6 +9585,13 @@ export class Coordinator {
     const found = this.findPersistedOwnerById(ownerId);
     if (!found) {
       throw new ContextTargetNotFoundError();
+    }
+    if (found.owner.runtimeKind === "protocol") {
+      return {
+        threadId: found.owner.threadId,
+        status: "unavailable",
+        message: "Protocol thread history is unsupported in this MVP slice.",
+      };
     }
     return this.contextService.readStoredContextHistory(found.owner.threadId);
   }
@@ -7013,6 +9846,11 @@ export class Coordinator {
         this.appServer === transport,
       discardWorkerBindings: (projectId, workerId) =>
         this.mcpBridgeController.discardWorkerBindings(projectId, workerId),
+      createProtocolSession: (model) => this.createProtocolSession(model),
+      resumeProtocolSession: (ref, model) =>
+        this.resumeProtocolSession(ref, model),
+      isProtocolSessionCurrent: (ref) => this.isProtocolSessionCurrent(ref),
+      discardProtocolSession: (ref) => this.discardProtocolSession(ref),
     };
   }
 
@@ -7021,6 +9859,9 @@ export class Coordinator {
     _ownerId: string,
     _workerId: string,
   ): Promise<WorkerCloseTransportLease> {
+    if (this.protocolRuntimeKind(projectId, _workerId)) {
+      throw new Error("Protocol Worker close is unsupported in this MVP slice");
+    }
     const appServer = await this.ensureAppServer();
     return {
       isCurrent: () =>
@@ -7041,6 +9882,14 @@ export class Coordinator {
   }
 
   private assertProjectLifecycleAllowsMutation(projectId: string): void {
+    if (
+      this.runtimeKind === "protocol" &&
+      !this.nativeTrustedProjectIds.has(projectId)
+    ) {
+      throw new Error(
+        "Project trust confirmation is required before project operations",
+      );
+    }
     this.projectLifecycleController.assertProjectLifecycleAllowsMutation(
       projectId,
     );
@@ -7352,6 +10201,7 @@ export class Coordinator {
   ): Promise<ProjectGitBranchesResponse> {
     this.assertRuntimeAcceptingRequests();
     const project = findProjectById(this.state.projects, projectId);
+    if (project) this.assertProjectNativeTrust(projectId);
     if (!project || !project.gitCommonDir) {
       throw new ArtifactProjectNotFoundError();
     }
@@ -7366,6 +10216,7 @@ export class Coordinator {
   ): Promise<ProjectWorktreesResponse> {
     this.assertRuntimeAcceptingRequests();
     const project = findProjectById(this.state.projects, projectId);
+    if (project) this.assertProjectNativeTrust(projectId);
     if (!project || !project.gitCommonDir) {
       throw new ArtifactProjectNotFoundError();
     }
@@ -7606,6 +10457,17 @@ export class Coordinator {
   private async ensureProjectDefaultBranch(
     projectId: string,
   ): Promise<boolean> {
+    if (
+      this.nativeTrustStore &&
+      !(await this.nativeTrustStore.isTrustedRoot(
+        findProjectById(this.state.projects, projectId)?.repoPath ?? "",
+      ))
+    ) {
+      this.applyProjectDefaultBranch(projectId, {
+        error: "Project trust confirmation is required before activation",
+      });
+      return false;
+    }
     this.invalidateOwnerDiffReviews(projectId);
     const releaseSourceMutation =
       await this.projectSourceMutationOrdering.acquire(projectId);
@@ -8281,7 +11143,16 @@ export class Coordinator {
     request: ImportProjectRequest,
   ): Promise<ImportProjectResponse> {
     try {
-      return await this.projectLifecycleController.importProject(request);
+      const result =
+        await this.projectLifecycleController.importProject(request);
+      if (
+        this.nativeTrustStore &&
+        (await this.nativeTrustStore.isTrustedRoot(result.project.repoPath))
+      ) {
+        this.nativeTrustedProjectIds.add(result.project.id);
+        this.wakeTrustedNativeProjectQueues(result.project.id);
+      }
+      return result;
     } catch (error) {
       if (
         error instanceof Error &&
@@ -8296,10 +11167,40 @@ export class Coordinator {
     }
   }
 
+  private wakeTrustedNativeProjectQueues(projectId: string): void {
+    if (this.runtimeKind !== "protocol") return;
+    for (const agent of this.messageDispatchTargetsForProject(projectId)) {
+      if (
+        agent.kind !== "agent" ||
+        !this.protocolRuntimeKind(agent.projectId, agent.agentId)
+      ) {
+        continue;
+      }
+      this.messageDispatchController.resumeTarget(agent, "recovery");
+      void this.messageDispatchController.maybeDispatchNextQueuedMessage(agent);
+    }
+  }
+
   async closeProject(
     projectId: string,
     request: CloseProjectRequest,
   ): Promise<CloseProjectResponse> {
+    const persistedProject = this.persistedState.projects.find(
+      (project) => project.id === projectId,
+    );
+    if (
+      persistedProject &&
+      (persistedProject.owners.some(
+        (owner) => owner.runtimeKind === "protocol",
+      ) ||
+        (persistedProject.workers ?? []).some(
+          (worker) => worker.runtimeKind === "protocol",
+        ))
+    ) {
+      throw new Error(
+        "Protocol project close is unsupported in this MVP slice",
+      );
+    }
     try {
       return await this.projectLifecycleController.closeProject(
         projectId,
@@ -8955,7 +11856,6 @@ export class Coordinator {
       let acceptedTurnId: string | undefined;
       try {
         this.assertProjectLifecycleAllowsMutation(currentProject.id);
-        const appServer = await this.ensureAppServer();
         currentProject =
           findProjectById(this.state.projects, project.id) ?? currentProject;
         currentOwner = findAgentById(currentProject, ownerId) ?? currentOwner;
@@ -8966,6 +11866,40 @@ export class Coordinator {
           first.requestedDispatchMode === "steer" && currentOwner.activeTurnId
             ? "steer"
             : "start";
+        if (this.protocolRuntimeKind(currentProject.id, currentOwner.id)) {
+          if (
+            batch.members.some(
+              (member) => member.inlineImages?.length || member.inputKind,
+            )
+          ) {
+            throw new Error(
+              "Protocol image and structured input are unsupported in this MVP slice",
+            );
+          }
+          const protocolResult = await this.runProtocolAgentTurn({
+            projectId: currentProject.id,
+            agent: currentOwner,
+            body: inputText,
+            bodyAlreadyRendered: true,
+            clientUserMessageId: batch.wireRequestId,
+            dispatchMode: "queue",
+            ...(first.requestedDispatchMode
+              ? { requestedDispatchMode: first.requestedDispatchMode }
+              : {}),
+            ...(first.sender ? { sender: first.sender } : {}),
+            queuedBatch: batch,
+          });
+          acceptedTurnId = protocolResult.turnId;
+          return {
+            accepted: true,
+            turnId: protocolResult.turnId,
+            clientUserMessageId: batch.wireRequestId,
+            dispatchMode: "queue",
+            outcome: "accepted",
+            queued: false,
+          };
+        }
+        const appServer = await this.ensureAppServer();
         if (currentOwner.kind === "worker" && !currentOwner.activeTurnId) {
           await this.workerController.updateWorkerRuntime(
             currentProject.id,
@@ -9276,6 +12210,10 @@ export class Coordinator {
     request: CompactOwnerRequest,
     context: RequestContext = {},
   ): Promise<CompactOwnerResponse> {
+    const project = findProjectByOwnerId(this.state.projects, ownerId);
+    if (project && this.protocolRuntimeKind(project.id, ownerId)) {
+      throw new Error("Protocol compaction is unsupported in this MVP slice");
+    }
     return this.compactionController.compactOwner(ownerId, request, {
       requestId: context.requestId,
     });
@@ -9297,6 +12235,9 @@ export class Coordinator {
       )
     ) {
       throw new Error("Worker not found");
+    }
+    if (this.protocolRuntimeKind(project.id, workerId)) {
+      throw new Error("Protocol compaction is unsupported in this MVP slice");
     }
     return this.compactionController.compactOwner(workerId, request, {
       requestId: context.requestId,
@@ -9419,6 +12360,11 @@ export class Coordinator {
       : undefined;
     if (!project || !owner || !conversation) {
       throw new Error("Owner conversation is not available");
+    }
+    if (this.protocolRuntimeKind(project.id, owner.id)) {
+      throw new Error(
+        "Protocol conversation revert is unsupported in this MVP slice",
+      );
     }
     if (request.conversationId !== conversation.id) {
       throw new Error("Conversation does not belong to this Owner");
@@ -9742,6 +12688,16 @@ export class Coordinator {
       this.messageDispatchController.findPersistedQueuedMessage(
         request.clientUserMessageId,
       );
+    const registeredAppendTurnId = this.protocolAppendTurnByClientId.get(
+      request.clientUserMessageId,
+    );
+    if (
+      request.appendToTurnId !== undefined &&
+      registeredAppendTurnId !== undefined &&
+      registeredAppendTurnId !== request.appendToTurnId
+    ) {
+      throw new Error("clientUserMessageId conflicts with its append turn");
+    }
     const requestedDispatchMode =
       context.dispatchQueued && persistedQueued
         ? (persistedQueued.requestedDispatchMode ??
@@ -9833,12 +12789,23 @@ export class Coordinator {
         "uncertain",
       );
     }
-    if (pendingCompaction) {
+    const activeProtocolTurnForSteer =
+      dispatchMode === "steer"
+        ? this.activeProtocolTurn(project.id, ownerId)
+        : undefined;
+    if (
+      dispatchMode === "steer" &&
+      this.protocolRuntimeKind(project.id, ownerId) &&
+      !activeProtocolTurnForSteer
+    ) {
+      throw new Error("Target Protocol turn is not active");
+    }
+    if (pendingCompaction && !activeProtocolTurnForSteer) {
       throw new Error(
         "Wait for context compaction to finish before sending a message",
       );
     }
-    if (!this.appServer) {
+    if (!this.appServer && !this.protocolRuntimeKind(project.id, ownerId)) {
       throw new Error(this.appServerUnavailableMessage());
     }
     const terminalError = this.terminalErrorByOwnerId.get(ownerId);
@@ -9932,6 +12899,54 @@ export class Coordinator {
       return pendingSend.promise;
     }
 
+    let activeProtocolTurnForAppend: ActiveProtocolTurn | undefined;
+    if (request.appendToTurnId !== undefined) {
+      if (
+        dispatchMode !== "queue" ||
+        request.inlineImages?.length ||
+        request.inputKind
+      ) {
+        throw new Error("Append requires queue-mode text input");
+      }
+      if (!this.protocolRuntimeKind(project.id, ownerId)) {
+        throw new Error("Append is only supported for Protocol turns");
+      }
+      const active = this.activeProtocolTurn(project.id, ownerId);
+      if (
+        !active ||
+        active.turnId !== request.appendToTurnId ||
+        !active.acceptingAppend ||
+        !this.protocolRuntime.hasActiveRun(active.currentRef.value)
+      ) {
+        throw new Error("Target Protocol turn is not appendable");
+      }
+      activeProtocolTurnForAppend = active;
+    }
+
+    if (activeProtocolTurnForSteer) {
+      if (
+        this.messageDispatchController.isAppendOperationInProgress(
+          target.target,
+        )
+      ) {
+        throw new Error("Queued message operation is already in progress");
+      }
+      if (
+        context.expectedSteerTurnId !== undefined &&
+        context.expectedSteerTurnId !== activeProtocolTurnForSteer.turnId
+      ) {
+        throw new Error("Target turn changed before queued message steer");
+      }
+      return this.sendProtocolSteerMessage({
+        project,
+        owner,
+        conversation,
+        request,
+        context,
+        requestedDispatchMode,
+      });
+    }
+
     const activeAtSubmission = owner.activeTurnId !== undefined;
     if (request.inlineImages?.length) {
       await this.validateConversationMessageImages(
@@ -9975,7 +12990,36 @@ export class Coordinator {
           request.inlineImages,
         );
       }
-      return this.messageDispatchController.enqueueMessage(queuedRecord);
+      const response =
+        await this.messageDispatchController.enqueueMessage(queuedRecord);
+      if (
+        activeProtocolTurnForAppend &&
+        response.outcome === "queued" &&
+        this.activeProtocolTurn(project.id, ownerId) ===
+          activeProtocolTurnForAppend &&
+        activeProtocolTurnForAppend.acceptingAppend &&
+        this.protocolRuntime.hasActiveRun(
+          activeProtocolTurnForAppend.currentRef.value,
+        )
+      ) {
+        const existingAppendTurnId = this.protocolAppendTurnByClientId.get(
+          request.clientUserMessageId,
+        );
+        if (
+          existingAppendTurnId !== undefined &&
+          existingAppendTurnId !== activeProtocolTurnForAppend.turnId
+        ) {
+          throw new Error("clientUserMessageId conflicts with its append turn");
+        }
+        activeProtocolTurnForAppend.appendableClientUserMessageIds.add(
+          request.clientUserMessageId,
+        );
+        this.protocolAppendTurnByClientId.set(
+          request.clientUserMessageId,
+          activeProtocolTurnForAppend.turnId,
+        );
+      }
+      return response;
     }
     if (context.dispatchQueued && context.expectedSteerTurnId !== undefined) {
       // The queue holds the target lock while steering its messages.
@@ -10042,10 +13086,6 @@ export class Coordinator {
         dispatchMode === "steer" && currentOwner.activeTurnId
           ? "steer"
           : "start";
-      const appServer = await this.ensureAppServer();
-      currentProject =
-        findProjectById(this.state.projects, project.id) ?? currentProject;
-      currentOwner = findAgentById(currentProject, ownerId) ?? currentOwner;
       if (
         context.expectedSteerTurnId &&
         currentOwner.activeTurnId !== context.expectedSteerTurnId
@@ -10056,6 +13096,64 @@ export class Coordinator {
         dispatchMode === "steer" && currentOwner.activeTurnId
           ? "steer"
           : "start";
+      if (this.protocolRuntimeKind(currentProject.id, currentOwner.id)) {
+        if (request.inlineImages?.length) {
+          throw new Error(
+            "Protocol image input is unsupported in this MVP slice",
+          );
+        }
+        const protocolResult = await this.runProtocolAgentTurn({
+          projectId: currentProject.id,
+          agent: currentOwner,
+          body: request.body,
+          bodyAlreadyRendered: context.queuedBatch !== undefined,
+          clientUserMessageId: request.clientUserMessageId,
+          dispatchMode,
+          requestedDispatchMode,
+          ...(request.inputKind ? { inputKind: request.inputKind } : {}),
+          ...(context.sender ? { sender: context.sender } : {}),
+        });
+        acceptedTurnId = protocolResult.turnId;
+        this.markMessageAccepted(
+          request.clientUserMessageId,
+          protocolResult.acceptedAt,
+        );
+        await this.messageDispatchController.persistAcceptedUserMessage({
+          version: 1,
+          clientUserMessageId: request.clientUserMessageId,
+          targetKind: "agent",
+          targetId: ownerId,
+          projectId: project.id,
+          body: request.body,
+          ...(request.inputKind ? { inputKind: request.inputKind } : {}),
+          ...(context.sender ? { sender: context.sender } : {}),
+          dispatchMode,
+          requestedDispatchMode,
+          ...(context.artifactReferences
+            ? { artifactReferences: [...context.artifactReferences] }
+            : {}),
+          outcome: "accepted",
+          turnId: protocolResult.turnId,
+          createdAt: nowIso(this.now),
+          acceptedAt: protocolResult.acceptedAt,
+        });
+        await this.removeConversationMessageImageDrafts(
+          conversation.id,
+          request.inlineImages,
+        );
+        return {
+          accepted: true,
+          turnId: protocolResult.turnId,
+          clientUserMessageId: request.clientUserMessageId,
+          dispatchMode,
+          outcome: "accepted",
+          queued: false,
+        };
+      }
+      const appServer = await this.ensureAppServer();
+      currentProject =
+        findProjectById(this.state.projects, project.id) ?? currentProject;
+      currentOwner = findAgentById(currentProject, ownerId) ?? currentOwner;
       if (currentOwner.kind === "worker" && !currentOwner.activeTurnId) {
         await this.workerController.updateWorkerRuntime(
           currentProject.id,
@@ -11306,6 +14404,8 @@ export class Coordinator {
       values.model !== undefined ||
       values.effort !== undefined ||
       values.threadId !== undefined ||
+      values.runtimeKind !== undefined ||
+      values.protocolRef !== undefined ||
       values.workspaceAccess !== undefined ||
       values.developerContext !== undefined;
     let previousPersistedWorker: PersistedWorkerV1 | undefined;
@@ -11508,6 +14608,30 @@ export class Coordinator {
       revision: this.nextRevision(),
     };
     this.emitAgentTurnUpdate(project.id, ownerId);
+  }
+
+  private setProtocolAppendableTurn(
+    projectId: string,
+    agentId: string,
+    turnId: string | undefined,
+  ): void {
+    const project = findProjectById(this.state.projects, projectId);
+    const agent = project?.agents.find((entry) => entry.id === agentId);
+    if (!project || !agent || agent.appendableTurnId === turnId) return;
+
+    this.state = {
+      ...this.state,
+      projects: updateProject(this.state.projects, projectId, (entry) => ({
+        ...entry,
+        agents: entry.agents.map((current) =>
+          current.id === agentId
+            ? { ...current, appendableTurnId: turnId }
+            : current,
+        ),
+      })),
+      revision: this.nextRevision(),
+    };
+    this.emitAgentTurnUpdate(projectId, agentId);
   }
 
   private restoreInterruptedAgentStatus(

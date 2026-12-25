@@ -213,3 +213,40 @@ The Web build ships one roughly 505 KB minified JavaScript chunk (145 KB gzip), 
 | Cause                                                    | Compromise                                                                                                                  | Risk                                                                                                                                                                   | Optimization guide                                                                                                                               |
 | -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Keep Owner file root identity checks minimal for the MVP | Compare the expected lexical Owner directory and lstat every absolute path component before and after directory preparation | In the local single-user MVP, a filesystem replacement between checks and access is a low-probability residual risk that could redirect an operation through a symlink | Pin the directory identity across access with descriptor-relative no-follow operations and add race-focused coverage before filesystem hardening |
+
+## Coordinator-owned command path aliases
+
+| Make OwnerFlow path aliases usable by the MVP command tool | Globally replace `owner://`, `memory://`, `artifact://`, and `@<shortId>/` references in the command string before invoking the shell; leave `./` as ordinary Bash-relative syntax; enforce sandbox roots separately | Replacement may alter path-looking text in quoted strings, heredocs, variable data, or other shell syntax | Replace string rewriting with shell-aware path handling and add quote, heredoc, variable, pipeline, and traversal tests |
+
+## Darwin command sandbox validation
+
+| Add the Darwin `sandbox-exec` backend using static profile checks and Linux-host coverage | Defer native macOS execution because the current environment is Linux; the Darwin-only nested-root and timeout-descendant integration tests are skipped | Actual Seatbelt root/network enforcement and process-group timeout cleanup remain unverified on macOS | Run the focused coordinator protocol executor suite on macOS and confirm nested RO/RW, outside-root denial, environment isolation, network denial, and descendant termination before merging the Darwin backend |
+
+## Protocol automatic compaction
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Owner and Worker forms set numeric input bounds separately from Protocol validation | Keep the 1,000,000 maximum in both forms and enforce it centrally on the server | A limit change could leave either form out of sync with the server | Share the limit through a browser-safe contract and check both forms against it |
+| A forked tool continuation needs the materialized parent history for replay | The active adapter retains the flattened checkpoint and clones it on ref reads; durable child history keeps its parent link | Large forks can increase memory use and ref-copy time after replay | Measure large-fork replay and ref reads, then limit the flattened view to the replay request while preserving the durable lineage |
+
+## Native project trust
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Native project trust storage is used by one Coordinator with one injected store instance in the MVP | Serialize trust-root updates within that instance and atomically replace plus read back the JSON file | Concurrent writes from separate Coordinator/store instances sharing one data directory can reject an update and leave one newly trusted root absent | If shared-data multi-instance operation is introduced, add a single writer or cross-process lock/conflict-safe merge and test concurrent root grants |
+| The legacy artifact migration can scan or clean up paths outside the roots explicitly authorized for standalone mode | Run this migration only on the existing App Server startup path | Older artifacts can remain at legacy paths when a project is opened only in standalone mode | Limit migration to trusted project roots and verify preservation of unmapped artifacts before enabling it on standalone startup |
+| Temporary sessions use App Server threads | Keep temporary sessions and queued messages inactive during standalone startup | A user must start the default mode to continue those conversations | Verify temporary session creation, resumption and queued delivery against a dedicated Protocol implementation before enabling them in standalone mode |
+
+## Protocol Steer verification
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Steer was tested with deterministic HTTP/SSE fixtures | Verify local interruption and the order of tool outputs and new user inputs on the wire | Provider acceptance of the combined continuation has not been verified live | In an approved isolated live session, steer during a tool call and check one execution, one result, and a response that follows the new user input |
+
+## Protocol message delivery
+
+| Cause | Compromise | Risk | Optimization guide |
+| --- | --- | --- | --- |
+| Startup, queue and first-message checks use isolated Coordinator instances with synthetic data and transports | Exercise real message handling against deterministic App Server and Responses fixtures | Provider behavior, browser timing and recovery across a process restart can differ from the fixtures | Check both startup commands with a dedicated data directory and verify the first message, a restart and an append during tool execution in a browser |
+| Append uses the existing tool continuation and automatic compaction paths | Check summary boundaries and the combined replay request separately | A text arriving while the summary runs could be ordered differently from a text already queued | Pause the summary in a Coordinator test, append text and verify the summary, replay and final queue in order |
+| A prepared Append can be in flight during a crash | Verify the uncertain state after a simulated provider failure within one process | Recovery of a partially recorded batch across a restart lacks a dedicated test | Restart from a snapshot taken after the attempt write and verify accepted and uncertain items stay out of automatic dispatch |

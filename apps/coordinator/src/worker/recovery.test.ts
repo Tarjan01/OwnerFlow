@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import type { Agent, PersistedWorkerV1, Project } from "@ownerflow/shared";
 import { WorkerRecoveryController } from "./recovery";
 import type { WorkerRecoveryControllerHost } from "./recovery";
@@ -50,6 +50,25 @@ const project: Project = {
   workers: [createWorker(persistedWorker)],
   ownerRequests: [],
 };
+
+test("rejects an over-limit persisted Worker override before recovery activation", async () => {
+  const getProject = vi.fn();
+  const acquireWorkerRecoveryTransport = vi.fn();
+  const host = {
+    getProject,
+    acquireWorkerRecoveryTransport,
+  } as unknown as WorkerRecoveryControllerHost;
+  await expect(
+    new WorkerRecoveryController(host).resumeWorker("project-a", {
+      ...persistedWorker,
+      modelAutoCompactTokenLimit: 1_000_001,
+    }),
+  ).rejects.toThrow(
+    "modelAutoCompactTokenLimit must be an integer from 1 to 1000000",
+  );
+  expect(getProject).not.toHaveBeenCalled();
+  expect(acquireWorkerRecoveryTransport).not.toHaveBeenCalled();
+});
 
 test("cold start resumes Worker metadata without persisting lifecycle status", async () => {
   const updates: WorkerRuntimeUpdate[] = [];

@@ -72,6 +72,61 @@ test("hydrates multiple Owners and keeps each Worker under its persisted Owner I
   ).toEqual(["owner-a", "owner-b"]);
 });
 
+test("restores Owner and Worker auto-compact overrides without cross-agent leakage", () => {
+  const ownerRecord = {
+    ...owner("owner-compact", "owner/owner-compact"),
+    modelAutoCompactTokenLimit: 310_000,
+  };
+  const workerRecord = {
+    ...worker("worker-compact", ownerRecord.id),
+    modelAutoCompactTokenLimit: 95_000,
+  };
+  const project = createLiveProjectSkeleton({
+    id: "project-compact",
+    name: "Project",
+    repoRoot: "/work/project",
+    gitCommonDir: "/work/project/.git",
+    importedAt: "2026-11-21T00:00:00.000Z",
+    trust: "trusted",
+    owners: [ownerRecord],
+    workers: [workerRecord],
+  });
+
+  expect(
+    project.agents.find((entry) => entry.id === ownerRecord.id),
+  ).toMatchObject({
+    kind: "owner",
+    modelAutoCompactTokenLimit: 310_000,
+  });
+  expect(
+    project.agents.find((entry) => entry.id === workerRecord.id),
+  ).toMatchObject({
+    kind: "worker",
+    modelAutoCompactTokenLimit: 95_000,
+  });
+  expect(project.workers?.[0]?.modelAutoCompactTokenLimit).toBe(95_000);
+});
+
+test("does not hydrate a Worker whose persisted auto-compact limit is over the shared cap", () => {
+  expect(() =>
+    createLiveProjectSkeleton({
+      id: "project-invalid-limit",
+      name: "Project",
+      repoRoot: "/work/project",
+      gitCommonDir: "/work/project/.git",
+      importedAt: "2026-11-21T00:00:00.000Z",
+      trust: "trusted",
+      owners: [owner("owner-invalid-limit", "owner/invalid")],
+      workers: [
+        {
+          ...worker("worker-invalid-limit", "owner-invalid-limit"),
+          modelAutoCompactTokenLimit: 1_000_001,
+        },
+      ],
+    }),
+  ).toThrow("modelAutoCompactTokenLimit must be an integer from 1 to 1000000");
+});
+
 test("hydrates source checkout origin and path for Owners and their Workers", () => {
   const directOwner: PersistedOwnerV1 = {
     ...owner("owner-source", ""),

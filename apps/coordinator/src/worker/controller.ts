@@ -30,6 +30,7 @@ import { WorkerRecoveryController } from "./recovery";
 import { WorkerTerminalController } from "./terminal";
 import { type JsonRecord } from "../support/json";
 import type { StartedThreadResponse } from "../app-server/protocol";
+import type { ProtocolSessionRefV1 } from "@ownerflow/agent-protocol";
 import { type WorkerRuntimePatchValues } from "./state";
 import {
   WorkerCloseController,
@@ -62,6 +63,7 @@ export interface WorkerMcpBindingHandle {
 }
 
 export interface WorkerCreationTransportLease {
+  runtimeKind: "app-server" | "protocol";
   isCurrent(): boolean;
   prepareMcpBinding(): WorkerMcpBindingHandle | undefined;
   startThread(input: {
@@ -72,11 +74,12 @@ export interface WorkerCreationTransportLease {
     runtimeWorkspaceRoots: string[];
     modelContextWindow?: number;
     modelAutoCompactTokenLimit?: number;
-  }): Promise<StartedThreadResponse>;
+  }): Promise<WorkerRuntimeStartResponse>;
   unsubscribeThread(threadId: string): Promise<void>;
 }
 
 export interface WorkerRecoveryTransportLease {
+  runtimeKind?: "app-server" | "protocol";
   isCurrent(): boolean;
   discardExistingMcpBinding(): void;
   prepareMcpBinding(): WorkerMcpBindingHandle | undefined;
@@ -89,8 +92,13 @@ export interface WorkerRecoveryTransportLease {
     runtimeWorkspaceRoots: string[];
     modelContextWindow?: number;
     modelAutoCompactTokenLimit?: number;
-  }): Promise<StartedThreadResponse>;
+  }): Promise<WorkerRuntimeStartResponse>;
 }
+
+export type WorkerRuntimeStartResponse = StartedThreadResponse & {
+  runtimeKind?: "app-server" | "protocol";
+  protocolRef?: ProtocolSessionRefV1;
+};
 
 export interface WorkerControllerHost {
   getProject(projectId: string): Project | undefined;
@@ -164,6 +172,7 @@ export interface WorkerControllerHost {
     projectId: string,
     ownerId: string,
     workerId: string,
+    runtime: Pick<PersistedWorkerV1, "runtimeKind" | "protocolRef" | "model">,
   ): Promise<WorkerRecoveryTransportLease>;
 
   dispatchWorkerUserMessage(
@@ -483,8 +492,13 @@ export class WorkerController {
       prepareWorkerTemporaryDocuments: (projectId, ownerId, workerId) =>
         this.host.prepareWorkerTemporaryDocuments(projectId, ownerId, workerId),
       isShuttingDown: () => this.host.isShuttingDown(),
-      acquireWorkerRecoveryTransport: (projectId, ownerId, workerId) =>
-        this.host.acquireWorkerRecoveryTransport(projectId, ownerId, workerId),
+      acquireWorkerRecoveryTransport: (projectId, ownerId, workerId, runtime) =>
+        this.host.acquireWorkerRecoveryTransport(
+          projectId,
+          ownerId,
+          workerId,
+          runtime,
+        ),
       updateWorkerRuntime: (projectId, workerId, values) =>
         this.host.updateWorkerRuntime(projectId, workerId, values),
       applyWorkerThreadSnapshot: (

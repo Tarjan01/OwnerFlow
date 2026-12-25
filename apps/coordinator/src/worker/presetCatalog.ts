@@ -9,6 +9,10 @@ import type {
 } from "@ownerflow/shared";
 import { getOwnerFlowDataDir } from "../storage/persistence";
 import { readWorkerPresetSeeds } from "./presetSeeds";
+import {
+  isValidProtocolCompactionTokenLimit,
+  validateProtocolCompactionTokenLimit,
+} from "@ownerflow/agent-protocol";
 
 interface PersistedWorkerPresetCatalogV1 {
   version: 1;
@@ -78,6 +82,18 @@ function normalizeTokenLimit(
   return value;
 }
 
+function normalizeAutoCompactTokenLimit(value: unknown): number | undefined {
+  try {
+    return validateProtocolCompactionTokenLimit(value);
+  } catch (error) {
+    throw new WorkerPresetValidationError(
+      error instanceof Error
+        ? error.message
+        : "modelAutoCompactTokenLimit is invalid",
+    );
+  }
+}
+
 function normalizeOwnerDescription(value: unknown): string | undefined {
   if (value === undefined) {
     return undefined;
@@ -106,9 +122,8 @@ function normalizeFields(fields: WorkerPresetFields): WorkerPresetFields {
     fields.modelContextWindow,
     "modelContextWindow",
   );
-  const modelAutoCompactTokenLimit = normalizeTokenLimit(
+  const modelAutoCompactTokenLimit = normalizeAutoCompactTokenLimit(
     fields.modelAutoCompactTokenLimit,
-    "modelAutoCompactTokenLimit",
   );
 
   if (!name) {
@@ -177,11 +192,16 @@ function validateCatalog(value: unknown): PersistedWorkerPresetCatalogV1 {
       typeof entry.updatedAt !== "string" ||
       (entry.seedId !== undefined && typeof entry.seedId !== "string") ||
       (entry.modelContextWindow !== undefined &&
-        !isPositiveInteger(entry.modelContextWindow)) ||
-      (entry.modelAutoCompactTokenLimit !== undefined &&
-        !isPositiveInteger(entry.modelAutoCompactTokenLimit))
+        !isPositiveInteger(entry.modelContextWindow))
     ) {
       throw new WorkerPresetValidationError("Worker preset catalog is invalid");
+    }
+    if (
+      !isValidProtocolCompactionTokenLimit(entry.modelAutoCompactTokenLimit)
+    ) {
+      throw new WorkerPresetValidationError(
+        "Worker preset catalog has an invalid modelAutoCompactTokenLimit",
+      );
     }
     const normalizedDescription = normalizeOwnerDescription(
       entry.ownerDescription,
@@ -229,15 +249,21 @@ function validateCatalog(value: unknown): PersistedWorkerPresetCatalogV1 {
       !isWorkspaceAccess(entry.request.workspaceAccess) ||
       (entry.modelContextWindow !== undefined &&
         !isPositiveInteger(entry.modelContextWindow)) ||
-      (entry.modelAutoCompactTokenLimit !== undefined &&
-        !isPositiveInteger(entry.modelAutoCompactTokenLimit)) ||
       (entry.request.modelContextWindow !== undefined &&
-        !isPositiveInteger(entry.request.modelContextWindow)) ||
-      (entry.request.modelAutoCompactTokenLimit !== undefined &&
-        !isPositiveInteger(entry.request.modelAutoCompactTokenLimit))
+        !isPositiveInteger(entry.request.modelContextWindow))
     ) {
       throw new WorkerPresetValidationError(
         "Worker preset draft catalog is invalid",
+      );
+    }
+    if (
+      !isValidProtocolCompactionTokenLimit(entry.modelAutoCompactTokenLimit) ||
+      !isValidProtocolCompactionTokenLimit(
+        entry.request.modelAutoCompactTokenLimit,
+      )
+    ) {
+      throw new WorkerPresetValidationError(
+        "Worker preset draft catalog has an invalid modelAutoCompactTokenLimit",
       );
     }
     const normalizedDescription = normalizeOwnerDescription(
@@ -322,6 +348,9 @@ export class WorkerPresetCatalog {
     request: PersistedWorkerPresetDraftV1["request"];
   }): Promise<PendingWorkerPresetDraft> {
     const fields = normalizeFields(input.fields);
+    const requestLimit = normalizeAutoCompactTokenLimit(
+      input.request.modelAutoCompactTokenLimit,
+    );
     if (!input.id.trim()) {
       throw new WorkerPresetValidationError(
         "Worker preset draft request id is required",
@@ -353,8 +382,7 @@ export class WorkerPresetCatalog {
           existing.request.workspaceAccess !== input.request.workspaceAccess ||
           existing.request.modelContextWindow !==
             input.request.modelContextWindow ||
-          existing.request.modelAutoCompactTokenLimit !==
-            input.request.modelAutoCompactTokenLimit
+          existing.request.modelAutoCompactTokenLimit !== requestLimit
         ) {
           throw new WorkerPresetCatalogConflictError(
             "Worker preset draft request id conflicts with an existing draft",
@@ -381,7 +409,12 @@ export class WorkerPresetCatalog {
         ...fields,
         createdAt: timestamp,
         updatedAt: timestamp,
-        request: { ...input.request },
+        request: {
+          ...input.request,
+          ...(requestLimit === undefined
+            ? {}
+            : { modelAutoCompactTokenLimit: requestLimit }),
+        },
       };
       pendingPresets.push(draft);
       const { request: _request, ...visibleDraft } = draft;

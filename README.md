@@ -12,15 +12,43 @@ In iterative software development, users need to repeatedly consider product dec
 
 ## Run
 
-`pnpm install`
-Use `pnpm dev:web` to build and start the frontend in port 5173.
-Use `pnpm dev:coordinator` to start the coordinator (cooperate with Codex App Server) in port 8787.
+Run `pnpm install`, then choose one startup command. Both start the Web app on port 5173 and the Coordinator on port 8787.
+
+| Command | New Owners | Model catalog and project trust |
+| --- | --- | --- |
+| `pnpm dev` | Codex App Server | Codex |
+| `pnpm dev:native` | OwnerFlow Protocol via the Responses API | OwnerFlow |
+
+New Workers use their parent Owner's runtime and have their own sessions. Existing sessions keep their original runtime. Standalone mode leaves App Server threads and their queues inactive. Use one Coordinator per data directory.
+
+### Standalone configuration
+
+Set `OPENAI_API_KEY` in the Coordinator environment. For a compatible Responses endpoint, set `OPENAI_BASE_URL` as needed. Replace the example model ID, token limits and reasoning efforts with the values supported by your provider.
+
+```sh
+export OWNERFLOW_MODEL_CAPABILITIES='{"your-model-id":{"contextWindowTokens":128000,"outputReserveTokens":8192,"supportedReasoningEfforts":["low","high"],"defaultReasoningEffort":"low"}}'
+pnpm dev:native
+```
+
+In **Open repository**, select **Inspect repository** to review the repository root and current commit. Click **Trust and open project** to authorize that root for standalone mode. OwnerFlow stores these authorizations in `native-trust.json` in its data directory. Previously imported repositories also need confirmation on first use in standalone mode.
+
+For separate development processes, use `pnpm dev:web` and `pnpm dev:coordinator` (App Server).
+
+### Sending a follow-up during a Protocol turn
+
+| Action | When the Agent receives the message |
+| --- | --- |
+| Queue | After the current turn finishes, in a new turn. |
+| Append next | With the next tool results in the current turn, if the queue order allows. If the turn ends first, the message waits in the normal queue. |
+| Steer | In the current turn. OwnerFlow stops reading the current response and lets any running tool finish before sending the new instruction. |
+
+**Append next** is available for text while a Protocol Owner or Worker can accept it. It leaves the current response running. A queued receipt confirms that OwnerFlow has saved the message for delivery.
 
 ## Current limits
 
 - 带submodule的项目，创建worktree后，使用项目内自带的合并方式可能无法合并submodule。 In projects with submodules, after creating a worktree, you may not be able to merge the submodule using the project's built-in merge method.
 - 同一项目的多Agent互相通知/群聊的功能暂未实现。 The feature allowing multiple agents within the same project to notify each other or engage in group chats has not yet been implemented.
-- 暂未实现上下文组装等功能，大量接口依赖Codex App Server，所以目前也无法移除Codex内部自动添加的提示词。 Features such as context assembly have not yet been implemented, and many APIs rely on the Codex App Server; therefore, it is currently not possible to remove the prompts automatically added by Codex.
+- 独立模式由 OwnerFlow 组装会话上下文。临时会话仍需 Codex App Server。 OwnerFlow assembles conversation context in standalone mode. Temporary sessions still require Codex App Server.
 - 前端很朴素，暂无优化打算。 The front end is very simple. No plans to optimize it yet.
 
 ## Workspace
@@ -28,7 +56,8 @@ Use `pnpm dev:coordinator` to start the coordinator (cooperate with Codex App Se
 本项目均由AI自迭代开发。 All aspects of this project were developed through AI-driven iterative development.
 
 - `apps/web/`: React/Vite browser shell with Demo fixture tabs and the current Live single-Owner flow.
-- `apps/coordinator/`: Node/TypeScript Coordinator for Git inspection/import, persistence, HTTP/SSE, and one shared `codex app-server --stdio` child.
+- `apps/coordinator/`: Node/TypeScript Coordinator for Git inspection/import, persistence, HTTP/SSE, and routing each Agent to its runtime.
+- `packages/agent-protocol/`: Responses API adapter, session checkpoints and context compaction helpers.
 - `packages/shared/`: shared domain, API, and event contract compiled by both apps.
 - `docs/design/product-direction.md`: accepted product decisions and delivery order for context transparency, Project Memory, Workers, Git integration, and the later workflow state machine.
 - `docs/design/source-structure.md`: source folders and their responsibilities.

@@ -155,6 +155,9 @@ export function createOwnerAgent(
     presetId: owner.presetId,
     model: owner.model,
     effort: owner.effort,
+    ...(owner.modelAutoCompactTokenLimit === undefined
+      ? {}
+      : { modelAutoCompactTokenLimit: owner.modelAutoCompactTokenLimit }),
     status: owner.recoveryError ? "Recovery failed" : status,
     origin: "live",
     conversationId,

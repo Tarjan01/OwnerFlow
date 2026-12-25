@@ -32,6 +32,8 @@ function fixture() {
     isShuttingDown: () => false,
     isAppServerFailed: () => false,
     acquireAppServer: async () => ({ resumeThread, isCurrent: () => true }),
+    resumeProtocolSession: vi.fn(),
+    isProtocolSessionCurrent: () => true,
     createOwnerMcpBinding: () => undefined,
     discardOwnerBindings: vi.fn(),
     applyOwnerThreadSnapshot: vi.fn(),
@@ -52,6 +54,29 @@ function fixture() {
     controller: new OwnerRecoveryController(host),
   };
 }
+
+test("Protocol recovery resumes its opaque ref without acquiring App Server", async () => {
+  const setup = fixture();
+  setup.owner.runtimeKind = "protocol";
+  setup.owner.model = "gpt-6.1-sol";
+  setup.owner.protocolRef = {
+    version: 1,
+    runtimeId: "runtime-a",
+    sessionId: "session-a",
+    provider: "test-provider",
+    continuationId: "response-a",
+  };
+  const acquireAppServer = vi.spyOn(setup.host, "acquireAppServer");
+
+  await setup.controller.resumeOwner("project-a", setup.owner);
+
+  expect(acquireAppServer).not.toHaveBeenCalled();
+  expect(setup.host.resumeProtocolSession).toHaveBeenCalledWith(
+    setup.owner.protocolRef,
+    "gpt-6.1-sol",
+  );
+  expect(setup.host.publishRecoveredOwner).toHaveBeenCalled();
+});
 
 test.each([true, false])(
   "resume overrides static workflow while preserving historical metadata (%s)",

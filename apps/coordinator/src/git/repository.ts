@@ -17,7 +17,7 @@ import type {
   MergeOwnerToDefaultBranchResponse,
   OwnerCheckoutChangesResponse,
   OwnerDiffPreviewResponse,
-  RepositoryInspectionResponse,
+  RepositoryInspectionDetails,
   SyncSourceToOwnerResponse,
 } from "@ownerflow/shared";
 
@@ -308,7 +308,7 @@ export interface ProjectMemoryCommitOptions {
 
 async function inspectProjectMemoryCommitTarget(
   options: ProjectMemoryCommitOptions,
-): Promise<RepositoryInspectionResponse> {
+): Promise<RepositoryInspectionDetails> {
   const source = await inspectRepository(options.repoRoot);
   if (
     resolve(source.canonicalRoot) !== resolve(options.repoRoot) ||
@@ -1727,7 +1727,7 @@ export async function inspectRepository(
   repoPath: string,
   includeIgnoredSubmoduleChanges = false,
   noOptionalLocks = false,
-): Promise<RepositoryInspectionResponse> {
+): Promise<RepositoryInspectionDetails> {
   const absoluteInput = resolve(repoPath.trim());
 
   await access(absoluteInput);
@@ -1834,7 +1834,7 @@ export async function inspectManagedWorktree(
   gitCommonDir: string,
   worktreePath: string,
   includeIgnoredSubmoduleChanges = false,
-): Promise<RepositoryInspectionResponse> {
+): Promise<RepositoryInspectionDetails> {
   const expectedRoot = resolve(repoRoot);
   const expectedCommonDir = resolve(gitCommonDir);
   const inspection = await inspectRepository(
@@ -1858,7 +1858,7 @@ export async function inspectManagedWorktree(
 export async function inspectProjectSource(
   repoRoot: string,
   gitCommonDir: string,
-): Promise<RepositoryInspectionResponse> {
+): Promise<RepositoryInspectionDetails> {
   const inspection = await inspectRepository(repoRoot, false, true);
   if (
     resolve(inspection.canonicalRoot) !== resolve(repoRoot) ||

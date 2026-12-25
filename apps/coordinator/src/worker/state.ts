@@ -3,6 +3,7 @@ import {
   formatAppServerErrorInfo,
 } from "../app-server/client";
 import type { Agent, PersistedWorkerV1, Worker } from "@ownerflow/shared";
+import { validateProtocolCompactionTokenLimit } from "@ownerflow/agent-protocol";
 import {
   clipText,
   getArray,
@@ -14,7 +15,13 @@ import {
 export type WorkerRuntimePatchValues = Partial<
   Pick<
     PersistedWorkerV1,
-    "model" | "effort" | "threadId" | "workspaceAccess" | "developerContext"
+    | "model"
+    | "effort"
+    | "threadId"
+    | "runtimeKind"
+    | "protocolRef"
+    | "workspaceAccess"
+    | "developerContext"
   >
 > & {
   status?: Agent["status"];
@@ -24,7 +31,13 @@ export type WorkerRuntimePatchValues = Partial<
 type PersistedWorkerRuntimePatch = Partial<
   Pick<
     PersistedWorkerV1,
-    "model" | "effort" | "threadId" | "workspaceAccess" | "developerContext"
+    | "model"
+    | "effort"
+    | "threadId"
+    | "runtimeKind"
+    | "protocolRef"
+    | "workspaceAccess"
+    | "developerContext"
   >
 >;
 
@@ -35,6 +48,12 @@ function workerRuntimePatch(
     ...(values.model === undefined ? {} : { model: values.model }),
     ...(values.effort === undefined ? {} : { effort: values.effort }),
     ...(values.threadId === undefined ? {} : { threadId: values.threadId }),
+    ...(values.runtimeKind === undefined
+      ? {}
+      : { runtimeKind: values.runtimeKind }),
+    ...(values.protocolRef === undefined
+      ? {}
+      : { protocolRef: values.protocolRef }),
     ...(values.workspaceAccess === undefined
       ? {}
       : { workspaceAccess: values.workspaceAccess }),
@@ -104,6 +123,9 @@ export function createWorkerAgent(
     presetId: worker.presetId,
     model: worker.model,
     effort: worker.effort,
+    ...(worker.modelAutoCompactTokenLimit === undefined
+      ? {}
+      : { modelAutoCompactTokenLimit: worker.modelAutoCompactTokenLimit }),
     status,
     origin: "live",
     conversationId: worker.id + "-conversation",
@@ -171,6 +193,7 @@ export function workerTurnItemsViewError(turn: JsonRecord): string | undefined {
 }
 
 export function createWorker(persisted: PersistedWorkerV1): Worker {
+  validateProtocolCompactionTokenLimit(persisted.modelAutoCompactTokenLimit);
   return {
     id: persisted.id,
     ownerId: persisted.ownerId,
@@ -181,6 +204,9 @@ export function createWorker(persisted: PersistedWorkerV1): Worker {
     presetId: persisted.presetId,
     model: persisted.model,
     effort: persisted.effort,
+    ...(persisted.modelAutoCompactTokenLimit === undefined
+      ? {}
+      : { modelAutoCompactTokenLimit: persisted.modelAutoCompactTokenLimit }),
     threadId: persisted.threadId,
     workspaceAccess: persisted.workspaceAccess,
     status: "Idle",

@@ -242,7 +242,8 @@ export interface RepositoryInspectionRequest {
   repoPath: string;
 }
 
-export interface RepositoryInspectionResponse {
+/** Git inspection details before Coordinator has selected a trust backend. */
+export interface RepositoryInspectionDetails {
   repoPath: string;
   canonicalRoot: string;
   commonDir: string;
@@ -261,11 +262,16 @@ export interface RepositoryInspectionResponse {
   existingProjectOpen?: boolean;
 }
 
+export interface RepositoryInspectionResponse extends RepositoryInspectionDetails {
+  trustBackend: "app-server" | "native";
+}
+
 export interface ImportProjectRequest {
   repoPath: string;
   projectName: string;
   canonicalRoot: string;
   expectedHead: string | null;
+  confirmTrust?: boolean;
 }
 
 export interface ImportProjectResponse {
@@ -431,6 +437,7 @@ export interface CreateOwnerRequest {
   clientCreateOwnerId: string;
   model: string;
   effort?: string;
+  modelAutoCompactTokenLimit?: number;
   presetId?: string;
   name: string;
   prompt: string;
@@ -606,6 +613,8 @@ export interface SendMessageRequest {
   inputKind?: UserMessageInputKind;
   /** Optional only for legacy callers; Web and CLI always send it. */
   dispatchMode?: UserDispatchMode;
+  /** Append this queued text to the next request for an explicitly appendable turn. */
+  appendToTurnId?: string;
 }
 
 export interface SendMessageResponse {

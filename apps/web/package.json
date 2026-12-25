@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:native": "vite",
     "build": "tsc -b && vite build",
     "build:cached": "node scripts/build-if-needed.mjs",
     "start": "pnpm run build:cached && vite preview --port 5173 --strictPort",

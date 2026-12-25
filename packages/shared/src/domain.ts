@@ -780,6 +780,7 @@ export interface Agent {
   presetId?: string;
   model?: string;
   effort?: string;
+  modelAutoCompactTokenLimit?: number;
   status: AgentStatus;
   origin: Origin;
   conversationId: string;
@@ -791,6 +792,8 @@ export interface Agent {
   threadId?: string;
   worktreeOrigin?: OwnerWorktreeOrigin;
   activeTurnId?: string;
+  /** Runtime-only turn that currently accepts an append-to-next-request message. */
+  appendableTurnId?: string;
   /** Runtime-only timestamp captured when the active turn starts. */
   activeTurnStartedAt?: string;
   runtimeError?: string;
@@ -849,6 +852,7 @@ export interface Worker {
   presetId: string;
   model: string;
   effort?: string;
+  modelAutoCompactTokenLimit?: number;
   threadId: string;
   workspaceAccess: WorkerWorkspaceAccess;
   status: AgentStatus;

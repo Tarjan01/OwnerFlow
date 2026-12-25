@@ -25,6 +25,7 @@ import type {
   ComposerImageAttachment,
   MessageSendOutcome,
   AsyncChoiceQuestionViewState,
+  ContentPaneProps,
 } from "./components/contentPaneTypes";
 import { ArtifactPreview } from "./components/preview/ArtifactPreview";
 import { MemoryPreview } from "./components/preview/MemoryPreview";
@@ -424,6 +425,26 @@ interface LocalSendTarget {
   sessionId?: string;
   conversationId: string;
 }
+
+interface PendingSendMessage {
+  clientUserMessageId: string;
+  body: string;
+  dispatchMode: UserDispatchMode;
+  appendToTurnId?: string;
+  inputKind?: UserMessageInputKind;
+  imageIds: string[];
+  promise: Promise<MessageSendOutcome | undefined>;
+}
+
+interface SubmittedDraftRecovery {
+  conversationId: string;
+  snapshot: ConversationDraftState;
+  freshDraftClientUserMessageId: string;
+}
+
+type ComposerSendMessageRequest = Parameters<
+  ContentPaneProps["onSendMessage"]
+>[0];
 
 interface TimelineScope {
   projectId?: string;
@@ -1483,17 +1504,7 @@ function App({ demoMode = false }: AppProps) {
   const workerPresetCatalogRequestId = useRef(0);
   const memoryRevisionByProjectId = useRef<Record<string, number>>({});
   const pendingSendPromises = useRef(
-    new Map<
-      string,
-      {
-        clientUserMessageId: string;
-        body: string;
-        dispatchMode: UserDispatchMode;
-        inputKind?: UserMessageInputKind;
-        imageIds: string[];
-        promise: Promise<MessageSendOutcome | undefined>;
-      }
-    >(),
+    new Map<string, Map<string, PendingSendMessage>>(),
   );
   const temporaryCloseRequestIds = useRef(new Map<string, string>());
   const temporaryResumeRequestIds = useRef(new Map<string, string>());
@@ -2811,6 +2822,47 @@ function App({ demoMode = false }: AppProps) {
     }
     conversationDraftsRef.current[activeConversation.id] = next;
   };
+  const separateSubmittedConversationDraft = (
+    conversationId: string,
+    request: ComposerSendMessageRequest,
+  ): SubmittedDraftRecovery | undefined => {
+    const current = conversationDraftsRef.current[conversationId];
+    if (
+      request.inputKind ||
+      request.inlineImages?.length ||
+      !current ||
+      current.clientUserMessageId !== request.clientUserMessageId ||
+      current.draft.trim() !== request.body ||
+      current.inlineImageDrafts?.length
+    ) {
+      return undefined;
+    }
+    const freshDraft: ConversationDraftState = {
+      draft: "",
+      clientUserMessageId: createClientId("user-message"),
+      dispatchMode: current.dispatchMode,
+    };
+    conversationDraftsRef.current[conversationId] = freshDraft;
+    setConversationDraftRevision((revision) => revision + 1);
+    return {
+      conversationId,
+      snapshot: current,
+      freshDraftClientUserMessageId: freshDraft.clientUserMessageId,
+    };
+  };
+  const restoreSubmittedConversationDraftIfUntouched = (
+    recovery: SubmittedDraftRecovery,
+  ) => {
+    const current = conversationDraftsRef.current[recovery.conversationId];
+    if (
+      current?.clientUserMessageId !== recovery.freshDraftClientUserMessageId ||
+      current.draft !== ""
+    ) {
+      return;
+    }
+    conversationDraftsRef.current[recovery.conversationId] = recovery.snapshot;
+    setConversationDraftRevision((revision) => revision + 1);
+  };
   const clearActiveDraftIfCurrent = (input: {
     clientUserMessageId: string;
     body: string;
@@ -2930,6 +2982,7 @@ function App({ demoMode = false }: AppProps) {
       body: string;
       clientUserMessageId: string;
       dispatchMode: UserDispatchMode;
+      appendToTurnId?: string;
       inputKind?: UserMessageInputKind;
       inlineImages?: ComposerImageAttachment[];
     },
@@ -4183,6 +4236,7 @@ function App({ demoMode = false }: AppProps) {
     clientCreateOwnerId: string;
     model?: string;
     effort?: string;
+    modelAutoCompactTokenLimit?: number;
     presetId?: string;
     name: string;
     prompt: string;
@@ -4238,13 +4292,7 @@ function App({ demoMode = false }: AppProps) {
 
   const prepareApiMessageRequest = async (
     conversationId: string,
-    request: {
-      body: string;
-      clientUserMessageId: string;
-      dispatchMode: UserDispatchMode;
-      inputKind?: UserMessageInputKind;
-      inlineImages?: ComposerImageAttachment[];
-    },
+    request: ComposerSendMessageRequest,
   ) => {
     const { inlineImages, ...messageRequest } = request;
     if (!inlineImages?.length) return messageRequest;
@@ -4261,31 +4309,77 @@ function App({ demoMode = false }: AppProps) {
     };
   };
 
-  const handleSendMessage = async (request: {
-    body: string;
-    clientUserMessageId: string;
-    dispatchMode: UserDispatchMode;
-    inputKind?: UserMessageInputKind;
-    inlineImages?: ComposerImageAttachment[];
-  }) => {
+  const settlePendingSend = (
+    targetKey: string,
+    phaseKey: string,
+    clientUserMessageId: string,
+  ) => {
+    const pending = pendingSendPromises.current.get(targetKey);
+    pending?.delete(clientUserMessageId);
+    const nextPending = pending?.values().next().value;
+    if (pending?.size === 0) {
+      pendingSendPromises.current.delete(targetKey);
+    }
+    setLiveSendPhases((current) => {
+      if (nextPending) {
+        return {
+          ...current,
+          [phaseKey]: {
+            phase: "requesting",
+            clientUserMessageId: nextPending.clientUserMessageId,
+            body: nextPending.body,
+          },
+        };
+      }
+      if (current[phaseKey]?.clientUserMessageId !== clientUserMessageId) {
+        return current;
+      }
+      if (current[phaseKey]?.phase !== "requesting") return current;
+      const next = { ...current };
+      delete next[phaseKey];
+      return next;
+    });
+  };
+
+  const handleSendMessage = async (request: ComposerSendMessageRequest) => {
+    if (
+      request.appendToTurnId &&
+      (activeTemporarySession ||
+        selectedAgent?.appendableTurnId !== request.appendToTurnId ||
+        request.dispatchMode !== "queue" ||
+        request.inlineImages?.length)
+    ) {
+      return;
+    }
     if (activeTemporarySession && activeConversation) {
       const sessionId = activeTemporarySession.id;
+      const pendingTargetKey = `session:${sessionId}`;
       const sendTarget: LocalSendTarget = {
         sessionId,
         conversationId: activeConversation.id,
       };
-      const existingPending = pendingSendPromises.current.get(sessionId);
+      const pendingByMessageId =
+        pendingSendPromises.current.get(pendingTargetKey);
+      const existingPending = pendingByMessageId?.get(
+        request.clientUserMessageId,
+      );
       if (existingPending) {
         if (
           existingPending.clientUserMessageId === request.clientUserMessageId &&
           existingPending.body === request.body &&
           existingPending.dispatchMode === request.dispatchMode &&
+          existingPending.appendToTurnId === request.appendToTurnId &&
           existingPending.inputKind === request.inputKind &&
           existingPending.imageIds.join("\0") ===
             composerImageIds(request.inlineImages).join("\0")
         ) {
           return existingPending.promise;
         }
+        throw new Error(
+          "clientUserMessageId conflicts with another in-flight message",
+        );
+      }
+      if (pendingByMessageId?.size) {
         throw new Error(
           "clientUserMessageId conflicts with another in-flight message",
         );
@@ -4343,28 +4437,31 @@ function App({ demoMode = false }: AppProps) {
             error instanceof Error ? error.message : "Send message failed",
             requestOutcomeFromError(error),
           );
-          setLiveSendPhases((current) => {
-            const next = { ...current };
-            delete next[sessionId];
-            return next;
-          });
           setSendError(
             error instanceof Error ? error.message : "Send message failed",
           );
           throw error;
         } finally {
-          pendingSendPromises.current.delete(sessionId);
+          settlePendingSend(
+            pendingTargetKey,
+            sessionId,
+            request.clientUserMessageId,
+          );
           void refreshCoordinatorState();
         }
       })();
-      pendingSendPromises.current.set(sessionId, {
+      const pending =
+        pendingSendPromises.current.get(pendingTargetKey) ?? new Map();
+      pending.set(request.clientUserMessageId, {
         clientUserMessageId: request.clientUserMessageId,
         body: request.body,
         dispatchMode: request.dispatchMode,
+        appendToTurnId: request.appendToTurnId,
         inputKind: request.inputKind,
         imageIds: composerImageIds(request.inlineImages),
         promise,
       });
+      pendingSendPromises.current.set(pendingTargetKey, pending);
       return promise;
     }
 
@@ -4390,12 +4487,18 @@ function App({ demoMode = false }: AppProps) {
       return;
     }
 
-    const existingPending = pendingSendPromises.current.get(selectedAgent.id);
+    const pendingTargetKey = `agent:${activeProject.id}:${selectedAgent.id}`;
+    const pendingByMessageId =
+      pendingSendPromises.current.get(pendingTargetKey);
+    const existingPending = pendingByMessageId?.get(
+      request.clientUserMessageId,
+    );
     if (existingPending) {
       if (
         existingPending.clientUserMessageId === request.clientUserMessageId &&
         existingPending.body === request.body &&
         existingPending.dispatchMode === request.dispatchMode &&
+        existingPending.appendToTurnId === request.appendToTurnId &&
         existingPending.inputKind === request.inputKind &&
         existingPending.imageIds.join("\0") ===
           composerImageIds(request.inlineImages).join("\0")
@@ -4407,6 +4510,15 @@ function App({ demoMode = false }: AppProps) {
         "clientUserMessageId conflicts with another in-flight message",
       );
     }
+    if (pendingByMessageId?.size && !request.appendToTurnId) {
+      throw new Error(
+        "clientUserMessageId conflicts with another in-flight message",
+      );
+    }
+    const draftRecovery = separateSubmittedConversationDraft(
+      selectedConversation.id,
+      request,
+    );
 
     setLiveSendPhases((current) => ({
       ...current,
@@ -4467,29 +4579,34 @@ function App({ demoMode = false }: AppProps) {
           error instanceof Error ? error.message : "Send message failed",
           requestOutcomeFromError(error),
         );
-        setLiveSendPhases((current) => {
-          const next = { ...current };
-          delete next[agentId];
-          return next;
-        });
+        if (draftRecovery) {
+          restoreSubmittedConversationDraftIfUntouched(draftRecovery);
+        }
         setSendError(
           error instanceof Error ? error.message : "Send message failed",
         );
         throw error;
       } finally {
-        pendingSendPromises.current.delete(agentId);
+        settlePendingSend(
+          pendingTargetKey,
+          agentId,
+          request.clientUserMessageId,
+        );
         void refreshCoordinatorState();
       }
     })();
 
-    pendingSendPromises.current.set(agentId, {
+    const pending = pendingByMessageId ?? new Map();
+    pending.set(request.clientUserMessageId, {
       clientUserMessageId: request.clientUserMessageId,
       body: request.body,
       dispatchMode: request.dispatchMode,
+      appendToTurnId: request.appendToTurnId,
       inputKind: request.inputKind,
       imageIds: composerImageIds(request.inlineImages),
       promise,
     });
+    pendingSendPromises.current.set(pendingTargetKey, pending);
 
     return promise;
   };

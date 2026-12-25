@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { validateProtocolCompactionTokenLimit } from "@ownerflow/agent-protocol";
 import type {
   ArtifactArchiveMetadata,
   ArtifactDocumentMetadata,
@@ -1193,15 +1194,23 @@ export class McpBridgeController {
         };
       }
       if (
-        (body.modelAutoCompactTokenLimit !== undefined &&
-          modelAutoCompactTokenLimit === undefined) ||
-        (modelAutoCompactTokenLimit !== undefined &&
-          (!Number.isInteger(modelAutoCompactTokenLimit) ||
-            modelAutoCompactTokenLimit < 1))
+        body.modelAutoCompactTokenLimit !== undefined &&
+        modelAutoCompactTokenLimit === undefined
       ) {
         return {
           accepted: false,
           error: "modelAutoCompactTokenLimit must be a positive integer",
+        };
+      }
+      try {
+        validateProtocolCompactionTokenLimit(modelAutoCompactTokenLimit);
+      } catch (error) {
+        return {
+          accepted: false,
+          error:
+            error instanceof Error
+              ? error.message
+              : "Invalid modelAutoCompactTokenLimit",
         };
       }
       const created = await this.host.createWorker(

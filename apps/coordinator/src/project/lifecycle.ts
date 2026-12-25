@@ -8,6 +8,7 @@ import type {
   PersistedOwnerV1,
   PersistedProjectV1,
   PersistedWorkerV1,
+  PersistedAgentRuntimeKindV1,
   Project,
   RepositoryInspectionRequest,
   RepositoryInspectionResponse,
@@ -70,6 +71,11 @@ export interface ProjectLifecycleAppServerLease {
   ): Promise<unknown>;
 }
 
+export interface ProjectTrustStore {
+  isTrustedRoot(canonicalRoot: string): Promise<boolean>;
+  trustRoot(canonicalRoot: string): Promise<void>;
+}
+
 export interface ProjectLifecycleControllerHost {
   getProject(projectId: string): Project | undefined;
   getPersistedProject(projectId: string): PersistedProjectV1 | undefined;
@@ -109,6 +115,7 @@ export interface ProjectLifecycleControllerHost {
     worker: PersistedWorkerV1,
     options?: WorkerResumeOptions,
   ): Promise<void>;
+  canResumeRuntimeKind?(runtimeKind: PersistedAgentRuntimeKindV1): boolean;
 
   refreshImportedProject(projectId: string): Promise<Project | undefined>;
   ensureProjectDefaultBranch(projectId: string): Promise<boolean>;
@@ -153,6 +160,12 @@ interface ProjectOperationState {
 const PROJECT_CLOSE_PENDING_ERROR =
   "Project is closing; reopen it before continuing";
 const PROJECT_CLOSED_ERROR = "Project is closed; reopen it before continuing";
+const PROJECT_TRUST_CONFIRMATION_REQUIRED =
+  "Explicit trust confirmation is required to import this repository";
+
+type ProjectLifecycleTrustContext =
+  | { kind: "native"; store: ProjectTrustStore }
+  | { kind: "app-server"; appServer: ProjectLifecycleAppServerLease };
 
 export class ProjectLifecycleController {
   private readonly pendingProjectSessionResumes = new Set<string>();
@@ -183,7 +196,20 @@ export class ProjectLifecycleController {
     ProjectOperationState
   >();
 
-  constructor(private readonly host: ProjectLifecycleControllerHost) {}
+  constructor(
+    private readonly host: ProjectLifecycleControllerHost,
+    private readonly nativeTrustStore?: ProjectTrustStore,
+  ) {}
+
+  private async acquireTrustContext(): Promise<ProjectLifecycleTrustContext> {
+    if (this.nativeTrustStore) {
+      return { kind: "native", store: this.nativeTrustStore };
+    }
+    return {
+      kind: "app-server",
+      appServer: await this.host.acquireAppServer(),
+    };
+  }
 
   private nextProjectLifecycleGeneration(projectId: string): number {
     const generation =
@@ -224,20 +250,31 @@ export class ProjectLifecycleController {
   async inspectRepository(
     request: RepositoryInspectionRequest,
   ): Promise<RepositoryInspectionResponse> {
-    const appServer = await this.host.acquireAppServer();
+    const trustContext = await this.acquireTrustContext();
     const input = request.repoPath.trim();
     const repoPath =
       input === "~" || input.startsWith("~/")
         ? homedir() + input.slice(1)
         : input;
-    const inspection = await inspectRepository(repoPath, false, true);
-    const configRead = await appServer.request("config/read", {
-      includeLayers: true,
-      cwd: inspection.canonicalRoot,
-    });
-    const projects = getConfigProjects(configRead);
-    const existing = getRecord(projects?.[inspection.canonicalRoot]);
-    inspection.alreadyTrusted = getString(existing?.trust_level) === "trusted";
+    const repository = await inspectRepository(repoPath, false, true);
+    const inspection: RepositoryInspectionResponse = {
+      ...repository,
+      trustBackend: trustContext.kind,
+    };
+    if (trustContext.kind === "native") {
+      inspection.alreadyTrusted = await trustContext.store.isTrustedRoot(
+        inspection.canonicalRoot,
+      );
+    } else {
+      const configRead = await trustContext.appServer.request("config/read", {
+        includeLayers: true,
+        cwd: inspection.canonicalRoot,
+      });
+      const projects = getConfigProjects(configRead);
+      const existing = getRecord(projects?.[inspection.canonicalRoot]);
+      inspection.alreadyTrusted =
+        getString(existing?.trust_level) === "trusted";
+    }
     const persistedProject = this.host.findPersistedProjectByCanonicalRoot(
       inspection.canonicalRoot,
     );
@@ -250,10 +287,36 @@ export class ProjectLifecycleController {
     return inspection;
   }
 
-  private async ensureRepositoryTrust(
-    appServer: ProjectLifecycleAppServerLease,
+  private async assertNativeTrustConsent(
     inspection: RepositoryInspectionResponse,
+    confirmTrust: boolean | undefined,
   ): Promise<void> {
+    if (
+      this.nativeTrustStore &&
+      !(await this.nativeTrustStore.isTrustedRoot(inspection.canonicalRoot)) &&
+      confirmTrust !== true
+    ) {
+      throw new Error(PROJECT_TRUST_CONFIRMATION_REQUIRED);
+    }
+  }
+
+  private async ensureRepositoryTrust(
+    trustContext: ProjectLifecycleTrustContext,
+    inspection: RepositoryInspectionResponse,
+    confirmTrust: boolean | undefined,
+  ): Promise<void> {
+    if (trustContext.kind === "native") {
+      if (await trustContext.store.isTrustedRoot(inspection.canonicalRoot)) {
+        return;
+      }
+      if (confirmTrust !== true) {
+        throw new Error(PROJECT_TRUST_CONFIRMATION_REQUIRED);
+      }
+      await trustContext.store.trustRoot(inspection.canonicalRoot);
+      return;
+    }
+
+    const appServer = trustContext.appServer;
     if (inspection.alreadyTrusted) {
       return;
     }
@@ -286,6 +349,12 @@ export class ProjectLifecycleController {
     options?: OwnerResumeOptions,
   ): Promise<void> {
     for (const owner of project.owners) {
+      if (
+        this.host.canResumeRuntimeKind?.(owner.runtimeKind ?? "app-server") ===
+        false
+      ) {
+        continue;
+      }
       await this.host.resumeOwnerThread(projectId, owner, options);
       if (this.host.isShuttingDown()) {
         return;
@@ -299,6 +368,12 @@ export class ProjectLifecycleController {
     options?: WorkerResumeOptions,
   ): Promise<void> {
     for (const worker of project.workers ?? []) {
+      if (
+        this.host.canResumeRuntimeKind?.(worker.runtimeKind ?? "app-server") ===
+        false
+      ) {
+        continue;
+      }
       await this.host.resumeWorkerThread(projectId, worker, options);
       if (this.host.isShuttingDown()) {
         return;
@@ -311,6 +386,13 @@ export class ProjectLifecycleController {
   ): Promise<void> {
     for (const project of projects) {
       if (!isProjectOpen(project)) {
+        continue;
+      }
+      if (
+        this.nativeTrustStore &&
+        !(await this.nativeTrustStore.isTrustedRoot(project.repoRoot))
+      ) {
+        this.pendingProjectSessionResumes.add(project.id);
         continue;
       }
       if (!(await this.host.ensureProjectDefaultBranch(project.id))) {
@@ -346,6 +428,13 @@ export class ProjectLifecycleController {
     if (!project || !isProjectOpen(project)) {
       return;
     }
+    if (
+      this.nativeTrustStore &&
+      !(await this.nativeTrustStore.isTrustedRoot(project.repoRoot))
+    ) {
+      this.pendingProjectSessionResumes.add(projectId);
+      return;
+    }
 
     this.pendingProjectSessionResumes.delete(projectId);
     const resume = (async () => {
@@ -371,7 +460,7 @@ export class ProjectLifecycleController {
   async importProject(
     request: ImportProjectRequest,
   ): Promise<ImportProjectResponse> {
-    const appServer = await this.host.acquireAppServer();
+    const trustContext = await this.acquireTrustContext();
     const inspection = await this.inspectRepository({
       repoPath: request.repoPath,
     });
@@ -386,6 +475,8 @@ export class ProjectLifecycleController {
     if (!projectName) {
       throw new Error("Project name is required");
     }
+
+    await this.assertNativeTrustConsent(inspection, request.confirmTrust);
 
     const pendingImport = this.pendingProjectImportsByCanonicalRoot.get(
       inspection.canonicalRoot,
@@ -430,7 +521,11 @@ export class ProjectLifecycleController {
         reservedProjectNameKey = normalizedProjectName;
       }
 
-      await this.ensureRepositoryTrust(appServer, inspection);
+      await this.ensureRepositoryTrust(
+        trustContext,
+        inspection,
+        request.confirmTrust,
+      );
       if (existing) {
         if (!(await this.host.ensureProjectDefaultBranch(existing.id))) {
           throw new GitError(

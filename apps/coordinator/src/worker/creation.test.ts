@@ -136,3 +136,24 @@ test("removes an unpersisted Worker's temporary documents after thread-start fai
   );
   expect(host.persistCreatedWorker).not.toHaveBeenCalled();
 });
+
+test("rejects an over-limit Worker override before resolving project or preset", async () => {
+  const host = {
+    assertAcceptingRequests: vi.fn(),
+  } as unknown as WorkerCreationControllerHost;
+
+  expect(() =>
+    new WorkerCreationController(host).createWorker("project-a", "owner-a", {
+      clientCreateWorkerId: "over-limit-worker",
+      task: "Implement",
+      message: "Start",
+      custom: "Custom Worker",
+      model: "fixture-model",
+      effort: "medium",
+      systemPrompt: "Prompt",
+      workspaceAccess: "read-only",
+      modelAutoCompactTokenLimit: 1_000_001,
+    }),
+  ).toThrow("modelAutoCompactTokenLimit must be an integer from 1 to 1000000");
+  expect(host.assertAcceptingRequests).toHaveBeenCalledTimes(1);
+});

@@ -11,6 +11,17 @@ function response(body: unknown, status = 200): Response {
   });
 }
 
+test("Worker create MCP schema caps the soft limit at one million", () => {
+  expect(
+    MCP_TOOL_SCHEMAS.create_worker.properties.modelAutoCompactTokenLimit,
+  ).toEqual({
+    type: "number",
+    minimum: 1,
+    maximum: 1_000_000,
+    multipleOf: 1,
+  });
+});
+
 test("routes memory_commit without arguments or delete elicitation", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const writes: Array<Record<string, unknown>> = [];
@@ -900,6 +911,7 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
           modelAutoCompactTokenLimit?: {
             type?: string;
             minimum?: number;
+            maximum?: number;
             multipleOf?: number;
           };
         };
@@ -922,7 +934,7 @@ test("implements MCP initialize, tools/list, and read tool framing", async () =>
         properties?: Record<string, unknown>;
       }
     )?.properties?.modelAutoCompactTokenLimit,
-  ).toEqual({ type: "number", minimum: 1, multipleOf: 1 });
+  ).toEqual({ type: "number", minimum: 1, maximum: 1_000_000, multipleOf: 1 });
   const workerReadTool = tools.find((tool) => tool.name === "worker_read");
   const workerListTool = tools.find((tool) => tool.name === "worker_list");
   expect(workerListTool?.description).toContain("latestMessage");

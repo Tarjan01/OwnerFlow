@@ -2,6 +2,8 @@ import {
   EMPTY_BASE_INSTRUCTIONS,
   parseStartedThreadResponse,
 } from "../app-server/protocol";
+import type { ProtocolSessionRefV1 } from "@ownerflow/agent-protocol";
+import { protocolLogicalThreadId } from "../protocol/runtime";
 import type { JsonRecord } from "../support/json";
 import type {
   WorkerCreationTransportLease,
@@ -27,6 +29,10 @@ export interface WorkerTransportHost {
   }): WorkerBindingLease | undefined;
   isCurrent(transport: WorkerThreadTransport): boolean;
   discardWorkerBindings(projectId: string, workerId: string): void;
+  createProtocolSession(model: string): ProtocolSessionRefV1;
+  resumeProtocolSession(ref: ProtocolSessionRefV1, model: string): void;
+  isProtocolSessionCurrent(ref: ProtocolSessionRefV1): boolean;
+  discardProtocolSession(ref: ProtocolSessionRefV1): void;
 }
 
 function workerThreadConfig(input: {
@@ -57,38 +63,60 @@ export async function createWorkerCreationTransport(
   projectId: string,
   ownerId: string,
   workerId: string,
+  runtimeKind: "app-server" | "protocol" = "app-server",
 ): Promise<WorkerCreationTransportLease> {
-  const appServer = await host.ensureAppServer();
-  const bindingLease = host.createBindingLease({
-    projectId,
-    ownerId,
-    workerId,
-  });
-
+  if (runtimeKind === "app-server") {
+    const appServer = await host.ensureAppServer();
+    const bindingLease = host.createBindingLease({
+      projectId,
+      ownerId,
+      workerId,
+    });
+    return {
+      runtimeKind: "app-server",
+      isCurrent: () => host.isCurrent(appServer),
+      prepareMcpBinding: () => bindingLease?.handle,
+      startThread: async (input) => {
+        const config = workerThreadConfig({
+          bindingConfig: bindingLease?.config,
+          modelContextWindow: input.modelContextWindow,
+          modelAutoCompactTokenLimit: input.modelAutoCompactTokenLimit,
+        });
+        const response = await appServer.request("thread/start", {
+          cwd: input.cwd,
+          developerInstructions: input.developerInstructions,
+          model: input.model,
+          sandbox: input.sandbox,
+          runtimeWorkspaceRoots: input.runtimeWorkspaceRoots,
+          ...(config ? { config } : {}),
+        });
+        return parseStartedThreadResponse(response);
+      },
+      unsubscribeThread: (threadId) =>
+        appServer
+          .request("thread/unsubscribe", { threadId })
+          .then(() => undefined),
+    };
+  }
+  let startedRef: ProtocolSessionRefV1 | undefined;
   return {
-    isCurrent: () => host.isCurrent(appServer),
-    prepareMcpBinding: () => bindingLease?.handle,
+    runtimeKind: "protocol",
+    isCurrent: () => true,
+    prepareMcpBinding: () => undefined,
     startThread: async (input) => {
-      const config = workerThreadConfig({
-        bindingConfig: bindingLease?.config,
-        modelContextWindow: input.modelContextWindow,
-        modelAutoCompactTokenLimit: input.modelAutoCompactTokenLimit,
-      });
-      const response = await appServer.request("thread/start", {
-        cwd: input.cwd,
-        baseInstructions: EMPTY_BASE_INSTRUCTIONS,
-        developerInstructions: input.developerInstructions,
-        model: input.model,
-        sandbox: input.sandbox,
-        runtimeWorkspaceRoots: input.runtimeWorkspaceRoots,
-        ...(config ? { config } : {}),
-      });
-      return parseStartedThreadResponse(response);
+      const protocolRef = host.createProtocolSession(input.model);
+      startedRef = protocolRef;
+      const threadId = protocolLogicalThreadId(protocolRef);
+      return {
+        threadId,
+        thread: { id: threadId, turns: [] },
+        runtimeKind: "protocol",
+        protocolRef,
+      };
     },
-    unsubscribeThread: (threadId) =>
-      appServer
-        .request("thread/unsubscribe", { threadId })
-        .then(() => undefined),
+    unsubscribeThread: async () => {
+      if (startedRef) host.discardProtocolSession(startedRef);
+    },
   };
 }
 
@@ -97,7 +125,35 @@ export async function createWorkerRecoveryTransport(
   projectId: string,
   ownerId: string,
   workerId: string,
+  runtime: {
+    runtimeKind?: "app-server" | "protocol";
+    protocolRef?: ProtocolSessionRefV1;
+    model?: string;
+  } = {},
 ): Promise<WorkerRecoveryTransportLease> {
+  if (runtime.runtimeKind === "protocol") {
+    if (!runtime.protocolRef || !runtime.model) {
+      throw new Error(
+        "Protocol Worker recovery is missing its persisted session ref",
+      );
+    }
+    host.resumeProtocolSession(runtime.protocolRef, runtime.model);
+    return {
+      runtimeKind: "protocol",
+      isCurrent: () => host.isProtocolSessionCurrent(runtime.protocolRef!),
+      discardExistingMcpBinding: () => {},
+      prepareMcpBinding: () => undefined,
+      resumeThread: async () => ({
+        threadId: protocolLogicalThreadId(runtime.protocolRef!),
+        thread: {
+          id: protocolLogicalThreadId(runtime.protocolRef!),
+          turns: [],
+        },
+        runtimeKind: "protocol",
+        protocolRef: runtime.protocolRef,
+      }),
+    };
+  }
   const appServer = await host.ensureAppServer();
   const bindingLease = host.createBindingLease({
     projectId,
@@ -106,6 +162,7 @@ export async function createWorkerRecoveryTransport(
   });
 
   return {
+    runtimeKind: "app-server",
     isCurrent: () => host.isCurrent(appServer),
     discardExistingMcpBinding: () =>
       host.discardWorkerBindings(projectId, workerId),

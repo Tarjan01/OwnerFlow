@@ -137,11 +137,14 @@ export function OpenRepositoryDialog({
     setLoading("import");
 
     try {
+      const confirmNativeTrust =
+        inspection.trustBackend === "native" && !inspection.alreadyTrusted;
       await onImportProject({
         repoPath: inspection.repoPath,
         projectName: projectName.trim(),
         canonicalRoot: inspection.canonicalRoot,
         expectedHead: inspection.currentHead,
+        ...(confirmNativeTrust ? { confirmTrust: true } : {}),
       });
       onClose();
     } catch (error) {
@@ -291,11 +294,15 @@ export function OpenRepositoryDialog({
           onClick={() => void trustAndImport()}
           disabled={!inspection || loading !== null}
         >
-          {inspection?.alreadyImported
-            ? inspection.existingProjectOpen === false
-              ? "Reopen project"
-              : "Use existing project"
-            : "Trust and import"}
+          {inspection?.trustBackend === "native" && !inspection.alreadyTrusted
+            ? "Trust and open project"
+            : inspection?.alreadyImported
+              ? inspection.existingProjectOpen === false
+                ? "Reopen project"
+                : "Use existing project"
+              : inspection?.trustBackend === "native"
+                ? "Import project"
+                : "Trust and import"}
         </button>
       </footer>
     </DialogFrame>

@@ -6,6 +6,7 @@ import {
   isProjectDevelopmentStage,
   type PersistedStateV1,
 } from "@ownerflow/shared";
+import { validateProtocolCompactionTokenLimit } from "@ownerflow/agent-protocol";
 
 export function getOwnerFlowDataDir(): string {
   if (process.env.OWNERFLOW_DATA_DIR?.trim()) {
@@ -86,11 +87,22 @@ export async function readPersistedState(): Promise<PersistedStateV1> {
           "Persisted Project developmentStage must be mvp, mmp, mlp, null, or absent",
         );
       }
+      for (const owner of project.owners ?? []) {
+        try {
+          validateProtocolCompactionTokenLimit(
+            owner.modelAutoCompactTokenLimit,
+          );
+        } catch (error) {
+          throw new Error(
+            "Persisted Owner " +
+              (error instanceof Error
+                ? error.message
+                : "modelAutoCompactTokenLimit is invalid"),
+          );
+        }
+      }
       for (const worker of project.workers ?? []) {
-        for (const field of [
-          "modelContextWindow",
-          "modelAutoCompactTokenLimit",
-        ] as const) {
+        for (const field of ["modelContextWindow"] as const) {
           const value = worker[field];
           if (
             value !== undefined &&
@@ -100,6 +112,18 @@ export async function readPersistedState(): Promise<PersistedStateV1> {
               "Persisted Worker " + field + " must be a positive integer",
             );
           }
+        }
+        try {
+          validateProtocolCompactionTokenLimit(
+            worker.modelAutoCompactTokenLimit,
+          );
+        } catch (error) {
+          throw new Error(
+            "Persisted Worker " +
+              (error instanceof Error
+                ? error.message
+                : "modelAutoCompactTokenLimit is invalid"),
+          );
         }
       }
     }

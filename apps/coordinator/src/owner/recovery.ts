@@ -1,4 +1,8 @@
-import type { PersistedDeveloperContextV1 } from "@ownerflow/shared";
+import type {
+  PersistedDeveloperContextV1,
+  PersistedAgentRuntimeKindV1,
+} from "@ownerflow/shared";
+import type { ProtocolSessionRefV1 } from "@ownerflow/agent-protocol";
 import {
   getArray,
   getRecord,
@@ -17,6 +21,8 @@ export interface OwnerRecoveryOwner {
   worktreePath: string;
   threadId: string;
   model?: string;
+  runtimeKind?: PersistedAgentRuntimeKindV1;
+  protocolRef?: ProtocolSessionRefV1;
 }
 
 export interface OwnerRecoveryAppServerLease {
@@ -47,6 +53,8 @@ export interface OwnerRecoveryControllerHost {
   isShuttingDown(): boolean;
   isAppServerFailed(): boolean;
   acquireAppServer(): Promise<OwnerRecoveryAppServerLease>;
+  resumeProtocolSession(ref: ProtocolSessionRefV1, model: string): void;
+  isProtocolSessionCurrent(ref: ProtocolSessionRefV1): boolean;
 
   createOwnerMcpBinding(
     projectId: string,
@@ -107,6 +115,14 @@ export class OwnerRecoveryController {
     const clearRuntimeRecovery = options.clearRuntimeRecovery ?? true;
     const forceRecovery = options.forceRecovery ?? false;
     if (owner.recoveryError && !forceRecovery) {
+      return;
+    }
+
+    if (owner.runtimeKind === "protocol") {
+      await this.resumeProtocolOwner(projectId, owner, {
+        throwOnFailure,
+        clearRuntimeRecovery,
+      });
       return;
     }
 
@@ -202,6 +218,47 @@ export class OwnerRecoveryController {
       if (throwOnFailure) {
         throw new Error(visibleMessage);
       }
+    }
+  }
+
+  private async resumeProtocolOwner(
+    projectId: string,
+    owner: OwnerRecoveryOwner,
+    options: { throwOnFailure: boolean; clearRuntimeRecovery: boolean },
+  ): Promise<void> {
+    try {
+      if (!owner.protocolRef || !owner.model) {
+        throw new Error(
+          "Protocol Owner recovery is missing its persisted session ref",
+        );
+      }
+      this.host.resumeProtocolSession(owner.protocolRef, owner.model);
+      if (this.host.isShuttingDown() || !this.host.isProjectLoaded(projectId)) {
+        return;
+      }
+      if (this.host.hasPersistedOwnerRecoveryError(projectId, owner.id)) {
+        await this.host.persistRecoveredOwner({ projectId, ownerId: owner.id });
+      }
+      this.host.publishRecoveredOwner({
+        projectId,
+        ownerId: owner.id,
+        branch: owner.branch,
+        worktreePath: owner.worktreePath,
+        threadId: owner.threadId,
+      });
+      this.host.dispatchNextQueuedMessage(projectId, owner.id, {
+        isCurrent: () =>
+          !this.host.isShuttingDown() &&
+          this.host.isProtocolSessionCurrent(owner.protocolRef!),
+      });
+      if (options.clearRuntimeRecovery)
+        this.host.clearRuntimeRecoveryIfFailed();
+    } catch (error) {
+      if (this.host.isShuttingDown()) return;
+      const message = this.host.formatAppServerError(error);
+      await this.host.persistOwnerRecoveryFailure(projectId, owner.id, message);
+      this.host.publishOwnerRecoveryFailure(projectId, owner.id, message);
+      if (options.throwOnFailure) throw new Error(message);
     }
   }
 }

@@ -108,6 +108,7 @@ export interface ContentPaneProps {
     body: string;
     clientUserMessageId: string;
     dispatchMode: UserDispatchMode;
+    appendToTurnId?: string;
     inputKind?: UserMessageInputKind;
     inlineImages?: ComposerImageAttachment[];
   }) => Promise<MessageSendOutcome | undefined> | void;

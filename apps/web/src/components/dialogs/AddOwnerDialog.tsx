@@ -47,6 +47,7 @@ interface AddOwnerDialogProps {
     clientCreateOwnerId: string;
     model?: string;
     effort?: string;
+    modelAutoCompactTokenLimit?: number;
     presetId?: string;
     name: string;
     prompt: string;
@@ -69,10 +70,13 @@ export function AddOwnerDialog({
   const nameId = useId();
   const promptId = useId();
   const effortId = useId();
+  const compactLimitId = useId();
   const worktreeId = useId();
   const customPresetId = "custom";
   const [selectedModel, setSelectedModel] = useState("");
   const [selectedEffort, setSelectedEffort] = useState("");
+  const [modelAutoCompactTokenLimit, setModelAutoCompactTokenLimit] =
+    useState("");
   const [selectedWorktree, setSelectedWorktree] = useState<
     CreateOwnerRequest["worktree"]
   >({ kind: "new" });
@@ -85,6 +89,7 @@ export function AddOwnerDialog({
   const [errors, setErrors] = useState<{
     model?: string;
     effort?: string;
+    modelAutoCompactTokenLimit?: string;
     name?: string;
     prompt?: string;
     submit?: string;
@@ -106,6 +111,7 @@ export function AddOwnerDialog({
 
     setSelectedModel("");
     setSelectedEffort("");
+    setModelAutoCompactTokenLimit("");
     setSelectedWorktree({ kind: "new" });
     const preset = ownerPresets[0];
     setSelectedPresetId(preset?.id ?? customPresetId);
@@ -196,6 +202,7 @@ export function AddOwnerDialog({
     const nextErrors: {
       model?: string;
       effort?: string;
+      modelAutoCompactTokenLimit?: string;
       name?: string;
       prompt?: string;
     } = {};
@@ -219,6 +226,19 @@ export function AddOwnerDialog({
       nextErrors.prompt = "Prompt is required.";
     }
 
+    const compactLimit = modelAutoCompactTokenLimit.trim()
+      ? Number(modelAutoCompactTokenLimit)
+      : undefined;
+    if (
+      compactLimit !== undefined &&
+      (!Number.isSafeInteger(compactLimit) ||
+        compactLimit < 1 ||
+        compactLimit > 1_000_000)
+    ) {
+      nextErrors.modelAutoCompactTokenLimit =
+        "Auto-compact limit must be an integer from 1 to 1,000,000.";
+    }
+
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       return;
@@ -240,6 +260,9 @@ export function AddOwnerDialog({
           clientCreateOwnerId: attemptId || createClientId("owner-create"),
           ...(liveMode
             ? { model: selectedModel, effort: selectedEffortSelection.value }
+            : {}),
+          ...(liveMode && compactLimit !== undefined
+            ? { modelAutoCompactTokenLimit: compactLimit }
             : {}),
           ...resolved,
           worktree: selectedWorktree,
@@ -342,6 +365,35 @@ export function AddOwnerDialog({
             )}
             {errors.effort ? (
               <small className="dialog__error">{errors.effort}</small>
+            ) : null}
+          </label>
+        ) : null}
+
+        {liveMode ? (
+          <label className="dialog__field" htmlFor={compactLimitId}>
+            <span>Auto-compact soft limit (tokens)</span>
+            <input
+              id={compactLimitId}
+              className="text-field"
+              type="number"
+              min={1}
+              max={1_000_000}
+              step={1}
+              value={modelAutoCompactTokenLimit}
+              aria-label="Auto-compact soft limit (tokens)"
+              onChange={(event) => {
+                setModelAutoCompactTokenLimit(event.target.value);
+                setAttemptId(createClientId("owner-create"));
+              }}
+              disabled={submitting}
+            />
+            <small className="dialog__hint">
+              Leave blank for the 272,000-token default. Maximum 1,000,000.
+            </small>
+            {errors.modelAutoCompactTokenLimit ? (
+              <small className="dialog__error">
+                {errors.modelAutoCompactTokenLimit}
+              </small>
             ) : null}
           </label>
         ) : null}

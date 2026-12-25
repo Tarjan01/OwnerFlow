@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "dev:native": "tsx watch src/index.ts -- --native",
     "build": "esbuild src/index.ts --bundle --platform=node --format=esm --outfile=dist/index.js --sourcemap && esbuild src/mcp.ts --bundle --platform=node --format=esm --outfile=dist/mcp.js --sourcemap",
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
@@ -13,6 +14,7 @@
     "scenario": "tsx src/cli.ts scenario"
   },
   "dependencies": {
+    "@ownerflow/agent-protocol": "workspace:*",
     "@ownerflow/shared": "workspace:*",
     "node-pty": "^1.1.0",
     "ws": "8.21.3"

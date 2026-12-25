@@ -15,6 +15,10 @@ import type {
   ArtifactDocumentMetadata,
   ArtifactArchiveMetadata,
 } from "./artifacts";
+import type { ProtocolSessionRefV1 } from "@ownerflow/agent-protocol";
+
+/** Missing runtimeKind is a legacy App Server session. */
+export type PersistedAgentRuntimeKindV1 = "app-server" | "protocol";
 
 export type PersistedUserMessageTargetKindV1 = "agent" | "temporary-session";
 
@@ -165,10 +169,13 @@ export interface PersistedOwnerV1 {
   presetId?: string;
   model?: string;
   effort?: string;
+  modelAutoCompactTokenLimit?: number;
   modelChangeId?: string;
   branch: string;
   worktreePath: string;
   threadId: string;
+  runtimeKind?: PersistedAgentRuntimeKindV1;
+  protocolRef?: ProtocolSessionRefV1;
   worktreeOrigin?: OwnerWorktreeOrigin;
   sourceBaselineHead?: string | null;
   recoveryError?: string;
@@ -192,6 +199,8 @@ export interface PersistedWorkerV1 {
   modelContextWindow?: number;
   modelAutoCompactTokenLimit?: number;
   threadId: string;
+  runtimeKind?: PersistedAgentRuntimeKindV1;
+  protocolRef?: ProtocolSessionRefV1;
   workspaceAccess: WorkerWorkspaceAccess;
   createdAt: string;
   artifacts?: ArtifactDocumentMetadata[];

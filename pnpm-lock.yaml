@@ -14,6 +14,9 @@ importers:
 
   apps/coordinator:
     dependencies:
+      '@ownerflow/agent-protocol':
+        specifier: workspace:*
+        version: link:../../packages/agent-protocol
       '@ownerflow/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -116,7 +119,26 @@ importers:
         specifier: ^3.2.4
         version: 3.2.7(@types/debug@4.1.13)(@types/node@24.13.3)(jiti@2.7.0)(jsdom@26.1.0)(tsx@4.23.12)(yaml@2.9.1)
 
-  packages/shared: {}
+  packages/agent-protocol:
+    devDependencies:
+      '@types/node':
+        specifier: ^24.3.0
+        version: 24.13.3
+      prettier:
+        specifier: ^3.6.2
+        version: 3.9.6
+      typescript:
+        specifier: ~5.8.3
+        version: 5.8.3
+      vitest:
+        specifier: ^3.2.4
+        version: 3.2.7(@types/debug@4.1.13)(@types/node@24.13.3)(jiti@2.7.0)(jsdom@26.1.0)(tsx@4.23.12)(yaml@2.9.1)
+
+  packages/shared:
+    dependencies:
+      '@ownerflow/agent-protocol':
+        specifier: workspace:*
+        version: link:../agent-protocol
 
 packages:
 

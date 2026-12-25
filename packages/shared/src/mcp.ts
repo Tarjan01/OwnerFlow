@@ -1,3 +1,5 @@
+import { MAX_PROTOCOL_COMPACTION_TOKEN_LIMIT } from "@ownerflow/agent-protocol";
+
 export const MEMORY_TOOL_NAMES = ["memory_list", "memory_commit"] as const;
 
 export type MemoryToolName = (typeof MEMORY_TOOL_NAMES)[number];
@@ -150,7 +152,11 @@ export const WORKER_TOOL_SCHEMAS: Record<WorkerToolName, McpToolInputSchema> = {
       model: stringProperty(),
       effort: stringProperty(),
       modelContextWindow: positiveIntegerProperty(),
-      modelAutoCompactTokenLimit: positiveIntegerProperty(),
+      modelAutoCompactTokenLimit: numberProperty({
+        minimum: 1,
+        maximum: MAX_PROTOCOL_COMPACTION_TOKEN_LIMIT,
+        multipleOf: 1,
+      }),
       system_prompt: stringProperty(),
       workspaceAccess: {
         type: "string",

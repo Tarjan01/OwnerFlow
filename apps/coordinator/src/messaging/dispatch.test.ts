@@ -13,6 +13,7 @@ import {
 } from "./dispatch";
 import { renderMessageInput } from "./render";
 import { samePersistedMessageIdentity } from "./identity";
+import { AppServerRequestError } from "../app-server/client";
 
 const imageReference: MessageImageAttachmentReference = {
   id: "image-1",
@@ -299,6 +300,133 @@ test("retry restores structured input kind and image refs from the prepared atte
   ]);
 });
 
+test.each([
+  ["rejected", false],
+  ["uncertain", true],
+] as const)(
+  "queued Protocol %s outcome keeps its attempt and retry distinction",
+  async (outcome, outcomeUnknown) => {
+    const record = queuedRecord("protocol-queue");
+    const target = {
+      kind: "agent" as const,
+      projectId: "project",
+      agentId: "owner",
+    };
+    const attempts: PersistedUserMessageAttemptV1[] = [];
+    const host = {
+      assertAcceptingRequests: vi.fn(),
+      assertAppServerAvailable: vi.fn(),
+      isShuttingDown: () => false,
+      getTargetSnapshot: () => ({
+        target,
+        exists: true,
+        open: true,
+        status: "Idle" as const,
+        activeTurnId: undefined,
+        runtimeError: undefined,
+        closePending: false,
+        pendingAction: false,
+        pendingCompaction: false,
+        ownerMutationBusy: false,
+      }),
+      getDispatchReadiness: () => ({ ready: true as const }),
+      getRetryReadiness: () => ({ ready: true as const }),
+      clearTerminalErrorIfUnchanged: async () => true,
+      beginProjectQueueOperation: () => ({
+        projectId: target.projectId,
+        promise: Promise.resolve(),
+      }),
+      finishProjectQueueOperation: vi.fn(),
+      findQueuedMessage: (id: string) =>
+        id === record.clientUserMessageId ? record : undefined,
+      findUserMessageOutcome: () => undefined,
+      findUserMessageAttempt: (id: string) =>
+        attempts.find((attempt) => attempt.wireRequestId === id),
+      listQueuedMessages: () => [record],
+      removeMessageImageDrafts: async () => undefined,
+      persistQueuedMessage: async () => undefined,
+      persistQueuedMessageAttempt: async (
+        attempt: PersistedUserMessageAttemptV1,
+      ) => {
+        attempts.push(attempt);
+        record.latestAttemptId = attempt.wireRequestId;
+        return true;
+      },
+      persistAcceptedUserMessageOutcomes: async () => undefined,
+      persistAcceptedQueuedMessageMarkers: async () => undefined,
+      updateQueuedMessagesRetryState: async (
+        records: readonly PersistedQueuedMessageV1[],
+        patchValue: {
+          requiresRetry: boolean;
+          error?: string;
+          outcomeUnknown?: boolean;
+        },
+      ) => {
+        if (records.includes(record)) Object.assign(record, patchValue);
+      },
+      updateQueuedMessageRetryState: async () => undefined,
+      removeQueuedMessages: async () => [],
+      restoreQueuedAgentMessage: vi.fn(),
+      restoreQueuedTemporaryMessage: vi.fn(),
+      updateQueuedAgentMessageTimeline: vi.fn(),
+      updateQueuedTemporaryMessageTimeline: vi.fn(),
+      recordQueuedAgentMessageTimeline: vi.fn(),
+      recordQueuedTemporaryMessageTimeline: vi.fn(),
+      removeQueuedAgentMessageTimeline: vi.fn(),
+      removeQueuedTemporaryMessageTimeline: vi.fn(),
+      markQueuedMessagesSending: vi.fn(),
+      markQueuedMessagesAccepted: vi.fn(),
+      dispatchSteeredQueuedMessage: async () => ({ accepted: false }),
+      dispatchQueuedMessages: async (batch: {
+        wireRequestId: string;
+        members: readonly PersistedQueuedMessageV1[];
+        persistPreparedAttempt(
+          attempt: PersistedUserMessageAttemptV1,
+        ): Promise<boolean>;
+      }) => {
+        const first = batch.members[0]!;
+        await batch.persistPreparedAttempt({
+          version: 1,
+          wireRequestId: batch.wireRequestId,
+          targetKind: first.targetKind,
+          targetId: first.targetId,
+          projectId: first.projectId,
+          conversationId: first.conversationId,
+          threadId: first.threadId,
+          inputText: first.body,
+          members: batch.members.map((member) => ({
+            clientUserMessageId: member.clientUserMessageId,
+            body: member.body,
+            dispatchMode: member.dispatchMode,
+            createdAt: member.createdAt,
+          })),
+          createdAt: first.createdAt,
+        });
+        throw new AppServerRequestError(
+          {
+            message: "Protocol HTTP outcome",
+            upstreamStatus: outcome === "rejected" ? 400 : 500,
+          },
+          outcome,
+        );
+      },
+      now: () => new Date("2026-01-01T00:00:00.000Z"),
+      log: async () => undefined,
+    } as unknown as MessageDispatchControllerHost;
+    const controller = new MessageDispatchController(host);
+
+    await controller.maybeDispatchNextQueuedMessage(target);
+
+    expect(record.requiresRetry).toBe(true);
+    expect(record.outcomeUnknown).toBe(outcomeUnknown);
+    expect(record.latestAttemptId).toBeDefined();
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]?.members[0]?.clientUserMessageId).toBe(
+      record.clientUserMessageId,
+    );
+  },
+);
+
 describe("MessageDispatchController queue visibility", () => {
   test("records the queued timeline item before the queued response resolves", async () => {
     const records: PersistedQueuedMessageV1[] = [];
@@ -499,7 +627,10 @@ describe("MessageDispatchController queue visibility", () => {
 });
 
 describe("MessageDispatchController author-scoped queue steering", () => {
-  function scopedController() {
+  function scopedController(
+    canSteer = true,
+    dispatchOverride?: MessageDispatchControllerHost["dispatchSteeredQueuedMessage"],
+  ) {
     const target = {
       kind: "agent" as const,
       projectId: "project-a",
@@ -586,12 +717,19 @@ describe("MessageDispatchController author-scoped queue steering", () => {
         item: PersistedQueuedMessageV1,
       ): Promise<SendMessageResponse> => {
         steeredIds.push(item.clientUserMessageId);
+        if (dispatchOverride) {
+          return dispatchOverride(item, "turn-a");
+        }
         return {
           accepted: true,
           clientUserMessageId: item.clientUserMessageId,
           outcome: "accepted",
         };
       },
+      canSteerActiveTurn: () => canSteer,
+      updateQueuedMessageRetryState: async () => undefined,
+      restoreQueuedAgentMessage: vi.fn(),
+      restoreQueuedTemporaryMessage: vi.fn(),
       log: async () => undefined,
     } as unknown as MessageDispatchControllerHost;
     return {
@@ -649,5 +787,177 @@ describe("MessageDispatchController author-scoped queue steering", () => {
       "worker-2",
       "user-2",
     ]);
+  });
+
+  test("active Protocol Steer bypasses only the target dispatch lock and skips the already in-flight batch member", async () => {
+    const setup = scopedController();
+    const internals = setup.controller as unknown as {
+      queuedMessageOperationsByTarget: Map<string, unknown>;
+      inFlightQueuedMemberIds: Set<string>;
+    };
+    internals.queuedMessageOperationsByTarget.set("agent:project-a:worker-1", {
+      kind: "dispatch",
+      clientUserMessageId: "initial-batch",
+    });
+    internals.inFlightQueuedMemberIds.add("user-1");
+
+    const result = await setup.controller.steerQueuedMessages(setup.target, {
+      kind: "owner",
+    });
+
+    expect(setup.steeredIds).toEqual(["owner-1"]);
+    expect(result).toMatchObject([
+      { accepted: true, clientUserMessageId: "owner-1" },
+    ]);
+    expect(setup.records.map((record) => record.clientUserMessageId)).toContain(
+      "user-1",
+    );
+  });
+
+  test.each(["steer", "remove", "retry", "worker-read"] as const)(
+    "same-turn Protocol Steer does not bypass a %s target operation",
+    async (kind) => {
+      const setup = scopedController(true);
+      const internals = setup.controller as unknown as {
+        queuedMessageOperationsByTarget: Map<string, unknown>;
+      };
+      internals.queuedMessageOperationsByTarget.set(
+        "agent:project-a:worker-1",
+        { kind, clientUserMessageId: "held-operation" },
+      );
+
+      await expect(
+        setup.controller.steerQueuedMessages(setup.target, { kind: "owner" }),
+      ).rejects.toThrow("Queued message operation is already in progress");
+      expect(setup.steeredIds).toEqual([]);
+    },
+  );
+
+  test("non-Protocol Steer waits for the first member and stops on its failure", async () => {
+    let rejectFirst!: (error: Error) => void;
+    const first = new Promise<SendMessageResponse>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    const calls: string[] = [];
+    const setup = scopedController(false, async (record) => {
+      calls.push(record.clientUserMessageId);
+      return first;
+    });
+
+    const steering = setup.controller.steerQueuedMessages(setup.target, {
+      kind: "user",
+    });
+    await vi.waitFor(() => expect(calls).toEqual(["user-1"]));
+    expect(calls).toEqual(["user-1"]);
+    rejectFirst(new Error("first App Server steer failed"));
+    const result = await steering;
+
+    expect(calls).toEqual(["user-1"]);
+    expect(result[0]).toMatchObject({
+      accepted: false,
+      clientUserMessageId: "user-1",
+      queued: true,
+    });
+    expect(result.some((item) => item.clientUserMessageId === "user-2")).toBe(
+      true,
+    );
+  });
+
+  test("non-Protocol Steer does not submit the next member after a non-accepted response", async () => {
+    const calls: string[] = [];
+    const setup = scopedController(false, async (record) => {
+      calls.push(record.clientUserMessageId);
+      return {
+        accepted: false,
+        clientUserMessageId: record.clientUserMessageId,
+        dispatchMode: "steer",
+        outcome: "queued",
+        queued: true,
+      };
+    });
+
+    const result = await setup.controller.steerQueuedMessages(setup.target, {
+      kind: "user",
+    });
+
+    expect(calls).toEqual(["user-1"]);
+    expect(result[0]).toMatchObject({
+      accepted: false,
+      clientUserMessageId: "user-1",
+      outcome: "queued",
+    });
+    expect(result[1]).toMatchObject({
+      accepted: true,
+      clientUserMessageId: "user-2",
+      outcome: "queued",
+      queued: true,
+    });
+  });
+
+  test("Temporary Steer keeps the legacy sequential stop-on-failure path", async () => {
+    const target = {
+      kind: "temporary-session" as const,
+      sessionId: "temporary-a",
+    };
+    const records: PersistedQueuedMessageV1[] = ["temp-one", "temp-two"].map(
+      (id) => ({
+        ...queuedRecord(id),
+        targetKind: "temporary-session",
+        targetId: target.sessionId,
+        projectId: undefined,
+      }),
+    );
+    let rejectFirst!: (error: Error) => void;
+    const first = new Promise<SendMessageResponse>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    const calls: string[] = [];
+    const host = {
+      assertAcceptingRequests: vi.fn(),
+      isShuttingDown: () => false,
+      getTargetSnapshot: () => ({
+        target,
+        exists: true,
+        open: true,
+        status: "Running" as const,
+        activeTurnId: "temporary-turn",
+        closePending: false,
+        pendingAction: false,
+        pendingCompaction: false,
+        ownerMutationBusy: false,
+      }),
+      getDispatchReadiness: () => ({ ready: false, message: "still active" }),
+      listQueuedMessages: () => records,
+      findQueuedMessage: (id: string) =>
+        records.find((record) => record.clientUserMessageId === id),
+      findUserMessageOutcome: () => undefined,
+      dispatchSteeredQueuedMessage: async (
+        record: PersistedQueuedMessageV1,
+      ) => {
+        calls.push(record.clientUserMessageId);
+        return first;
+      },
+      updateQueuedMessageRetryState: async () => undefined,
+      restoreQueuedTemporaryMessage: vi.fn(),
+      log: async () => undefined,
+    } as unknown as MessageDispatchControllerHost;
+    const controller = new MessageDispatchController(host);
+
+    const steering = controller.steerQueuedMessages(target);
+    await vi.waitFor(() => expect(calls).toEqual(["temp-one"]));
+    rejectFirst(new Error("Temporary steer failed"));
+    const results = await steering;
+
+    expect(calls).toEqual(["temp-one"]);
+    expect(results[0]).toMatchObject({
+      accepted: false,
+      clientUserMessageId: "temp-one",
+    });
+    expect(results[1]).toMatchObject({
+      accepted: true,
+      clientUserMessageId: "temp-two",
+      outcome: "queued",
+      queued: true,
+    });
   });
 });

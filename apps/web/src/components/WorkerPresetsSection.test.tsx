@@ -189,6 +189,10 @@ test("edits and clears optional context token settings", async () => {
   expect(screen.getByLabelText("Auto compact limit (tokens)")).toHaveValue(
     56000,
   );
+  expect(screen.getByLabelText("Auto compact limit (tokens)")).toHaveAttribute(
+    "max",
+    "1000000",
+  );
   await user.clear(screen.getByLabelText("Context window (tokens)"));
   await user.clear(screen.getByLabelText("Auto compact limit (tokens)"));
   await user.click(screen.getByRole("button", { name: "Save preset" }));

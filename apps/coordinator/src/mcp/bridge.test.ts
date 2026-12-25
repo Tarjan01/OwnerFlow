@@ -608,6 +608,31 @@ describe("McpBridgeController", () => {
     expect(JSON.stringify(result)).not.toContain("private-session");
   });
 
+  test("rejects an over-limit Worker MCP override before calling createWorker", async () => {
+    const host = createHost(createWorkerProject());
+    const createWorker = vi.fn(host.createWorker);
+    const controller = new McpBridgeController(
+      { ...host, createWorker },
+      "http://127.0.0.1:9999/api/internal/mcp",
+    );
+    const token = registerOwnerToken(controller);
+
+    await expect(
+      controller.handleBridgeRequest(token, {
+        operation: "create_worker",
+        requestId: "over-limit-worker-mcp",
+        preset: "Review Worker",
+        task: "Review",
+        message: "Review input",
+        modelAutoCompactTokenLimit: 1_000_001,
+      }),
+    ).resolves.toMatchObject({
+      accepted: false,
+      error: "modelAutoCompactTokenLimit must be an integer from 1 to 1000000",
+    });
+    expect(createWorker).not.toHaveBeenCalled();
+  });
+
   test("exposes Worker preset summaries through MCP list", async () => {
     const preset: WorkerPreset = {
       recordId: "preset-research",

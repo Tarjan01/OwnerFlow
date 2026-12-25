@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "scripts": {
     "dev": "pnpm -r --parallel dev",
+    "dev:native": "pnpm -r --parallel dev:native",
     "dev:web": "pnpm --filter @ownerflow/web dev",
     "dev:coordinator": "pnpm --filter @ownerflow/coordinator dev",
     "start:web": "pnpm --filter @ownerflow/web start",

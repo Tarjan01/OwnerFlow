@@ -12,6 +12,7 @@ import type {
   WorkerPreset,
 } from "@ownerflow/shared";
 import { WORKER_PRESET_INHERIT_OWNER } from "@ownerflow/shared";
+import { validateProtocolCompactionTokenLimit } from "@ownerflow/agent-protocol";
 import { formatAppServerError } from "../app-server/client";
 import type { CoordinatorLogRecord } from "../diagnostics/logger";
 import type { ProjectOperationHandle } from "../project/lifecycle";
@@ -264,6 +265,9 @@ export class WorkerCreationController {
     existing: EffectiveWorkerCreateRequest,
   ): EffectiveWorkerCreateRequest {
     const message = this.requireInput(request.message, "message");
+    const modelAutoCompactTokenLimit = validateProtocolCompactionTokenLimit(
+      request.modelAutoCompactTokenLimit ?? existing.modelAutoCompactTokenLimit,
+    );
     if (request.preset !== undefined && request.custom === undefined) {
       const preset = this.requireExactName(request.preset, "preset");
       return {
@@ -286,9 +290,7 @@ export class WorkerCreationController {
         workspaceAccess: request.workspaceAccess ?? existing.workspaceAccess,
         modelContextWindow:
           request.modelContextWindow ?? existing.modelContextWindow,
-        modelAutoCompactTokenLimit:
-          request.modelAutoCompactTokenLimit ??
-          existing.modelAutoCompactTokenLimit,
+        modelAutoCompactTokenLimit: modelAutoCompactTokenLimit,
       };
     }
     if (request.custom === undefined || request.preset !== undefined) {
@@ -320,9 +322,7 @@ export class WorkerCreationController {
       workspaceAccess,
       modelContextWindow:
         request.modelContextWindow ?? existing.modelContextWindow,
-      modelAutoCompactTokenLimit:
-        request.modelAutoCompactTokenLimit ??
-        existing.modelAutoCompactTokenLimit,
+      modelAutoCompactTokenLimit: modelAutoCompactTokenLimit,
     };
   }
 
@@ -340,6 +340,7 @@ export class WorkerCreationController {
     context: WorkerSendContext = {},
   ): Promise<WorkerCreateResponse> {
     this.host.assertAcceptingRequests();
+    validateProtocolCompactionTokenLimit(request.modelAutoCompactTokenLimit);
     const clientCreateWorkerId = request.clientCreateWorkerId.trim();
     const pendingKey = projectId + ":" + clientCreateWorkerId;
     const inFlight = clientCreateWorkerId
@@ -410,9 +411,8 @@ export class WorkerCreationController {
       request.modelContextWindow,
       "modelContextWindow",
     );
-    const modelAutoCompactTokenLimit = this.requireTokenLimit(
+    const modelAutoCompactTokenLimit = validateProtocolCompactionTokenLimit(
       request.modelAutoCompactTokenLimit,
-      "modelAutoCompactTokenLimit",
     );
 
     const project = this.host.getProject(projectId);
@@ -518,6 +518,9 @@ export class WorkerCreationController {
       if (!preset) {
         throw new Error("Unknown Worker preset: " + presetName);
       }
+      const presetAutoCompactTokenLimit = validateProtocolCompactionTokenLimit(
+        request.modelAutoCompactTokenLimit ?? preset.modelAutoCompactTokenLimit,
+      );
       const modelChoice = request.model ?? preset.model;
       const effortChoice = request.effort ?? preset.effort;
       const workspaceAccess = request.workspaceAccess ?? preset.workspaceAccess;
@@ -544,13 +547,10 @@ export class WorkerCreationController {
               modelContextWindow:
                 request.modelContextWindow ?? preset.modelContextWindow,
             }),
-        ...(request.modelAutoCompactTokenLimit === undefined &&
-        preset.modelAutoCompactTokenLimit === undefined
+        ...(presetAutoCompactTokenLimit === undefined
           ? {}
           : {
-              modelAutoCompactTokenLimit:
-                request.modelAutoCompactTokenLimit ??
-                preset.modelAutoCompactTokenLimit,
+              modelAutoCompactTokenLimit: presetAutoCompactTokenLimit,
             }),
       };
     } else {
@@ -707,7 +707,7 @@ export class WorkerCreationController {
         });
         const threadId = threadStart.threadId;
         createdThreadId = threadId;
-        if (binding) {
+        if (binding && lease.runtimeKind === "app-server") {
           binding.register(threadId);
         }
 
@@ -737,6 +737,10 @@ export class WorkerCreationController {
                   normalizedRequest.modelAutoCompactTokenLimit,
               }),
           threadId,
+          runtimeKind: threadStart.runtimeKind ?? lease.runtimeKind,
+          ...(threadStart.protocolRef
+            ? { protocolRef: threadStart.protocolRef }
+            : {}),
           workspaceAccess,
           createdAt,
           developerContext: {
@@ -784,12 +788,14 @@ export class WorkerCreationController {
           throw new Error("Project disappeared while creating a Worker");
         }
 
-        this.host.applyWorkerThreadSnapshot(
-          projectId,
-          createdWorkerId,
-          threadStart.thread,
-          false,
-        );
+        if (lease.runtimeKind === "app-server") {
+          this.host.applyWorkerThreadSnapshot(
+            projectId,
+            createdWorkerId,
+            threadStart.thread,
+            false,
+          );
+        }
 
         await this.host.dispatchCreatedWorkerMessage(
           projectId,

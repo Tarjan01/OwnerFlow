@@ -15,11 +15,12 @@ import {
   inspectProjectSource,
   inspectRepository,
 } from "../git/repository";
-import { EMPTY_BASE_INSTRUCTIONS } from "../app-server/protocol";
 import {
   OwnerCreationController,
   type OwnerCreationControllerHost,
 } from "./creation";
+import { CoordinatorProtocolRuntime } from "../protocol/runtime";
+import type { ProtocolFetch } from "@ownerflow/agent-protocol";
 
 vi.mock("../git/repository", () => ({
   addManagedWorktree: vi.fn(async () => {}),
@@ -44,6 +45,7 @@ function sourceInspection(
   return {
     repoPath: "/work/project",
     canonicalRoot: "/work/project",
+    trustBackend: "app-server",
     commonDir: "/work/project/.git",
     currentBranch,
     currentHead,
@@ -80,12 +82,24 @@ function createSetup(
   options: {
     project?: Project;
     retainedWorktrees?: PersistedRetainedWorktreeV1[];
+    runtimeKind?: "app-server" | "protocol";
   } = {},
 ) {
   let currentProject = options.project ?? createProject();
   let retainedWorktrees = options.retainedWorktrees ?? [];
   const persistedOwners: PersistedOwnerV1[] = [];
   let threadCount = 0;
+  const appServerCalls: string[] = [];
+  const appServerStartConfigs: unknown[] = [];
+  const createOwnerMcpBinding = vi.fn(() =>
+    options.runtimeKind === "app-server"
+      ? {
+          config: { mcp_servers: { ownerflow: { enabled: true } } },
+          register: vi.fn(),
+          discard: vi.fn(),
+        }
+      : undefined,
+  );
   let blockThreadStart = false;
   let signalThreadStart!: () => void;
   let releaseThreadStart!: () => void;
@@ -95,14 +109,19 @@ function createSetup(
   const threadStartGate = new Promise<void>((resolve) => {
     releaseThreadStart = resolve;
   });
-  const startThread = vi.fn(async ({ cwd }: { cwd: string }) => {
+  const createProtocolSession = vi.fn(async () => {
     signalThreadStart();
     if (blockThreadStart) await threadStartGate;
     threadCount += 1;
-    const threadId = "thread-" + threadCount;
-    return { threadId, thread: { id: threadId, cwd } };
+    return {
+      version: 1 as const,
+      runtimeId: "runtime-" + threadCount,
+      sessionId: "session-" + threadCount,
+      provider: "test-provider",
+    };
   });
   const host: OwnerCreationControllerHost = {
+    runtimeKind: options.runtimeKind ?? "protocol",
     getProject: () => currentProject,
     getPersistedProject: () => ({
       repoRoot: currentProject.repoPath,
@@ -127,12 +146,29 @@ function createSetup(
     }),
     finishProjectOperation: () => {},
     acquireAppServer: async () => ({
-      writeWorktreeTrust: async () => {},
-      readWorktreeTrustLevel: async () => "trusted",
-      startThread,
-      unsubscribeThread: async () => {},
+      writeWorktreeTrust: async () => {
+        appServerCalls.push("trust-write");
+      },
+      readWorktreeTrustLevel: async () => {
+        appServerCalls.push("trust-read");
+        return "trusted";
+      },
+      startThread: async (input) => {
+        appServerCalls.push("thread/start:" + input.model);
+        appServerStartConfigs.push(input.config);
+        threadCount += 1;
+        return {
+          threadId: "appserver-thread-" + threadCount,
+          thread: { id: "appserver-thread-" + threadCount, turns: [] },
+        };
+      },
+      unsubscribeThread: async () => {
+        appServerCalls.push("thread/unsubscribe");
+      },
     }),
-    createOwnerMcpBinding: () => undefined,
+    createOwnerMcpBinding,
+    createProtocolSession,
+    discardProtocolSession: () => {},
     persistCreatedOwner: async ({ owner, adoptedWorktreePath }) => {
       persistedOwners.push(owner);
       if (adoptedWorktreePath) {
@@ -185,7 +221,10 @@ function createSetup(
   };
   return {
     host,
-    startThread,
+    createProtocolSession,
+    appServerCalls,
+    appServerStartConfigs,
+    createOwnerMcpBinding,
     persistedOwners,
     blockThreadStart: () => {
       blockThreadStart = true;
@@ -248,19 +287,17 @@ test("creates and replays a source Owner at the imported checkout", async () => 
     sourceBaselineHead: "full-source-head-0123456789",
     worktreePath: "/work/project",
   });
-  expect(setup.startThread).toHaveBeenCalledWith(
-    expect.objectContaining({ cwd: "/work/project" }),
-  );
+  expect(setup.createProtocolSession).toHaveBeenCalledWith("gpt-6.1-sol");
   expect(
     vi.mocked(inspectProjectSource).mock.invocationCallOrder[0],
-  ).toBeLessThan(setup.startThread.mock.invocationCallOrder[0]!);
+  ).toBeLessThan(setup.createProtocolSession.mock.invocationCallOrder[0]!);
   expect(addManagedWorktree).not.toHaveBeenCalled();
   expect(inspectProjectSource).toHaveBeenCalledWith(
     "/work/project",
     "/work/project/.git",
   );
   expect(replay.owner.id).toBe(response.owner.id);
-  expect(setup.startThread).toHaveBeenCalledTimes(1);
+  expect(setup.createProtocolSession).toHaveBeenCalledTimes(1);
 });
 
 test("persists a null baseline for a source Owner on an unborn checkout", async () => {
@@ -281,6 +318,57 @@ test("persists a null baseline for a source Owner on an unborn checkout", async 
     worktreeOrigin: "source",
     sourceBaselineHead: null,
   });
+});
+
+test("persists the optional Owner auto-compact override and includes it in retry identity", async () => {
+  dataDirectory = await mkdtemp(
+    join(tmpdir(), "ownerflow-creation-compact-limit-"),
+  );
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  vi.mocked(inspectProjectSource).mockResolvedValue(
+    sourceInspection("source-head-compact"),
+  );
+  const setup = createSetup();
+  const controller = new OwnerCreationController(setup.host);
+  const request = {
+    ...createRequest("create-owner-compact", "Compact Owner", {
+      kind: "source",
+    }),
+    modelAutoCompactTokenLimit: 320_000,
+  };
+
+  const created = await controller.createOwner("project-a", request);
+  const replayed = await controller.createOwner("project-a", request);
+
+  expect(created.owner.modelAutoCompactTokenLimit).toBe(320_000);
+  expect(setup.persistedOwners[0]?.modelAutoCompactTokenLimit).toBe(320_000);
+  expect(replayed.owner.modelAutoCompactTokenLimit).toBe(320_000);
+  await expect(
+    controller.createOwner("project-a", {
+      ...request,
+      modelAutoCompactTokenLimit: 330_000,
+    }),
+  ).rejects.toThrow("conflicts with an existing Owner");
+  expect(setup.createProtocolSession).toHaveBeenCalledTimes(1);
+});
+
+test("rejects an Owner auto-compact override above one million before creating a thread", async () => {
+  dataDirectory = await mkdtemp(
+    join(tmpdir(), "ownerflow-creation-compact-limit-"),
+  );
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  const setup = createSetup();
+  const controller = new OwnerCreationController(setup.host);
+
+  await expect(
+    controller.createOwner("project-a", {
+      ...createRequest("create-owner-invalid-limit", "Compact Owner", {
+        kind: "source",
+      }),
+      modelAutoCompactTokenLimit: 1_000_001,
+    }),
+  ).rejects.toThrow("modelAutoCompactTokenLimit must be an integer");
+  expect(setup.createProtocolSession).not.toHaveBeenCalled();
 });
 
 test("allows concurrent source Owner creation while preserving one shared path", async () => {
@@ -313,37 +401,32 @@ test("allows concurrent source Owner creation while preserving one shared path",
   expect(
     setup.project.agents.filter((agent) => agent.kind === "owner"),
   ).toHaveLength(2);
-  expect(setup.startThread).toHaveBeenCalledTimes(2);
+  expect(setup.createProtocolSession).toHaveBeenCalledTimes(2);
   expect(addManagedWorktree).not.toHaveBeenCalled();
 });
 
-test("creates an Owner from current source HEAD with empty static instructions", async () => {
+test("creates an Owner with a persisted Protocol runtime session", async () => {
   dataDirectory = await mkdtemp(join(tmpdir(), "ownerflow-creation-"));
   vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
   vi.mocked(inspectRepository).mockResolvedValue(
     sourceInspection("current-source-head"),
   );
   const setup = createSetup();
-  const config = { mcp_servers: { ownerflow: { enabled: true } } };
-  setup.host.createOwnerMcpBinding = () => ({
-    config,
-    register: vi.fn(),
-    discard: vi.fn(),
-  });
   const response = await new OwnerCreationController(setup.host).createOwner(
     "project-a",
     createRequest("create-a", "Backend Owner", { kind: "new" }),
   );
 
-  expect(response.owner.threadId).toBe("thread-1");
-  expect(setup.startThread).toHaveBeenCalledWith(
-    expect.objectContaining({
-      baseInstructions: EMPTY_BASE_INSTRUCTIONS,
-      config,
-      developerInstructions: "",
-      model: "gpt-6.1-sol",
-    }),
-  );
+  expect(response.owner.threadId).toBe("ownerflow-thread-runtime-1");
+  expect(setup.persistedOwners[0]).toMatchObject({
+    runtimeKind: "protocol",
+    protocolRef: {
+      runtimeId: "runtime-1",
+      sessionId: "session-1",
+      provider: "test-provider",
+    },
+  });
+  expect(setup.createProtocolSession).toHaveBeenCalledWith("gpt-6.1-sol");
   expect(addManagedWorktree).toHaveBeenCalledWith(
     "/work/project",
     expect.stringMatching(/^owner\/backend-owner-/),
@@ -355,6 +438,100 @@ test("creates an Owner from current source HEAD with empty static instructions",
     provenance: "thread-start",
   });
   expect(setup.persistedOwners[0]?.contextLifecycle).toBeUndefined();
+});
+
+test("default Owner creation retains App Server trust, MCP, and thread startup", async () => {
+  dataDirectory = await mkdtemp(
+    join(tmpdir(), "ownerflow-creation-appserver-"),
+  );
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  vi.mocked(inspectRepository).mockResolvedValue(
+    sourceInspection("full-source-head-0123456789"),
+  );
+  const setup = createSetup({ runtimeKind: "app-server" });
+  const request = createRequest("create-appserver", "App Server Owner", {
+    kind: "new",
+  });
+
+  await new OwnerCreationController(setup.host).createOwner(
+    "project-a",
+    request,
+  );
+
+  expect(setup.appServerCalls).toEqual([
+    "trust-write",
+    "trust-read",
+    "thread/start:gpt-6.1-sol",
+  ]);
+  expect(setup.createProtocolSession).not.toHaveBeenCalled();
+  expect(setup.createOwnerMcpBinding).toHaveBeenCalledTimes(1);
+  expect(setup.appServerStartConfigs).toContainEqual({
+    mcp_servers: { ownerflow: { enabled: true } },
+  });
+  expect(setup.persistedOwners[0]?.runtimeKind).toBe("app-server");
+  expect(setup.persistedOwners[0]?.protocolRef).toBeUndefined();
+});
+
+test("an Owner create ID replayed after runtime switch returns the existing Owner", async () => {
+  dataDirectory = await mkdtemp(
+    join(tmpdir(), "ownerflow-creation-runtime-replay-"),
+  );
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  vi.mocked(inspectProjectSource).mockResolvedValue(
+    sourceInspection("full-source-head-0123456789"),
+  );
+  const setup = createSetup({ runtimeKind: "protocol" });
+  const controller = new OwnerCreationController(setup.host);
+  const request = createRequest("create-runtime-replay", "Owner", {
+    kind: "source",
+  });
+  const first = await controller.createOwner("project-a", request);
+  setup.host.runtimeKind = "app-server";
+  const replay = await controller.createOwner("project-a", request);
+
+  expect(replay.owner.id).toBe(first.owner.id);
+  expect(setup.createProtocolSession).toHaveBeenCalledTimes(1);
+  expect(setup.appServerCalls).toEqual([]);
+});
+
+test("creates a Protocol Owner with the real local Protocol runtime and no App Server", async () => {
+  dataDirectory = await mkdtemp(
+    join(tmpdir(), "ownerflow-creation-protocol-runtime-"),
+  );
+  vi.stubEnv("OWNERFLOW_DATA_DIR", dataDirectory);
+  vi.mocked(inspectRepository).mockResolvedValue(
+    sourceInspection("current-source-head"),
+  );
+  const setup = createSetup();
+  const fetch = vi.fn<ProtocolFetch>();
+  const protocolRuntime = new CoordinatorProtocolRuntime({
+    env: { OPENAI_API_KEY: "synthetic-owner-create-key" },
+    fetch,
+  });
+  const createProtocolSession = vi.fn((model: string) =>
+    protocolRuntime.startSession(model),
+  );
+  setup.host.createProtocolSession = createProtocolSession;
+
+  const response = await new OwnerCreationController(setup.host).createOwner(
+    "project-a",
+    createRequest("create-protocol-owner-runtime", "Backend Owner", {
+      kind: "new",
+    }),
+  );
+
+  expect(response.owner.threadId).toMatch(
+    /^ownerflow-thread-ownerflow-runtime-/,
+  );
+  expect(setup.persistedOwners[0]).toMatchObject({
+    runtimeKind: "protocol",
+    protocolRef: {
+      provider: "openai-responses",
+      runtimeId: response.owner.threadId?.replace("ownerflow-thread-", ""),
+    },
+  });
+  expect(createProtocolSession).toHaveBeenCalledWith("gpt-6.1-sol");
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 test("Owner creation reads source HEAD only after the source mutation gate releases", async () => {
@@ -489,10 +666,8 @@ test("adopts only the selected retained worktree and starts a new thread", async
   expect(response.owner.worktreePath).toBe("/work/retained-b");
   expect(response.owner.branch).toBe("owner/retained-b");
   expect(response.owner.worktreeOrigin).toBe("adopted");
-  expect(response.owner.threadId).toBe("thread-1");
-  expect(setup.startThread).toHaveBeenCalledWith(
-    expect.objectContaining({ cwd: "/work/retained-b" }),
-  );
+  expect(response.owner.threadId).toBe("ownerflow-thread-runtime-1");
+  expect(setup.persistedOwners[0]?.runtimeKind).toBe("protocol");
   expect(addManagedWorktree).not.toHaveBeenCalled();
   expect(setup.persistedOwners[0]?.worktreePath).toBe("/work/retained-b");
   await expect(
@@ -504,7 +679,7 @@ test("adopts only the selected retained worktree and starts a new thread", async
       worktree: { kind: "retained", worktreePath: "/work/retained-a" },
     }),
   ).rejects.toThrow("clientCreateOwnerId conflicts with an existing Owner");
-  expect(setup.startThread).toHaveBeenCalledTimes(1);
+  expect(setup.createProtocolSession).toHaveBeenCalledTimes(1);
 });
 
 test("publishes against the latest Project after gated Owner creation", async () => {
