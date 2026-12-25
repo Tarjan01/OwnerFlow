@@ -12,27 +12,73 @@ In iterative software development, users need to repeatedly consider product dec
 
 ## Run
 
-Run `pnpm install`, then choose one startup command. Both start the Web app on port 5173 and the Coordinator on port 8787.
+在 OwnerFlow 仓库根目录（包含本 README 和 `pnpm-workspace.yaml`）运行 `pnpm install`，然后选择一种启动方式。启动后打开 [http://localhost:5173](http://localhost:5173)。切换模式前先停止旧进程，避免两个 Coordinator 同时写入同一数据目录。
 
-| Command | New Owners | Model catalog and project trust |
+Run `pnpm install` at the repository root, then choose one mode. Both start the Web app on port 5173 and the Coordinator on port 8787. Use one Coordinator per data directory.
+
+| 启动命令 / Command | 新建 Owner / New Owners | 模型目录与项目信任 / Model catalog and project trust |
 | --- | --- | --- |
-| `pnpm dev` | Codex App Server | Codex |
-| `pnpm dev:native` | OwnerFlow Protocol via the Responses API | OwnerFlow |
+| `pnpm dev` | Codex App Server（默认 / default） | Codex |
+| `pnpm dev:native` | OwnerFlow Protocol（独立模式 / standalone） | OwnerFlow |
 
-New Workers use their parent Owner's runtime and have their own sessions. Existing sessions keep their original runtime. Standalone mode leaves App Server threads and their queues inactive. Use one Coordinator per data directory.
+默认模式使用本机 Codex，无需为新建的 App Server 会话配置下方变量。要单独启动前后端，可分别运行 `pnpm dev:web` 和 `pnpm dev:coordinator`。
 
-### Standalone configuration
+The default mode uses your local Codex setup. To run its two processes separately, use `pnpm dev:web` and `pnpm dev:coordinator`.
 
-Set `OPENAI_API_KEY` in the Coordinator environment. For a compatible Responses endpoint, set `OPENAI_BASE_URL` as needed. Replace the example model ID, token limits and reasoning efforts with the values supported by your provider.
+### 独立模式配置 / Standalone configuration
+
+独立模式无需安装 Codex。Coordinator 从启动它的终端读取环境变量，**不会自动加载仓库中的 `.env`**。下面以 Bash 或 Zsh 为例，将配置保存在仓库外的 `~/.config/ownerflow/native.env`。文件名可自定，启动时用 `source` 加载对应文件即可。
+
+Standalone mode runs without Codex. The Coordinator reads environment variables from the launching shell. It does not automatically load a repository `.env` file. The example below uses a private file outside the repository.
+
+**1. 创建本地配置文件 / Create the local file**
 
 ```sh
-export OWNERFLOW_MODEL_CAPABILITIES='{"your-model-id":{"contextWindowTokens":128000,"outputReserveTokens":8192,"supportedReasoningEfforts":["low","high"],"defaultReasoningEffort":"low"}}'
-pnpm dev:native
+mkdir -p "$HOME/.config/ownerflow"
+touch "$HOME/.config/ownerflow/native.env"
+chmod 600 "$HOME/.config/ownerflow/native.env"
 ```
 
-In **Open repository**, select **Inspect repository** to review the repository root and current commit. Click **Trust and open project** to authorize that root for standalone mode. OwnerFlow stores these authorizations in `native-trust.json` in its data directory. Previously imported repositories also need confirmation on first use in standalone mode.
+**2. 用编辑器填写 `~/.config/ownerflow/native.env` / Edit the file**
 
-For separate development processes, use `pnpm dev:web` and `pnpm dev:coordinator` (App Server).
+将下方内容写入文件，替换密钥和模型 ID。使用兼容服务时，先把地址改成该服务的 Responses API 基础地址。请勿将密钥提交到 Git。
+
+Replace the key, model ID and example capabilities with your provider's values. Set the base URL for the provider that issued the key. Keep the key out of Git.
+
+```sh
+export OPENAI_API_KEY='your-api-key'
+export OPENAI_BASE_URL='https://api.openai.com/v1'
+export OWNERFLOW_MODEL_CAPABILITIES='{
+  "your-model-id": {
+    "contextWindowTokens": 128000,
+    "outputReserveTokens": 8192,
+    "supportedReasoningEfforts": ["low", "high"],
+    "defaultReasoningEffort": "low"
+  }
+}'
+```
+
+| 环境变量 / Variable | 说明 / Meaning |
+| --- | --- |
+| `OPENAI_API_KEY` | 必填，所用服务的 API 密钥。Required provider API key. |
+| `OPENAI_BASE_URL` | 可选，默认值如上。适配器会在地址末尾补上缺少的 `/responses`。Optional. The adapter appends `/responses` if needed. |
+| `OWNERFLOW_MODEL_CAPABILITIES` | 必填，值为 JSON 文本。键是服务实际接受的模型 ID。Required JSON object keyed by exact model ID. |
+
+示例数值仅供参考。`contextWindowTokens` 是模型上下文容量，`outputReserveTokens` 是为输出预留的 token 数，须小于容量。`defaultReasoningEffort` 必须是 `supportedReasoningEfforts` 中的一项。
+
+**3. 在仓库根目录加载配置并启动 / Load and start from the repository root**
+
+```sh
+source "$HOME/.config/ownerflow/native.env" && pnpm dev:native
+```
+
+每次打开新终端或修改配置后，重新执行上面的启动命令。若服务已经运行，先按 `Ctrl+C` 停止。首次打开项目时，在 **Open repository** 中点击 **Inspect repository**，确认仓库路径和当前提交后点击 **Trust and open project**。已有项目首次使用独立模式也需要授权。授权记录保存在 OwnerFlow 数据目录的 `native-trust.json`。
+
+Run the command again in each new shell or after changing the file. Stop the previous process first. In **Open repository**, select **Inspect repository**, verify the root and commit, then click **Trust and open project**. OwnerFlow stores these approvals in `native-trust.json` in its data directory.
+
+**首次体验独立模式请新建 Owner。** 历史会话保留原运行方式。独立模式下，App Server 会话及其队列保持暂停。新 Worker 跟随父 Owner 的运行方式，并拥有独立会话。
+
+Create a new Owner to try standalone mode. Existing sessions keep their original runtime. App Server threads and their queues stay inactive in standalone mode. Each new Worker uses its parent's runtime with its own session.
 
 ### Sending a follow-up during a Protocol turn
 
